@@ -1,0 +1,4 @@
+#!/bin/sh
+# The Collective's contained executor for drone shell commands (harness/sandbox.py).
+script=$(readlink -f "$0")
+exec python3 "$(dirname "$script")/../harness/sandbox.py" "$@"

@@ -5172,7 +5172,12 @@ def _queen_run_subprocess(sw, task, prompt_path, result_path=None, store=None, l
     argv = ["omp", "--profile", os.environ.get("BORG_DRONE_PROFILE", "borgqual"),
             "--no-extensions", "-e", str(ext), "--cwd", str(sw.get("cwd") or ""),
             "-p", f"@{prompt_path}"]
-    return subprocess.Popen(argv, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # The OMP session is itself the drone: the extension then requires every
+    # shell command to go through bin/borg-sandbox, refuses eval and
+    # out-of-workspace writes, and spends only this task's approval.
+    env = dict(os.environ, BORG_DRONE="1", BORG_SWARM_ID=str(sw.get("id") or ""),
+               BORG_TASK_ID=str(task.get("id") or ""), BORG_SWARM_DIR=str(store or swarm_store_dir()))
+    return subprocess.Popen(argv, cwd=cwd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def _queen_refresh_loop(stop_evt, interval, store, sid, task_id, proc=None, run_stop=None):

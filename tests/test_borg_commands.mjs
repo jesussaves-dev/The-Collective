@@ -6,6 +6,10 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import register from '../omp-extension/second-brain.ts';
 import { isMain, resolveBrainBin, tokenizeArgs } from '../omp-extension/borg/types.ts';
+import { fileURLToPath } from 'node:url';
+
+const SANDBOX_BIN = fileURLToPath(new URL('../bin/borg-sandbox', import.meta.url));
+const SANDBOX_AVAILABLE = spawnSync(SANDBOX_BIN, ['--probe']).status === 0;
 
 function setupEnv() {
   const root = mkdtempSync(join(tmpdir(), 'collective-borg-'));
@@ -797,16 +801,22 @@ test('nested drone bash may spend a matching single-use approval exactly once', 
     await t.commands.drones.handler('wave add task "rm -rf /tmp/x"', ctx);
     assert.equal(t.notices.at(-1)?.level, 'warning');
     const subCtx = t.makeCtx({ agent: { kind: 'subagent', name: 'task' } });
+    const contained = `${SANDBOX_BIN} -c 'rm -rf /tmp/x'`;
+    // A drone shell command outside the contained executor never runs.
+    const raw = await t.emit('tool_call', { toolCallId: 'nest-0', toolName: 'bash', input: { command: 'rm -rf /tmp/x' } }, subCtx);
+    assert.equal(raw?.block, true);
+    if (SANDBOX_AVAILABLE) assert.match(raw.reason, /borg-sandbox -c/);
+    if (!SANDBOX_AVAILABLE) return; // no backend here: drone shell is refused outright (asserted above)
     // No approval yet: nested destructive bash blocked.
-    const blocked1 = await t.emit('tool_call', { toolCallId: 'nest-1', toolName: 'bash', input: { command: 'rm -rf /tmp/x' } }, subCtx);
+    const blocked1 = await t.emit('tool_call', { toolCallId: 'nest-1', toolName: 'bash', input: { command: contained } }, subCtx);
     assert.equal(blocked1?.block, true);
     // Approve the gated task (first wave-add id) -> nested command spends it once.
     await t.commands.drones.handler('approve w1-t3', ctx);
     assert.equal(t.notices.at(-1)?.level, 'info');
-    const allowed = await t.emit('tool_call', { toolCallId: 'nest-2', toolName: 'bash', input: { command: 'rm -rf /tmp/x' } }, subCtx);
+    const allowed = await t.emit('tool_call', { toolCallId: 'nest-2', toolName: 'bash', input: { command: contained } }, subCtx);
     assert.equal(allowed?.block, undefined);
     // Single-use: second identical nested command blocked again.
-    const blocked2 = await t.emit('tool_call', { toolCallId: 'nest-3', toolName: 'bash', input: { command: 'rm -rf /tmp/x' } }, subCtx);
+    const blocked2 = await t.emit('tool_call', { toolCallId: 'nest-3', toolName: 'bash', input: { command: contained } }, subCtx);
     assert.equal(blocked2?.block, true);
   } finally {
     t.cleanup();
@@ -962,4 +972,30 @@ test('tokenizeArgs and resolveBrainBin handle quotes and sibling paths cleanly',
   ]);
   const bin = resolveBrainBin(new URL('../omp-extension/second-brain.ts', import.meta.url).href);
   assert.ok(bin.endsWith('/bin/brain'));
+});
+
+
+test('drones run every command through the one contained executor', async () => {
+  const t = setupEnv();
+  try {
+    const ctx = t.makeCtx();
+    await t.commands.drones.handler('deploy containment probe goal', ctx);
+    const sub = t.makeCtx({ agent: { kind: 'subagent', name: 'task' } });
+    const call = (toolName, input) => t.emit('tool_call', { toolCallId: `c-${Math.random()}`, toolName, input }, sub);
+    // eval runs inside the host process: refused for drones.
+    assert.equal((await call('eval', { code: 'console.log(1)' }))?.block, true);
+    // Breaking out of the single-quoted argument is refused.
+    assert.equal((await call('bash', { command: `${SANDBOX_BIN} -c 'ls'; rm -rf ~ ''` }))?.block, true);
+    // Plain workspace reads in the contained form pass.
+    if (SANDBOX_AVAILABLE) assert.equal((await call('bash', { command: `${SANDBOX_BIN} -c 'git status'` }))?.block, undefined);
+    // File tools stay inside the workspace and off git control files.
+    assert.equal((await call('write', { path: '../outside.txt', content: 'x' }))?.block, true);
+    assert.equal((await call('write', { path: '.git/hooks/pre-commit', content: 'x' }))?.block, true);
+    assert.equal((await call('edit', { file_path: '/etc/passwd' }))?.block, true);
+    assert.equal((await call('write', { path: 'src/ok.txt', content: 'x' }))?.block, undefined);
+    // The main session (the human's) is not a drone.
+    assert.equal((await t.emit('tool_call', { toolCallId: 'm1', toolName: 'write', input: { path: '../x' } }, ctx))?.block, undefined);
+  } finally {
+    t.cleanup();
+  }
 });

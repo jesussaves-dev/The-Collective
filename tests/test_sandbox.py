@@ -175,3 +175,18 @@ def test_workspace_git_control_files_are_read_only(box):
     assert "COMMITTED" in out["output"], out  # ordinary git work still runs
     assert "fsmonitor" not in (box["work"] / ".git" / "config").read_text()
     assert not (box["work"] / ".git" / "hooks" / "pre-commit").exists()
+
+
+@needs_backend
+def test_borg_sandbox_cli_contains_a_command(box, monkeypatch):
+    import subprocess
+    monkeypatch.setenv("BORG_SWARM_DIR", str(box["store"]))
+    (box["store"] / "m.json").write_text("{}")
+    proc = subprocess.run([str(REPO / "bin" / "borg-sandbox"), "--workspace", str(box["work"]), "-c",
+                           f"echo in > made.txt; ls {box['store']}; cat {box['home']}/.synthetic-credential; "
+                           f"echo x > {box['tmp']}/escape.txt; echo END"],
+                          capture_output=True, text=True, timeout=60, env={**os.environ, "HOME": str(box["home"])})
+    assert proc.stdout.rstrip().endswith("END"), proc
+    assert "m.json" not in proc.stdout and "synthetic-not-a-real-secret" not in proc.stdout
+    assert (box["work"] / "made.txt").exists() and not (box["tmp"] / "escape.txt").exists()
+    assert subprocess.run([str(REPO / "bin" / "borg-sandbox"), "--probe"], capture_output=True).returncode == 0

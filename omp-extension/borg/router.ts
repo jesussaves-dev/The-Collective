@@ -1482,3 +1482,63 @@ export function clampConcurrency(n: number | undefined): number {
   if (typeof n !== "number" || !Number.isFinite(n)) return DEFAULT_MAX_CONCURRENCY;
   return Math.max(1, Math.min(HOST_MAX_CONCURRENCY, Math.floor(n)));
 }
+
+// ---------- One contained executor for drone commands ----------
+// Every drone shell command, in every interface, runs through
+// `bin/borg-sandbox` (harness/sandbox.py): `unimatrix drone` calls it in
+// process; OMP drones must send their bash as exactly
+// `<borg-sandbox> -c '<command>'`, which the extension checks before the
+// command runs. The single-quoted form makes the whole command one argument
+// to the sandbox (a single-quoted shell word cannot contain a quote), so
+// nothing can run outside it, and the inner command is what Sentinel
+// authorizes.
+
+function shellQuote(s: string): string {
+  return /^[A-Za-z0-9_./:@%+=-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
+/** The exact form an OMP drone must use for a shell command. */
+export function containedForm(sandboxBin: string, inner = "<command>"): string {
+  return `${shellQuote(sandboxBin)} -c '${inner}'`;
+}
+
+/** The inner command when `command` is exactly the contained form, else null. */
+export function containedInner(command: string, sandboxBin: string): string | null {
+  const s = String(command ?? "").trim();
+  for (const head of new Set([shellQuote(sandboxBin), sandboxBin])) {
+    const prefix = `${head} -c '`;
+    if (!s.startsWith(prefix) || !s.endsWith("'") || s.length < prefix.length + 1) continue;
+    const inner = s.slice(prefix.length, -1);
+    if (inner.includes("'")) return null; // the quote would end the argument early
+    return inner;
+  }
+  return null;
+}
+
+export const LABEL_UNCONTAINED = "uncontained execution (drone command outside the sandbox)";
+
+/** Why a drone may not write `path` (null when it may). Writes stay inside
+ * the drone's workspace and never touch git control files or the
+ * Collective's own store, index or vault. */
+export function droneWriteRefusal(path: string, cwd: string, protectedRoots: readonly string[]): string | null {
+  const norm = (p: string) => {
+    const parts: string[] = [];
+    for (const seg of p.split("/")) {
+      if (!seg || seg === ".") continue;
+      if (seg === "..") parts.pop();
+      else parts.push(seg);
+    }
+    return "/" + parts.join("/");
+  };
+  if (typeof path !== "string" || !path || path.includes("\0")) return "path must be a non-empty string";
+  const root = norm(cwd);
+  const abs = norm(path.startsWith("/") ? path : `${root}/${path}`);
+  if (abs !== root && !abs.startsWith(`${root}/`)) return `drone writes stay inside the workspace (${path})`;
+  const rel = abs.slice(root.length + 1).toLowerCase();
+  if (/(^|\/)\.git(\/|$)/.test(rel)) return "git control files are changed only through git";
+  for (const pr of protectedRoots) {
+    const p = norm(pr);
+    if (abs === p || abs.startsWith(`${p}/`)) return "the Collective's store, index and vault are changed only through brain";
+  }
+  return null;
+}

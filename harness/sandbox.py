@@ -25,6 +25,7 @@ Network is left available (dependency fetches); credentials are not.
 from __future__ import annotations
 
 import os
+import sys
 import shlex
 import shutil
 import subprocess
@@ -176,3 +177,95 @@ def mode_for(setting: Optional[str]) -> tuple[str, Optional[str]]:
     if backend:
         return "sandbox", backend
     return "disabled", None
+
+
+# --- shared helpers ------------------------------------------------------
+import re as _re
+
+SECRET_ENV = _re.compile(r"(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|COOKIE|SESSION|WEBHOOK|DSN|DATABASE_URL"
+                         r"|KUBECONFIG|ASKPASS|JWT|PRIVATE|CERT|SIGNING)", _re.I)
+URL_WITH_USERINFO = _re.compile(r"://[^/\s:@]+:[^/\s@]+@")
+
+
+def scrubbed_env(base: Optional[dict] = None) -> dict:
+    """The environment a contained command gets: no credential-looking
+    variables, no git config injection, no URLs with embedded credentials."""
+    src = dict(os.environ if base is None else base)
+    env = {k: v for k, v in src.items() if not SECRET_ENV.search(k)
+           and not k.startswith("GIT_CONFIG_") and k != "GIT_CONFIG_PARAMETERS"
+           and not URL_WITH_USERINFO.search(v)}
+    env["BORG_DRONE"] = "1"
+    env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    return env
+
+
+def collective_hidden_paths(root: Optional[Path] = None) -> list[Path]:
+    """What every contained command must not see beyond HOME and the shared
+    temp dirs: the mission store and the Collective's index and vault, from
+    the environment the interfaces already use, plus this install's own."""
+    out: list[Path] = []
+    for var in ("BORG_SWARM_DIR", "UNIMATRIX_DB", "COLLECTIVE_DB"):
+        v = os.environ.get(var)
+        if v:
+            p = Path(v)
+            out.append(p.parent if p.suffix == ".db" else p)
+    for var in ("UNIMATRIX_VAULT", "COLLECTIVE_VAULT"):
+        if os.environ.get(var):
+            out.append(Path(os.environ[var]))
+    for var in ("UNIMATRIX_ROOT", "COLLECTIVE_ROOT"):
+        if os.environ.get(var):
+            out += [Path(os.environ[var]) / "index", Path(os.environ[var]) / "vault"]
+    install = Path(root) if root else Path(__file__).resolve().parent.parent
+    out += [install / "index", install / "vault"]
+    return [p for p in _dedupe(out) if p.is_dir()]
+
+
+def run_contained(command: str, workspace: Path, extra_hide: Iterable[Path] = (), setting: Optional[str] = None,
+                  timeout: Optional[float] = None) -> int:
+    """Run one command in the sandbox, inheriting stdio (the CLI path)."""
+    mode, backend = mode_for(setting)
+    if mode == "disabled":
+        print("borg-sandbox: no sandbox backend (bubblewrap or unprivileged user namespaces) on this host; "
+              "refusing to run unconfined (operator opt-out: BORG_SANDBOX=off)", file=sys.stderr)
+        return 126
+    env = scrubbed_env()
+    if mode == "off":
+        argv = ["bash", "-c", command]
+    else:
+        argv, env = build(backend, command, workspace, [*collective_hidden_paths(), *extra_hide], env)
+    try:
+        return subprocess.run(argv, cwd=str(workspace), env=env, timeout=timeout).returncode
+    except subprocess.TimeoutExpired:
+        return 124
+
+
+def main(argv: Optional[list] = None) -> int:
+    """borg-sandbox [--workspace DIR] [--hide PATH]... (-c COMMAND | --probe)
+
+    The one contained executor for drone shell commands, used by
+    `unimatrix drone` (in-process) and required by the OMP extension for
+    drone bash calls."""
+    import argparse
+    ap = argparse.ArgumentParser(prog="borg-sandbox", description=main.__doc__.splitlines()[0])
+    ap.add_argument("--workspace", default=os.getcwd())
+    ap.add_argument("--hide", action="append", default=[])
+    ap.add_argument("--timeout", type=float, default=None)
+    g = ap.add_mutually_exclusive_group(required=True)
+    g.add_argument("-c", dest="command")
+    g.add_argument("--probe", action="store_true")
+    a = ap.parse_args(argv)
+    setting = "off" if os.environ.get("BORG_SANDBOX") == "off" else None
+    if a.probe:
+        mode, backend = mode_for(setting)
+        print(f"{mode} {backend or '-'}")
+        return 0 if mode == "sandbox" else 1
+    ws = Path(os.path.realpath(a.workspace))
+    if not ws.is_dir():
+        print(f"borg-sandbox: workspace {ws} is not a directory", file=sys.stderr)
+        return 2
+    return run_contained(a.command, ws, [Path(h) for h in a.hide], setting, a.timeout)
+
+
+if __name__ == "__main__":
+    import sys
+    raise SystemExit(main())

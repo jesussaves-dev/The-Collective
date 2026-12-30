@@ -17,6 +17,9 @@ import {
   clampConcurrency,
   SELF_GRANT_LABEL,
   authorizeCommand,
+  containedForm,
+  containedInner,
+  droneWriteRefusal,
   authorizeEval,
   effectivePolicy,
   noteWriterModel,
@@ -45,8 +48,11 @@ import {
 } from "./types.ts";
 
 import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 
 const USAGE_MAX_AGE_MS = 2 * 60_000;
 const COOLDOWN_MS = 15 * 60_000;
@@ -139,7 +145,19 @@ export type DronesDeps = {
   checkpointViaCli: (ctx: unknown, objective: string, summary: string, source?: string) => Promise<{ ok: boolean; detail: string }>;
   /** Shared on-disk swarm store (OMP extension and standalone `brain swarm` read the same files). */
   swarmDir?: string;
+  /** The contained executor (bin/borg-sandbox); tests may point elsewhere. */
+  sandboxBin?: string;
+  /** Override the sandbox probe ("sandbox" | "disabled" | "off"); tests only. */
+  sandboxMode?: () => "sandbox" | "disabled" | "off";
 };
+
+/** A drone in this process: an OMP subagent, or a whole OMP session started
+ * as a drone by the Queen's omp executor (BORG_DRONE=1 in its environment). */
+function isDroneContext(ctx: unknown): boolean {
+  return !isMain(ctx) || process.env.BORG_DRONE === "1";
+}
+
+const FILE_WRITE_TOOLS = new Set(["write", "edit", "multiedit", "multi_edit", "apply_patch", "notebook_edit", "notebookedit"]);
 
 export type BorgSettings = {
   autonomy: boolean;
@@ -1091,7 +1109,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     }
   }
 
-  function consumeMatchingApproval(sw: SwarmState, reasons: readonly string[]): WaveTask | null {
+  function consumeMatchingApproval(sw: SwarmState, reasons: readonly string[], taskId?: string): WaveTask | null {
     // A self-grant verdict (a drone trying to approve its own work) can never
     // be satisfied by an approval.
     if (reasons.length === 0 || reasons.includes(SELF_GRANT_LABEL)) return null;
@@ -1099,6 +1117,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     if (!wave) return null;
     for (const t of wave.tasks) {
       if (!t.requiresApproval || !t.approved || t.approvedConsumed) continue;
+      if (taskId !== undefined && t.id !== taskId) continue;
       const allowed = t.approvalReasons ?? [];
       if (reasons.every(r => allowed.includes(r))) {
         t.approvedConsumed = true;
@@ -1337,6 +1356,80 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     }
   });
 
+  // --- Contained execution for drones ----------------------------------------
+  const sandboxBin = deps.sandboxBin ?? (() => {
+    try {
+      return fileURLToPath(new URL("../../bin/borg-sandbox", import.meta.url));
+    } catch {
+      return "borg-sandbox";
+    }
+  })();
+  let sandboxProbe: "sandbox" | "disabled" | null = null;
+  function droneSandboxMode(): "sandbox" | "disabled" | "off" {
+    if (deps.sandboxMode) return deps.sandboxMode();
+    if (process.env.BORG_SANDBOX === "off") return "off";
+    try {
+      const raw = rec(JSON.parse(readFileSync(join(dirname(swarmDirOf()), "borg-settings.json"), "utf8")));
+      if (raw.droneSandbox === "off") return "off";
+    } catch {
+      // No settings file: contained by default.
+    }
+    if (sandboxProbe === null) {
+      try {
+        const r = spawnSync(sandboxBin, ["--probe"], { encoding: "utf8", timeout: 15_000 });
+        sandboxProbe = r.status === 0 ? "sandbox" : "disabled";
+      } catch {
+        sandboxProbe = "disabled";
+      }
+    }
+    return sandboxProbe;
+  }
+
+  function realOrSelf(p: string): string {
+    // Resolve symlinks on the longest existing prefix, so a link a drone made
+    // inside the workspace cannot carry a write outside it.
+    let head = p;
+    const tail: string[] = [];
+    for (let i = 0; i < 64; i++) {
+      try {
+        return join(realpathSync(head), ...tail.reverse());
+      } catch {
+        const parent = dirname(head);
+        if (parent === head) return p;
+        tail.push(head.slice(parent.length + 1));
+        head = parent;
+      }
+    }
+    return p;
+  }
+
+  /** The command Sentinel must authorize for a drone bash call, or a refusal. */
+  function containDroneBash(command: string): { inner: string } | { refuse: string } {
+    const mode = droneSandboxMode();
+    if (mode === "off") return { inner: command };
+    if (mode === "disabled") {
+      return { refuse: "Drone shell refused: no sandbox backend (bubblewrap or unprivileged user namespaces) on this host. The operator can opt out with droneSandbox \"off\" in borg-settings.json." };
+    }
+    const inner = containedInner(command, sandboxBin);
+    if (inner === null) {
+      return { refuse: `Drone shell commands run in the Collective's sandbox. Send the command as exactly: ${containedForm(sandboxBin)} (one single-quoted argument; use double quotes inside it).` };
+    }
+    return { inner };
+  }
+
+  function droneFileRefusal(toolName: string, input: Record<string, unknown>, ctx: unknown): string | null {
+    if (!FILE_WRITE_TOOLS.has(toolName.toLowerCase())) return null;
+    const raw = [input.path, input.file_path, input.filePath, input.notebook_path].find(v => typeof v === "string") as string | undefined;
+    if (raw === undefined) return `Drone ${toolName} refused: no target path to check`;
+    const cwd = realOrSelf(cwdOf(ctx));
+    const target = realOrSelf(raw.startsWith("/") ? raw : join(cwd, raw));
+    const store = swarmDirOf();
+    const protectedRoots = [store, dirname(store), join(dirname(dirname(store)), "vault"), homedir()]
+      .map(realOrSelf).filter(p => p !== cwd && !cwd.startsWith(`${p}/`));
+    const why = droneWriteRefusal(target, cwd, protectedRoots);
+    return why ? `Drone ${toolName} refused: ${why}` : null;
+  }
+
   // Record real `task` tool payloads (matched in `before_subagent_spawn` via parentToolCallId + itemIndex),
   // block nested drone spawns, and gate destructive bash commands while a Borg swarm is enforced.
   pi.on("tool_call", (event, ctx) => {
@@ -1344,14 +1437,28 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     const toolName = String(ev.toolName ?? "");
     const input = rec(ev.input);
 
-    if (!isMain(ctx)) {
-      if (enforcedSessions.size > 0 && toolName === "task") {
+    if (isDroneContext(ctx)) {
+      const droneProcess = process.env.BORG_DRONE === "1";
+      const guarded = enforcedSessions.size > 0 || droneProcess;
+      if (guarded && toolName === "task") {
         return { block: true, reason: "Nested subagent spawns are blocked while a Borg swarm is active." };
       }
-      if (enforcedSessions.size > 0 && (toolName === "bash" || toolName === "eval")) {
-        const payload = toolName === "bash"
+      if (guarded) {
+        const fileWhy = droneFileRefusal(toolName, input, ctx);
+        if (fileWhy) return { block: true, reason: fileWhy };
+      }
+      if (guarded && toolName === "eval" && droneSandboxMode() !== "off") {
+        return { block: true, reason: `Drone eval refused: it runs inside the host process and cannot be contained. Use bash as ${containedForm(sandboxBin)}.` };
+      }
+      if (guarded && (toolName === "bash" || toolName === "eval")) {
+        let payload = toolName === "bash"
           ? (typeof input.command === "string" ? input.command : "")
           : (typeof input.code === "string" ? input.code : "");
+        if (toolName === "bash") {
+          const c = containDroneBash(payload);
+          if ("refuse" in c) return { block: true, reason: c.refuse };
+          payload = c.inner;
+        }
         const gateReasons = toolName === "bash" ? authorizeCommand(payload).reasons : authorizeEval(payload).reasons;
         if (gateReasons.length > 0) {
           // A drone may spend a matching single-use approval on its actual
@@ -1362,7 +1469,18 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
           }
           let matched = false;
           try {
-            for (const ek of enforcedSessions) {
+            // A drone started by the Queen's omp executor knows its mission
+            // and task: it may spend only that task's approval.
+            const ownSwarm = process.env.BORG_SWARM_ID;
+            const ownTask = process.env.BORG_TASK_ID;
+            if (droneProcess && ownSwarm && ownTask) {
+              const fresh = loadDiskSwarmById(ownSwarm);
+              if (fresh && consumeMatchingApproval(fresh, gateReasons, ownTask)) {
+                persistSwarmToDisk(fresh);
+                matched = true;
+              }
+            }
+            for (const ek of matched ? [] : enforcedSessions) {
               const cached = swarms.get(ek);
               if (!cached) continue;
               const fresh = reloadSwarmFromDisk(ek, cached);

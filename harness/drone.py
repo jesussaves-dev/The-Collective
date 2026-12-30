@@ -57,9 +57,8 @@ DEFAULT_STEPS = {"gatherer": 16, "analyst": 16, "auditor": 20, "sentinel": 20,
                  "builder": 32, "mechanic": 24, "queen": 16}
 SECRET_FILE = re.compile(r"(^|/)(\.env(\..*)?|.*\.pem|.*\.key|id_(rsa|ed25519|ecdsa)(\.pub)?|\.netrc|\.pgpass|"
                          r"credentials(\.json)?|.*\.p12|.*\.pfx|\.npmrc|\.pypirc)$", re.I)
-SECRET_ENV = re.compile(r"(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|COOKIE|SESSION|WEBHOOK|DSN|DATABASE_URL"
-                        r"|KUBECONFIG|ASKPASS|JWT|PRIVATE|CERT|SIGNING)", re.I)
-URL_WITH_USERINFO = re.compile(r"://[^/\s:@]+:[^/\s@]+@")
+SECRET_ENV = sandbox.SECRET_ENV
+URL_WITH_USERINFO = sandbox.URL_WITH_USERINFO
 PROTECTED_DIRS = (".git", ".unimatrix", ".brain")
 
 ROLE_BRIEF = {
@@ -137,7 +136,7 @@ class DroneContext:
         drone cannot grant itself an approval by editing it), the vault and
         index (only changed through brain), plus HOME and the shared temp
         dirs that sandbox.build always hides."""
-        out = [self.store, *self.protected_roots]
+        out = [self.store, *self.protected_roots, *sandbox.collective_hidden_paths()]
         return [Path(p) for p in out if p]
 
     def scrub(self, text: str, label: str) -> str:
@@ -166,13 +165,9 @@ class DroneContext:
 
 
 def _child_env() -> dict:
-    env = {k: v for k, v in os.environ.items() if not SECRET_ENV.search(k)
-           and not k.startswith("GIT_CONFIG_") and k != "GIT_CONFIG_PARAMETERS"
-           and not URL_WITH_USERINFO.search(v)}
+    env = sandbox.scrubbed_env()  # one scrub for every contained command
     for k in ("UNIMATRIX_API_KEY", "OPENCODE_API_KEY"):
         env.pop(k, None)
-    env["BORG_DRONE"] = "1"
-    env.setdefault("GIT_TERMINAL_PROMPT", "0")
     return env
 
 
