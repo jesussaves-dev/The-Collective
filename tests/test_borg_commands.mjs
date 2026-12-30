@@ -999,3 +999,26 @@ test('drones run every command through the one contained executor', async () => 
     t.cleanup();
   }
 });
+
+
+test('a stop from another interface halts drones already running in OMP', async () => {
+  const t = setupEnv();
+  try {
+    const ctx = t.makeCtx();
+    await t.commands.drones.handler('deploy cross-interface stop goal', ctx);
+    const sub = t.makeCtx({ agent: { kind: 'subagent', name: 'task' } });
+    const write = () => t.emit('tool_call', { toolCallId: `w-${Math.random()}`, toolName: 'write', input: { path: 'src/a.txt' } }, sub);
+    assert.equal((await write())?.block, undefined);
+    // Another process (web UI, brain swarm stop) records the stop on disk.
+    const file = readdirSync(t.swarmDir).find(f => f.endsWith('.json'));
+    const sw = JSON.parse(readFileSync(join(t.swarmDir, file), 'utf8'));
+    sw.stopRequested = true;
+    writeFileSync(join(t.swarmDir, file), JSON.stringify(sw));
+    await new Promise(r => setTimeout(r, 1100)); // the boundary re-reads the store at most once a second
+    const halted = await write();
+    assert.equal(halted?.block, true);
+    assert.match(halted.reason, /operator stopped this mission/);
+  } finally {
+    t.cleanup();
+  }
+});

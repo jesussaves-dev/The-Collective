@@ -1466,6 +1466,46 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     return p;
   }
 
+  // Cross-interface stop/cancel for drones running in this process. OMP gives
+  // an extension no handle to abort a subagent, so the boundary does it: once
+  // the operator (any interface) stops the mission or cancels the task, every
+  // further tool call of that drone is refused and it can only report back.
+  // The drone process the Queen started (BORG_DRONE=1) is also killed by its
+  // owner. The disk copy is re-read at most once a second.
+  let haltCache: { at: number; reason: string | null } = { at: 0, reason: null };
+  function droneHaltReason(ctx: unknown): string | null {
+    const now = Date.now();
+    if (now - haltCache.at < 1000) return haltCache.reason;
+    let reason: string | null = null;
+    const halted = (sw: SwarmState | null, taskIds: Set<string> | null): string | null => {
+      if (!sw) return null;
+      if (sw.stopRequested) return "the operator stopped this mission";
+      for (const w of sw.waves ?? []) for (const t of w.tasks ?? []) {
+        if (t.cancelRequested && t.status === "running" && (taskIds === null || taskIds.has(t.id))) return `the operator cancelled task ${t.id}`;
+      }
+      return null;
+    };
+    const own = process.env.BORG_DRONE === "1" ? process.env.BORG_SWARM_ID : undefined;
+    if (own) {
+      const task = process.env.BORG_TASK_ID;
+      reason = halted(loadDiskSwarmById(own), task ? new Set([task]) : new Set());
+    } else {
+      const name = String(rec(rec(ctx).agent).name ?? "");
+      for (const ek of enforcedSessions) {
+        const cached = swarms.get(ek);
+        if (!cached) continue;
+        const fresh = loadDiskSwarmById(cached.id) ?? cached;
+        // Map this subagent to its wave task by the name it was spawned with.
+        const ids = new Set<string>();
+        for (const slot of inFlightFor(ek).values()) if (slot.waveTaskId && name && (slot.requestedName === name || slot.agent === name)) ids.add(slot.waveTaskId);
+        reason = halted(fresh, ids.size ? ids : new Set());
+        if (reason) break;
+      }
+    }
+    haltCache = { at: now, reason };
+    return reason;
+  }
+
   /** The command Sentinel must authorize for a drone bash call, or a refusal. */
   function containDroneBash(command: string): { inner: string } | { refuse: string } {
     const mode = droneSandboxMode();
@@ -1505,6 +1545,10 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
       const guarded = enforcedSessions.size > 0 || droneProcess;
       if (guarded && toolName === "task") {
         return { block: true, reason: "Nested subagent spawns are blocked while a Borg swarm is active." };
+      }
+      if (guarded) {
+        const halt = droneHaltReason(ctx);
+        if (halt) return { block: true, reason: `Drone halted: ${halt}. Stop now and report what you did; do not retry.` };
       }
       if (guarded) {
         const fileWhy = droneFileRefusal(toolName, input, ctx);
