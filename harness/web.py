@@ -8,7 +8,8 @@ system, no second orchestration engine:
   (the OP02 protocol-2.0 client over the shared ``brain`` engine);
 - chat via ``run_agent`` + the collective tool registry (same wiring as
   ``harness.cli`` chat), streamed as NDJSON turn-lifecycle events;
-- drones via ``harness.swarm.SwarmStore`` (approval gate included);
+- missions & drones via ``harness.missions.MissionHub`` over the one
+  Collective mission store (index/swarms), approvals human-only;
 - settings via ``harness.preferences`` (credentials are write-protected:
   they stay with the terminal ``unimatrix providers`` setup flow).
 
@@ -25,6 +26,7 @@ import json
 import queue
 import secrets
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Iterator, Optional
@@ -66,11 +68,6 @@ _SAFE_DOCTOR_KEYS = (
     "by_project", "by_status", "protocol_version", "schema_version",
     "index_bytes",
 )
-_ALLOWED_TASK_KEYS = frozenset({
-    "id", "title", "role", "agent_name", "model", "files", "heavy",
-    "prompt", "description", "context", "priority", "tags", "depends_on",
-    "target",
-})
 _FAVICON_SVG = (
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">'
     '<rect width="48" height="48" rx="8" fill="#070b0a"/>'
@@ -152,6 +149,9 @@ class WebApp:
         self.transport = transport
         self._cancel: dict[str, threading.Event] = {}
         self._cancel_lock = threading.Lock()
+        self._hub = None
+        self._hub_lock = threading.Lock()
+        self._started = time.monotonic()
 
     # -- lazily-built backends (identical wiring to harness/cli.py) -------
     def memory_client(self):
@@ -161,10 +161,6 @@ class WebApp:
     def session_store(self):
         from .sessions import SessionStore
         return SessionStore(self.root)
-
-    def swarm_store(self):
-        from .swarm import SwarmStore
-        return SwarmStore(self.root)
 
     # -- status ------------------------------------------------------------
     def status(self) -> dict:
@@ -404,6 +400,8 @@ class WebApp:
         provider.session_header = _conversation_id(self.root, session_id)
         registry = ToolRegistry()
         register_collective_tools(registry, self.memory_client())
+        from .missions import QUEEN_DIRECTIVE, register_mission_tools
+        register_mission_tools(registry, self.mission_hub())
         recall_fn = _brain_recall_fn(self.root, None, vault=self.vault, db=self.db)
         context_fn = _brain_context_fn(self.root, None, vault=self.vault, db=self.db)
         lines: "queue.Queue[Optional[str]]" = queue.Queue()
@@ -420,6 +418,7 @@ class WebApp:
                     max_steps=effective_steps,
                     on_progress=lambda p: lines.put(json.dumps(
                         {"type": "progress-marker", **p})),
+                    system_prompt=QUEEN_DIRECTIVE,
                 )
                 lines.put(json.dumps({"type": "done-marker", "final": final}))
             except ProviderError as exc:
@@ -539,148 +538,122 @@ class WebApp:
                     if self._cancel.get(session_id) is cancel:
                         self._cancel.pop(session_id, None)
 
-    # -- swarm / drones ------------------------------------------------------
-    def swarm_snapshot(self) -> dict:
-        snap = self.swarm_store().read_snapshot()
-        snap["root"] = self.root.name  # never serve the absolute layout
-        return snap
+    # -- missions & drones (the ONE Collective mission store) ---------------
+    def mission_hub(self):
+        with self._hub_lock:
+            if self._hub is None:
+                from .missions import MissionHub
+                self._hub = MissionHub(self.root, vault=self.vault, db=self.db)
+            return self._hub
 
-    def swarm_init(self, body: dict) -> dict:
-        from .swarm import AllocationError, SwarmStoreError
-        allocation = body.get("allocation")
-        try:
-            state = self.swarm_store().init_swarm(
-                str(body.get("goal") or ""),
-                swarm_id=str(body.get("swarm_id") or "swarm-1"),
-                policy=str(body.get("policy") or "strict-go"),
-                preset=str(body.get("preset") or "opencode-go"),
-                max_concurrency=body.get("max_concurrency"),
-                max_dispatches=body.get("max_dispatches"),
-                max_failures=body.get("max_failures"),
-                max_waves=body.get("max_waves"),
-                allocation=allocation,
-                objective=body.get("objective") or None,
-            )
-        except (AllocationError, SwarmStoreError, ValueError, TypeError) as exc:
-            raise ApiError(400, str(exc)) from None
-        state["root"] = self.root.name
-        return state
+    def fleet(self) -> dict:
+        hub = self.mission_hub()
+        st = hub.settings()
+        return {"missions": hub.list(), "live_drones": hub.live_drones(),
+                "settings": {k: st.get(k) for k in ("autonomy", "maxConcurrency", "maxDispatches",
+                                                    "maxFailures", "maxWaves", "reserveReview",
+                                                    "taskRetries", "maxCostUsd", "maxTokens",
+                                                    "droneExecutor", "droneTimeoutSeconds")},
+                "store": hub.store.name, "stamp": hub.store_stamp()}
 
-    def swarm_add_wave(self, body: dict) -> dict:
-        from .swarm import SwarmStoreError
-        try:
-            index = self.swarm_store().add_wave(str(body.get("name") or "wave"))
-        except (SwarmStoreError, ValueError) as exc:
-            raise ApiError(400, str(exc)) from None
-        return {"wave_index": index}
+    def mission(self, sid: str) -> dict:
+        view = self.mission_hub().get(sid)
+        if view is None:
+            raise ApiError(404, f"unknown mission {sid!r}")
+        return view
 
-    def swarm_add_task(self, body: dict) -> dict:
-        from . import router as _router
-        from .swarm import SwarmStoreError
-        task = body.get("task")
-        wave_index = body.get("wave_index")
-        if (not isinstance(task, dict) or not isinstance(wave_index, int)
-                or isinstance(wave_index, bool)):
-            raise ApiError(400, "expected {wave_index: int, task: {...}}")
-        normalized_task = {k: v for k, v in task.items() if k in _ALLOWED_TASK_KEYS}
-        normalized_task["status"] = "pending"
-        raw_role = str(normalized_task.get("role") or "").strip().lower()
-        if raw_role in _router.AGENT_TO_ROLE:
-            normalized_task["role"] = _router.AGENT_TO_ROLE[raw_role]
-        try:
-            created = self.swarm_store().add_task(wave_index, normalized_task)
-        except (SwarmStoreError, ValueError, TypeError) as exc:
-            raise ApiError(400, str(exc)) from None
-        return created
+    def mission_deploy(self, body: dict) -> dict:
+        goal = str(body.get("goal") or "").strip()
+        if not goal:
+            raise ApiError(400, "mission goal required")
+        waves = body.get("waves")
+        if waves is not None and not isinstance(waves, list):
+            raise ApiError(400, "waves must be a list")
+        def _num(key, kind):
+            v = body.get(key)
+            if v is None or v == "":
+                return None
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                raise ApiError(400, f"{key} must be a number")
+            return kind(v)
+        code, out = self.mission_hub().deploy(
+            goal, waves, budget=_num("budget", int), concurrency=_num("concurrency", int),
+            max_cost_usd=_num("max_cost_usd", float), origin="unimatrix-web")
+        if code != 0:
+            raise ApiError(400, out.get("reason") or "deploy refused")
+        if body.get("start", True):
+            self.mission_hub().start(out["id"])
+        return out
 
-    def swarm_approve(self, task_id: str) -> dict:
-        from .swarm import SwarmStoreError
-        try:
-            self.swarm_store().approve_task(task_id)
-        except KeyError:
-            raise ApiError(404, f"unknown task {task_id!r}") from None
-        except (SwarmStoreError, ValueError) as exc:
-            raise ApiError(400, str(exc)) from None
-        return {"approved": task_id}
+    def _mission_action(self, code_out) -> dict:
+        code, out = code_out
+        if code == 2:
+            raise ApiError(404, out.get("reason") or "not found")
+        if code != 0:
+            raise ApiError(409, out.get("reason") or "refused")
+        return out
 
-    def swarm_reject(self, task_id: str, body: dict) -> dict:
-        from .swarm import SwarmStoreError
-        reason = str((body or {}).get("reason") or "")
-        try:
-            self.swarm_store().reject_task(task_id, reason=reason)
-        except KeyError:
-            raise ApiError(404, f"unknown task {task_id!r}") from None
-        except (SwarmStoreError, ValueError) as exc:
-            raise ApiError(400, str(exc)) from None
-        return {"rejected": task_id, "reason": reason.strip()}
+    def mission_start(self, sid: str) -> dict:
+        self.mission(sid)
+        return self.mission_hub().start(sid)
 
-    def swarm_recover(self, body: Optional[dict] = None) -> dict:
-        from .swarm import SwarmStoreError
-        store = self.swarm_store()
-        reconcile = bool((body or {}).get("reconcile_stranded"))
-        try:
-            summary = store.recover() if reconcile else {"refunded": 0, "spent": 0}
-            store.recover_swarm()
-            snap = store.read_snapshot()
-        except (SwarmStoreError, ValueError) as exc:
-            raise ApiError(400, str(exc)) from None
-        snap["root"] = self.root.name
-        return {"recovery": summary, "swarm": snap}
+    def mission_stop(self, sid: str, body: dict) -> dict:
+        return self._mission_action(self.mission_hub().stop(sid, str(body.get("reason") or "stopped from the web UI")[:200]))
 
-    def swarm_checkpoint(self, body: dict) -> dict:
-        from .swarm import SwarmStoreError
-        note = str((body or {}).get("note") or "").strip()
-        if not note:
-            raise ApiError(400, "checkpoint note required")
-        try:
-            saved = self.swarm_store().checkpoint(note)
-        except (SwarmStoreError, ValueError) as exc:
-            raise ApiError(400, str(exc)) from None
-        return {"checkpoint": saved}
+    def mission_resume(self, sid: str, body: dict) -> dict:
+        return self._mission_action(self.mission_hub().resume(sid, bool(body.get("reset_failures"))))
 
-    def swarm_cancel(self, body: dict) -> dict:
-        from .swarm import SwarmStoreError
-        reservation_id = body.get("reservation_id")
-        if not reservation_id:
-            raise ApiError(400, "reservation_id required")
-        try:
-            status = self.swarm_store().cancel(str(reservation_id))
-        except (SwarmStoreError, ValueError, KeyError) as exc:
-            raise ApiError(400, str(exc)) from None
-        return {"reservation_id": str(reservation_id), "status": status}
+    def mission_approve(self, sid: str, task_id: str) -> dict:
+        # Human act: reachable only through this token-protected loopback UI.
+        return self._mission_action(self.mission_hub().approve(sid, task_id, actor="web-ui"))
 
-    def swarm_allocation(self, body: dict) -> dict:
-        from .swarm import AllocationError, SwarmStoreError
-        allocation = body.get("allocation")
-        if not isinstance(allocation, dict):
-            raise ApiError(400, "allocation object required")
-        try:
-            state = self.swarm_store().configure_allocation(allocation)
-        except (AllocationError, SwarmStoreError, ValueError) as exc:
-            raise ApiError(400, str(exc)) from None
-        state["root"] = self.root.name
-        return state
+    def mission_reject(self, sid: str, task_id: str, body: dict) -> dict:
+        return self._mission_action(self.mission_hub().reject(
+            sid, task_id, str(body.get("reason") or "")[:200], actor="web-ui"))
+
+    def mission_cancel(self, sid: str, task_id: str) -> dict:
+        code, out = self.mission_hub().cancel(sid, task_id)
+        if code == 2:
+            raise ApiError(404, out.get("reason") or "not found")
+        return out
+
+    def mission_watch(self, seq: int, stamp: float) -> dict:
+        return self.mission_hub().wait_changes(seq, stamp, timeout=20.0)
 
     def approvals(self) -> list:
-        snap = self.swarm_store().read_snapshot()
         out = []
-        for wave in snap.get("waves") or []:
-            for task in wave.get("tasks") or []:
-                if (task.get("requires_approval")
-                        and not task.get("approved")
-                        and task.get("status") not in ("failed", "done")):
-                    out.append({
-                        "task_id": task.get("id"), "title": task.get("title"),
-                        "wave": wave.get("name"), "wave_index": wave.get("index"),
-                        "role": task.get("role"),
-                        "files": task.get("files") or [],
-                        "heavy": bool(task.get("heavy")),
-                        "agent_name": task.get("agent_name"),
-                        "model": task.get("model"),
-                        "reasons": task.get("approval_reasons") or [],
-                        "status": task.get("status"),
-                    })
+        for m in self.mission_hub().list():
+            for a in m.get("approvals") or []:
+                out.append({"mission": m.get("id"), "goal": m.get("goal"), **a})
         return out
+
+    def telemetry(self) -> dict:
+        """Measured, never simulated: this process's resources plus the
+        provider-reported usage recorded in sessions and missions."""
+        import resource
+        usage = resource.getrusage(resource.RUSAGE_SELF)
+        rss_kb = None
+        try:
+            for line in Path("/proc/self/status").read_text().splitlines():
+                if line.startswith("VmRSS:"):
+                    rss_kb = int(line.split()[1])
+        except (OSError, ValueError, IndexError):
+            rss_kb = None
+        missions = self.mission_hub().list()
+        totals = {"promptTokens": 0, "completionTokens": 0, "costUsd": 0.0, "costKnown": True}
+        for m in missions:
+            u = m.get("usage") or {}
+            totals["promptTokens"] += int(u.get("promptTokens") or 0)
+            totals["completionTokens"] += int(u.get("completionTokens") or 0)
+            totals["costUsd"] += float(u.get("costUsd") or 0.0)
+            totals["costKnown"] = totals["costKnown"] and u.get("costKnown", True)
+        return {"process": {"rss_mb": round(rss_kb / 1024, 1) if rss_kb else None,
+                            "max_rss_mb": round(usage.ru_maxrss / 1024, 1),
+                            "cpu_user_s": round(usage.ru_utime, 3), "cpu_sys_s": round(usage.ru_stime, 3),
+                            "threads": threading.active_count(),
+                            "uptime_s": round(time.monotonic() - self._started, 1)},
+                "drones_live": len(self.mission_hub().live_drones()),
+                "missions": len(missions), "mission_usage": totals}
 
     # -- missions (objectives) ---------------------------------------------
     def _run_cli_json(self, argv: list) -> Any:
@@ -692,7 +665,7 @@ class WebApp:
         except (TypeError, ValueError):
             return out
 
-    def missions(self) -> Any:
+    def objectives(self) -> Any:
         data = self._run_cli_json(["list", "--type", "objective", "--json"])
         if isinstance(data, dict):
             for key in ("notes", "items", "results", "data", "objectives"):
@@ -701,7 +674,7 @@ class WebApp:
             return data
         return data
 
-    def create_mission(self, body: dict) -> Any:
+    def create_objective(self, body: dict) -> Any:
         title = str(body.get("title") or "").strip()
         if not title:
             raise ApiError(400, "mission title required")
@@ -723,7 +696,7 @@ class WebApp:
             raise ApiError(400, (err or out or "engine refused the note").strip()[:800])
         return {"ok": True, "output": out.strip()[:2000]}
 
-    def mission_checkpoint(self, body: dict) -> dict:
+    def objective_checkpoint(self, body: dict) -> dict:
         objective = str(body.get("objective") or "")
         summary = str(body.get("summary") or "")
         if not objective or not summary:
@@ -1065,12 +1038,23 @@ def _make_handler(app: WebApp, token: str):
                 return self._json(200, {"sessions": app.list_sessions()})
             if route.startswith("/api/sessions/"):
                 return self._json(200, app.load_session(unquote(route.rsplit("/", 1)[1])))
-            if route == "/api/swarm":
-                return self._json(200, app.swarm_snapshot())
+            if route == "/api/missions":
+                return self._json(200, app.fleet())
+            if route == "/api/missions/watch":
+                try:
+                    seq = int(one("seq") or 0)
+                    stamp = float(one("stamp") or 0)
+                except ValueError:
+                    raise ApiError(400, "seq/stamp must be numbers") from None
+                return self._json(200, app.mission_watch(seq, stamp))
+            if route.startswith("/api/missions/"):
+                return self._json(200, app.mission(unquote(route[len("/api/missions/"):])))
             if route == "/api/approvals":
                 return self._json(200, {"approvals": app.approvals()})
-            if route == "/api/missions":
-                return self._json(200, {"missions": app.missions()})
+            if route == "/api/telemetry":
+                return self._json(200, app.telemetry())
+            if route == "/api/objectives":
+                return self._json(200, {"objectives": app.objectives()})
             if route == "/api/memory/search":
                 return self._json(200, app.memory_search(
                     one("q"), one("project") or None))
@@ -1118,30 +1102,27 @@ def _make_handler(app: WebApp, token: str):
                     return self._json(201, app.create_session(body.get("id")))
                 if route == "/api/chat/cancel":
                     return self._json(200, app.cancel_chat(str(body.get("id") or "")))
-                if route == "/api/swarm/init":
-                    return self._json(201, app.swarm_init(body))
-                if route == "/api/swarm/waves":
-                    return self._json(201, app.swarm_add_wave(body))
-                if route == "/api/swarm/tasks":
-                    return self._json(201, app.swarm_add_task(body))
-                if route.startswith("/api/swarm/tasks/") and route.endswith("/approve"):
-                    task_id = unquote(route[len("/api/swarm/tasks/"):-len("/approve")])
-                    return self._json(200, app.swarm_approve(task_id))
-                if route.startswith("/api/swarm/tasks/") and route.endswith("/reject"):
-                    task_id = unquote(route[len("/api/swarm/tasks/"):-len("/reject")])
-                    return self._json(200, app.swarm_reject(task_id, body))
-                if route == "/api/swarm/recover":
-                    return self._json(200, app.swarm_recover(body))
-                if route == "/api/swarm/checkpoint":
-                    return self._json(200, app.swarm_checkpoint(body))
-                if route == "/api/swarm/cancel":
-                    return self._json(200, app.swarm_cancel(body))
-                if route == "/api/swarm/allocation":
-                    return self._json(200, app.swarm_allocation(body))
                 if route == "/api/missions":
-                    return self._json(201, app.create_mission(body))
-                if route == "/api/missions/checkpoint":
-                    return self._json(200, app.mission_checkpoint(body))
+                    return self._json(201, app.mission_deploy(body))
+                if route.startswith("/api/missions/"):
+                    parts = [unquote(x) for x in route[len("/api/missions/"):].split("/")]
+                    if len(parts) == 2 and parts[1] == "start":
+                        return self._json(200, app.mission_start(parts[0]))
+                    if len(parts) == 2 and parts[1] == "stop":
+                        return self._json(200, app.mission_stop(parts[0], body))
+                    if len(parts) == 2 and parts[1] == "resume":
+                        return self._json(200, app.mission_resume(parts[0], body))
+                    if len(parts) == 4 and parts[1] == "tasks" and parts[3] == "approve":
+                        return self._json(200, app.mission_approve(parts[0], parts[2]))
+                    if len(parts) == 4 and parts[1] == "tasks" and parts[3] == "reject":
+                        return self._json(200, app.mission_reject(parts[0], parts[2], body))
+                    if len(parts) == 4 and parts[1] == "tasks" and parts[3] == "cancel":
+                        return self._json(200, app.mission_cancel(parts[0], parts[2]))
+                    return self._json(404, {"error": "not found"})
+                if route == "/api/objectives":
+                    return self._json(201, app.create_objective(body))
+                if route == "/api/objectives/checkpoint":
+                    return self._json(200, app.objective_checkpoint(body))
                 if route == "/api/memory/capture":
                     return self._json(201, app.memory_capture(body))
                 if route == "/api/settings":
@@ -1253,6 +1234,8 @@ def run_web(app: WebApp, port: int = 8765) -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        if app._hub is not None:
+            app._hub.shutdown()  # graceful checkpoint of missions run by this UI
         server.shutdown()
         server.server_close()
     return 0

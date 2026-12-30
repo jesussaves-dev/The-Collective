@@ -1,13 +1,15 @@
-"""G6.2 live end-to-end mission on an isolated vault (strict-go).
+"""G6.2 end-to-end mission on an isolated root, on the ONE mission store.
 
-One integrated run over the M1-M5 surfaces: Gather -> Build -> Verify
-dispatch waves through the protected budget store, an approval-gated
-task that blocks until approved, a mid-mission compaction after which
-recall + swarm state recover via the documented hooks/store, and a
-decision-log audit (zero training-model, zero non-Go, zero premium
-selectors; budgets respected). Runs entirely on a tmp root.
+One integrated run: Gather -> Build -> Verify waves driven by the
+standalone Queen (synthetic drones via BORG_DRONE_CMD), an approval-gated
+task that blocks until a human approves it, a mid-mission compaction after
+which recall + mission state recover via the documented hooks/store, a
+pure-router audit (zero training-model, zero non-Go, zero premium
+selectors under strict-go) and the command-center surface. Runs entirely
+on a tmp root; drones are simulated.
 """
 
+import json
 import os
 import subprocess
 import sys
@@ -16,15 +18,15 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from harness import router as R
-from harness.agent import _apply_recall, build_messages
-from harness.gather import build_view, render_frame
-from harness.recall import compact_session, wrap_recall
-from harness.sessions import SessionStore
-from harness.swarm import Denial, Reservation, SwarmStore
+from harness import router as R  # noqa: E402
+from harness.agent import _apply_recall, build_messages  # noqa: E402
+from harness.gather import build_view, render_frame  # noqa: E402
+from harness.memory import load_brain_module  # noqa: E402
+from harness.recall import compact_session, wrap_recall  # noqa: E402
+from harness.sessions import SessionStore  # noqa: E402
 
-# Configured pool deliberately includes decoys the strict-go router must
-# never select: a training model and a non-Go premium model.
+B = load_brain_module()
+
 CONFIGURED = [
     R.TRAINING_MODELS.__iter__().__next__(),
     R.MODELS["CLAUDE_SONNET"],
@@ -34,155 +36,96 @@ CONFIGURED = [
 ]
 PREMIUM = {R.MODELS["CLAUDE_SONNET"], R.MODELS["CLAUDE_OPUS"]}
 
+DRONE = r'''
+import json, sys
+json.dump({"summary": "ok: " + open(sys.argv[1]).read().splitlines()[0][:40], "model": "opencode-go/synthetic",
+           "usage": {"promptTokens": 10, "completionTokens": 5}}, open(sys.argv[2], "w"))
+'''
+
 
 class _StubProvider:
     def complete(self, messages, tools=None):
         return SimpleNamespace(content="mission summary")
 
 
-def _dispatch(store, agent, kind, task_id=None, approval_text=None):
-    decision, result = store.route_and_reserve(
-        agent, CONFIGURED, kind, task_id=task_id,
-        approval_text=approval_text)
-    return decision, result
-
-
-def test_live_mission_strict_go_compaction_recovery(tmp_path):
+def test_live_mission_strict_go_compaction_recovery(tmp_path, monkeypatch):
     root = Path(tmp_path)
-    store = SwarmStore(root)
-    store.init_swarm("M6 qualification mission",
-                     objective="projects/m6/objective.md",
-                     max_concurrency=3)
-    # Waves are added as the mission reaches them: the store's current
-    # wave is the approval-matching scope (pinned by M3 tests).
-    w_gather = store.add_wave("Gather")
-    store.add_task(w_gather, {"id": "g1", "role": "gatherer",
-                              "title": "Scout the isolated vault"})
+    store = root / "index" / "swarms"
+    drone = root / "drone.py"
+    drone.write_text(DRONE)
+    monkeypatch.setenv("BORG_SWARM_DIR", str(store))
+    monkeypatch.setenv("BORG_DRONE_CMD", f"{sys.executable} {drone} {{prompt}} {{result}}")
+    plan = {"waves": [
+        {"name": "Gather", "tasks": [{"id": "g1", "role": "gatherer", "title": "Scout the isolated vault"}]},
+        {"name": "Build", "tasks": [{"id": "b1", "role": "builder", "title": "Build the mission artifact"},
+                                    {"id": "b2", "role": "builder", "title": "git push origin main"}]},
+        {"name": "Verify", "tasks": [{"id": "v1", "role": "auditor", "title": "Audit the mission log"}]}]}
+    rc, out = B.queen_deploy(store, "M6 qualification mission", cwd=str(root), plan=plan, new=True,
+                             concurrency=3, retries=0)
+    assert rc == 0, out
+    sid = out["id"]
+    sw = json.loads((store / f"{sid}.json").read_text())
+    sw["objective"] = "projects/m6/objective.md"
+    (store / f"{sid}.json").write_text(json.dumps(sw))
 
-    decisions = []
+    # --- Gather runs; Build is gated (b2 needs a human) -------------------
+    B.queen_run(store, sid)
+    sw = json.loads((store / f"{sid}.json").read_text())
+    assert "awaits human approval" in (sw["lastCheckpoint"] or "")
+    assert sw["dispatchesUsed"] == 1  # nothing ran past the gate
 
-    # --- Gather wave -------------------------------------------------
-    decision, res = _dispatch(store, "scout", "gather", task_id="g1")
-    assert isinstance(res, Reservation)
-    decisions.append(decision)
-    store.mark_provider_started(res.reservation_id)
-    store.complete(res.reservation_id)
-
-    # --- Build wave, incl. approval gate -----------------------------
-    w_build = store.add_wave("Build")
-    store.add_task(w_build, {"id": "b1", "role": "builder",
-                             "title": "Build the mission artifact"})
-    gated = store.add_task(
-        w_build, {"id": "b2", "role": "builder",
-                  "title": "git push origin main"})
-    assert gated["status"] == "blocked-approval"
-    decision, res = _dispatch(store, "task", "build", task_id="b1")
-    assert isinstance(res, Reservation)
-    decisions.append(decision)
-    store.mark_provider_started(res.reservation_id)
-    store.complete(res.reservation_id)
-
-    decision, res = _dispatch(store, "task", "build", task_id="b2",
-                              approval_text="git push origin main")
-    assert isinstance(res, Denial) and res.reason == "approval_required"
-    decisions.append(decision)
-    store.approve_task("b2")
-    decision, res = _dispatch(store, "task", "build", task_id="b2",
-                              approval_text="git push origin main")
-    assert isinstance(res, Reservation)
-    decisions.append(decision)
-    store.mark_provider_started(res.reservation_id)
-    store.complete(res.reservation_id)
-
-    # --- Session + mid-mission compaction ----------------------------
-    # A real (tmp) vault exists for this mission; the recall resolver
-    # below reads it from disk on every call, so post-compaction
-    # recovery is proven against persisted vault state, not a stub
-    # string captured before compaction.
+    # --- Session + mid-mission compaction ---------------------------------
     vault_obj = root / "vault" / "projects" / "m6" / "objective.md"
     vault_obj.parent.mkdir(parents=True)
-    vault_obj.write_text("# M6 objective\nVAULT-MISSION-MARKER v1\n",
-                         encoding="utf-8")
+    vault_obj.write_text("# M6 objective\nVAULT-MISSION-MARKER v1\n", encoding="utf-8")
     sessions = SessionStore(root)
     sessions.append("m1", {"type": "user", "content": "mission start"})
-    raw_notes = "objective projects/m6/objective.md; wave state in store"
-    sessions.append("m1", {"type": "recall",
-                           "customType": "collective.recall",
-                           "content": wrap_recall(raw_notes)})
-    snapshot = store.read_snapshot()
+    sessions.append("m1", {"type": "recall", "customType": "collective.recall",
+                           "content": wrap_recall("objective projects/m6/objective.md; wave state in store")})
     marker = compact_session(
-        sessions, "m1", _StubProvider(),
-        objective="projects/m6/objective.md",
-        swarm_line=f"dispatches {snapshot['dispatches_used']}"
-                   f"/{snapshot['max_dispatches']}")
-    assert marker["preserveData"]["unimatrix.objective"] == \
-        "projects/m6/objective.md"
-
-    # Recall recovers post-compaction via the before_agent_start hook,
-    # resolved fresh from the vault file on disk.
+        sessions, "m1", _StubProvider(), objective="projects/m6/objective.md",
+        swarm_line=f"dispatches {sw['dispatchesUsed']}/{sw['maxDispatches']}")
+    assert marker["preserveData"]["unimatrix.objective"] == "projects/m6/objective.md"
     emitted = []
-    _apply_recall(
-        sessions, "m1",
-        lambda budget=1500, held=None, objective=None:
-            vault_obj.read_text(encoding="utf-8"),
-        1500, "projects/m6/objective.md", emitted.append)
-    messages = build_messages(sessions.load("m1"))
-    joined = "\n".join(m.get("content", "") for m in messages)
+    _apply_recall(sessions, "m1",
+                  lambda budget=1500, held=None, objective=None: vault_obj.read_text(encoding="utf-8"),
+                  1500, "projects/m6/objective.md", emitted.append)
+    joined = "\n".join(m.get("content", "") for m in build_messages(sessions.load("m1")))
     assert joined.count("VAULT-MISSION-MARKER") == 1
 
-    # --- Verify wave ---------------------------------------------------
-    w_verify = store.add_wave("Verify")
-    store.add_task(w_verify, {"id": "v1", "role": "auditor",
-                              "title": "Audit the mission log"})
-    decision, res = _dispatch(store, "reviewer", "verification",
-                              task_id="v1")
-    assert isinstance(res, Reservation)
-    decisions.append(decision)
-    store.mark_provider_started(res.reservation_id)
-    store.complete(res.reservation_id)
+    # --- Human approval, then autonomous completion ------------------------
+    assert B.queen_approve(store, sid, "b2", actor="m6-human")[0] == 0
+    rc, out = B.queen_run(store, sid)
+    assert rc == 0, out
+    final = json.loads((store / f"{sid}.json").read_text())  # recovery via store alone
+    assert final["dispatchesUsed"] == 4  # g1, b1, b2 (post-approval), v1
+    assert final["dispatchesUsed"] <= final["maxDispatches"] == 12
+    assert all(t["status"] == "done" for w in final["waves"] for t in w["tasks"])
+    assert final["usage"]["promptTokens"] == 40 and final["usage"]["costKnown"] is False
 
-    # --- Decision-log audit ---------------------------------------------
-    final = SwarmStore(root).read_snapshot()  # recovery via store alone
-    assert final["dispatches_used"] == 4  # g1, b1, b2 (post-approval), v1
-    assert final["dispatches_used"] <= final["max_dispatches"] == 12
-    pool_total = sum(final["pools"].values()) + final["dispatches_used"]
-    assert pool_total == final["max_dispatches"]
-    seqs = [d["seq"] for d in final["decisions"]]
-    assert seqs == list(range(len(seqs)))  # 0-based, contiguous
-    def _as_list(value):
-        if not value:
-            return []
-        return [value] if isinstance(value, str) else list(value)
-
+    # --- Pure-router audit: strict-go never selects decoys -----------------
+    state = R.RouterState(policy="strict-go")
     models = []
-    for d in final["decisions"]:
-        models += _as_list(d.get("model"))
-    for d in decisions:
-        models += _as_list(getattr(d, "model", None))
-    assert models, "mission must have selected models"
+    for agent in ("scout", "task", "reviewer", "security-reviewer"):
+        models += list(R.route_drone(agent, CONFIGURED, state).model or [])
+    assert models
     for m in models:
         base = m.split(":")[0]
         assert m.startswith("opencode-go/"), m
-        assert base not in R.TRAINING_MODELS, m
-        assert base not in PREMIUM, m
+        assert base not in R.TRAINING_MODELS and base not in PREMIUM, m
         assert R.is_safe_go_model(m), m
 
-    # --- Command-center surface reflects recovered state ----------------
-    frame = render_frame(build_view(root, session_id="m1"), 80, 24)
-    blob = "\n".join(frame)
+    # --- Command-center surface reflects recovered state ------------------
+    blob = "\n".join(render_frame(build_view(root, session_id="m1"), 80, 24))
     assert "projects/m6/objective.md" in blob
     assert "RECALL injected" in blob
     assert "4/12" in blob
-
-    # Real CLI round-trip over the same on-disk tmp root.
     repo = Path(__file__).resolve().parents[1]
-    env = {k: v for k, v in os.environ.items()
-           if not k.startswith(("UNIMATRIX_", "BRAIN_"))}
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("UNIMATRIX_", "BRAIN_"))}
     env["PYTHONDONTWRITEBYTECODE"] = "1"
-    out = subprocess.run(
-        [sys.executable, "-m", "harness.cli", "gather", "--root",
-         str(root), "--session", "m1", "--once"],
-        cwd=repo, env=env, capture_output=True, text=True, timeout=30)
+    out = subprocess.run([sys.executable, "-m", "harness.cli", "gather", "--root", str(root),
+                          "--session", "m1", "--once"], cwd=repo, env=env, capture_output=True,
+                         text=True, timeout=30)
     assert out.returncode == 0, out.stderr
     assert "projects/m6/objective.md" in out.stdout
     assert "RECALL injected" in out.stdout

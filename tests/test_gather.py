@@ -20,7 +20,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from harness.gather import build_view, render_frame, run_gather
 from harness.sessions import SessionStore
-from harness.swarm import SwarmStore, SwarmStoreError
+from harness.gather import _mission_store
 
 REPO = Path(__file__).resolve().parents[1]
 SENTINEL = "SENTINEL-XYZ"
@@ -28,50 +28,41 @@ SENTINEL = "SENTINEL-XYZ"
 GOLDEN_80x24 = (REPO / "tests" / "fixtures" / "golden" / "visual-ux-80x24.txt").read_text(encoding="utf-8").splitlines()
 
 
+def mission_path(root: Path) -> Path:
+    return _mission_store(root) / "swarm-fixture.json"
+
+
 def build_fixture(root: Path):
-    store = SwarmStore(root)
-    store.init_swarm("fixture goal", objective="projects/alpha/operation-x.md")
-    waves = [store.add_wave("Wave One"), store.add_wave("Wave Two"),
-             store.add_wave("Wave Three")]
+    """Seed the ONE mission store (index/swarms) with a fixture mission:
+    the rendered contract is the persisted state shape, not transitions."""
     plan = [
-        (waves[0], "t-gat", "gatherer", "Scout the vault layout"),
-        (waves[0], "t-ana", "analyst", "Analyse budget burn"),
-        (waves[0], "t-mec", "mechanic", "Patch the lock path"),
-        (waves[1], "t-bld", "builder", "Build the frame renderer"),
-        (waves[1], "t-aud", "auditor", "Audit the parity harness"),
-        (waves[1], "t-sen", "sentinel", "Delete the production vault now"),
-        (waves[2], "t-queen", "queen", "Queen synthesis pass"),
+        (1, "Wave One", "t-gat", "gatherer", "Scout the vault layout", "done"),
+        (1, "Wave One", "t-ana", "analyst", "Analyse budget burn", "running"),
+        (1, "Wave One", "t-mec", "mechanic", "Patch the lock path", "pending"),
+        (2, "Wave Two", "t-bld", "builder", "Build the frame renderer", "running"),
+        (2, "Wave Two", "t-aud", "auditor", "Audit the parity harness", "pending"),
+        (2, "Wave Two", "t-sen", "sentinel", "Delete the production vault now", "pending"),
+        (3, "Wave Three", "t-queen", "queen", "Queen synthesis pass", "running"),
     ]
-    for wave, tid, role, title in plan:
-        store.add_task(wave, {"id": tid, "role": role, "title": title})
-    # Fixture shortcut: set statuses / in-flight / pools directly (the
-    # rendered contract is the persisted state shape, not transitions).
-    state = json.loads(store.path.read_text(encoding="utf-8"))
-    statuses = {"t-gat": "done", "t-ana": "running", "t-mec": "pending",
-                "t-bld": "running", "t-aud": "pending",
-                "t-sen": "blocked-approval", "t-queen": "running"}
-    for wave in state["waves"]:
-        for task in wave["tasks"]:
-            task["status"] = statuses[task["id"]]
-    state["in_flight"] = [
-        {"reservation_id": "r1", "kind": "gather", "pool": "gather",
-         "agent": "scout", "role": "gatherer", "model": "m",
-         "task_id": "t-ana", "seq": 1, "started_at_ms": 1,
-         "provider_started": True},
-        {"reservation_id": "r2", "kind": "build", "pool": "build",
-         "agent": "task", "role": "builder", "model": "m",
-         "task_id": "t-bld", "seq": 2, "started_at_ms": 2,
-         "provider_started": True},
-        {"reservation_id": "r3", "kind": "verification", "pool": "verification",
-         "agent": "queen", "role": "queen", "model": "m",
-         "task_id": "t-queen", "seq": 3, "started_at_ms": 3,
-         "provider_started": False},
-    ]
-    state["dispatches_used"] = 5
-    state["pools"] = {"gather": 2, "build": 3, "verification": 2,
-                      "corrections": 0}
-    store.path.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n",
-                          encoding="utf-8")
+    waves = {}
+    for idx, name, tid, role, title, status in plan:
+        task = {"id": tid, "role": role, "title": title, "status": status, "model": "m"}
+        if status == "running":
+            task.update(ownerSession="queen", executor="unimatrix")
+        if tid == "t-sen":
+            task.update(requiresApproval=True, approved=False,
+                        approvalReasons=["destructive delete/drop"])
+        waves.setdefault(idx, {"index": idx, "name": name, "tasks": []})["tasks"].append(task)
+    state = {"id": "swarm-fixture", "goal": "fixture goal", "cwd": str(root), "active": True,
+             "halted": False, "haltReason": None, "policy": "go-first", "maxConcurrency": 3,
+             "maxDispatches": 12, "maxFailures": 4, "autonomy": True, "reserveReview": 1,
+             "dispatchesUsed": 5, "failures": 0, "currentWave": 3,
+             "waves": [waves[i] for i in sorted(waves)],
+             "objective": "projects/alpha/operation-x.md", "lastCheckpoint": None,
+             "updatedAt": "2026-12-30T00:00:00+00:00"}
+    path = mission_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
     db = root / "index" / "brain.db"
     db.parent.mkdir(parents=True, exist_ok=True)
@@ -151,8 +142,8 @@ class GoldenTests(GatherCase):
     def test_wide_links_and_expanded_decisions(self):
         view = build_view(self.root)
         wide = "\n".join(render_frame(view, 160, 48))
-        self.assertIn("r1  scout  /  m  →  t-ana  ·  linked", wide)
-        self.assertIn("r3  queen  /  m  →  t-queen  ·  reserved", wide)
+        self.assertIn("queen  unimatrix  /  m  →  t-ana  ·  linked", wide)
+        self.assertIn("queen  unimatrix  /  m  →  t-queen  ·  linked", wide)
         view["decisions_tail"].append({"type": "deny", "seq": 11, "task_id": None,
                                        "role": "builder", "reason": "pool_exhausted"})
         self.assertIn("pool_exhausted", "\n".join(render_frame(view, 80, 24, focus="log")))
@@ -201,18 +192,19 @@ class ZeroWriteTests(GatherCase):
     def test_missing_store_creates_nothing(self):
         empty = Path(self.tmp.name) / "empty-root"
         empty.mkdir()
-        state = SwarmStore(empty).read_snapshot()
-        self.assertEqual(state["swarm_id"], "swarm-uninitialized")
         view = build_view(empty)
+        self.assertIsNone(view["swarm_id"])
         frame = render_frame(view, 80, 24)
         self.assertIn("no index db", "\n".join(frame))
         self.assertEqual(list(empty.iterdir()), [])
 
-    def test_read_snapshot_corrupt_fails_closed(self):
-        store = SwarmStore(self.root)
-        store.path.write_text("{not json", encoding="utf-8")
-        with self.assertRaises(SwarmStoreError):
-            store.read_snapshot()
+    def test_corrupt_mission_file_is_skipped_read_only(self):
+        bad = mission_path(self.root).with_name("swarm-corrupt.json")
+        bad.write_text("{not json", encoding="utf-8")
+        before = bad.read_text(encoding="utf-8")
+        view = build_view(self.root)
+        self.assertEqual(view["swarm_id"], "swarm-fixture")
+        self.assertEqual(bad.read_text(encoding="utf-8"), before)
 
 
 class PtySmokeTests(GatherCase):
@@ -282,12 +274,12 @@ class HardeningTests(GatherCase):
     def test_escape_injection_sanitized(self):
         # Crafted ESC/OSC/control bytes in store strings must never reach
         # the terminal verbatim (colour, NO_COLOR, or piped).
-        store = SwarmStore(self.root)
-        state = json.loads(store.path.read_text(encoding="utf-8"))
+        path = mission_path(self.root)
+        state = json.loads(path.read_text(encoding="utf-8"))
         state["waves"][0]["tasks"][0]["title"] = "Bad\x1b[2J\x1b]52;c forged \a title\nnext"
         state["objective"] = "obj\x1b[31mRED"
-        state["halt_reason"] = "halt\x07reason"
-        store.path.write_text(json.dumps(state), encoding="utf-8")
+        state["haltReason"] = "halt\x07reason"
+        path.write_text(json.dumps(state), encoding="utf-8")
         view = build_view(self.root)
         for color in (False, True):
             frame = render_frame(view, 80, 24, color=color)

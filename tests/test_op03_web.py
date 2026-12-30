@@ -2,7 +2,7 @@
 
 Spins the real ThreadingHTTPServer on 127.0.0.1:0 against a throwaway
 root/vault (never the production vault) and exercises token auth, status,
-streamed chat, the approval-gated swarm flow, missions, memory, graph
+streamed chat, the approval-gated mission flow, objectives, memory, graph
 status, and settings redaction/round-trip.
 """
 from __future__ import annotations
@@ -136,43 +136,59 @@ def test_chat_rejects_bad_session_and_empty_text(web, monkeypatch):
     assert status == 400
 
 
-def test_swarm_gated_task_then_approval(web):
+def _deploy(web, goal, waves, start=False):
+    status, body = _request(web["base"], "/api/missions", token=web["token"], method="POST",
+                            body={"goal": goal, "waves": waves, "start": start})
+    assert status == 201, body
+    return json.loads(body)["id"]
+
+
+def test_mission_gated_task_then_human_approval(web):
     t = web["token"]
-    status, body = _request(web["base"], "/api/swarm/init", token=t, method="POST",
-                            body={"goal": "web ui test swarm", "swarm_id": "swarm-web"})
-    assert status == 201, body
-    assert json.loads(body)["active"] is True
-
-    status, body = _request(web["base"], "/api/swarm/waves", token=t, method="POST",
-                            body={"name": "gather"})
-    assert status == 201, body
-    wave = json.loads(body)["wave_index"]
-
-    status, body = _request(
-        web["base"], "/api/swarm/tasks", token=t, method="POST",
-        body={"wave_index": wave,
-              "task": {"id": "b1", "role": "builder",
-                       "title": "publish the release notes"}})
-    assert status == 201, body
-    task = json.loads(body)
-    assert task["requires_approval"] is True
-    assert task["status"] == "blocked-approval"
+    sid = _deploy(web, "web ui test mission", [
+        {"name": "gather", "tasks": [{"id": "b1", "role": "builder", "title": "npm publish the release"}]}])
+    status, body = _request(web["base"], f"/api/missions/{sid}", token=t)
+    view = json.loads(body)
+    task = view["waves"][0]["tasks"][0]
+    assert task["requiresApproval"] is True and task["approved"] is False
+    assert view["cwd"] and "/" not in view["cwd"]  # leaf name only, never the layout
 
     status, body = _request(web["base"], "/api/approvals", token=t)
-    assert [a["task_id"] for a in json.loads(body)["approvals"]] == ["b1"]
+    assert [a["taskId"] for a in json.loads(body)["approvals"]] == ["b1"]
 
-    status, body = _request(web["base"], "/api/swarm/tasks/b1/approve",
-                            token=t, method="POST", body={})
+    status, body = _request(web["base"], "/api/missions", token=t)
+    fleet = json.loads(body)
+    assert fleet["settings"]["maxDispatches"] == 12 and fleet["missions"][0]["id"] == sid
+
+    status, body = _request(web["base"], f"/api/missions/{sid}/tasks/b1/approve", token=t, method="POST", body={})
     assert status == 200, body
-
-    status, body = _request(web["base"], "/api/swarm", token=t)
-    snap = json.loads(body)
-    stored = [tk for w in snap["waves"] for tk in w["tasks"] if tk["id"] == "b1"][0]
-    assert stored["approved"] is True
-    assert stored["status"] == "pending"
-
+    status, body = _request(web["base"], f"/api/missions/{sid}", token=t)
+    stored = json.loads(body)["waves"][0]["tasks"][0]
+    assert stored["approved"] is True and stored["approvedBy"] == "web-ui"
     status, body = _request(web["base"], "/api/approvals", token=t)
     assert json.loads(body)["approvals"] == []
+    _request(web["base"], f"/api/missions/{sid}/stop", token=t, method="POST", body={})
+
+
+def test_mission_watch_long_poll_sees_other_interfaces(web):
+    t = web["token"]
+    status, body = _request(web["base"], "/api/missions/watch?seq=0&stamp=0", token=t)
+    assert status == 200, body
+    first = json.loads(body)
+    from harness.memory import load_brain_module
+    brain = load_brain_module()
+    store = web["root"] / "index" / "swarms"
+    brain.queen_deploy(store, "written by another interface", cwd=str(web["root"]), new=True)
+    status, body = _request(web["base"], f"/api/missions/watch?seq={first['seq']}&stamp={first['stamp']}", token=t)
+    assert json.loads(body)["stamp"] > first["stamp"]
+
+
+def test_telemetry_is_measured(web):
+    status, body = _request(web["base"], "/api/telemetry", token=web["token"])
+    info = json.loads(body)
+    assert status == 200
+    assert info["process"]["rss_mb"] is None or info["process"]["rss_mb"] > 0
+    assert info["process"]["threads"] >= 1 and info["drones_live"] == 0
 
 
 def _find_note_paths(value, found=None):
@@ -193,20 +209,20 @@ def _find_note_paths(value, found=None):
 def test_mission_create_list_checkpoint(web):
     t = web["token"]
     status, body = _request(
-        web["base"], "/api/missions", token=t, method="POST",
+        web["base"], "/api/objectives", token=t, method="POST",
         body={"title": "Web UI mission", "body": "Ship the loopback console.",
               "done_when": "tests green in browser", "next": "run the suite",
               "project": "webtest"})
     assert status == 201, body
 
-    status, body = _request(web["base"], "/api/missions", token=t)
+    status, body = _request(web["base"], "/api/objectives", token=t)
     assert status == 200, body
     assert "Web UI mission" in body
     paths = _find_note_paths(json.loads(body))
     assert paths, f"no objective path in missions payload: {body[:600]}"
 
     status, body = _request(
-        web["base"], "/api/missions/checkpoint", token=t, method="POST",
+        web["base"], "/api/objectives/checkpoint", token=t, method="POST",
         body={"objective": paths[0], "summary": "console skeleton live"})
     assert status == 200, body
     assert json.loads(body)["rc"] == 0, body
@@ -301,7 +317,7 @@ def test_mission_blank_body_does_not_hang_stdin(web):
     """H1: blank mission body must never block on terminal stdin."""
     t = web["token"]
     status, body = _request(
-        web["base"], "/api/missions", token=t, method="POST",
+        web["base"], "/api/objectives", token=t, method="POST",
         body={"title": "Blank body mission check", "body": "",
               "done_when": "verified", "next": "run checks",
               "project": "webtest"})
@@ -309,75 +325,36 @@ def test_mission_blank_body_does_not_hang_stdin(web):
     assert json.loads(body)["ok"] is True
 
 
-def test_swarm_invalid_writes_cannot_brick_store_and_status_forced(web):
-    """M1: invalid swarm params or deep nested task keys must fail without bricking."""
+def test_invalid_mission_writes_cannot_brick_store_and_status_forced(web):
+    """M1: invalid params or deep nested task keys fail without bricking the store."""
     t = web["token"]
-    # Invalid max_failures / max_waves rejected before writing
-    status, body = _request(
-        web["base"], "/api/swarm/init", token=t, method="POST",
-        body={"goal": "bad init", "max_failures": "not-an-int", "max_waves": 0})
-    assert status == 400, body
-
-    # Store remains readable and usable after failed init
-    status, body = _request(
-        web["base"], "/api/swarm/init", token=t, method="POST",
-        body={"goal": "healthy init", "max_failures": 3, "max_waves": 4})
-    assert status == 201, body
-
-    status, body = _request(
-        web["base"], "/api/swarm/waves", token=t, method="POST",
-        body={"name": "w1"})
-    assert status == 201, body
-    wave_idx = json.loads(body)["wave_index"]
-
-    # Deeply nested unknown key is stripped, and forged status="done" is forced to "pending"
+    for bad in ({"goal": "bad", "budget": "not-an-int"}, {"goal": "bad", "waves": "nope"},
+                {"goal": ""}, {"goal": "bad", "waves": [{"tasks": [{"id": "x"}, {"id": "x"}]}]}):
+        status, body = _request(web["base"], "/api/missions", token=t, method="POST", body=bad)
+        assert status == 400, (bad, body)
     deep = "leaf"
     for _ in range(80):
         deep = {"n": deep}
-    status, body = _request(
-        web["base"], "/api/swarm/tasks", token=t, method="POST",
-        body={"wave_index": wave_idx,
-              "task": {"id": "t-clean", "title": "Inspect layout",
-                       "role": "gatherer", "status": "done", "extra": deep}})
-    assert status == 201, body
-    created = json.loads(body)
+    sid = _deploy(web, "healthy", [{"tasks": [{"id": "t-clean", "title": "Inspect layout", "role": "gatherer",
+                                               "status": "done", "approved": True, "extra": deep}]}])
+    status, body = _request(web["base"], f"/api/missions/{sid}", token=t)
+    assert status == 200, body
+    created = json.loads(body)["waves"][0]["tasks"][0]
     assert created["status"] == "pending"
-    assert "extra" not in created
-
-    # Snapshot still loads cleanly
-    status, body = _request(web["base"], "/api/swarm", token=t)
+    assert "extra" not in created and not created.get("approved")
+    status, body = _request(web["base"], "/api/missions", token=t)
     assert status == 200, body
 
 
 def test_approve_rejected_task_refused(web):
     """L1: approving an already-rejected task must fail."""
     t = web["token"]
-    status, _ = _request(web["base"], "/api/swarm/init", token=t, method="POST",
-                         body={"goal": "reject check"})
-    assert status == 201
-    status, body = _request(web["base"], "/api/swarm/waves", token=t, method="POST",
-                            body={"name": "w1"})
-    assert status == 201
-    wave_idx = json.loads(body)["wave_index"]
-
-    status, body = _request(
-        web["base"], "/api/swarm/tasks", token=t, method="POST",
-        body={"wave_index": wave_idx,
-              "task": {"id": "pub-1", "title": "git push origin main",
-                       "role": "builder"}})
-    assert status == 201, body
-    assert json.loads(body)["requires_approval"] is True
-
-    status, body = _request(
-        web["base"], "/api/swarm/tasks/pub-1/reject", token=t, method="POST",
-        body={"reason": "not ready"})
+    sid = _deploy(web, "reject check", [{"tasks": [{"id": "pub-1", "title": "git push origin main", "role": "builder"}]}])
+    status, body = _request(web["base"], f"/api/missions/{sid}/tasks/pub-1/reject", token=t, method="POST",
+                            body={"reason": "not ready"})
     assert status == 200, body
-
-    # Approving the rejected task must be refused
-    status, body = _request(
-        web["base"], "/api/swarm/tasks/pub-1/approve", token=t, method="POST",
-        body={})
-    assert status == 400, body
+    status, body = _request(web["base"], f"/api/missions/{sid}/tasks/pub-1/approve", token=t, method="POST", body={})
+    assert status == 409, body
 
 
 def test_settings_partial_post_refused(web):

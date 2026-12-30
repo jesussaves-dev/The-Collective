@@ -25,7 +25,7 @@ from harness.memory import (
 from harness.provider import ProviderResponse
 from harness.router import check_approval_gate
 from harness.sessions import SessionStore
-from harness.swarm import SwarmStore
+from harness.memory import load_brain_module as _load_brain
 from harness.tools import ToolRegistry
 
 COLLECTIVE_OP02_BRAIN = Path(os.environ.get(
@@ -208,21 +208,27 @@ def test_router_approval_gate_precision_and_safeguards(tmp_path):
     assert check_approval_gate("cat ${RELEASE}", kind="command").requires_approval is True
     assert check_approval_gate("PYTHONPATH=/tmp/evil ~/collective/bin/brain search release", kind="command").requires_approval is True
     assert check_approval_gate("npm publish", kind="command").requires_approval is True
-    assert check_approval_gate("publish package", kind="subagent", agent="scout").requires_approval is True
+    assert check_approval_gate("publish package to npm", kind="subagent", agent="scout").requires_approval is True
     assert check_approval_gate("deploy to prod", kind="subagent", role="auditor").requires_approval is True
-    assert check_approval_gate("prepare release", kind="subagent", agent="task").requires_approval is True
-    assert check_approval_gate("cat docs/RELEASE.md", kind="eval").requires_approval is True
+    # Reconciled policy (ascension): free-text staging is advisory and
+    # segment-anchored; release ACTIONS are gated on the actual command.
+    assert check_approval_gate("prepare release", kind="subagent", agent="task").requires_approval is False
+    assert check_approval_gate("gh release create v1", kind="command").requires_approval is True
+    assert check_approval_gate("await sh`git push`", kind="eval").requires_approval is True
 
-    # SwarmStore uses role-aware gate: read-only scout reading release notes is not blocked,
-    # while writer or explicit push/publish stays blocked.
-    swarm = SwarmStore(tmp_path)
-    w = swarm.add_wave("w1")
-    t_ro = swarm.add_task(w, {"id": "t1", "title": "Inspect release notes", "role": "gatherer"})
-    assert t_ro["requires_approval"] is False
-    t_pub = swarm.add_task(w, {"id": "t2", "title": "Publish release artifact", "role": "gatherer"})
-    assert t_pub["requires_approval"] is True
-    t_wr = swarm.add_task(w, {"id": "t3", "title": "Update release build", "role": "builder"})
-    assert t_wr["requires_approval"] is True
+    # The one mission store applies the staging gate to plan tasks: reading
+    # release notes is not gated; an explicit publish/push task is.
+    brain = _load_brain()
+    rc, out = brain.queen_deploy(tmp_path / "swarms", "g", cwd=str(tmp_path), new=True, plan={"waves": [
+        {"tasks": [{"id": "t1", "title": "Inspect release notes", "role": "gatherer"},
+                   {"id": "t2", "title": "npm publish the release artifact", "role": "gatherer"},
+                   {"id": "t3", "title": "git push origin main", "role": "builder"}]}]})
+    assert rc == 0, out
+    import json as _json
+    tasks = {t["id"]: t for t in _json.loads((tmp_path / "swarms" / f"{out['id']}.json").read_text())["waves"][0]["tasks"]}
+    assert not tasks["t1"].get("requiresApproval")
+    assert tasks["t2"]["requiresApproval"] is True
+    assert tasks["t3"]["requiresApproval"] is True
 
 
 def test_three_way_sync_omp_unimatrix_obsidian(tmp_path):

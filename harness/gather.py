@@ -17,6 +17,7 @@ import shutil
 import signal
 import sqlite3
 import sys
+import json
 import tempfile
 from pathlib import Path
 from typing import Optional
@@ -24,7 +25,6 @@ from typing import Optional
 from .markdown_tui import render_message, render_transmitting_card
 from .recall import last_recall
 from .sessions import SessionStore
-from .swarm import SwarmStore, SwarmStoreError
 from .theme import (
     BG_ALERT,
     BG_ERR,
@@ -208,6 +208,36 @@ def _session_catalog(root: Path, store: SessionStore, ids: list[str]) -> list[di
     return items
 
 
+def _mission_store(root: Path, db_path: Optional[Path] = None) -> Path:
+    """The one Collective mission store for this layout (shared with OMP
+    /drones and `brain swarm`)."""
+    env = os.environ.get("BORG_SWARM_DIR")
+    if env:
+        return Path(env)
+    db = Path(db_path) if db_path else Path(root) / "index" / "brain.db"
+    return db.parent / "swarms"
+
+
+def _latest_mission(root: Path, db_path: Optional[Path] = None) -> Optional[dict]:
+    """Newest active mission, else the newest one. Lockless read-only."""
+    store = _mission_store(root, db_path)
+    if not store.is_dir():
+        return None
+    best = None
+    for p in store.glob("*.json"):
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            mtime = p.stat().st_mtime
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict) or not data.get("id"):
+            continue
+        key = (bool(data.get("active")), mtime)
+        if best is None or key > best[0]:
+            best = (key, data)
+    return best[1] if best else None
+
+
 def build_view(root, session_id: Optional[str] = None,
                db_path: Optional[Path] = None, *, conversation=False, graph=None) -> dict:
     """Project persisted state into the renderer's view dict.
@@ -225,50 +255,58 @@ def build_view(root, session_id: Optional[str] = None,
             "decisions_tail": [], "graph": {"projects": [], "note": None},
             "recall": {"status": "none"}, "sessions": 0,
             "session_catalog": []}
-    state = None
     try:
-        state = SwarmStore(root).read_snapshot()
-    except SwarmStoreError as exc:
-        view["error"] = f"swarm store unreadable ({type(exc).__name__})"
+        state = _latest_mission(root, db_path)
+    except (OSError, ValueError) as exc:
+        state, view["error"] = None, f"mission store unreadable ({type(exc).__name__})"
     if state is not None:
-        view["swarm_id"] = state.get("swarm_id")
+        tasks = [t for w in state.get("waves") or [] for t in w.get("tasks") or []]
+        view["swarm_id"] = state.get("id")
         view["active"] = bool(state.get("active"))
-        view["wave"] = state.get("current_wave", 0)
+        view["wave"] = int(state.get("currentWave") or 0)
         view["waves_total"] = len(state.get("waves") or [])
-        view["objective"] = state.get("objective")
+        view["objective"] = state.get("objective") or state.get("goal")
         view["halted"] = bool(state.get("halted"))
-        view["halt_reason"] = state.get("halt_reason")
-        view["waiting_kinds"] = list(state.get("waiting_kinds") or [])
-        view["in_flight"] = list(state.get("in_flight") or [])
-        view["pools"] = dict(state.get("pools") or {})
-        view["allocation"] = dict(state.get("allocation") or {})
+        view["halt_reason"] = state.get("haltReason")
+        view["in_flight"] = [{"reservation_id": str(t.get("ownerSession") or "drone")[:12],
+                              "agent": t.get("executor") or t.get("role"), "role": t.get("role"),
+                              "model": t.get("model") or "?", "task_id": t.get("id"),
+                              "provider_started": True}
+                             for t in tasks if t.get("status") == "running"]
         view["gauges"] = {
-            "used": state.get("dispatches_used", 0),
-            "max": state.get("max_dispatches", 0),
+            "used": int(state.get("dispatchesUsed") or 0),
+            "max": int(state.get("maxDispatches") or 0),
             "conc_used": len(view["in_flight"]),
-            "conc_max": state.get("max_concurrency", 0),
-            "failures": state.get("failures", 0),
-            "fail_max": state.get("max_failures", 0),
+            "conc_max": int(state.get("maxConcurrency") or 0),
+            "failures": int(state.get("failures") or 0),
+            "fail_max": int(state.get("maxFailures") or 0),
         }
+        # Protected review capacity (reserveReview) replaces the retired
+        # per-kind pools: shown as review dispatches used / slots reserved.
+        reviews = sum(1 for t in tasks if t.get("role") in ("auditor", "sentinel")
+                      and t.get("status") in ("running", "done", "failed"))
+        view["pools"] = {"verification": reviews}
+        view["allocation"] = {"verification": int(state.get("reserveReview") or 0)}
         view["decisions_tail"] = [
-            {k: d.get(k) for k in ("seq", "type", "task_id", "role", "wave",
-                                    "agent", "model", "pool", "reason")}
-            for d in (state.get("decisions") or [])[-100:]]
-        for wave in state.get("waves") or []:
-            for task in wave.get("tasks") or []:
-                entry = {"title": str(task.get("title") or task.get("id") or "?"),
-                         "role": task.get("role") or "builder",
-                         "name": task.get("agent_name") or task.get("id") or "—",
-                         "status": task.get("status") or "pending"}
-                lane = LANE_OF_ROLE.get(entry["role"])
-                if lane is None:
-                    view["hub_tasks"].append(entry)
-                else:
-                    view["lanes"][lane].append(entry)
-                if entry["status"] == "blocked-approval":
-                    view["approval_blocked"].append(
-                        {**entry,
-                         "reasons": list(task.get("approval_reasons") or [])})
+            {"seq": i, "type": t.get("status"), "task_id": t.get("id"), "role": t.get("role"),
+             "wave": None, "agent": t.get("executor"), "model": t.get("model"), "pool": None,
+             "reason": t.get("note")}
+            for i, t in enumerate(tasks) if t.get("status") in ("done", "failed", "running")][-100:]
+        for task in tasks:
+            entry = {"title": str(task.get("title") or task.get("id") or "?"),
+                     "role": task.get("role") or "builder",
+                     "name": task.get("id") or "—",
+                     "status": task.get("status") or "pending"}
+            if task.get("requiresApproval") and not task.get("approved"):
+                entry["status"] = "blocked-approval"
+            lane = LANE_OF_ROLE.get(entry["role"])
+            if lane is None:
+                view["hub_tasks"].append(entry)
+            else:
+                view["lanes"][lane].append(entry)
+            if entry["status"] == "blocked-approval":
+                view["approval_blocked"].append(
+                    {**entry, "reasons": list(task.get("approvalReasons") or [])})
     store = SessionStore(root)
     try:
         ids = store.list_ids()
@@ -425,7 +463,7 @@ def _network_compact(v: dict, width: int, focus: Optional[str],
             pools = v["pools"]
             labels = (("gather", "GAT"), ("build", "BLD"), ("verification", "VER"),
                       ("corrections", "COR"))
-            pline = _row("POOLS ", S_SLATE)
+            pline = _row("REVIEW", S_SLATE)
             for idx_p, (k, tag) in enumerate(labels):
                 if k in v["allocation"]:
                     if idx_p > 0:
@@ -545,7 +583,7 @@ def _wide_overview(v: dict, width: int, room: int, phase: int, reduced: bool,
         pools = v["pools"]
         labels = (("gather", "GAT"), ("build", "BLD"), ("verification", "VER"),
                   ("corrections", "COR"))
-        pline = Line(bg=BG_PANEL).add("POOLS     ", S_SLATE)
+        pline = Line(bg=BG_PANEL).add("REVIEW    ", S_SLATE)
         for idx_p, (k, tag) in enumerate(labels):
             if k in v["allocation"]:
                 if idx_p > 0:
@@ -1098,7 +1136,8 @@ def _use_color(outstream, env) -> bool:
 
 def _signature(root: Path, session_id, db_path):
     db = db_path or (root / "index" / "brain.db")
-    paths = [root / ".unimatrix" / "swarm-state.json", db,
+    store = _mission_store(root, db_path)
+    paths = [*(sorted(store.glob("*.json")) if store.is_dir() else []), db,
              Path(f"{db}-wal"), Path(f"{db}-shm")]
     try:
         ids = SessionStore(root).list_ids()

@@ -336,6 +336,9 @@ def main(argv: Optional[list] = None, transport=None) -> int:
         recall_fn = _brain_recall_fn(root, args.objective, vault=vault_path, db=db_path)
         context_fn = _brain_context_fn(root, args.objective, vault=vault_path, db=db_path)
         verify_context_fn = memory_client.verify_paths
+    from .missions import QUEEN_DIRECTIVE, MissionHub, register_mission_tools
+    hub = MissionHub(root, vault=vault_path, db=db_path)
+    register_mission_tools(registry, hub)
     try:
         final = run_agent(
             store,
@@ -351,6 +354,7 @@ def main(argv: Optional[list] = None, transport=None) -> int:
             verify_context_fn=verify_context_fn,
             budget=args.budget,
             objective=args.objective,
+            system_prompt=QUEEN_DIRECTIVE,
         )
     except ProviderConfigError as exc:  # defensive; config already checked
         print(f"error: provider configuration: {exc}", file=sys.stderr)
@@ -358,6 +362,8 @@ def main(argv: Optional[list] = None, transport=None) -> int:
     except (ProviderError, AgentError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
+    finally:
+        hub.shutdown()  # one-shot turn: checkpoint any mission still running here
     print(final)
     return 0
 

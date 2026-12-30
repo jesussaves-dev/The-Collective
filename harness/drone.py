@@ -339,11 +339,12 @@ def write_result(path: Optional[str], payload: dict) -> None:
 def run_drone(prompt_text: str, role: str, cwd: Path, *, store: Optional[Path] = None,
               swarm: Optional[str] = None, task: Optional[str] = None, result_path: Optional[str] = None,
               root: Optional[Path] = None, transport=None, max_steps: Optional[int] = None,
-              provider=None, label: Optional[str] = None) -> int:
+              provider=None, label: Optional[str] = None, vault: Optional[Path] = None,
+              db: Optional[Path] = None) -> int:
     brain = load_brain_module()
     role = role if role in ROLE_BRIEF else "builder"
     root = Path(root or os.environ.get("UNIMATRIX_ROOT") or Path(__file__).resolve().parent.parent)
-    mem_root, ex_vault, ex_db = resolve_memory_paths(root)
+    mem_root, ex_vault, ex_db = resolve_memory_paths(root, vault, db)
     vault = Path(ex_vault) if ex_vault else Path(mem_root) / "vault"
     db = Path(ex_db) if ex_db else Path(mem_root) / "index" / "brain.db"
     ctx = DroneContext(brain, Path(cwd), role, Path(store) if store else None, swarm,
@@ -400,6 +401,8 @@ def main(argv=None) -> int:
     ap.add_argument("--store")
     ap.add_argument("--result")
     ap.add_argument("--root")
+    ap.add_argument("--vault")
+    ap.add_argument("--db")
     ap.add_argument("--max-steps", type=int)
     a = ap.parse_args(argv)
     try:
@@ -408,7 +411,8 @@ def main(argv=None) -> int:
         print(f"cannot read prompt: {exc}", file=sys.stderr)
         return EXIT_CONFIG
     return run_drone(text, a.role, Path(a.cwd), store=a.store, swarm=a.swarm, task=a.task,
-                     result_path=a.result, root=Path(a.root) if a.root else None, max_steps=a.max_steps)
+                     result_path=a.result, root=Path(a.root) if a.root else None, max_steps=a.max_steps,
+                     vault=Path(a.vault) if a.vault else None, db=Path(a.db) if a.db else None)
 
 
 if __name__ == "__main__":

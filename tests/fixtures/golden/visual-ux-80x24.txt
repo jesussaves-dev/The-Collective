@@ -1,8 +1,8 @@
  ▣  UNIMATRIX COMMAND CENTER   projects/alpha/operation-x.md          ⚠ 1 GATE
  !! APPROVAL BLOCKED: 1 task(s)  [a] review · Delete the production vault now
- ┏━ ♛ QUEEN  W3  1/7 done ─◈─ ◎ GAT ─◈─ ⬣ BLD ─◇─ ♛ QUEEN
+ ┏━ ♛ QUEEN  W3  1/7 done ─◈─ ◈ ANA ─◈─ ⬣ BLD ─◈─ ♛ QUEEN
  ┃ DISPATCH ████▌─────── 5/12 · conc 3/3 · fail 0/4
- ┃ POOLS GAT 2/3  BLD 3/4  VER 2/3  COR 0/2   VER protected
+ ┃ REVIEW  VER 0/1   VER protected
  ┣━ 1  ◎ GATHER   1 active · 2 assigned ───────────────────────────────────────
  ┃ ✓ ◎ t-gat        Scout the vault layout
  ┃ ▶ ◈ t-ana        Analyse budget burn
@@ -16,9 +16,9 @@
  ┃ ◆ alpha: enrolled/published · nodes 7
  ┃ ◆ beta: enrolled/unpublished · nodes 3
  ┣━ ACTIVITY  /  l expand ─────────────────────────────────────────────────────
- ┃ #10  task_add  t-queen
- ┃ #9  task_add  t-sen
- ┃ #8  task_add  t-aud
- ┃ #7  task_add  t-bld
+ ┃ #6  running  t-queen
+ ┃ #3  running  t-bld
+ ┃ #1  running  t-ana
+ ┃ #0  done  t-gat
  RECALL injected · budget 1500 · sha abc123def456 · sessions 1
  0 home  1–3 lanes  d drones  a gates  l log  ? keys  q quit

@@ -4884,14 +4884,14 @@ def _queen_prompt_path(sw, task, prompt_text):
     return path
 
 
-def _queen_executor(sw):
-    ex = sw.get("droneExecutor") or borg_settings().get("droneExecutor")
+def _queen_executor(sw, store=None):
+    ex = sw.get("droneExecutor") or borg_settings(store).get("droneExecutor")
     if ex in _BORG_EXECUTORS:
         return ex
     return "omp" if shutil.which("omp") else "unimatrix"
 
 
-def _queen_run_subprocess(sw, task, prompt_path, result_path=None):
+def _queen_run_subprocess(sw, task, prompt_path, result_path=None, store=None, layout=None):
     """Start one drone. BORG_DRONE_CMD (operator-set shell template; {prompt},
     {cwd}, {result}, {role}, {swarm}, {task} are shell-quoted) overrides the
     executor. Executors: isolated omp subprocess with the Borg profile, or
@@ -4907,10 +4907,14 @@ def _queen_run_subprocess(sw, task, prompt_path, result_path=None):
         for k, v in subs.items():
             cmd = cmd.replace(k, shlex.quote(v))
         return subprocess.Popen(cmd, shell=True, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    if _queen_executor(sw) == "unimatrix":
-        argv = [sys.executable, str(ROOT / "bin" / "unimatrix"), "drone", "--prompt-file", prompt_path,
-                "--role", str(task.get("role") or "builder"), "--cwd", str(sw.get("cwd") or "."),
-                "--swarm", str(sw.get("id")), "--task", str(task.get("id")), "--store", str(swarm_store_dir())]
+    if _queen_executor(sw, store) == "unimatrix":
+        argv = [sys.executable, str(Path(__file__).resolve().parent.parent / "bin" / "unimatrix"), "drone",
+                "--prompt-file", prompt_path, "--role", str(task.get("role") or "builder"),
+                "--cwd", str(sw.get("cwd") or "."), "--swarm", str(sw.get("id")), "--task", str(task.get("id")),
+                "--store", str(store or swarm_store_dir())]
+        for flag in ("root", "vault", "db"):  # explicit Collective layout only
+            if layout and layout.get(flag):
+                argv += [f"--{flag}", str(layout[flag])]
         if result_path:
             argv += ["--result", result_path]
         return subprocess.Popen(argv, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -4948,7 +4952,7 @@ def _queen_refresh_loop(stop_evt, interval, store, sid, task_id, proc=None, run_
                 pass
 
 
-def _queen_execute(store, sid, task_id, prompt_text, timeout_s=None, run_stop=None):
+def _queen_execute(store, sid, task_id, prompt_text, timeout_s=None, run_stop=None, layout=None):
     """Run one already-bound drone subprocess, settle it, return result dict."""
     sw = _load_swarm(store, sid)
     _w, task = _find_task(sw, task_id) if sw else (None, None)
@@ -4960,7 +4964,7 @@ def _queen_execute(store, sid, task_id, prompt_text, timeout_s=None, run_stop=No
     if timeout_s is None:
         timeout_s = sw.get("droneTimeoutSeconds") or borg_settings(store)["droneTimeoutSeconds"]
     try:
-        proc = _queen_run_subprocess(sw, task, prompt_path, result_path)
+        proc = _queen_run_subprocess(sw, task, prompt_path, result_path, store, layout)
     except OSError as e:
         for p in (prompt_path, result_path):
             try:
@@ -5211,7 +5215,7 @@ def queen_deploy(store, goal, cwd=None, plan=None, new=False, budget=None, concu
     return 0, {"ok": True, "id": sw["id"], "state": _swarm_summary(sw)}
 
 
-def queen_dispatch(store, sid, agent="task", task_text="", timeout=None, run_stop=None):
+def queen_dispatch(store, sid, agent="task", task_text="", timeout=None, run_stop=None, layout=None):
     store = Path(store)
     role = _QUEEN_AGENT_ROLE.get(agent, agent if agent in _QUEEN_ROLES else "builder")
     try:
@@ -5251,11 +5255,11 @@ def queen_dispatch(store, sid, agent="task", task_text="", timeout=None, run_sto
             _save_swarm(store, sw)
     except _QueenLockUnavailable as e:
         return 3, {"ok": False, "refused": True, "reason": str(e)}
-    result = _queen_execute(store, sid, task_id, task_text, timeout_s=timeout, run_stop=run_stop)
+    result = _queen_execute(store, sid, task_id, task_text, timeout_s=timeout, run_stop=run_stop, layout=layout)
     return (0 if result.get("ok") else (5 if result.get("outcome") == "cancelled" else 4)), result
 
 
-def queen_run(store, sid, timeout=None, run_stop=None, on_event=None):
+def queen_run(store, sid, timeout=None, run_stop=None, on_event=None, layout=None):
     """Autonomously drive a mission: dispatch current-wave tasks up to the
     cap, advance waves, stop at approval gates, limits, breaker or stop."""
     store = Path(store)
@@ -5312,7 +5316,7 @@ def queen_run(store, sid, timeout=None, run_stop=None, on_event=None):
         if on_event:
             on_event({"type": "dispatch", "tasks": [tid for tid, _ in bound]})
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(bound)) as ex:
-            futures = [ex.submit(_queen_execute, store, sid, tid, text, timeout, stop)
+            futures = [ex.submit(_queen_execute, store, sid, tid, text, timeout, stop, layout)
                        for tid, text in bound]
             for f in concurrent.futures.as_completed(futures):
                 r = f.result()
@@ -5424,6 +5428,8 @@ def queen_approve(store, sid, task_id, actor="operator"):
                 return 2, {"ok": False, "reason": f"no task '{task_id}'"}
             if not task.get("requiresApproval"):
                 return 3, {"ok": False, "refused": True, "reason": f"task {task_id} does not require approval"}
+            if task.get("rejected"):
+                return 3, {"ok": False, "refused": True, "reason": f"task {task_id} was rejected; revise the plan"}
             if task.get("approved") and not task.get("approvedConsumed"):
                 return 0, {"ok": True, "taskId": task_id, "already": True}
             task["approved"] = True
@@ -5437,6 +5443,33 @@ def queen_approve(store, sid, task_id, actor="operator"):
                 _queen_auto_advance(sw)
             _save_swarm(store, sw)
             return 0, {"ok": True, "taskId": task_id, "reasons": task.get("approvalReasons") or []}
+    except _QueenLockUnavailable as e:
+        return 3, {"ok": False, "refused": True, "reason": str(e)}
+
+
+def queen_reject(store, sid, task_id, reason="", actor="operator"):
+    """HUMAN-ONLY decline of a gated task: it will not run (status failed,
+    rejected=True) and the mission does not advance past its wave until the
+    plan changes. Not a drone failure: the circuit breaker is untouched."""
+    store = Path(store)
+    try:
+        with _SwarmLock(store):
+            sw = _load_swarm(store, sid)
+            if sw is None:
+                return 2, {"ok": False, "reason": f"no swarm '{sid}'"}
+            _w, task = _find_task(sw, task_id)
+            if task is None:
+                return 2, {"ok": False, "reason": f"no task '{task_id}'"}
+            if not task.get("requiresApproval") or task.get("status") in ("running", "done"):
+                return 3, {"ok": False, "refused": True, "reason": f"task {task_id} is not awaiting approval"}
+            task["status"] = "failed"
+            task["rejected"] = True
+            task["approved"] = False
+            task["finishedAt"] = _iso_now()
+            task["note"] = (f"rejected by {actor}: {reason}" if reason else f"rejected by {actor}")[:160]
+            sw["lastCheckpoint"] = f"Task {task_id} rejected; revise the plan to continue"
+            _save_swarm(store, sw)
+            return 0, {"ok": True, "taskId": task_id, "rejected": True}
     except _QueenLockUnavailable as e:
         return 3, {"ok": False, "refused": True, "reason": str(e)}
 
@@ -5482,6 +5515,18 @@ def queen_list(store, cwd=None):
     return swarms, skipped
 
 
+_EXPLICIT_LAYOUT = False
+
+
+def _cli_layout():
+    """The CLI's Collective layout for drone executors, only when it was set
+    explicitly (--root/--vault/--db or UNIMATRIX_* env); otherwise drones
+    resolve their own layout from the environment."""
+    if not _EXPLICIT_LAYOUT:
+        return None
+    return {"root": str(ROOT), "vault": str(VAULT), "db": str(DB)}
+
+
 def _queen_command(a, store):
     if a.sw_cmd == "deploy":
         plan = None
@@ -5497,10 +5542,10 @@ def _queen_command(a, store):
                                executor=a.executor)
     elif a.sw_cmd == "dispatch":
         _queen_install_signal_handler()
-        rc, out = queen_dispatch(store, a.id, a.agent, a.task or "", a.timeout)
+        rc, out = queen_dispatch(store, a.id, a.agent, a.task or "", a.timeout, layout=_cli_layout())
     elif a.sw_cmd == "run":
         _queen_install_signal_handler()
-        rc, out = queen_run(store, a.id, a.timeout)
+        rc, out = queen_run(store, a.id, a.timeout, layout=_cli_layout())
     elif a.sw_cmd == "cancel":
         rc, out = queen_cancel(store, a.id, a.task_id)
     elif a.sw_cmd == "stop":
@@ -5756,8 +5801,10 @@ def main(argv=None):
     _root = a.root or os.environ.get("UNIMATRIX_ROOT") or os.environ.get("COLLECTIVE_ROOT") or None
     _vault = a.vault or os.environ.get("UNIMATRIX_VAULT") or os.environ.get("COLLECTIVE_VAULT") or None
     _db = a.db or os.environ.get("UNIMATRIX_DB") or os.environ.get("COLLECTIVE_DB") or None
+    global _EXPLICIT_LAYOUT
     if _root or _vault or _db:
         configure(_root, _vault, _db)
+        _EXPLICIT_LAYOUT = True
     if a.cmd == "version":
         version_info(as_json=a.json); return 0
     if a.cmd == "context":
