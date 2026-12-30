@@ -122,7 +122,7 @@ type UsagePayload = {
 
 function defaultWaves(goal: string, maxConcurrency = DEFAULT_MAX_CONCURRENCY): SwarmWave[] {
   const cap = clampConcurrency(maxConcurrency);
-  const gate = checkApprovalGate(goal);
+  const gate = checkApprovalGate(goal, { kind: "goal" });
   const buildTask: WaveTask = {
     id: "w2-build",
     role: "builder",
@@ -800,7 +800,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
         const payload = toolName === "bash"
           ? (typeof input.command === "string" ? input.command : "")
           : (typeof input.code === "string" ? input.code : "");
-        const gate = checkApprovalGate(payload);
+        const gate = checkApprovalGate(payload, { kind: toolName === "eval" ? "eval" : "command", toolName });
         if (gate.requiresApproval) {
           return { block: true, reason: `Drone ${toolName} blocked pending human approval: ${gate.reasons.join(", ")}` };
         }
@@ -870,7 +870,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
       const payload = toolName === "bash"
         ? (typeof input.command === "string" ? input.command : "")
         : (typeof input.code === "string" ? input.code : "");
-      const gate = checkApprovalGate(payload);
+      const gate = checkApprovalGate(payload, { kind: toolName === "eval" ? "eval" : "command", toolName });
       if (gate.requiresApproval) {
         const matched = consumeMatchingApproval(sw, gate.reasons);
         if (!matched) {
@@ -951,7 +951,12 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
 
       // Hard single-use task-bound human-approval gate on destructive / remote / merge / privileged tasks.
       let approvedTaskId: string | null = null;
-      const gate = checkApprovalGate(recorded.text);
+      const gate = checkApprovalGate(recorded.text, {
+        kind: "subagent",
+        toolName: "task",
+        agent,
+        role: resolveRole(agent),
+      });
       if (gate.requiresApproval) {
         const matched = consumeMatchingApproval(curSw, gate.reasons);
         if (!matched) {
@@ -1150,7 +1155,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
         };
         clearInFlight(sessionKey(ctx), branchOf(ctx).length);
         const cpNote = await checkpointSwarm(ctx, sw, `${sub === "deploy" ? "Deployed" : "Planned"}: ${goal}`);
-        const gate = checkApprovalGate(goal);
+        const gate = checkApprovalGate(goal, { kind: "goal" });
         const lines = [
           `Swarm ${sw.id} ${sub === "deploy" ? "DEPLOYED" : "PLANNED"} (policy=${effPolicy}, concurrency=${maxConcurrency}, budget=${maxDispatches})`,
           `Wave 1/${sw.waves.length} (${sw.waves[0].name}): ${sw.waves[0].tasks.map(t => `${t.id}:${t.role}`).join(", ")}`,
@@ -1230,7 +1235,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
             notify(ctx, "Usage: /drones wave add <role|agent> <title> [--files a,b] [--heavy]", "warning");
             return;
           }
-          const gate = checkApprovalGate(title);
+          const gate = checkApprovalGate(title, { kind: "subagent", role });
           const candidate: WaveTask = {
             id: `w${wave.index}-t${wave.tasks.length + 1}`,
             role,

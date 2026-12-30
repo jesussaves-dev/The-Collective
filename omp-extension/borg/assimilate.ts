@@ -23,7 +23,9 @@ function extractTrailingFlags(raw: string): { text: string; flags: Record<string
   const tokens = tokenizeArgs(raw);
   const kept: string[] = [];
   const valueFlags: Record<string, true> = {
-    "--type": true, "--source": true, "--tags": true, "--project": true, "--objective": true, "--outcome": true, "--status": true,
+    "--type": true, "--source": true, "--tags": true, "--project": true, "--objective": true,
+    "--outcome": true, "--status": true, "--claim": true, "--value": true, "--basis": true,
+    "--revision": true, "--artifacts": true, "--fixes": true, "--resolves": true, "--causes": true, "--relates": true,
   };
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i];
@@ -64,7 +66,7 @@ export function registerAssimilate(pi: ExtensionAPI, deps: AssimilateDeps): void
           "  /assimilate status",
           "  /assimilate inbox",
           "  /assimilate check <title> :: <body> [--project P] [--outcome supported|refuted|inconclusive]",
-          "  /assimilate note <title> :: <body> --source <ref> [--type discovery|decision|...] [--tags a,b] [--objective path]",
+          "  /assimilate note <title> :: <body> --source <ref> [--type discovery|decision|...] [--tags a,b] [--objective path] [--claim K --value V] [--artifacts f1,f2] [--fixes note.md]",
           "  /assimilate objective <title> :: <done_when> :: <next> [:: <body>] [--project P] [--bind]",
           "  /assimilate reindex [--full] [--graph] [--project P]",
         ].join("\n"), "info");
@@ -83,6 +85,7 @@ export function registerAssimilate(pi: ExtensionAPI, deps: AssimilateDeps): void
             conflicts?: string[];
             incomplete_provenance?: string[];
             unsourced_verified?: string[];
+            relationships?: { claims?: number; artifacts?: number; edges?: number };
             human_layer?: { stale_overviews?: string[]; broken_links?: number };
             health?: { graphs?: Record<string, { state?: string; stale_notes?: number }> };
           };
@@ -93,6 +96,7 @@ export function registerAssimilate(pi: ExtensionAPI, deps: AssimilateDeps): void
             "=== Assimilation Queue ===",
             `inbox notes: ${d.inbox?.length ?? 0}${d.inbox?.length ? ` (${d.inbox.slice(0, 5).join(", ")})` : ""}`,
             `conflicts needing review: ${d.conflicts?.length ?? 0}${d.conflicts?.length ? ` (${d.conflicts.slice(0, 5).join(", ")})` : ""}`,
+            `relationships indexed: claims=${d.relationships?.claims ?? 0} | artifacts=${d.relationships?.artifacts ?? 0} | edges=${d.relationships?.edges ?? 0}`,
             `stale human overviews: ${d.human_layer?.stale_overviews?.length ?? 0} | broken links: ${d.human_layer?.broken_links ?? 0}`,
             `incomplete provenance: ${d.incomplete_provenance?.length ?? 0} | unsourced verified: ${d.unsourced_verified?.length ?? 0}`,
             `stale enrolled graphs: ${staleGraphs.length ? staleGraphs.join(", ") : "none"}`,
@@ -149,6 +153,9 @@ export function registerAssimilate(pi: ExtensionAPI, deps: AssimilateDeps): void
         if (flags.objective) args.push("--objective", flags.objective);
         if (flags.outcome && Object.hasOwn(OUTCOMES, flags.outcome)) args.push("--outcome", flags.outcome);
         if (flags.status) args.push("--status", flags.status);
+        for (const key of ["claim", "value", "basis", "revision", "artifacts", "fixes", "resolves", "causes", "relates"]) {
+          if (flags[key]) args.push(`--${key}`, flags[key]);
+        }
         const r = await execBrain(ctx, args);
         const msg = `${r.stdout ?? ""}${r.stderr ?? ""}`.trim() || (r.code === 0 ? "assimilated" : "refused");
         notify(ctx, msg, r.code === 0 ? "info" : "warning");

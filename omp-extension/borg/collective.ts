@@ -77,7 +77,7 @@ export function registerCollectiveCommands(pi: ExtensionAPI, deps: CollectiveDep
   });
 
   reg.call(pi, "collective", {
-    description: "Access The Collective persistent memory: status | recall | search | show | list | bind | unbind | checkpoint | doctor | metrics | feedback",
+    description: "Access The Collective persistent memory: status | recall | context | search | show | list | bind | unbind | checkpoint | doctor | metrics | version | feedback",
     handler: async (rawArgs: string, ctx: unknown) => {
       const tokens = tokenizeArgs(String(rawArgs ?? ""));
       const sub = (tokens[0] ?? "status").toLowerCase();
@@ -88,8 +88,10 @@ export function registerCollectiveCommands(pi: ExtensionAPI, deps: CollectiveDep
         notify(ctx, [
           "The Collective (/collective) — persistent memory & shared knowledge:",
           "  /collective status",
+          "  /collective version        (shared memory protocol & schema version)",
           "  /collective recall [budget]",
-          "  /collective refresh        (drop earlier warm recall blocks on next turn)",
+          "  /collective context <query> [--budget N] [--project P] [--no-expand]",
+          "  /collective refresh        (drop earlier warm recall & context blocks on next turn)",
           "  /collective search <query> [--brief] [--expand] [--budget N] [--project P]",
           "  /collective show <path> [--section Heading]",
           "  /collective list [--project P] [--type T] [--status S]",
@@ -103,6 +105,12 @@ export function registerCollectiveCommands(pi: ExtensionAPI, deps: CollectiveDep
         return;
       }
 
+      if (sub === "version") {
+        const r = await execBrain(ctx, ["version"], 4000);
+        notify(ctx, formatOutput(r.stdout, r.stderr), r.code === 0 ? "info" : "warning");
+        return;
+      }
+
       if (sub === "status") {
         const doc = await execBrain(ctx, ["doctor"], 5000);
         const lines = [
@@ -111,18 +119,23 @@ export function registerCollectiveCommands(pi: ExtensionAPI, deps: CollectiveDep
           `preset/model: ${presetOf(ctx) ?? "default"} / ${modelOf(ctx) ?? state.model ?? "unknown"}`,
           `bound objective: ${state.objective ?? "none"}`,
           `last checkpoint: ${state.checkpoint ? sanitizeSingleLine(state.checkpoint, 120) : "none"}`,
-          `recall slot: ${state.suppressed ? "suppressed (unmapped or empty scope)" : `active (cache-friendly, ${state.warmRecalls.length} warm)`}`,
+          `recall slot: ${state.suppressed ? "suppressed (unmapped or empty scope)" : `active (cache-friendly, ${state.warmRecalls.length} warm recall, ${state.warmContexts.length} warm context)`}`,
         ];
         if (doc.code === 0 && doc.stdout) {
           try {
             const parsed = JSON.parse(doc.stdout) as {
+              protocol_version?: string;
+              schema_version?: number;
               notes?: number;
               conflicts?: string[];
               inbox?: string[];
+              relationships?: { claims?: number; artifacts?: number; edges?: number };
               health?: { objectives?: { open?: number }; checkpoints?: { missing?: string[]; outdated?: string[] } };
             };
             lines.push(
+              `interface: protocol=${parsed.protocol_version ?? "1.0"} schema=v${parsed.schema_version ?? 1}`,
               `vault: ${parsed.notes ?? 0} notes | conflicts=${parsed.conflicts?.length ?? 0} | inbox=${parsed.inbox?.length ?? 0}`,
+              `relationships: claims=${parsed.relationships?.claims ?? 0} | artifacts=${parsed.relationships?.artifacts ?? 0} | edges=${parsed.relationships?.edges ?? 0}`,
               `objectives: open=${parsed.health?.objectives?.open ?? 0} | missing_checkpoints=${parsed.health?.checkpoints?.missing?.length ?? 0} | outdated=${parsed.health?.checkpoints?.outdated?.length ?? 0}`,
             );
           } catch {
@@ -137,7 +150,39 @@ export function registerCollectiveCommands(pi: ExtensionAPI, deps: CollectiveDep
 
       if (sub === "refresh") {
         state.warmRecalls = state.content ? [state.content] : [];
-        notify(ctx, "Collective: cleared earlier warm recall history (latest recall kept).", "info");
+        state.warmContexts = [];
+        state.contextContent = null;
+        state.lastContextSha = null;
+        notify(ctx, "Collective: cleared earlier warm recall & context history (latest recall kept).", "info");
+        return;
+      }
+
+      if (sub === "context") {
+        if (rest.length === 0) {
+          notify(ctx, "Usage: /collective context <query> [--budget N] [--project P] [--no-expand]", "warning");
+          return;
+        }
+        const queryTerms: string[] = [];
+        const flags: string[] = [];
+        for (let i = 0; i < rest.length; i++) {
+          const tok = rest[i];
+          if ((tok === "--budget" || tok === "--project" || tok === "--objective") && i + 1 < rest.length) {
+            flags.push(tok, rest[++i]);
+          } else if (tok === "--no-expand" || tok === "--json") {
+            flags.push(tok);
+          } else if (!tok.startsWith("-")) {
+            queryTerms.push(tok);
+          }
+        }
+        if (queryTerms.length === 0) {
+          notify(ctx, "Usage: /collective context <query> [--budget N] [--project P] [--no-expand]", "warning");
+          return;
+        }
+        if (state.objective && !flags.includes("--objective")) {
+          flags.push("--objective", state.objective);
+        }
+        const r = await execBrain(ctx, ["context", ...queryTerms, ...flags], 6000);
+        notify(ctx, formatOutput(r.stdout, r.stderr), r.code === 0 ? "info" : "warning");
         return;
       }
 
