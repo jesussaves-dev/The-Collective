@@ -261,6 +261,50 @@ function flattenSteps(raw: unknown): string {
   return "";
 }
 
+/**
+ * Facts other processes (the brain Queen, the web UI, another OMP session)
+ * may have recorded since this process last read the store, which a stale
+ * in-memory copy must never erase: a stop request, a human approval or
+ * rejection, a spent approval, a cancel request, and usage counters. Each
+ * only ever moves one way, so merging them is safe without a full reload.
+ */
+export function mergeMonotonicFacts(ours: SwarmState, disk: SwarmState): void {
+  const o = ours as unknown as Record<string, unknown>;
+  const d = disk as unknown as Record<string, unknown>;
+  if (d.stopRequested === true) o.stopRequested = true;
+  const maxUsage = (a: unknown, b: unknown): Record<string, number> | undefined => {
+    const ra = (a && typeof a === "object" ? a : {}) as Record<string, unknown>;
+    const rb = (b && typeof b === "object" ? b : {}) as Record<string, unknown>;
+    const out: Record<string, number> = {};
+    for (const k of new Set([...Object.keys(ra), ...Object.keys(rb)])) {
+      const va = typeof ra[k] === "number" && Number.isFinite(ra[k]) ? (ra[k] as number) : undefined;
+      const vb = typeof rb[k] === "number" && Number.isFinite(rb[k]) ? (rb[k] as number) : undefined;
+      if (va !== undefined || vb !== undefined) out[k] = Math.max(va ?? -Infinity, vb ?? -Infinity);
+    }
+    return Object.keys(out).length ? out : undefined;
+  };
+  const u = maxUsage(o.usage, d.usage);
+  if (u) o.usage = u;
+  const diskTasks = new Map<string, Record<string, unknown>>();
+  (disk.waves ?? []).forEach((w, wi) => (w.tasks ?? []).forEach(t => diskTasks.set(`${wi}:${t.id}`, t as unknown as Record<string, unknown>)));
+  (ours.waves ?? []).forEach((w, wi) => (w.tasks ?? []).forEach(task => {
+    const t = task as unknown as Record<string, unknown>;
+    const dt = diskTasks.get(`${wi}:${task.id}`);
+    if (!dt) return;
+    if (dt.rejected === true) {
+      t.rejected = true;
+      t.approved = false;
+      if (t.status !== "running" && t.status !== "done") {
+        t.status = "failed";
+        if (typeof dt.note === "string") t.note = dt.note;
+      }
+    } else if (dt.approved === true && t.rejected !== true) t.approved = true;
+    for (const k of ["approvedConsumed", "cancelRequested"]) if (dt[k] === true) t[k] = true;
+    const tu = maxUsage(t.usage, dt.usage);
+    if (tu) t.usage = tu;
+  }));
+}
+
 export function hydrateSwarm(raw: unknown, cwd: string): SwarmState | null {
   const d = rec(raw);
   if (d.cwd !== cwd || typeof d.id !== "string" || typeof d.goal !== "string") return null;
@@ -463,8 +507,19 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
               unlinkSync(lock);
               continue;
             }
-          } catch {
-            continue;
+          } catch (err) {
+            // Gone: retry at once. Empty/corrupt (a writer between create and
+            // write, or one that died there): steal only when stale, else wait
+            // like any held lock instead of spinning past the deadline.
+            if (rec(err).code === "ENOENT") continue;
+            try {
+              if (Date.now() - statSync(lock).mtimeMs > 10_000) {
+                unlinkSync(lock);
+                continue;
+              }
+            } catch {
+              continue;
+            }
           }
           if (Date.now() > deadline) return false;
           Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
@@ -1097,7 +1152,13 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     } catch {
       // Minimal hosts may omit appendEntry.
     }
-    if (swarm) withStoreLock(() => persistSwarmToDisk(swarm));
+    if (swarm) {
+      withStoreLock(() => {
+        const disk = loadDiskSwarmById(swarm.id);
+        if (disk) mergeMonotonicFacts(swarm, disk);
+        persistSwarmToDisk(swarm);
+      });
+    }
   }
 
   function loadSwarmFromBranch(ctx: unknown, resetInFlight: boolean): SwarmState | null {

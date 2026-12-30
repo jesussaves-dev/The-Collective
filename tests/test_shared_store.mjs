@@ -43,3 +43,28 @@ test('hydrateSwarm keeps standalone-Queen fields so OMP writes never drop them',
   assert.equal(sw.bogus, undefined);
   assert.equal(hydrateSwarm({ ...raw, maxCostUsd: -1 }, '/x').maxCostUsd, undefined);
 });
+
+test('a stale OMP copy never erases facts other processes recorded', async () => {
+  const { mergeMonotonicFacts } = await import('../omp-extension/borg/drones.ts');
+  const task = (over) => ({ id: 't', role: 'builder', title: 'x', status: 'pending', requiresApproval: true, ...over });
+  const ours = { ...base, usage: { costUsd: 0.1, promptTokens: 5 },
+    waves: [{ index: 1, name: 'W1', tasks: [task({}), task({ id: 'u' }), task({ id: 'v', approved: true })] }] };
+  const disk = { ...base, stopRequested: true, usage: { costUsd: 0.3, promptTokens: 2, reported: 1 },
+    waves: [{ index: 1, name: 'W1', tasks: [
+      task({ approved: true, approvedConsumed: true, usage: { costUsd: 0.2 } }),
+      task({ id: 'u', status: 'failed', rejected: true, note: 'rejected by human' }),
+      task({ id: 'v', cancelRequested: true }),
+    ] }] };
+  mergeMonotonicFacts(ours, disk);
+  assert.equal(ours.stopRequested, true);
+  assert.deepEqual(ours.usage, { costUsd: 0.3, promptTokens: 5, reported: 1 });
+  const [t, u, v] = ours.waves[0].tasks;
+  assert.equal(t.approved, true);
+  assert.equal(t.approvedConsumed, true);
+  assert.equal(t.usage.costUsd, 0.2);
+  assert.equal(u.rejected, true);
+  assert.equal(u.approved, false);
+  assert.equal(u.status, 'failed');
+  assert.equal(v.approved, true); // our own approval stays; disk adds the cancel
+  assert.equal(v.cancelRequested, true);
+});
