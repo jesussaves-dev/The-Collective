@@ -44,5 +44,8 @@ evidence in a commit.
 - [x] M3 One mission store (commits "One mission store", "Queen autonomy on the one store"): 11 store tests, cross-interface field preservation.
 - [x] M4 Drone executor (commit "Drone executor"): 9 tests incl. simulated end-to-end mission.
 - [x] M5 Queen tools + directive (commit "Queen autonomy"): test_queen_autonomy 4/4.
-- [ ] M6 Borg web interface from the prototype, all panels on real endpoints.
-- [ ] M7 Benchmarks, independent review, docs (install/migration/rollback), PR.
+- [x] M6 Borg web interface from the prototype, all panels on real endpoints (commit "Borg web interface"): test_webui_static + test_op03_web.
+- [x] M6b Independent review rounds 1 and 2, all findings fixed with tests (commits e5979ab..56399d2): python 554 passed / 7 skipped, node 49/49, parity 250/250.
+- [x] M7 Benchmarks (`scripts/bench_ascension.py`, `bench-2026-12-30.json`), docs (ARCHITECTURE, INSTALL, REPORT), integration PR for owner review. Screenshots not taken (no browser here; `scripts/screenshot_views.py` provided).
+
+Open items for a next round are listed in REPORT.md under "Known limitations".

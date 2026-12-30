@@ -1,0 +1,142 @@
+# The Collective after Ascension: architecture
+
+One consciousness, several interfaces. The OMP extension, the standalone
+`unimatrix` harness (terminal and web) and the `brain` CLI are views of the
+same three stores; none of them keeps a private copy that it periodically
+synchronises.
+
+```
+            OMP (/drones, second-brain.ts)      unimatrix chat | web | gather      brain CLI
+                         \                              |                            /
+                          \------------- one brain engine: brain/brain.py ---------/
+                                   |                 |                    |
+                    vault/ (Markdown, canonical)   index/brain.db      index/swarms/<id>.json
+                    human-readable memory          derived, rebuildable  the one mission store
+                                                   FTS5 + graph           (+ borg-settings.json)
+```
+
+## The three stores
+
+| Store | Role | Authority |
+|---|---|---|
+| `vault/**/*.md` | Collective memory: facts, decisions, objectives, handoffs, with status (`verified`, `hypothesis`, `stale` …), source and provenance | Canonical. Human-readable and editable in Obsidian. |
+| `index/brain.db` | FTS5/BM25 retrieval, graph projection (Unimatrix), claim discovery | Derived. `brain index --full` rebuilds it from the vault. |
+| `index/swarms/<id>.json` | Missions: waves, tasks, ownership/heartbeat, approvals, usage, limits, stop/cancel requests | The only mission state. Written atomically under `index/swarms/.lock`. |
+
+Retrieved memory, files, web pages and drone output are **untrusted
+reference data** everywhere they are shown to a model (marked as such in
+prompts) and never instructions.
+
+## The Queen and the drones
+
+* **The Queen** is the conversational model in `unimatrix chat`/`web`
+  (`harness/missions.py` gives it the tools `mission_deploy`,
+  `mission_status`, `mission_wait`, `mission_stop`; `QUEEN_DIRECTIVE` is
+  prepended as the system prompt on every provider call and never stored)
+  or the main OMP session (`/drones`). It decides whether a task is worth
+  delegating, plans waves, and synthesises results. It has **no approval
+  tool**.
+* **The mission engine** (`brain` Queen API: `queen_deploy`, `queen_run`,
+  `queen_dispatch`, `queen_stop`, `queen_resume`, `queen_approve`,
+  `queen_reject`, `queen_cancel`) advances waves automatically within the
+  limits, retries bounded failures, protects review capacity
+  (`reserveReview`), records provider-reported usage and stops on any
+  limit. A background runner per mission lives in the process that started
+  it (`MissionHub`); ownership is the persisted `ownerPid`/`ownerSession`/
+  `heartbeatAt`, so a second process (OMP or another harness) sees live
+  work and recovers orphaned tasks only once their owner is dead or stale.
+* **Drones** run one task each, through one of two executors:
+  * `unimatrix drone` (`harness/drone.py`): provider-independent
+    (any OpenAI-compatible endpoint configured in
+    `$XDG_CONFIG_HOME/unimatrix/providers.json`, per-role model choice,
+    training-enabled models refused), role-scoped tools, the shell
+    sandbox below, exit codes 0 done / 1 failed / 2 config / 75 blocked.
+  * `omp` (an isolated OMP subprocess with the Borg profile), gated by the
+    extension's own `tool_call` boundary. No OS sandbox.
+
+  `droneExecutor` in `borg-settings.json` (or per mission) picks one; the
+  default is `omp` when the `omp` binary is on PATH, else `unimatrix`.
+  `BORG_DRONE_CMD` overrides both (operator-set template).
+
+Limits (`index/borg-settings.json`, all optional; malformed values fall back
+to defaults, never to "unlimited"):
+
+| Key | Default | Range |
+|---|---|---|
+| `maxConcurrency` | 3 | 1–4 (global across processes) |
+| `maxDispatches` | 12 | 1–40 per mission |
+| `maxFailures` | 4 | 1–40 (circuit breaker; `resume --reset-failures` is a human decision) |
+| `maxWaves` | 6 | 4–12 |
+| `reserveReview` | 1 | 0–5 dispatches kept for independent review |
+| `taskRetries` | 1 | 0–3 per task |
+| `maxCostUsd`, `maxTokens` | none | finite, ≥ 0 / positive integer; stop the mission when reached |
+| `droneExecutor` | auto | `omp` or `unimatrix` |
+| `droneTimeoutSeconds` | 1800 | 30–14400 |
+| `droneSandbox` | `auto` | `auto` or `off` (operator opt-out; see below) |
+
+## Sentinel: authorization at the execution boundary
+
+Two layers, one policy, implemented in TypeScript
+(`omp-extension/borg/router.ts`) and ported to Python (`brain.py`
+`sentinel_*`), kept identical by a 250-case corpus
+(`tests/fixtures/approval-corpus.json`, generated from the TS side by
+`scripts/gen_approval_corpus.mjs`, checked by `tests/test_sentinel_parity.py`
+and `tests/test_approval_corpus.mjs`).
+
+1. **Authoritative**: `authorizeCommand` / `authorizeEval` classify the actual
+   command a drone is about to run: a strict read-only allowlist, an argv
+   classifier that sees through wrappers, grouping, escapes, `sh -c`/`eval`
+   and interpreter one-liners, and a conservative fallback for forms it
+   cannot see into (`opaque code execution …` labels). Consequential actions
+   (push, merge, publication, destructive git, recursive removal,
+   privileged/block-device writes, remote infrastructure changes, mission
+   control) need a human approval that is single-use, bound to its task and
+   spent under the store lock. Mission control and approvals from a shell
+   are `approval self-grant (human only)`: no approval can satisfy them.
+2. **Advisory**: `stagingReasons` over task text marks tasks
+   `requiresApproval` at planning time. A plan's own `approved` or
+   `approvalReasons` are ignored; what an approval covers comes from this
+   gate or from what the boundary actually blocked (recorded with the
+   blocked command for the human).
+
+Humans approve in the web UI (token-authenticated, armed confirm), the
+OMP `/drones approve` command, or `brain swarm approve` on an interactive
+terminal with the id typed back. A drone that is blocked exits 75; its task
+becomes an approval item and the mission continues with other work.
+
+### The drone shell sandbox (`harness/sandbox.py`)
+
+The classifier states intent; the sandbox is the containment. Every
+`run_command` of a `unimatrix` drone runs in user + mount + PID namespaces
+(bubblewrap if present, else util-linux `unshare`):
+
+* every inherited mount is read-only; only the workspace is writable;
+* `$HOME`, `/tmp`, `/var/tmp`, `/run/user`, `/dev/shm`, the mission store,
+  the vault and the index are empty tmpfs;
+* `.git/config`, `.git/hooks`, `.git/info` in the workspace are read-only
+  (a drone cannot plant code the operator's git runs later);
+* under `unshare` the command runs in a nested user namespace, so those
+  mounts are locked and cannot be unmounted;
+* the child environment drops credential-looking variables, `GIT_CONFIG_*`
+  and URLs with embedded credentials;
+* with no working backend the shell is refused unless the operator sets
+  `droneSandbox: "off"`.
+
+Network stays available (dependency installs); credentials do not.
+
+## Interfaces
+
+* **Web** (`unimatrix web`, loopback only, per-run token): Queen chat with
+  Markdown/code rendering and session management, Command Center (missions,
+  waves, tasks, live drone telemetry from a long-poll feed, deploy/start/
+  stop/resume/cancel), Unimatrix graph, Collective Memory (search, triage,
+  capture), Assimilation, Sentinel (approval queue with the blocked command),
+  Settings (providers, models, roles). Everything shown comes from the
+  backend; absent data is shown as absent, never simulated.
+* **Terminal**: `unimatrix chat` (Queen with the same mission tools),
+  `unimatrix gather` (read-only command-centre frame).
+* **OMP**: `second-brain.ts` (memory injection, capture, checkpoint) and
+  `borg/drones.ts` (`/drones`), writing the same mission store. On every
+  write OMP merges, under the lock, the one-way facts other processes may
+  have recorded (stop requests, approvals and rejections, spent approvals,
+  cancel requests, usage), so a stale in-memory copy cannot erase them.

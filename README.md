@@ -47,7 +47,10 @@ all disposable-vault, no private corpus needed on a clean clone:
 and `node --test tests/test_extension.mjs tests/test_borg_commands.mjs tests/test_borg_router.mjs`.
 Remote-development notes, branch status, and the publication gate: `CLAUDE.md`.
 Mission framing (Operation Unimatrix — Collective Ascension), phase evidence,
-and the candidate-branch map: `docs/ASCENSION.md`.
+and the candidate-branch map: `docs/ASCENSION.md`. The integrated candidate
+(Queen, drones, Sentinel sandbox, web UI): `docs/ascension/ARCHITECTURE.md`,
+install/migration/rollback in `docs/ascension/INSTALL.md`, results and
+limitations in `docs/ascension/REPORT.md`.
 
 `verified` is an author's dated claim, not a live repository check. Compare
 source revisions before acting. `brain doctor` lists conflicts and incomplete
