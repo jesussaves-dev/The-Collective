@@ -890,6 +890,13 @@ export type WaveTask = {
   ownerPid?: number;
   ownerSession?: string;
   heartbeatAt?: string;
+  // Standalone-Queen fields (preserved verbatim in waves): operator-held,
+  // cross-process cancel request, attempts, drone result/usage.
+  held?: boolean;
+  cancelRequested?: boolean;
+  attempts?: number;
+  result?: string;
+  usage?: Record<string, number>;
 };
 
 // ---------- Execution-boundary command classification ----------

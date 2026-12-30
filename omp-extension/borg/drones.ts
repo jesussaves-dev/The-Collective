@@ -107,7 +107,32 @@ export type SwarmState = {
   objective: string | null;
   lastCheckpoint: string | null;
   updatedAt: string;
+  // Shared-store extension fields written by the standalone Queen
+  // (brain swarm / unimatrix). Preserved on every OMP write so neither
+  // interface loses the other's updates; see docs/ascension/ARCHITECTURE.md.
+  stopRequested?: boolean;
+  maxCostUsd?: number | null;
+  maxTokens?: number | null;
+  taskRetries?: number;
+  usage?: { promptTokens: number; completionTokens: number; costUsd: number; costKnown?: boolean; reported?: number };
+  origin?: string;
+  droneExecutor?: string;
+  droneTimeoutSeconds?: number;
+  createdAt?: string;
 };
+
+/** Refusal from the standalone Queen's spending/stop fields, honoured by OMP too. */
+export function sharedStoreRefusal(sw: SwarmState): string | null {
+  if (sw.stopRequested) return "Swarm stop requested by operator. Resume it from Unimatrix or start a new swarm.";
+  const u = sw.usage;
+  if (u && typeof sw.maxCostUsd === "number" && u.costUsd >= sw.maxCostUsd) {
+    return `Swarm spending limit reached ($${u.costUsd.toFixed(4)} of $${sw.maxCostUsd.toFixed(4)}).`;
+  }
+  if (u && typeof sw.maxTokens === "number" && u.promptTokens + u.completionTokens >= sw.maxTokens) {
+    return `Swarm token limit reached (${u.promptTokens + u.completionTokens}/${sw.maxTokens}).`;
+  }
+  return null;
+}
 
 export type DronesDeps = {
   stateFor: (ctx: unknown) => SessionState;
@@ -236,7 +261,7 @@ function flattenSteps(raw: unknown): string {
   return "";
 }
 
-function hydrateSwarm(raw: unknown, cwd: string): SwarmState | null {
+export function hydrateSwarm(raw: unknown, cwd: string): SwarmState | null {
   const d = rec(raw);
   if (d.cwd !== cwd || typeof d.id !== "string" || typeof d.goal !== "string") return null;
   if (!Array.isArray(d.waves)) return null;
@@ -261,7 +286,32 @@ function hydrateSwarm(raw: unknown, cwd: string): SwarmState | null {
     objective: typeof d.objective === "string" ? d.objective : null,
     lastCheckpoint: typeof d.lastCheckpoint === "string" ? d.lastCheckpoint : null,
     updatedAt: typeof d.updatedAt === "string" ? d.updatedAt : new Date().toISOString(),
+    ...sharedExtensionFields(d),
   };
+}
+
+function sharedExtensionFields(d: Record<string, unknown>): Partial<SwarmState> {
+  const out: Partial<SwarmState> = {};
+  const num = (v: unknown) => typeof v === "number" && Number.isFinite(v) && v >= 0;
+  if (d.stopRequested === true) out.stopRequested = true;
+  if (num(d.maxCostUsd)) out.maxCostUsd = d.maxCostUsd as number;
+  if (num(d.maxTokens)) out.maxTokens = Math.floor(d.maxTokens as number);
+  if (num(d.taskRetries)) out.taskRetries = Math.min(3, Math.floor(d.taskRetries as number));
+  if (num(d.droneTimeoutSeconds)) out.droneTimeoutSeconds = Math.floor(d.droneTimeoutSeconds as number);
+  for (const k of ["origin", "droneExecutor", "createdAt"] as const) {
+    if (typeof d[k] === "string") (out as Record<string, unknown>)[k] = String(d[k]).slice(0, 120);
+  }
+  if (d.usage && typeof d.usage === "object") {
+    const u = rec(d.usage);
+    out.usage = {
+      promptTokens: num(u.promptTokens) ? Math.floor(u.promptTokens as number) : 0,
+      completionTokens: num(u.completionTokens) ? Math.floor(u.completionTokens as number) : 0,
+      costUsd: num(u.costUsd) ? (u.costUsd as number) : 0,
+      costKnown: u.costKnown !== false,
+      reported: num(u.reported) ? Math.floor(u.reported as number) : 0,
+    };
+  }
+  return out;
 }
 
 export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesController {
@@ -681,18 +731,18 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     const nowIso = new Date().toISOString();
     let target: WaveTask | undefined;
     if (preferredTaskId) {
-      target = wave.tasks.find(t => t.id === preferredTaskId && t.status === "pending");
+      target = wave.tasks.find(t => t.id === preferredTaskId && t.status === "pending" && !t.held);
     }
     if (!target && requestedName) {
       const lname = requestedName.toLowerCase();
       target = wave.tasks.find(
         t =>
-          t.status === "pending" &&
+          t.status === "pending" && !t.held &&
           (t.id.toLowerCase() === lname || (t.jobId && t.jobId.toLowerCase() === lname)),
       );
     }
     if (!target) {
-      target = wave.tasks.find(t => t.status === "pending" && t.role === role);
+      target = wave.tasks.find(t => t.status === "pending" && !t.held && t.role === role);
     }
     if (!target) {
       const label = sanitizeSingleLine(requestedName || taskText || `${agent} task`, 100);
@@ -1430,6 +1480,11 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
         const reason = curSw.haltReason ?? "Swarm halted (budget/circuit-breaker). Run /drones recover or /drones stop.";
         notify(ctx, `Drones BLOCKED spawn (${agent}): ${reason}`, "warning");
         return { block: true, reason };
+      }
+      const shared = sharedStoreRefusal(curSw);
+      if (shared) {
+        notify(ctx, `Drones BLOCKED spawn (${agent}): ${shared}`, "warning");
+        return { block: true, reason: shared };
       }
       // Global concurrency: live-owned running tasks of ANY process count
       // toward the cap. Genuinely stale foreign tasks (dead owner, stale heartbeat) return

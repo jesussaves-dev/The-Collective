@@ -356,9 +356,9 @@ class QueenTest(unittest.TestCase):
         out = buf.getvalue().strip()
         return rc, (json.loads(out) if out.startswith("{") else out)
 
-    def deploy(self, sid_cwd=None, budget=5, cap=2, reserve=1, failures=2):
+    def deploy(self, sid_cwd=None, budget=5, cap=2, reserve=1, failures=2, retries=0):
         rc, r = self.cli("deploy", "--new", "--budget", str(budget), "--concurrency", str(cap),
-                         "--failures", str(failures), "--reserve", str(reserve),
+                         "--failures", str(failures), "--reserve", str(reserve), "--retries", str(retries),
                          "--cwd", str(sid_cwd or self.cwd), "--plan", str(self.plan), "queen test goal")
         self.assertEqual(rc, 0, r)
         return r["id"]
