@@ -500,7 +500,13 @@ const APPROVAL_RULES: readonly [RegExp, string][] = [
 
 // Write-object forms are specific enough to match anywhere in the text:
 // `dd ... of=/dev/...` and redirecting/copying onto a block device.
+/** Code fed to an interpreter on stdin (`curl … | bash`, `base64 -d | sh`,
+ * `| python3 -`): the interpreter gets only flags, so stdin IS the program.
+ * `| python3 -m json.tool` / `| sh script.sh` read data and do not match. */
+const STDIN_CODE_RE = /\|\s*(?:sudo\s+|env\s+)?(?:\/\S*\/)?(?:sh|bash|zsh|dash|ksh|fish|python[23]?|node|perl|ruby|php)(?:\s+-[A-Za-z-]*)*(?:\s+--\s.*)?\s*(?:$|[;&|)\n])/im;
+
 const APPROVAL_ANYWHERE_RULES: readonly [RegExp, string][] = [
+  [STDIN_CODE_RE, "opaque code execution (piped into an interpreter)"],
   [/\bdd\b[^;\n]*\bof=\s*\/dev\//i, "privileged or block-device write"],
   [/(?:>|>>|\btee\b|\bcp\b|\bmv\b)[^;\n]*?\/dev\/(?:sd|nvme|mmcblk|vd|hd|loop|disk)/i, "privileged or block-device write"],
 ];
@@ -1152,6 +1158,11 @@ const OPAQUE_FALLBACK_RULES: readonly [RegExp, string][] = [
   [/\bdelete\s+(?:branch|vault|backup|repo)\b|\bdrop\s+(?:table|database)\b/i, LABEL_DELETE],
 ];
 
+/** A verdict carrying this label can never be satisfied by an approval:
+ * approving is a human act (web UI token, interactive TTY, OMP command). */
+export const SELF_GRANT_LABEL = "approval self-grant (human only)";
+const SELF_GRANT_RE = /\bswarm\s+approve\b|\bdrones?\s+approve\b|\/drones\s+approve\b/i;
+
 const LOADER_ENV = /^(?:LD_[A-Z_]+|DYLD_[A-Z_]+|PYTHONPATH|PYTHONSTARTUP|PYTHONHOME|NODE_OPTIONS|NODE_PATH|PERL5LIB|PERL5OPT|RUBYOPT|RUBYLIB|PATH|BASH_ENV|ENV|GIT_SSH|GIT_SSH_COMMAND|GIT_EXEC_PATH|GIT_EDITOR|GIT_PAGER|EDITOR|VISUAL|PAGER)=/;
 const INTERPRETERS = new Set(["python", "python3", "python2", "node", "deno", "bun", "perl", "ruby", "php", "lua", "osascript"]);
 const SHELLS = new Set(["sh", "bash", "zsh", "dash", "fish", "ksh"]);
@@ -1243,12 +1254,16 @@ export function authorizeCommand(raw: string, depth = 0): CommandVerdict {
   const push = (r: string) => {
     if (!reasons.includes(r)) reasons.push(r);
   };
+  if (SELF_GRANT_RE.test(s)) push(SELF_GRANT_LABEL);
   if (depth > 3) {
     for (const [re, label] of OPAQUE_FALLBACK_RULES) if (re.test(s)) push(label);
     return { reasons };
   }
   if (BLOCK_DEV_ARG.test(s)) push(LABEL_PRIVILEGED); // reads of raw disks are privileged too
   let opaque = PIPE_INTO_INTERPRETER.test(s);
+  // Code piped into an interpreter (curl ... | bash, base64 -d | sh) is never
+  // classifiable: it always needs a human, regardless of keywords.
+  if (STDIN_CODE_RE.test(s)) push("opaque code execution (piped into an interpreter)");
   const subs = commandSubstitutions(s);
   if (subs.length > 0) opaque = true;
   for (const inner of subs) for (const r of authorizeCommand(inner, depth + 1).reasons) push(r);
@@ -1266,6 +1281,7 @@ export function authorizeEval(code: string, depth = 0): CommandVerdict {
   const push = (r: string) => {
     if (!reasons.includes(r)) reasons.push(r);
   };
+  if (SELF_GRANT_RE.test(src)) push(SELF_GRANT_LABEL);
   if (depth <= 3) for (const cmd of extractEvalCommands(src)) for (const r of authorizeCommand(cmd, depth + 1).reasons) push(r);
   // Exec primitives fed a non-literal command (variable, interpolated
   // template) cannot be classified: fall back to the conservative rules.

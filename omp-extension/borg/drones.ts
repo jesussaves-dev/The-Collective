@@ -15,6 +15,7 @@ import {
   bare,
   checkApprovalGate,
   clampConcurrency,
+  SELF_GRANT_LABEL,
   authorizeCommand,
   authorizeEval,
   effectivePolicy,
@@ -976,6 +977,9 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
   }
 
   function consumeMatchingApproval(sw: SwarmState, reasons: readonly string[]): WaveTask | null {
+    // A self-grant verdict (a drone trying to approve its own work) can never
+    // be satisfied by an approval.
+    if (reasons.length === 0 || reasons.includes(SELF_GRANT_LABEL)) return null;
     const wave = sw.waves[sw.currentWave - 1];
     if (!wave) return null;
     for (const t of wave.tasks) {

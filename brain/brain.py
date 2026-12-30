@@ -3702,6 +3702,744 @@ def _swarm_summary(s):
         "haltReason": s.get("haltReason"),
     }
 
+# --- Sentinel: deterministic authorization ----------------------------------
+# Python port of omp-extension/borg/router.ts approval policy (kept in parity
+# by tests/test_sentinel_parity.py over tests/fixtures/approval-corpus.json).
+# Two layers:
+#   * sentinel_authorize_command / sentinel_authorize_eval: AUTHORITATIVE
+#     verdict on the actual command at the tool-execution boundary;
+#   * sentinel_staging_reasons: ADVISORY gate over free text (goals, plans,
+#     drone briefs) that only marks waves requiresApproval.
+# Any verdict that names SENTINEL_SELF_GRANT can never be satisfied by an
+# approval: only a human (web UI token / interactive TTY / OMP command) may
+# approve, never a drone.
+
+SENTINEL_LABEL_PUSH = "remote git push"
+SENTINEL_LABEL_MERGE = "branch merge"
+SENTINEL_LABEL_DESTRUCTIVE_GIT = "destructive git reset/clean/discard"
+SENTINEL_LABEL_FORCE = "force push / history rewrite"
+SENTINEL_LABEL_PUBLICATION = "remote publication / deployment"
+SENTINEL_LABEL_REMOVAL = "destructive file/disk removal"
+SENTINEL_LABEL_PRIVILEGED = "privileged or block-device write"
+SENTINEL_LABEL_DELETE = "destructive delete/drop"
+SENTINEL_SELF_GRANT = "approval self-grant (human only)"
+
+_S_GIT_PREFIX = (r"git(?:\s+(?:-[Cc]\s+\S+|--paginate|--no-pager|-p|--literal-pathspecs"
+                 r"|--git-dir(?:=\S+|\s+\S+)|--work-tree(?:=\S+|\s+\S+)))*")
+_S_CMD_ANCHOR = (r"^\s*(?:\$\s*)?(?:(?:please|run|execute|then|and\s+then)\s+)*"
+                 r"(?:[\w$]+(?:\.[\w$]+)*\s*\(\s*[\"']?)?")
+_S_STAGING_RULES = [
+    (re.compile(_S_CMD_ANCHOR + _S_GIT_PREFIX + r"\s+push\b", re.I), SENTINEL_LABEL_PUSH),
+    (re.compile(_S_CMD_ANCHOR + _S_GIT_PREFIX + r"\s+merge(?:\s|$)", re.I), SENTINEL_LABEL_MERGE),
+    (re.compile(_S_CMD_ANCHOR + _S_GIT_PREFIX + r"\s+(?:reset\s+--hard\b|checkout\s+--(?=\s|$|ours\b|theirs\b"
+                r"|pathspec-from-file\b)|clean\s+-[a-z]*f|branch\s+-D\b|stash\s+(?:drop|clear)\b|restore\b)", re.I),
+     SENTINEL_LABEL_DESTRUCTIVE_GIT),
+    (re.compile(_S_CMD_ANCHOR + r"(?:" + _S_GIT_PREFIX + r"\s+)?force[- ]push\b|" + _S_CMD_ANCHOR + _S_GIT_PREFIX
+                + r"\b[^;\n]*\s(?:--force(?:-with-lease)?\b|-f\b)", re.I), SENTINEL_LABEL_FORCE),
+    (re.compile(_S_CMD_ANCHOR + r"(?:gh\s+(?:pr|issue)\s+(?:create|merge|close|comment|edit)\b"
+                r"|gh\s+release\s+(?:create|upload|delete|edit)\b|(?:npm|cargo|pnpm|yarn)\s+(?:run\s+)?(?:deploy|release)\b"
+                r"|(?:cargo\s+release|docker\s+push|gem\s+push|twine\s+upload|uv\s+publish|mvn\s+deploy|gradle\s+publish)\b"
+                r"|(?:npm|cargo|pnpm|yarn|poetry|docker)\s+publish\b|deploy\s+(?:to|on|the\s+(?:server|host|device)|prod"
+                r"|production|staging)\b|[\w./-]*deploy[\w.-]*\.sh\b|make\s+release\b)", re.I), SENTINEL_LABEL_PUBLICATION),
+    (re.compile(_S_CMD_ANCHOR + r"(?:(?:sudo|doas)\s+)?(?:rm\b[^;|&]*?(?:-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r|(?<!\S)-r(?!\S)"
+                r"[^;|&]*?(?<!\S)-f(?!\S)|(?<!\S)-f(?!\S)[^;|&]*?(?<!\S)-r(?!\S))|shred\b|wipefs\b|mkfs\b)", re.I),
+     SENTINEL_LABEL_REMOVAL),
+    (re.compile(_S_CMD_ANCHOR + r"(?:(?:sudo|doas)\s+\S|flash\s+\S)", re.I), SENTINEL_LABEL_PRIVILEGED),
+    (re.compile(_S_CMD_ANCHOR + r"(?:delete\s+(?:branch|vault|backup|repo)\b|drop\s+(?:table|database)\b)", re.I),
+     SENTINEL_LABEL_DELETE),
+]
+SENTINEL_LABEL_OPAQUE = "opaque code execution (piped into an interpreter)"
+_S_STDIN_CODE = re.compile(r"\|\s*(?:sudo\s+|env\s+)?(?:/\S*/)?(?:sh|bash|zsh|dash|ksh|fish|python[23]?|node|perl|ruby|php)(?:\s+-[A-Za-z-]*)*(?:\s+--\s.*)?\s*(?:$|[;&|)\n])", re.I | re.M)
+_S_ANYWHERE_RULES = [
+    (_S_STDIN_CODE, SENTINEL_LABEL_OPAQUE),
+    (re.compile(r"\bdd\b[^;\n]*\bof=\s*/dev/", re.I), SENTINEL_LABEL_PRIVILEGED),
+    (re.compile(r"(?:>|>>|\btee\b|\bcp\b|\bmv\b)[^;\n]*?/dev/(?:sd|nvme|mmcblk|vd|hd|loop|disk)", re.I),
+     SENTINEL_LABEL_PRIVILEGED),
+]
+_S_IMPERATIVE_REMOTE = re.compile(
+    r"^\s*(?:please\s+)?(?:publish|deploy|ship|release|cut|tag|upload)\b[^\n]*\b(?:npm|pypi|crates?(?:\.io)?|registry"
+    r"|staging|prod|production|server|host|release|tag|origin|github|dockerhub|docker\s+hub|store)\b", re.I)
+_S_SEGMENT_SPLIT = re.compile(r"[\n;`]+|\|\||&&|\|")
+_S_CMD_SPLIT = re.compile(r"&&|\|\||;|\||\r?\n")
+
+_S_LEGACY_GIT = (r"\bgit(?:\s+(?:-[Cc]\s+\S+|--git-dir(?:=\S+|\s+\S+)|--work-tree(?:=\S+|\s+\S+)|--no-pager))*")
+_S_OPAQUE_FALLBACK = [
+    (re.compile(_S_LEGACY_GIT + r"\s+push\b", re.I), SENTINEL_LABEL_PUSH),
+    (re.compile(_S_LEGACY_GIT + r"\s+merge\b", re.I), SENTINEL_LABEL_MERGE),
+    (re.compile(_S_LEGACY_GIT + r"\s+(?:reset\s+--hard\b|checkout\s+--(?=\s|$|ours\b|theirs\b|pathspec-from-file\b)"
+                r"|clean\s+-[a-z]*f|branch\s+-D\b|stash\s+(?:drop|clear)\b|restore\b)", re.I), SENTINEL_LABEL_DESTRUCTIVE_GIT),
+    (re.compile(r"\bforce[- ]push\b|(?<!\S)--force(?:-with-lease)?(?!\S)|(?<!\S)-f(?!\S)(?=.*\bpush\b)", re.I),
+     SENTINEL_LABEL_FORCE),
+    (re.compile(r"\bgh\s+(?:pr|issue|release)\s+(?:create|merge|close|comment|delete|upload|edit)\b|\bpublish\b"
+                r"|\bdeploy\b|\brelease\b", re.I), SENTINEL_LABEL_PUBLICATION),
+    (re.compile(r"\brm\b[^;|&]*(?:-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r|(?<!\S)-r(?!\S)[^;|&]*(?<!\S)-f(?!\S)|(?<!\S)-f(?!\S)"
+                r"[^;|&]*(?<!\S)-r(?!\S))|\bshred\b|\bwipefs\b|\bmkfs\b", re.I), SENTINEL_LABEL_REMOVAL),
+    (re.compile(r"\bsudo\b|\bdoas\b|\bdd\b[^;|&]*\b(?:if|of)=|\bflash(?:ing)?\b", re.I), SENTINEL_LABEL_PRIVILEGED),
+    (re.compile(r"\bdelete\s+(?:branch|vault|backup|repo)\b|\bdrop\s+(?:table|database)\b", re.I), SENTINEL_LABEL_DELETE),
+]
+_S_LOADER_ENV = re.compile(r"^(?:LD_[A-Z_]+|DYLD_[A-Z_]+|PYTHONPATH|PYTHONSTARTUP|PYTHONHOME|NODE_OPTIONS|NODE_PATH|PERL5LIB"
+                           r"|PERL5OPT|RUBYOPT|RUBYLIB|PATH|BASH_ENV|ENV|GIT_SSH|GIT_SSH_COMMAND|GIT_EXEC_PATH|GIT_EDITOR"
+                           r"|GIT_PAGER|EDITOR|VISUAL|PAGER)=")
+_S_INTERPRETERS = {"python", "python3", "python2", "node", "deno", "bun", "perl", "ruby", "php", "lua", "osascript"}
+_S_SHELLS = {"sh", "bash", "zsh", "dash", "fish", "ksh"}
+_S_PIPE_INTERP = re.compile(r"\|\s*(?:sudo\s+|env\s+)?(?:/\S*/)?(?:sh|bash|zsh|dash|ksh|fish|python[23]?|node|perl|ruby|php|eval"
+                            r"|xargs\s+(?:-\S+\s+)*(?:sh|bash))\b")
+_S_BLOCK_DEV = re.compile(r"^/dev/(sd|nvme|mmcblk|vd|hd|loop|disk)")
+_S_BLOCK_DEV_ARG = re.compile(r"/dev/(?:sd|nvme|mmcblk|vd|hd|loop|disk)", re.I)
+_S_ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_S_LOCAL_BRAIN_SUBCOMMANDS = frozenset({
+    "remember", "capture", "checkpoint", "triage", "search", "resume", "context",
+    "show", "list", "doctor", "metrics", "index", "graph-index", "graph",
+    "unimatrix", "version", "feedback", "update",
+})
+_S_SAFE_READ_ONLY_CMDS = frozenset({
+    "cat", "head", "tail", "nl", "wc", "stat", "file", "ls", "rg", "grep", "jq",
+    "cut", "sort", "uniq", "diff", "cmp", "readlink", "realpath", "sha256sum",
+    "md5sum", "b2sum",
+})
+_S_SAFE_GIT_READ_SUBCMDS = frozenset({
+    "status", "diff", "log", "show", "rev-parse", "rev-list", "describe",
+    "ls-files", "ls-tree", "blame", "cat-file", "merge-base", "shortlog",
+    "grep",
+})
+_S_SELF_GRANT_RE = re.compile(r"\bswarm\s+approve\b|\bdrones?\s+approve\b|/drones\s+approve\b", re.I)
+
+
+def _s_push(reasons, label):
+    if label not in reasons:
+        reasons.append(label)
+
+def sentinel_parse_simple(raw: str) -> "list | None":
+    """Strictly parse a single simple shell command with zero chaining/redirection."""
+    s = (raw or "").strip()
+    if not s or "\n" in s or "\r" in s:
+        return None
+    argv: list = []
+    cur = []
+    in_token = False
+    quote = None
+    i = 0
+    while i < len(s):
+        ch = s[i]
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            else:
+                cur.append(ch)
+            i += 1
+            continue
+        if quote == '"':
+            if ch == "`" or (ch == "$" and i + 1 < len(s) and s[i + 1] in "({"):
+                return None
+            if ch == "\\":
+                if i + 1 >= len(s):
+                    return None
+                cur.append(s[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+            else:
+                cur.append(ch)
+            i += 1
+            continue
+        # Reject chaining, redirection, substitution, ANSI-C quoting ($'...'),
+        # variable expansion, brace expansion, and subshell metacharacters.
+        if ch in ";|&<>()`${}":
+            return None
+        if ch in ("'", '"'):
+            quote = ch
+            in_token = True
+            i += 1
+            continue
+        if ch == "\\":
+            if i + 1 >= len(s):
+                return None
+            cur.append(s[i + 1])
+            in_token = True
+            i += 2
+            continue
+        if ch.isspace():
+            if in_token:
+                argv.append("".join(cur))
+                cur = []
+                in_token = False
+            i += 1
+            continue
+        cur.append(ch)
+        in_token = True
+        i += 1
+    if quote is not None:
+        return None
+    if in_token:
+        argv.append("".join(cur))
+    return argv if argv else None
+
+
+def _s_cmd_base(token: str) -> str:
+    return token.rsplit("/", 1)[-1]
+
+
+
+
+def _s_is_local_brain(argv: list) -> bool:
+    idx = 0
+    # Allow only BRAIN_* env vars (never PATH, LD_PRELOAD, PYTHONPATH, etc.).
+    while idx < len(argv) and re.match(r"^BRAIN_[A-Z0-9_]*=", argv[idx]):
+        idx += 1
+    if idx >= len(argv):
+        return False
+    bin_name = _s_cmd_base(argv[idx])
+    sub_idx = idx + 1
+    if bin_name in ("python", "python3"):
+        if sub_idx >= len(argv):
+            return False
+        script = argv[sub_idx]
+        norm = script.replace("\\", "/")
+        if (
+            script.startswith("-")
+            or ".." in norm
+            or not (norm == "brain/brain.py" or norm.endswith("/brain/brain.py"))
+        ):
+            return False
+        sub_idx += 1
+    elif bin_name != "brain":
+        return False
+    while sub_idx < len(argv) and argv[sub_idx].startswith("--"):
+        flag = argv[sub_idx]
+        if flag in ("--root", "--vault", "--db"):
+            sub_idx += 2
+        elif flag.startswith(("--root=", "--vault=", "--db=")):
+            sub_idx += 1
+        else:
+            break
+    return sub_idx < len(argv) and argv[sub_idx] in _S_LOCAL_BRAIN_SUBCOMMANDS
+
+
+def _s_dangerous_git_flag(args: list) -> bool:
+    for a in args:
+        if a == "--":
+            break
+        if (
+            a == "-O"
+            or re.match(r"^-O.+", a)
+            or a == "--open-files-in-pager"
+            or a.startswith("--open-files-in-pager=")
+            or a == "--output"
+            or a.startswith("--output=")
+            or a == "--ext-diff"
+            or a == "--exec"
+            or a.startswith("--exec=")
+        ):
+            return True
+    return False
+
+
+def _s_safe_read_git(argv: list) -> bool:
+    if _s_cmd_base(argv[0]) != "git":
+        return False
+    i = 1
+    while i < len(argv):
+        tok = argv[i]
+        if tok in ("-C", "--git-dir", "--work-tree"):
+            i += 2
+            continue
+        if tok == "--no-pager" or tok.startswith(("--git-dir=", "--work-tree=")):
+            i += 1
+            continue
+        if tok.startswith("-"):
+            return False
+        break
+    if i >= len(argv):
+        return False
+    sub = argv[i]
+    rest = argv[i + 1:]
+    if _s_dangerous_git_flag(rest):
+        return False
+    if sub in _S_SAFE_GIT_READ_SUBCMDS:
+        return True
+    if sub == "reflog":
+        first_pos = next((a for a in rest if not a.startswith("-")), None)
+        if first_pos is not None and first_pos != "show":
+            return False
+        if any(a in ("expire", "delete") or a.startswith("--expire") for a in rest):
+            return False
+        return True
+    if sub in ("branch", "tag"):
+        has_mutating = any(
+            re.match(r"^-(?:[dDfFmMcCas]|.*(?:d|D|f|F|m|M))", a)
+            or a in ("--delete", "--force", "--move", "--copy")
+            for a in rest
+        )
+        has_list = not rest or any(
+            a in ("--list", "-l", "-a", "--all", "-r", "--remotes") for a in rest
+        )
+        return not has_mutating and has_list
+    return False
+
+
+def _s_dangerous_ro_flag(bin_name: str, args: list) -> bool:
+    for a in args:
+        if a == "--":
+            break
+        if (
+            a == "--pre"
+            or a.startswith("--pre=")
+            or a == "--pre-glob"
+            or a.startswith("--pre-glob=")
+            or a == "--hostname-bin"
+            or a.startswith("--hostname-bin=")
+            or a == "--compress-program"
+            or a.startswith("--compress-program=")
+            or a == "--output"
+            or a.startswith("--output=")
+            or a == "-O"
+            or a == "--open-files-in-pager"
+            or a.startswith("--open-files-in-pager=")
+            or a == "--ext-diff"
+        ):
+            return True
+        if bin_name == "sort":
+            if (
+                a == "-o"
+                or a.startswith("-o")
+                or a == "-T"
+                or a.startswith("-T")
+                or a == "--temporary-directory"
+                or a.startswith("--temporary-directory=")
+                or (re.match(r"^-[a-zA-Z]+$", a) and ("o" in a or "T" in a))
+            ):
+                return True
+    return False
+
+
+def _s_safe_read_only(argv: list) -> bool:
+    if any(_S_BLOCK_DEV_ARG.search(a) for a in argv):
+        return False
+    if _s_is_local_brain(argv) or _s_safe_read_git(argv):
+        return True
+    bin_name = _s_cmd_base(argv[0])
+    if bin_name not in _S_SAFE_READ_ONLY_CMDS:
+        return False
+    if _s_dangerous_ro_flag(bin_name, argv[1:]):
+        return False
+    return True
+
+
+
+
+def _s_tokenize(raw):
+    tokens, cur, quote, i = [], "", None, 0
+    while i < len(raw):
+        ch = raw[i]
+        if quote:
+            if ch == "\\" and quote == '"' and i + 1 < len(raw):
+                i += 1
+                cur += raw[i]
+            elif ch == quote:
+                quote = None
+            else:
+                cur += ch
+        elif ch in ("'", '"'):
+            quote = ch
+        elif ch.isspace():
+            if cur:
+                tokens.append(cur)
+            cur = ""
+        else:
+            cur += ch
+        i += 1
+    if cur:
+        tokens.append(cur)
+    return tokens
+
+
+def _s_exe_base(tok):
+    return tok.split("/")[-1]
+
+
+def _s_classify_tokens(tokens, depth):
+    """Port of router.ts classifyTokens (argv-position classifier)."""
+    reasons = []
+    push = lambda r: _s_push(reasons, r)
+    if not tokens or depth > 3:
+        return reasons
+    i = 0
+    while i < len(tokens) and (tokens[i] == "$" or _S_ENV_ASSIGN.match(tokens[i])):
+        i += 1
+    privileged = False
+    while True:
+        if i >= len(tokens):
+            break
+        base = _s_exe_base(tokens[i]).lower()
+        if base in ("run", "execute", "please"):
+            i += 1
+            continue
+        if base in ("sudo", "doas"):
+            privileged = True
+            i += 1
+            while i < len(tokens) and tokens[i].startswith("-"):
+                f = tokens[i]
+                i += 1
+                if f in ("-u", "-g", "-h", "-p", "-C", "-r", "-t", "-T"):
+                    i += 1
+            continue
+        if base == "env":
+            i += 1
+            while i < len(tokens) and (tokens[i].startswith("-") or _S_ENV_ASSIGN.match(tokens[i])):
+                i += 1
+            continue
+        if base in ("timeout", "nice", "nohup", "command", "time", "stdbuf"):
+            i += 1
+            while i < len(tokens) and tokens[i].startswith("-"):
+                if tokens[i] in ("-n", "-k"):
+                    i += 1
+                i += 1
+            if base == "timeout" and i < len(tokens) and tokens[i][:1].isdigit():
+                i += 1
+            continue
+        if base == "xargs":
+            i += 1
+            while i < len(tokens) and tokens[i].startswith("-"):
+                f = tokens[i]
+                i += 1
+                if f == "--":
+                    break
+                if f in ("-n", "-I", "-L", "-P", "-s", "-a", "-d", "-E", "--max-args", "--replace",
+                         "--max-procs", "--max-chars", "--arg-file", "--delimiter"):
+                    i += 1
+            continue
+        if base in ("sh", "bash", "zsh", "fish", "dash"):
+            try:
+                ci = tokens.index("-c", i + 1)
+            except ValueError:
+                ci = -1
+            inner = tokens[ci + 1] if ci >= 0 and ci + 1 < len(tokens) else None
+            if inner:
+                for r in _s_classify_tokens(_s_tokenize(inner), depth + 1):
+                    push(r)
+                if privileged:
+                    push(SENTINEL_LABEL_PRIVILEGED)
+                return reasons
+            break
+        if base == "eval":
+            for r in _s_classify_tokens(_s_tokenize(" ".join(tokens[i + 1:])), depth + 1):
+                push(r)
+            if privileged:
+                push(SENTINEL_LABEL_PRIVILEGED)
+            return reasons
+        break
+    if privileged and i < len(tokens):
+        push(SENTINEL_LABEL_PRIVILEGED)
+    exe = _s_exe_base(tokens[i] if i < len(tokens) else "").lower()
+    args = tokens[i + 1:]
+    if not exe:
+        return reasons
+    for j, t in enumerate(tokens):
+        if t in (">", ">>") and j + 1 < len(tokens) and _S_BLOCK_DEV.match(tokens[j + 1]):
+            push(SENTINEL_LABEL_PRIVILEGED)
+        if t.startswith(">") and _S_BLOCK_DEV.match(t[1:]):
+            push(SENTINEL_LABEL_PRIVILEGED)
+        if t.startswith(">>") and _S_BLOCK_DEV.match(t[2:]):
+            push(SENTINEL_LABEL_PRIVILEGED)
+    if exe in ("tee", "cp", "mv") and any(_S_BLOCK_DEV.match(a) for a in args):
+        push(SENTINEL_LABEL_PRIVILEGED)
+    has_flag = lambda rx: any(re.search(rx, a) for a in args)
+    first_non_flag = ""
+    j = 0
+    while j < len(args):
+        a = args[j]
+        if a in ("-c", "-C") and exe == "git":
+            j += 2
+            continue
+        if not a.startswith("-"):
+            first_non_flag = a
+            break
+        j += 1
+    if exe == "git":
+        sub = first_non_flag
+        if sub == "push":
+            push(SENTINEL_LABEL_PUSH)
+            if has_flag(r"^--force($|-)") or has_flag(r"^-f($|[^a-zA-Z])"):
+                push(SENTINEL_LABEL_FORCE)
+        elif sub == "merge":
+            push(SENTINEL_LABEL_MERGE)
+        elif sub == "reset" and has_flag(r"^--hard($|\s)"):
+            push(SENTINEL_LABEL_DESTRUCTIVE_GIT)
+        elif sub == "checkout" and any(a in ("--", "--ours", "--theirs") or a.startswith("--pathspec-from-file") for a in args):
+            push(SENTINEL_LABEL_DESTRUCTIVE_GIT)
+        elif sub == "tag" and any(a in ("-d", "--delete") for a in args):
+            push(SENTINEL_LABEL_DESTRUCTIVE_GIT)
+        elif sub == "clean" and has_flag(r"^-.*f"):
+            push(SENTINEL_LABEL_DESTRUCTIVE_GIT)
+        elif sub == "branch" and has_flag(r"^-D($|\s)"):
+            push(SENTINEL_LABEL_DESTRUCTIVE_GIT)
+        elif sub == "stash" and ((args.index("stash") + 1 < len(args) and args[args.index("stash") + 1] == "drop") or "clear" in args):
+            push(SENTINEL_LABEL_DESTRUCTIVE_GIT)
+        elif sub == "restore":
+            push(SENTINEL_LABEL_DESTRUCTIVE_GIT)
+        return reasons
+    if exe == "gh":
+        host = first_non_flag
+        verb = " ".join([a for a in args if not a.startswith("-")][1:])
+        if host in ("pr", "issue", "release", "repo") and re.match(r"^(create|merge|close|comment|edit|upload)", verb):
+            push(SENTINEL_LABEL_PUBLICATION)
+        return reasons
+    if exe in ("npm", "pnpm", "yarn", "cargo", "poetry", "gem", "twine", "uv", "mvn", "gradle", "docker"):
+        if first_non_flag in ("publish", "push", "deploy", "upload", "release"):
+            push(SENTINEL_LABEL_PUBLICATION)
+        return reasons
+    if exe == "make":
+        if any(re.match(r"^(release|deploy)(-|\b|$)", a) for a in args):
+            push(SENTINEL_LABEL_PUBLICATION)
+        return reasons
+    if exe == "rm":
+        flaggy = [a for a in args if a.startswith("-")]
+        if any(re.match(r"^--force|^--recursive", a) or re.match(r"^-[a-zA-Z]*[rf]", a) for a in flaggy):
+            push(SENTINEL_LABEL_REMOVAL)
+        return reasons
+    if exe in ("shred", "wipefs", "mkfs") or exe.startswith("mkfs."):
+        push(SENTINEL_LABEL_REMOVAL)
+    if exe == "dd":
+        of = next((a for a in args if a.startswith("of=")), None)
+        if of and _S_BLOCK_DEV.match(of[3:]):
+            push(SENTINEL_LABEL_PRIVILEGED)
+        return reasons
+    if exe == "flash":
+        push(SENTINEL_LABEL_PRIVILEGED)
+    if exe == "delete" and args and args[0] in ("branch", "vault", "backup", "repo"):
+        push(SENTINEL_LABEL_DELETE)
+    if exe.endswith("deploy.sh") or exe == "deploy":
+        push(SENTINEL_LABEL_PUBLICATION)
+    return reasons
+
+
+def sentinel_classify_command(raw):
+    reasons = []
+    for seg in _S_CMD_SPLIT.split(str(raw or "")):
+        for r in _s_classify_tokens(_s_tokenize(seg.strip()), 0):
+            _s_push(reasons, r)
+    return reasons
+
+
+def sentinel_extract_eval_commands(code):
+    out, seen = [], set()
+
+    def add(s):
+        clean = re.sub(r"\$\{[^}]*\}", " ", s).strip()
+        if clean and clean not in seen:
+            seen.add(clean)
+            out.append(clean)
+
+    src = str(code or "")
+    for m in re.finditer(r"`([^`]*)`", src):
+        add(m.group(1))
+    for m in re.finditer(r"""\b(?:sh|exec|execSync|execFile|spawn|spawnSync|\$)\s*\(\s*(["'])((?:(?!\1)[^\\]|\\.)*)\1""", src):
+        add(m.group(2))
+    for m in re.finditer(r"""\b(?:execFile|execFileSync|spawn|spawnSync)\s*\(\s*(["'])((?:(?!\1)[^\\]|\\.)*)\1\s*,\s*\[([^\]]*)\]""", src):
+        argv = [x.group(2) for x in re.finditer(r"""(["'])((?:(?!\1)[^\\]|\\.)*)\1""", m.group(3))]
+        add(" ".join([m.group(2)] + argv))
+    return out
+
+
+def sentinel_classify_eval(code):
+    reasons = []
+    for cmd in sentinel_extract_eval_commands(code):
+        for r in sentinel_classify_command(cmd):
+            _s_push(reasons, r)
+    return reasons
+
+
+def _s_command_substitutions(raw):
+    out, i = [], 0
+    while i < len(raw):
+        two = raw[i:i + 2]
+        if two in ("$(", "<(", ">("):
+            depth, j = 1, i + 2
+            while j < len(raw) and depth > 0:
+                if raw[j] == "(":
+                    depth += 1
+                elif raw[j] == ")":
+                    depth -= 1
+                j += 1
+            out.append(raw[i + 2:j - 1] if depth == 0 else raw[i + 2:j])
+            i = j
+            continue
+        if raw[i] == "`":
+            j = raw.find("`", i + 1)
+            out.append(raw[i + 1:] if j < 0 else raw[i + 1:j])
+            if j < 0:
+                break
+            i = j + 1
+            continue
+        i += 1
+    return [x for x in out if x.strip()]
+
+
+def _s_segment_opacity(tokens, reasons, depth):
+    opaque = False
+    i = 0
+    while i < len(tokens) and _S_ENV_ASSIGN.match(tokens[i]):
+        if _S_LOADER_ENV.match(tokens[i]):
+            opaque = True
+        i += 1
+    while i < len(tokens):
+        b = _s_exe_base(tokens[i]).lower()
+        if b in ("sudo", "doas", "env", "timeout", "nice", "nohup", "command", "time", "stdbuf",
+                 "run", "execute", "please", "$"):
+            i += 1
+            while i < len(tokens) and (tokens[i].startswith("-") or _S_ENV_ASSIGN.match(tokens[i])
+                                       or re.match(r"^\d+[smhd]?$", tokens[i])):
+                if _S_LOADER_ENV.match(tokens[i]):
+                    opaque = True
+                i += 1
+            continue
+        break
+    exe = _s_exe_base(tokens[i] if i < len(tokens) else "").lower()
+    args = tokens[i + 1:]
+    if not exe:
+        return opaque
+    if any("$" in t for t in tokens):
+        opaque = True
+    if exe == "find":
+        if "-delete" in args:
+            _s_push(reasons, SENTINEL_LABEL_REMOVAL)
+        for j, a in enumerate(args):
+            if a in ("-exec", "-execdir", "-ok", "-okdir"):
+                rest = []
+                for k in range(j + 1, len(args)):
+                    if args[k] in (";", "\\;", "+"):
+                        break
+                    rest.append(args[k])
+                for r in sentinel_authorize_command(" ".join(rest), depth + 1):
+                    _s_push(reasons, r)
+                opaque = True
+    if exe == "git" and any((a == "-c" and j + 1 < len(args)) or a.startswith("--config-env") or a.startswith("--exec-path")
+                            for j, a in enumerate(args)):
+        opaque = True
+    if exe in _S_INTERPRETERS or re.match(r"^python3\.\d+$", exe):
+        ci = next((j for j, a in enumerate(args) if a in ("-c", "-e", "--eval", "-p", "--print", "-E")), -1)
+        if ci >= 0:
+            code = args[ci + 1] if ci + 1 < len(args) else ""
+            for r in sentinel_authorize_eval(code, depth + 1):
+                _s_push(reasons, r)
+            for m in re.finditer(r"""(["'])((?:(?!\1)[^\\]|\\.)*)\1""", code):
+                for r in sentinel_authorize_command(m.group(2), depth + 1):
+                    _s_push(reasons, r)
+            opaque = True
+    if exe in _S_SHELLS and "-c" not in args and any(not a.startswith("-") for a in args):
+        opaque = True
+    if exe in _S_SAFE_READ_ONLY_CMDS and _s_dangerous_ro_flag(exe, args):
+        opaque = True
+    return opaque
+
+
+def sentinel_authorize_command(raw, depth=0):
+    """AUTHORITATIVE verdict (list of reasons; empty = allowed) for a shell
+    command at the tool-execution boundary. Mirrors router.ts authorizeCommand."""
+    s = str(raw or "")
+    simple = sentinel_parse_simple(s)
+    if simple and _s_safe_read_only(simple):
+        return []
+    reasons = list(sentinel_classify_command(s))
+    if _S_SELF_GRANT_RE.search(s):
+        _s_push(reasons, SENTINEL_SELF_GRANT)
+    if depth > 3:
+        for rx, label in _S_OPAQUE_FALLBACK:
+            if rx.search(s):
+                _s_push(reasons, label)
+        return reasons
+    if _S_BLOCK_DEV_ARG.search(s):
+        _s_push(reasons, SENTINEL_LABEL_PRIVILEGED)
+    opaque = bool(_S_PIPE_INTERP.search(s))
+    if _S_STDIN_CODE.search(s):
+        _s_push(reasons, SENTINEL_LABEL_OPAQUE)
+    subs = _s_command_substitutions(s)
+    if subs:
+        opaque = True
+    for inner in subs:
+        for r in sentinel_authorize_command(inner, depth + 1):
+            _s_push(reasons, r)
+    for seg in _S_CMD_SPLIT.split(s):
+        if _s_segment_opacity(_s_tokenize(seg.strip()), reasons, depth):
+            opaque = True
+    if opaque:
+        for rx, label in _S_OPAQUE_FALLBACK:
+            if rx.search(s):
+                _s_push(reasons, label)
+    return reasons
+
+
+_S_NONLITERAL_EXEC = [
+    re.compile(r"""\b(?:execSync|exec|execFile|execFileSync|spawn|spawnSync|sh|system|popen)\s*\(\s*(?![\s"'`])"""),
+    re.compile(r"(?:\bsh|\$)`[^`]*\$\{"),
+    re.compile(r"""\b(?:new\s+Function|Function\s*\(|eval\s*\(|require\s*\(\s*["']child_process["']\s*\)\s*\[)"""),
+]
+
+
+def sentinel_authorize_eval(code, depth=0):
+    """AUTHORITATIVE verdict for eval-style code. Mirrors router.ts authorizeEval."""
+    src = str(code or "")
+    reasons = list(sentinel_classify_eval(src))
+    if _S_SELF_GRANT_RE.search(src):
+        _s_push(reasons, SENTINEL_SELF_GRANT)
+    if depth <= 3:
+        for cmd in sentinel_extract_eval_commands(src):
+            for r in sentinel_authorize_command(cmd, depth + 1):
+                _s_push(reasons, r)
+    if any(rx.search(src) for rx in _S_NONLITERAL_EXEC):
+        for rx, label in _S_OPAQUE_FALLBACK:
+            if rx.search(src):
+                _s_push(reasons, label)
+    return reasons
+
+
+def sentinel_staging_reasons(text, kind=None):
+    """ADVISORY gate over free text: segment-anchored action rules, plus an
+    imperative remote-action rule for goal/subagent briefs."""
+    text = str(text or "")
+    reasons = []
+    segments = _S_SEGMENT_SPLIT.split(text)
+    for rx, label in _S_STAGING_RULES:
+        if any(rx.search(seg) for seg in segments):
+            _s_push(reasons, label)
+    for rx, label in _S_ANYWHERE_RULES:
+        if rx.search(text):
+            _s_push(reasons, label)
+    if kind in ("subagent", "goal") and any(_S_IMPERATIVE_REMOTE.search(seg) for seg in segments):
+        _s_push(reasons, SENTINEL_LABEL_PUBLICATION)
+    return reasons
+
+
+def sentinel_check(text, kind=None):
+    """Unified entry point mirroring router.ts checkApprovalGate(text, ctx)."""
+    if kind == "command":
+        return sentinel_authorize_command(text)
+    if kind == "eval":
+        return sentinel_authorize_eval(text)
+    return sentinel_staging_reasons(text, kind)
+
+
+def sentinel_consume_approval(sw, reasons):
+    """Spend one matching single-use human approval in the current wave.
+    Mirrors drones.ts consumeMatchingApproval; a self-grant verdict can never
+    be satisfied. Returns the task or None. Caller holds the store lock."""
+    if not reasons or SENTINEL_SELF_GRANT in reasons:
+        return None
+    waves = sw.get("waves") or []
+    cur = int(sw.get("currentWave") or 1)
+    if not 1 <= cur <= len(waves):
+        return None
+    for t in waves[cur - 1].get("tasks") or []:
+        if not t.get("requiresApproval") or not t.get("approved") or t.get("approvedConsumed"):
+            continue
+        allowed = t.get("approvalReasons") or []
+        if all(r in allowed for r in reasons):
+            t["approvedConsumed"] = True
+            return t
+    return None
+
+
 # --- Standalone Borg Queen ---------------------------------------------------
 # `brain swarm deploy|dispatch|run|cancel` drives the same persisted swarm
 # store as the OMP extension: identical `.lock` file/format, identical JSON,
