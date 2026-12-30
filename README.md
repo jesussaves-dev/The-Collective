@@ -46,6 +46,8 @@ all disposable-vault, no private corpus needed on a clean clone:
 `python3 -m pytest tests/test_synthetic_fixtures.py tests/test_brain.py tests/test_audit.py -q`
 and `node --test tests/test_extension.mjs tests/test_borg_commands.mjs tests/test_borg_router.mjs`.
 Remote-development notes, branch status, and the publication gate: `CLAUDE.md`.
+Mission framing (Operation Unimatrix — Collective Ascension), phase evidence,
+and the candidate-branch map: `docs/ASCENSION.md`.
 
 `verified` is an author's dated claim, not a live repository check. Compare
 source revisions before acting. `brain doctor` lists conflicts and incomplete

@@ -1,7 +1,9 @@
 # Frontend prototype
 
-`prototype/test.html` is the standalone "THE COLLECTIVE // UNIMATRIX 01
-ORCHESTRATION" console prototype: one self-contained HTML file, inline
+`prototype/test.html` is the AI Studio frontend prototype (provided as
+`~/test.html`; the file carries no generator marker) — the standalone
+"THE COLLECTIVE // UNIMATRIX 01 ORCHESTRATION" console prototype: one
+self-contained HTML file, inline
 CSS/JS, canvas cube + knowledge graph, Queen chat, memory bank,
 assimilation chamber, sentinel approvals, configuration, drone drawer.
 
