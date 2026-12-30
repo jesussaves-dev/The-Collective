@@ -298,8 +298,18 @@ export function mergeMonotonicFacts(ours: SwarmState, disk: SwarmState): void {
         t.status = "failed";
         if (typeof dt.note === "string") t.note = dt.note;
       }
-    } else if (dt.approved === true && t.rejected !== true) t.approved = true;
-    for (const k of ["approvedConsumed", "cancelRequested"]) if (dt[k] === true) t[k] = true;
+    } else if (typeof dt.approvedAt === "string" && (typeof t.approvedAt !== "string" || dt.approvedAt > t.approvedAt)) {
+      // A newer human approval (re-approval clears approvedConsumed) wins whole.
+      t.approved = dt.approved === true;
+      t.approvedAt = dt.approvedAt;
+      if (typeof dt.approvedBy === "string") t.approvedBy = dt.approvedBy;
+      if (dt.approvedConsumed === true) t.approvedConsumed = true;
+      else delete t.approvedConsumed;
+    } else {
+      if (dt.approved === true && t.rejected !== true) t.approved = true;
+      if (dt.approvedConsumed === true && dt.approvedAt === t.approvedAt) t.approvedConsumed = true;
+    }
+    if (dt.cancelRequested === true) t.cancelRequested = true;
     const tu = maxUsage(t.usage, dt.usage);
     if (tu) t.usage = tu;
   }));

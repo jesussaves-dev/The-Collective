@@ -68,3 +68,15 @@ test('a stale OMP copy never erases facts other processes recorded', async () =>
   assert.equal(v.approved, true); // our own approval stays; disk adds the cancel
   assert.equal(v.cancelRequested, true);
 });
+
+test('a newer human re-approval survives a stale write-back that saw the old one spent', async () => {
+  const { mergeMonotonicFacts } = await import('../omp-extension/borg/drones.ts');
+  const t = (over) => ({ id: 't', role: 'builder', title: 'x', status: 'pending', requiresApproval: true, ...over });
+  const ours = { ...base, waves: [{ index: 1, name: 'W', tasks: [t({ approved: true, approvedConsumed: true, approvedAt: '2026-12-30T10:00:00Z' })] }] };
+  const disk = { ...base, waves: [{ index: 1, name: 'W', tasks: [t({ approved: true, approvedAt: '2026-12-30T11:00:00Z', approvedBy: 'web-ui' })] }] };
+  mergeMonotonicFacts(ours, disk);
+  const [x] = ours.waves[0].tasks;
+  assert.equal(x.approved, true);
+  assert.equal(x.approvedConsumed, undefined);
+  assert.equal(x.approvedAt, '2026-12-30T11:00:00Z');
+});
