@@ -1,0 +1,1258 @@
+"""Operation Unimatrix 03: local-first web UI server (`unimatrix web`).
+
+Stdlib-only, loopback-only HTTP server. It is a thin presentation layer over
+the exact backends the terminal harness already uses — no second memory
+system, no second orchestration engine:
+
+- memory/graph/missions via :class:`harness.memory.SharedMemoryClient`
+  (the OP02 protocol-2.0 client over the shared ``brain`` engine);
+- chat via ``run_agent`` + the collective tool registry (same wiring as
+  ``harness.cli`` chat), streamed as NDJSON turn-lifecycle events;
+- drones via ``harness.swarm.SwarmStore`` (approval gate included);
+- settings via ``harness.preferences`` (credentials are write-protected:
+  they stay with the terminal ``unimatrix providers`` setup flow).
+
+Security boundary: binds 127.0.0.1 only, requires a per-launch random token
+header on every ``/api/*`` call, caps request bodies, serves no vault files
+directly (JSON API only), and sends strict CSP headers. The static shell
+(index/app.js/app.css) carries no state and holds no secrets.
+"""
+
+from __future__ import annotations
+
+import hmac
+import json
+import queue
+import secrets
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Iterator, Optional
+from urllib.parse import parse_qs, unquote, urlparse
+
+__all__ = ["ALIASES", "ApiError", "WebApp", "serve", "run_web"]
+
+MAX_BODY = 1_048_576
+
+ALIASES = {
+    "/new": "start a fresh Queen chat channel",
+    "/drones": "open Command Center (swarm & drones)",
+    "/swarm": "open Command Center (swarm & drones)",
+    "/command": "open Command Center (swarm & drones)",
+    "/missions": "open Missions (shared objectives)",
+    "/objectives": "open Missions (shared objectives)",
+    "/memory <query>": "search Collective memory across the shared vault",
+    "/assimilate": "open Collective memory note assimilation drawer",
+    "/graph [path|project]": "open Unimatrix relationship circuit explorer",
+    "/unimatrix": "open Unimatrix relationship circuit explorer",
+    "/approvals": "open Approval gate queue",
+    "/resume": "inspect OP02 shared-consciousness resume brief",
+    "/settings": "open Settings (models, roles & allocation)",
+    "/providers": "open Settings (models, roles & allocation)",
+    "/models": "open Settings (models, roles & allocation)",
+    "/motion": "toggle reduced motion",
+    "/help": "show command reference",
+}
+
+_ASSETS = Path(__file__).resolve().parent / "webui"
+_CONTENT_TYPES = {".html": "text/html; charset=utf-8",
+                  ".css": "text/css; charset=utf-8",
+                  ".js": "text/javascript; charset=utf-8",
+                  ".svg": "image/svg+xml"}
+_ALLOWED_HOSTS = frozenset({"127.0.0.1", "localhost", "[::1]"})
+_SAFE_DOCTOR_KEYS = (
+    "health", "notes", "chunks", "relationships", "conflicts",
+    "incomplete_provenance", "unsourced_verified", "secret_notes",
+    "by_project", "by_status", "protocol_version", "schema_version",
+    "index_bytes",
+)
+_ALLOWED_TASK_KEYS = frozenset({
+    "id", "title", "role", "agent_name", "model", "files", "heavy",
+    "prompt", "description", "context", "priority", "tags", "depends_on",
+    "target",
+})
+_FAVICON_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">'
+    '<rect width="48" height="48" rx="8" fill="#070b0a"/>'
+    '<path d="M24 6 40 15v18L24 42 8 33V15Z" fill="#0e2a1f" stroke="#4af2a1" stroke-width="2.5"/>'
+    '<path d="M24 6v18m0 0L8 15m16 9 16-9M24 24v18" stroke="#4af2a1" stroke-width="2"/>'
+    '<circle cx="24" cy="24" r="3" fill="#76ffbe"/>'
+    '</svg>'
+).encode("utf-8")
+
+
+class ApiError(Exception):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+def _dangling_turn_text(events) -> Optional[str]:
+    """Text of the last user turn if it never completed, else None.
+
+    A turn is dangling when its ``user`` event has no following final
+    ``assistant`` event (provider failure/cancel/step-budget before
+    completion), or when the tail is an ``assistant`` tool-call block
+    whose turn never finished.  ``error``/``checkpoint`` events are
+    ignored.  Gates manual retry and step-budget continuation so a
+    completed turn is never re-sent (no duplicate billable call)
+    and a resume never appends a second copy of the user message.
+    """
+    events = list(events or [])
+    last_user_idx = -1
+    last_user_text = None
+    for i, ev in enumerate(events):
+        if isinstance(ev, dict) and ev.get("type") == "user":
+            last_user_idx = i
+            last_user_text = str(ev.get("content") or "")
+    if last_user_idx < 0:
+        return None
+    for ev in events[last_user_idx + 1:]:
+        if not isinstance(ev, dict):
+            continue
+        if ev.get("type") == "assistant" and not ev.get("tool_calls"):
+            return None  # final assistant text: the turn completed
+    return last_user_text
+
+
+def _is_dangling_turn(events, text: str) -> bool:
+    """True if the stored tail is an interrupted turn for exactly ``text``."""
+    return _dangling_turn_text(events) == text
+
+
+def _project_event(event: dict) -> dict:
+    """Sanitized projection of one stored session event for the browser."""
+    try:
+        from .agent import _event_content
+        text = _event_content(event)
+    except Exception:
+        text = str(event.get("content") or event.get("text") or "")
+    if event.get("type") == "error" and not text:
+        text = str(event.get("message") or "")
+    out: dict[str, Any] = {"type": str(event.get("type") or "event"), "text": text}
+    for key in ("name", "tool", "id", "tool_call_id", "summary"):
+        if isinstance(event.get(key), str) and event[key]:
+            out[key] = event[key]
+    if isinstance(event.get("telemetry"), dict):
+        out["telemetry"] = event["telemetry"]
+    if isinstance(event.get("usage"), dict):
+        out["usage"] = event["usage"]
+    return out
+
+
+class WebApp:
+    """Backend facade: every method maps 1:1 to an existing harness API."""
+
+    def __init__(self, root: Path, vault: Optional[Path] = None,
+                 db: Optional[Path] = None, transport: Any = None):
+        self.root = Path(root)
+        self.vault = Path(vault) if vault else None
+        self.db = Path(db) if db else None
+        self.transport = transport
+        self._cancel: dict[str, threading.Event] = {}
+        self._cancel_lock = threading.Lock()
+
+    # -- lazily-built backends (identical wiring to harness/cli.py) -------
+    def memory_client(self):
+        from .memory import SharedMemoryClient
+        return SharedMemoryClient(root=self.root, vault=self.vault, db=self.db)
+
+    def session_store(self):
+        from .sessions import SessionStore
+        return SessionStore(self.root)
+
+    def swarm_store(self):
+        from .swarm import SwarmStore
+        return SwarmStore(self.root)
+
+    # -- status ------------------------------------------------------------
+    def status(self) -> dict:
+        client = self.memory_client()
+        from .memory import resolve_memory_paths
+        _, vault, db = resolve_memory_paths(self.root, vault=self.vault, db=self.db)
+        if vault is None and (self.root / "vault").is_dir():
+            vault = self.root / "vault"  # resolver leaves default unset
+        if db is None:
+            db = self.root / "index" / "brain.db"
+        raw_version = client.version()
+        safe_version = {
+            "protocol_version": raw_version.get("protocol_version"),
+            "schema_version": raw_version.get("schema_version"),
+            "capabilities": raw_version.get("capabilities") or [],
+        }
+        info: dict[str, Any] = {
+            "root_name": self.root.name,
+            "vault_name": (vault.name if vault else None),
+            "db_name": (db.name if db else None),
+            "is_production_vault": bool(vault) and vault.resolve() ==
+                                     (Path.home() / "collective" / "vault").resolve(),
+            "version": safe_version,
+        }
+        try:
+            doctor = client.doctor()
+            if isinstance(doctor, dict):
+                safe_doctor = {k: doctor[k] for k in _SAFE_DOCTOR_KEYS if k in doctor}
+                for path_key in ("vault", "index"):
+                    if isinstance(doctor.get(path_key), str):
+                        safe_doctor[path_key] = Path(doctor[path_key]).name
+                info["doctor"] = safe_doctor
+            else:
+                info["doctor"] = {}
+            by_project = doctor.get("by_project") if isinstance(doctor, dict) else None
+            if isinstance(by_project, dict):
+                info["projects"] = sorted(
+                    ({"name": k, "notes": int(v)} for k, v in by_project.items()),
+                    key=lambda item: (-item["notes"], item["name"]),
+                )
+            else:
+                info["projects"] = []
+        except Exception as exc:  # doctor is diagnostic; never fail status on it
+            info["doctor"] = {"error": type(exc).__name__}
+            info["projects"] = []
+        return info
+
+    # -- sessions ----------------------------------------------------------
+    def list_sessions(self) -> list:
+        store = self.session_store()
+        out = []
+        for session_id in store.list_ids():
+            try:
+                events = store.load(session_id)
+                preview = ""
+                for ev in reversed(events):
+                    if ev.get("type") == "user":
+                        raw = str(ev.get("content") or ev.get("text") or "").strip()
+                        if raw:
+                            preview = raw.replace("\n", " ")[:72]
+                            break
+                session_file = store.path_for(session_id) if hasattr(store, "path_for") else None
+                updated_ms = (
+                    int(session_file.stat().st_mtime * 1000)
+                    if session_file and session_file.exists() else 0
+                )
+                out.append({
+                    "id": session_id,
+                    "events": len(events),
+                    "preview": preview,
+                    "updated_at_ms": updated_ms,
+                })
+            except Exception:
+                continue
+        out.sort(key=lambda s: (-s["updated_at_ms"], s["id"]))
+        return out
+
+    def create_session(self, requested: Optional[str]) -> dict:
+        store = self.session_store()
+        if requested:
+            try:
+                session_id = store.validate_id(str(requested))
+            except ValueError as exc:
+                raise ApiError(400, f"invalid session id: {exc}") from None
+        else:
+            session_id = store.new_id()
+        return {"id": session_id}
+
+    def load_session(self, session_id: str) -> dict:
+        store = self.session_store()
+        try:
+            valid_id = store.validate_id(session_id)
+        except ValueError as exc:
+            raise ApiError(400, f"invalid session id: {exc}") from None
+        events = [_project_event(e) for e in store.load(valid_id)]
+        return {"id": valid_id, "events": events}
+
+    # -- chat --------------------------------------------------------------
+    def _provider_for(self, binding: Optional[str]):
+        from .preferences import resolve
+        from .provider import ProviderConfigError
+        try:
+            return resolve(self.transport, binding or None)
+        except ProviderConfigError as exc:
+            raise ApiError(400, f"provider configuration: {exc} · "
+                                 "run `unimatrix providers` in a terminal") from None
+
+    def cancel_chat(self, session_id: str) -> dict:
+        with self._cancel_lock:
+            event = self._cancel.get(session_id)
+        if event is not None:
+            event.set()
+            return {"cancelled": True, "id": session_id}
+        return {"cancelled": False, "id": session_id}
+
+    def _reserve_chat_slot(self, session_id: str) -> threading.Event:
+        cancel = threading.Event()
+        with self._cancel_lock:
+            if session_id in self._cancel:
+                raise ApiError(409, f"session {session_id!r} already has a turn in flight")
+            self._cancel[session_id] = cancel
+        return cancel
+
+    @staticmethod
+    def _record_turn_error(store, session_id: str, kind: str,
+                           message: str, provider) -> None:
+        """Persist a sanitized error event (no role: never enters prompts)."""
+        try:
+            if provider is not None and provider.contains_key(message):
+                message = "turn failed"
+            store.append(session_id, {"type": "error", "kind": kind,
+                                      "message": message})
+        except Exception:
+            pass
+
+    def _step_budget(self) -> int:
+        """Configured Queen turn step budget (default 24).
+
+        Falls back to the default when preferences are unreadable so a
+        broken providers.json never blocks chat outright (the settings
+        view still surfaces the error)."""
+        try:
+            from .preferences import CHAT_MAX_STEPS_DEFAULT, load as _load_prefs
+            value = _load_prefs().get("chat_max_steps", CHAT_MAX_STEPS_DEFAULT)
+            return value if type(value) is int else CHAT_MAX_STEPS_DEFAULT
+        except Exception:
+            return 24
+
+    def chat_turn(self, session_id: str, text: str,
+                  binding: Optional[str],
+                  *,
+                  resolved: Optional[tuple[Any, str]] = None,
+                  cancel: Optional[threading.Event] = None,
+                  retry: bool = False,
+                  continue_turn: bool = False,
+                  max_steps: Optional[int] = None) -> Iterator[dict]:
+        """Yield NDJSON-able lifecycle events for one Queen turn."""
+        from .agent import AgentError, StepBudgetExhausted, run_agent
+        from .provider import ProviderError
+        from .tools import ToolRegistry
+        from .memory import register_collective_tools
+        from .cli import _brain_context_fn, _brain_recall_fn, _conversation_id
+
+        store = self.session_store()
+        try:
+            session_id = store.validate_id(session_id)
+        except ValueError as exc:
+            if cancel is not None:
+                with self._cancel_lock:
+                    if self._cancel.get(session_id) is cancel:
+                        self._cancel.pop(session_id, None)
+            yield {"type": "error", "message": f"invalid session id: {exc}"}
+            return
+        if not text.strip() and not continue_turn:
+            if cancel is not None:
+                with self._cancel_lock:
+                    if self._cancel.get(session_id) is cancel:
+                        self._cancel.pop(session_id, None)
+            yield {"type": "error", "message": "empty message"}
+            return
+        try:
+            provider, selected = resolved if resolved is not None else self._provider_for(binding)
+        except ApiError as exc:
+            if cancel is not None:
+                with self._cancel_lock:
+                    if self._cancel.get(session_id) is cancel:
+                        self._cancel.pop(session_id, None)
+            yield {"type": "error", "message": exc.message}
+            return
+        if provider.contains_key(text):
+            if cancel is not None:
+                with self._cancel_lock:
+                    if self._cancel.get(session_id) is cancel:
+                        self._cancel.pop(session_id, None)
+            yield {"type": "error", "message": "remove the provider credential from the message"}
+            return
+        if cancel is None:
+            try:
+                cancel = self._reserve_chat_slot(session_id)
+            except ApiError as exc:
+                yield {"type": "error", "message": exc.message}
+                return
+
+        if retry:
+            try:
+                dangling = _is_dangling_turn(store.load(session_id), text)
+            except Exception:
+                dangling = False
+            if not dangling:
+                if cancel is not None:
+                    with self._cancel_lock:
+                        if self._cancel.get(session_id) is cancel:
+                            self._cancel.pop(session_id, None)
+                yield {"type": "error", "kind": "no_retry",
+                       "retryable_manual": False,
+                       "message": "nothing to retry: the last turn "
+                                  "completed or the message differs"}
+                return
+        if continue_turn:
+            try:
+                dangling_text = _dangling_turn_text(store.load(session_id))
+            except Exception:
+                dangling_text = None
+            if dangling_text is None:
+                if cancel is not None:
+                    with self._cancel_lock:
+                        if self._cancel.get(session_id) is cancel:
+                            self._cancel.pop(session_id, None)
+                yield {"type": "error", "kind": "nothing_to_continue",
+                       "retryable_manual": False,
+                       "message": "nothing to continue: the last turn "
+                                  "completed"}
+                return
+            text = dangling_text
+        effective_steps = max_steps if max_steps is not None else self._step_budget()
+
+        provider.session_header = _conversation_id(self.root, session_id)
+        registry = ToolRegistry()
+        register_collective_tools(registry, self.memory_client())
+        recall_fn = _brain_recall_fn(self.root, None, vault=self.vault, db=self.db)
+        context_fn = _brain_context_fn(self.root, None, vault=self.vault, db=self.db)
+        lines: "queue.Queue[Optional[str]]" = queue.Queue()
+
+        def worker() -> None:
+            try:
+                final = run_agent(
+                    store, session_id, text, provider, registry,
+                    log=lambda line: lines.put(str(line)),
+                    recall_fn=recall_fn, context_fn=context_fn,
+                    verify_context_fn=self.memory_client().verify_paths,
+                    cancel_event=cancel,
+                    append_user=not (retry or continue_turn),
+                    max_steps=effective_steps,
+                    on_progress=lambda p: lines.put(json.dumps(
+                        {"type": "progress-marker", **p})),
+                )
+                lines.put(json.dumps({"type": "done-marker", "final": final}))
+            except ProviderError as exc:
+                kind = getattr(exc, "kind", "transport") or "transport"
+                self._record_turn_error(store, session_id, kind, str(exc), provider)
+                lines.put(json.dumps({"type": "error-marker",
+                                      "message": str(exc), "kind": kind}))
+            except StepBudgetExhausted as exc:
+                # Continuable, not an error: completed work is durable
+                # in the session; no error event is recorded.
+                lines.put(json.dumps({"type": "budget-marker",
+                                      "steps_used": exc.steps_used,
+                                      "max_steps": exc.max_steps,
+                                      "message": str(exc)}))
+            except AgentError as exc:
+                kind = "cancelled" if "cancel" in str(exc).lower() else "agent"
+                self._record_turn_error(store, session_id, kind, str(exc), provider)
+                lines.put(json.dumps({"type": "error-marker",
+                                      "message": str(exc), "kind": kind}))
+            except ValueError as exc:
+                lines.put(json.dumps({"type": "error-marker", "message": str(exc)}))
+            except Exception as exc:  # never leak a traceback-shaped secret
+                lines.put(json.dumps({"type": "error-marker",
+                                      "message": f"{type(exc).__name__}: {exc}"}))
+            finally:
+                with self._cancel_lock:
+                    if self._cancel.get(session_id) is cancel:
+                        self._cancel.pop(session_id, None)
+                lines.put(None)
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        try:
+            seen = store.count(session_id)
+        except Exception:
+            seen = 0
+
+        def _drain_stored_events():
+            nonlocal seen
+            try:
+                stored = store.load(session_id)
+            except Exception:
+                return []
+            fresh = stored[seen:]
+            seen = len(stored)
+            out = []
+            for raw in fresh:
+                event = _project_event(raw)
+                if event["type"] in ("tool_result", "tool_error"):
+                    out.append({"type": "event", "event": event})
+            return out
+
+        last_step = 0
+        try:
+            yield {"type": "started", "session_id": session_id, "model": selected}
+            while True:
+                try:
+                    item = lines.get(timeout=0.25)
+                except queue.Empty:
+                    if not thread.is_alive():
+                        break
+                    for ev in _drain_stored_events():
+                        yield ev
+                    continue
+                if item is None:
+                    break
+                try:
+                    parsed = json.loads(item)
+                except (TypeError, ValueError):
+                    yield {"type": "status", "text": str(item)}
+                    continue
+                if parsed.get("type") == "progress-marker":
+                    last_step = int(parsed.get("step") or 0)
+                    step_max = int(parsed.get("max_steps") or effective_steps)
+                    yield {"type": "progress", "step": last_step,
+                           "max_steps": step_max,
+                           "phase": parsed.get("phase"),
+                           "remaining": max(0, step_max - last_step)}
+                elif parsed.get("type") == "budget-marker":
+                    for ev in _drain_stored_events():
+                        yield ev
+                    yield {"type": "budget",
+                           "steps_used": int(parsed.get("steps_used") or 0),
+                           "max_steps": int(parsed.get("max_steps")
+                                            or effective_steps),
+                           "continuable": True,
+                           "message": parsed.get("message")
+                           or "step budget exhausted; turn continuable"}
+                elif parsed.get("type") == "done-marker":
+                    for ev in _drain_stored_events():
+                        yield ev
+                    yield {"type": "done", "session_id": session_id,
+                           "final": parsed.get("final") or "",
+                           "steps_used": last_step,
+                           "max_steps": effective_steps,
+                           "usage": store.latest_usage(session_id),
+                           "telemetry": store.latest_telemetry(session_id)}
+                elif parsed.get("type") == "error-marker":
+                    for ev in _drain_stored_events():
+                        yield ev
+                    err_kind = parsed.get("kind") or "transport"
+                    yield {"type": "error",
+                           "message": parsed.get("message") or "turn failed",
+                           "kind": err_kind,
+                           "timeout_seconds": (
+                               provider.timeout if err_kind == "timeout" else None),
+                           "retryable_manual": err_kind in (
+                               "timeout", "connect", "cancelled")}
+                else:
+                    yield {"type": "status", "text": str(item)}
+        finally:
+            if thread.is_alive():
+                cancel.set()
+            thread.join(timeout=5)
+            if not thread.is_alive():
+                with self._cancel_lock:
+                    if self._cancel.get(session_id) is cancel:
+                        self._cancel.pop(session_id, None)
+
+    # -- swarm / drones ------------------------------------------------------
+    def swarm_snapshot(self) -> dict:
+        snap = self.swarm_store().read_snapshot()
+        snap["root"] = self.root.name  # never serve the absolute layout
+        return snap
+
+    def swarm_init(self, body: dict) -> dict:
+        from .swarm import AllocationError, SwarmStoreError
+        allocation = body.get("allocation")
+        try:
+            state = self.swarm_store().init_swarm(
+                str(body.get("goal") or ""),
+                swarm_id=str(body.get("swarm_id") or "swarm-1"),
+                policy=str(body.get("policy") or "strict-go"),
+                preset=str(body.get("preset") or "opencode-go"),
+                max_concurrency=body.get("max_concurrency"),
+                max_dispatches=body.get("max_dispatches"),
+                max_failures=body.get("max_failures"),
+                max_waves=body.get("max_waves"),
+                allocation=allocation,
+                objective=body.get("objective") or None,
+            )
+        except (AllocationError, SwarmStoreError, ValueError, TypeError) as exc:
+            raise ApiError(400, str(exc)) from None
+        state["root"] = self.root.name
+        return state
+
+    def swarm_add_wave(self, body: dict) -> dict:
+        from .swarm import SwarmStoreError
+        try:
+            index = self.swarm_store().add_wave(str(body.get("name") or "wave"))
+        except (SwarmStoreError, ValueError) as exc:
+            raise ApiError(400, str(exc)) from None
+        return {"wave_index": index}
+
+    def swarm_add_task(self, body: dict) -> dict:
+        from . import router as _router
+        from .swarm import SwarmStoreError
+        task = body.get("task")
+        wave_index = body.get("wave_index")
+        if (not isinstance(task, dict) or not isinstance(wave_index, int)
+                or isinstance(wave_index, bool)):
+            raise ApiError(400, "expected {wave_index: int, task: {...}}")
+        normalized_task = {k: v for k, v in task.items() if k in _ALLOWED_TASK_KEYS}
+        normalized_task["status"] = "pending"
+        raw_role = str(normalized_task.get("role") or "").strip().lower()
+        if raw_role in _router.AGENT_TO_ROLE:
+            normalized_task["role"] = _router.AGENT_TO_ROLE[raw_role]
+        try:
+            created = self.swarm_store().add_task(wave_index, normalized_task)
+        except (SwarmStoreError, ValueError, TypeError) as exc:
+            raise ApiError(400, str(exc)) from None
+        return created
+
+    def swarm_approve(self, task_id: str) -> dict:
+        from .swarm import SwarmStoreError
+        try:
+            self.swarm_store().approve_task(task_id)
+        except KeyError:
+            raise ApiError(404, f"unknown task {task_id!r}") from None
+        except (SwarmStoreError, ValueError) as exc:
+            raise ApiError(400, str(exc)) from None
+        return {"approved": task_id}
+
+    def swarm_reject(self, task_id: str, body: dict) -> dict:
+        from .swarm import SwarmStoreError
+        reason = str((body or {}).get("reason") or "")
+        try:
+            self.swarm_store().reject_task(task_id, reason=reason)
+        except KeyError:
+            raise ApiError(404, f"unknown task {task_id!r}") from None
+        except (SwarmStoreError, ValueError) as exc:
+            raise ApiError(400, str(exc)) from None
+        return {"rejected": task_id, "reason": reason.strip()}
+
+    def swarm_recover(self, body: Optional[dict] = None) -> dict:
+        from .swarm import SwarmStoreError
+        store = self.swarm_store()
+        reconcile = bool((body or {}).get("reconcile_stranded"))
+        try:
+            summary = store.recover() if reconcile else {"refunded": 0, "spent": 0}
+            store.recover_swarm()
+            snap = store.read_snapshot()
+        except (SwarmStoreError, ValueError) as exc:
+            raise ApiError(400, str(exc)) from None
+        snap["root"] = self.root.name
+        return {"recovery": summary, "swarm": snap}
+
+    def swarm_checkpoint(self, body: dict) -> dict:
+        from .swarm import SwarmStoreError
+        note = str((body or {}).get("note") or "").strip()
+        if not note:
+            raise ApiError(400, "checkpoint note required")
+        try:
+            saved = self.swarm_store().checkpoint(note)
+        except (SwarmStoreError, ValueError) as exc:
+            raise ApiError(400, str(exc)) from None
+        return {"checkpoint": saved}
+
+    def swarm_cancel(self, body: dict) -> dict:
+        from .swarm import SwarmStoreError
+        reservation_id = body.get("reservation_id")
+        if not reservation_id:
+            raise ApiError(400, "reservation_id required")
+        try:
+            status = self.swarm_store().cancel(str(reservation_id))
+        except (SwarmStoreError, ValueError, KeyError) as exc:
+            raise ApiError(400, str(exc)) from None
+        return {"reservation_id": str(reservation_id), "status": status}
+
+    def swarm_allocation(self, body: dict) -> dict:
+        from .swarm import AllocationError, SwarmStoreError
+        allocation = body.get("allocation")
+        if not isinstance(allocation, dict):
+            raise ApiError(400, "allocation object required")
+        try:
+            state = self.swarm_store().configure_allocation(allocation)
+        except (AllocationError, SwarmStoreError, ValueError) as exc:
+            raise ApiError(400, str(exc)) from None
+        state["root"] = self.root.name
+        return state
+
+    def approvals(self) -> list:
+        snap = self.swarm_store().read_snapshot()
+        out = []
+        for wave in snap.get("waves") or []:
+            for task in wave.get("tasks") or []:
+                if (task.get("requires_approval")
+                        and not task.get("approved")
+                        and task.get("status") not in ("failed", "done")):
+                    out.append({
+                        "task_id": task.get("id"), "title": task.get("title"),
+                        "wave": wave.get("name"), "wave_index": wave.get("index"),
+                        "role": task.get("role"),
+                        "files": task.get("files") or [],
+                        "heavy": bool(task.get("heavy")),
+                        "agent_name": task.get("agent_name"),
+                        "model": task.get("model"),
+                        "reasons": task.get("approval_reasons") or [],
+                        "status": task.get("status"),
+                    })
+        return out
+
+    # -- missions (objectives) ---------------------------------------------
+    def _run_cli_json(self, argv: list) -> Any:
+        rc, out, err = self.memory_client()._run_cli(argv)
+        if rc != 0:
+            raise ApiError(400, (err or out or "engine error").strip()[:500])
+        try:
+            return json.loads(out)
+        except (TypeError, ValueError):
+            return out
+
+    def missions(self) -> Any:
+        data = self._run_cli_json(["list", "--type", "objective", "--json"])
+        if isinstance(data, dict):
+            for key in ("notes", "items", "results", "data", "objectives"):
+                if isinstance(data.get(key), list):
+                    return data[key]
+            return data
+        return data
+
+    def create_mission(self, body: dict) -> Any:
+        title = str(body.get("title") or "").strip()
+        if not title:
+            raise ApiError(400, "mission title required")
+        body_text = str(body.get("body") or "").strip() or title
+        argv = [
+            "remember",
+            f"--title={title}",
+            "--type=objective",
+            f"--body={body_text}",
+            f"--done-when={str(body.get('done_when') or '')}",
+            f"--next={str(body.get('next') or '')}",
+            "--source=web-ui",
+        ]
+        project = body.get("project")
+        if project:
+            argv.append(f"--project={str(project)}")
+        rc, out, err = self.memory_client()._run_cli(argv)
+        if rc != 0:
+            raise ApiError(400, (err or out or "engine refused the note").strip()[:800])
+        return {"ok": True, "output": out.strip()[:2000]}
+
+    def mission_checkpoint(self, body: dict) -> dict:
+        objective = str(body.get("objective") or "")
+        summary = str(body.get("summary") or "")
+        if not objective or not summary:
+            raise ApiError(400, "objective and summary required")
+        project = body.get("project") or self._project_for_path(objective)
+        rc, out, err = self.memory_client().checkpoint(
+            objective, summary, source="web-ui", project=project)
+        return {"rc": rc, "output": (out or err or "").strip()[:2000]}
+
+    def _project_for_path(self, objective: str) -> Optional[str]:
+        """Project slug owning a vault-relative objective path, if any.
+
+        The engine scopes checkpoints to one project (or shared); without
+        this the checkpoint would be scoped to an inferred project and an
+        objective filed under projects/<slug>/ would always be refused.
+        """
+        from .memory import resolve_memory_paths
+        _, eff_vault, _ = resolve_memory_paths(
+            self.root, vault=self.vault, db=self.db)
+        path = Path(objective)
+        if path.is_absolute() and eff_vault is not None:
+            try:
+                path = path.relative_to(Path(eff_vault))
+            except ValueError:
+                return None
+        parts = path.parts
+        if len(parts) >= 3 and parts[0] == "projects":
+            return parts[1]
+        return None
+
+    # -- memory --------------------------------------------------------------
+    def memory_search(self, query: str, project: Optional[str]) -> Any:
+        eff_project = (project or "").strip() or "all"
+        rc, out, err = self.memory_client().search(
+            query, budget=1800, brief=False, expand=True, as_json=True,
+            project=eff_project)
+        if rc != 0:
+            raise ApiError(400, (err or "search failed").strip()[:500])
+        try:
+            return json.loads(out)
+        except (TypeError, ValueError):
+            return {"text": out}
+
+    def memory_list(self, project: Optional[str] = None,
+                    typ: Optional[str] = None,
+                    status: Optional[str] = None) -> Any:
+        argv = ["list", "--json"]
+        if project:
+            argv.append(f"--project={project}")
+        if typ:
+            argv.append(f"--type={typ}")
+        if status:
+            argv.append(f"--status={status}")
+        data = self._run_cli_json(argv)
+        if isinstance(data, dict) and isinstance(data.get("notes"), list):
+            return {"notes": data["notes"]}
+        return {"notes": data if isinstance(data, list) else []}
+
+    def memory_resume(self, project: Optional[str] = None,
+                      budget: int = 1200) -> dict:
+        try:
+            clamped = max(200, min(3000, int(budget)))
+        except (TypeError, ValueError):
+            raise ApiError(400, "invalid budget; expected integer") from None
+        text = self.memory_client().resume(
+            budget=clamped,
+            project=(project or None),
+            source="harness",
+            record=False,
+        )
+        return {"project": project or "all", "text": (text or "").strip()}
+
+    def memory_note(self, path: str) -> dict:
+        if not path:
+            raise ApiError(400, "path required")
+        rc, out, err = self.memory_client()._run_cli(["show", "--", path])
+        if rc != 0:
+            raise ApiError(404, (err or out or "note not found").strip()[:500])
+        return {"path": path, "text": out}
+
+    def memory_capture(self, body: dict) -> dict:
+        title = str(body.get("title") or "").strip()
+        text = str(body.get("body") or "")
+        if not title or not text:
+            raise ApiError(400, "title and body required")
+        rc, out, err = self.memory_client().capture(
+            title, text, source=str(body.get("source") or "web-ui"),
+            typ=str(body.get("type") or "discovery"),
+            project=body.get("project") or None)
+        return {"rc": rc, "output": (out or err or "").strip()[:2000]}
+
+    # -- graph ---------------------------------------------------------------
+    def graph_explore(self, params: dict) -> Any:
+        action = str(params.get("action") or "status")
+        client = self.memory_client()
+        # Mirror SharedMemoryClient.explore's argument building, adding --json.
+        valid = {"status", "neighbors", "deps", "impact", "path", "trace", "gaps", "hubs"}
+        if action not in valid:
+            raise ApiError(400, f"invalid action; use {', '.join(sorted(valid))}")
+        path = str(params.get("path") or "")
+        target = str(params.get("target") or "")
+        project = params.get("project") or None
+        args = ["unimatrix", action]
+        if action == "status":
+            args.extend(["--project", project] if project else ["--current-project"])
+        elif action in ("neighbors", "deps", "impact"):
+            if not path:
+                raise ApiError(400, f"{action} requires path")
+            args.extend([path, "--refresh"])
+            if params.get("depth"):
+                try:
+                    depth_val = max(1, min(3, int(params["depth"])))
+                except (TypeError, ValueError):
+                    raise ApiError(400, "invalid depth; expected 1..3") from None
+                args.extend(["--depth", str(depth_val)])
+            if params.get("discover") and action == "neighbors":
+                args.append("--discover")
+            if project:
+                args.extend(["--project", project])
+        elif action == "path":
+            if not path or not target:
+                raise ApiError(400, "path requires both path and target")
+            args.extend([path, target, "--refresh"])
+            if project:
+                args.extend(["--project", project])
+        elif action == "trace":
+            trace_target = path or target
+            if not trace_target:
+                raise ApiError(400, "trace requires path")
+            args.extend([trace_target, "--refresh"])
+            if project:
+                args.extend(["--project", project])
+        else:
+            args.append("--refresh")
+            if project:
+                args.extend(["--project", project])
+        args.append("--json")
+        rc, out, err = client._run_cli(args)
+        if rc != 0:
+            raise ApiError(400, (err or out or "explore failed").strip()[:800])
+        try:
+            return json.loads(out)
+        except (TypeError, ValueError):
+            return {"text": out}
+
+    # -- settings --------------------------------------------------------------
+    def settings(self) -> dict:
+        from . import preferences
+        from .provider import ProviderConfigError, resolve_timeout
+        try:
+            timeout_seconds = resolve_timeout(None)
+        except ProviderConfigError:
+            timeout_seconds = None
+        try:
+            data = preferences.load()
+            error = None
+        except ProviderConfigError as exc:
+            data, error = {"active": None, "profiles": {}, "roles": {}}, str(exc)
+        profiles = {}
+        for name, item in (data.get("profiles") or {}).items():
+            auth = item.get("auth")
+            profiles[name] = {
+                "url": item.get("url"), "model": item.get("model"),
+                "models": item.get("models") or [],
+                "auth": ({"kind": "keyring", "ref": auth} if type(auth) is int
+                         else {"kind": "saved", "set": isinstance(auth, str)}),
+            }
+        env_present = any(__import__("os").getenv(k) for k in
+                          ("UNIMATRIX_MODEL", "UNIMATRIX_BASE_URL",
+                           "UNIMATRIX_API_KEY", "OPENCODE_API_KEY"))
+        model = None
+        if env_present:
+            try:
+                provider, _ = self._provider_for("env")
+                model = provider.model
+            except ApiError:
+                model = None
+        return {"active": data.get("active"), "profiles": profiles,
+                "roles": data.get("roles") or {}, "error": error,
+                "env_configured": env_present, "env_model": model,
+                "provider_timeout_seconds": timeout_seconds,
+                "chat_max_steps": data.get(
+                    "chat_max_steps", preferences.CHAT_MAX_STEPS_DEFAULT)}
+
+    def save_settings(self, body: dict) -> dict:
+        from . import preferences
+        from .provider import ProviderConfigError
+        if ("active" not in body or "profiles" not in body or "roles" not in body
+                or not isinstance(body.get("profiles"), dict)
+                or not isinstance(body.get("roles"), dict)
+                or (body.get("active") is not None and not isinstance(body.get("active"), str))):
+            raise ApiError(400, "expected {active: str|null, profiles: {...}, roles: {...}}")
+        try:
+            previous = preferences.load()
+        except ProviderConfigError:
+            previous = {"active": None, "profiles": {}, "roles": {}}
+        profiles = {}
+        for name, item in body["profiles"].items():
+            if not isinstance(item, dict):
+                raise ApiError(400, f"profile {name!r} must be an object")
+            old_auth = (previous.get("profiles") or {}).get(name, {}).get("auth")
+            if old_auth is None or (isinstance(old_auth, str) and not old_auth.strip()):
+                raise ApiError(400, f"profile {name!r} has no stored credential; "
+                                    "add it with `unimatrix providers` (terminal)")
+            raw_models = item.get("models")
+            if raw_models is not None and not isinstance(raw_models, list):
+                raise ApiError(400, f"profile {name!r} models must be a list")
+            profiles[str(name)] = {"url": str(item.get("url") or ""),
+                                   "auth": old_auth,
+                                   "model": str(item.get("model") or ""),
+                                   "models": [str(m) for m in (raw_models or [])]}
+        if "chat_max_steps" in body:
+            steps_value = body["chat_max_steps"]
+            if (type(steps_value) is not int
+                    or not preferences.CHAT_MAX_STEPS_MIN <= steps_value
+                    <= preferences.CHAT_MAX_STEPS_MAX):
+                raise ApiError(400, "chat_max_steps must be an integer "
+                                    f"in {preferences.CHAT_MAX_STEPS_MIN}"
+                                    f"..{preferences.CHAT_MAX_STEPS_MAX}")
+        else:
+            steps_value = previous.get(
+                "chat_max_steps", preferences.CHAT_MAX_STEPS_DEFAULT)
+        data = {"active": body.get("active"), "profiles": profiles,
+                "roles": {str(k): str(v) for k, v in body["roles"].items()},
+                "chat_max_steps": steps_value}
+        try:
+            preferences.save(data, previous)
+        except ProviderConfigError as exc:
+            raise ApiError(400, str(exc)) from None
+        return self.settings()
+
+
+def _make_handler(app: WebApp, token: str):
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "UnimatrixWeb/03"
+        timeout = 30
+
+        def log_message(self, fmt, *args):  # keep the terminal quiet
+            pass
+
+        def _send(self, status: int, body: bytes, content_type: str,
+                  extra: Optional[dict] = None) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "no-store")
+            for key, value in (extra or {}).items():
+                self.send_header(key, value)
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        def _json(self, status: int, obj: Any) -> None:
+            self._send(status, json.dumps(obj, ensure_ascii=False).encode(),
+                       "application/json; charset=utf-8")
+
+        def _valid_host(self) -> bool:
+            host = (self.headers.get("Host") or "").strip().lower()
+            if not host:
+                return False
+            if host.startswith("[::1]"):
+                rest = host[5:]
+                return "[::1]" in _ALLOWED_HOSTS and (
+                    rest == "" or (rest.startswith(":") and rest[1:].isdigit())
+                )
+            name, _, port = host.partition(":")
+            if name not in _ALLOWED_HOSTS:
+                return False
+            return not port or port.isdigit()
+
+        def _authorized(self) -> bool:
+            given = self.headers.get("X-Unimatrix-Token") or ""
+            return hmac.compare_digest(given.encode("utf-8"), token.encode("utf-8"))
+
+        def _body(self) -> dict:
+            raw_len = self.headers.get("Content-Length")
+            try:
+                length = int(raw_len) if raw_len is not None else 0
+            except ValueError:
+                raise ApiError(400, "invalid Content-Length header") from None
+            if length < 0:
+                raise ApiError(400, "invalid Content-Length header")
+            if length > MAX_BODY:
+                raise ApiError(413, "request body too large")
+            raw = self.rfile.read(length) if length else b"{}"
+            try:
+                data = json.loads(raw.decode())
+            except (TypeError, ValueError):
+                raise ApiError(400, "invalid JSON body") from None
+            if not isinstance(data, dict):
+                raise ApiError(400, "JSON object body required")
+            return data
+
+        def _asset(self, name: str) -> None:
+            path = (_ASSETS / name).resolve()
+            if path.parent != _ASSETS.resolve() or not path.is_file():
+                self._json(404, {"error": "not found"})
+                return
+            ctype = _CONTENT_TYPES.get(path.suffix, "application/octet-stream")
+            self._send(200, path.read_bytes(), ctype, {
+                "Content-Security-Policy":
+                    "default-src 'self'; script-src 'self'; style-src 'self'; "
+                    "img-src 'self' data:; connect-src 'self'; base-uri 'none'; "
+                    "form-action 'none'; frame-ancestors 'none'"})
+
+        def do_GET(self) -> None:
+            if not self._valid_host():
+                return self._json(403, {"error": "invalid Host header"})
+            parsed = urlparse(self.path)
+            route = parsed.path
+            try:
+                if route in ("/", "/index.html"):
+                    return self._asset("index.html")
+                if route in ("/app.js", "/app.css"):
+                    return self._asset(route[1:])
+                if route == "/favicon.svg":
+                    return self._send(200, _FAVICON_SVG, "image/svg+xml")
+                if route == "/favicon.ico":
+                    return self._send(204, b"", "image/x-icon")
+                if route.startswith("/api/"):
+                    if not self._authorized():
+                        return self._json(401, {"error": "missing or bad token"})
+                    return self._api_get(route, parse_qs(parsed.query))
+                return self._json(404, {"error": "not found"})
+            except ApiError as exc:
+                return self._json(exc.status, {"error": exc.message})
+            except BrokenPipeError:
+                pass
+            except Exception as exc:
+                return self._json(500, {"error": f"internal: {type(exc).__name__}"})
+
+        def _api_get(self, route: str, query: dict) -> None:
+            def one(name: str) -> str:
+                return (query.get(name) or [""])[0]
+            if route == "/api/status":
+                return self._json(200, app.status())
+            if route == "/api/sessions":
+                return self._json(200, {"sessions": app.list_sessions()})
+            if route.startswith("/api/sessions/"):
+                return self._json(200, app.load_session(unquote(route.rsplit("/", 1)[1])))
+            if route == "/api/swarm":
+                return self._json(200, app.swarm_snapshot())
+            if route == "/api/approvals":
+                return self._json(200, {"approvals": app.approvals()})
+            if route == "/api/missions":
+                return self._json(200, {"missions": app.missions()})
+            if route == "/api/memory/search":
+                return self._json(200, app.memory_search(
+                    one("q"), one("project") or None))
+            if route == "/api/memory/list":
+                return self._json(200, app.memory_list(
+                    one("project") or None, one("type") or None, one("status") or None))
+            if route == "/api/memory/resume":
+                raw_budget = one("budget")
+                if raw_budget:
+                    try:
+                        budget = int(raw_budget)
+                    except ValueError:
+                        raise ApiError(400, "invalid budget; expected integer") from None
+                else:
+                    budget = 1200
+                return self._json(200, app.memory_resume(one("project") or None, budget=budget))
+            if route == "/api/memory/note":
+                return self._json(200, app.memory_note(one("path")))
+            if route == "/api/graph/explore":
+                return self._json(200, app.graph_explore({
+                    "action": one("action") or "status", "path": one("path"),
+                    "target": one("target"), "project": one("project") or None,
+                    "depth": one("depth") or None,
+                    "discover": one("discover") in ("1", "true")}))
+            if route == "/api/settings":
+                return self._json(200, app.settings())
+            if route == "/api/aliases":
+                return self._json(200, {"aliases": ALIASES})
+            return self._json(404, {"error": "not found"})
+
+        def do_POST(self) -> None:
+            if not self._valid_host():
+                return self._json(403, {"error": "invalid Host header"})
+            parsed = urlparse(self.path)
+            route = parsed.path
+            try:
+                if not route.startswith("/api/"):
+                    return self._json(404, {"error": "not found"})
+                if not self._authorized():
+                    return self._json(401, {"error": "missing or bad token"})
+                if route == "/api/chat":
+                    return self._chat()
+                body = self._body()
+                if route == "/api/sessions":
+                    return self._json(201, app.create_session(body.get("id")))
+                if route == "/api/chat/cancel":
+                    return self._json(200, app.cancel_chat(str(body.get("id") or "")))
+                if route == "/api/swarm/init":
+                    return self._json(201, app.swarm_init(body))
+                if route == "/api/swarm/waves":
+                    return self._json(201, app.swarm_add_wave(body))
+                if route == "/api/swarm/tasks":
+                    return self._json(201, app.swarm_add_task(body))
+                if route.startswith("/api/swarm/tasks/") and route.endswith("/approve"):
+                    task_id = unquote(route[len("/api/swarm/tasks/"):-len("/approve")])
+                    return self._json(200, app.swarm_approve(task_id))
+                if route.startswith("/api/swarm/tasks/") and route.endswith("/reject"):
+                    task_id = unquote(route[len("/api/swarm/tasks/"):-len("/reject")])
+                    return self._json(200, app.swarm_reject(task_id, body))
+                if route == "/api/swarm/recover":
+                    return self._json(200, app.swarm_recover(body))
+                if route == "/api/swarm/checkpoint":
+                    return self._json(200, app.swarm_checkpoint(body))
+                if route == "/api/swarm/cancel":
+                    return self._json(200, app.swarm_cancel(body))
+                if route == "/api/swarm/allocation":
+                    return self._json(200, app.swarm_allocation(body))
+                if route == "/api/missions":
+                    return self._json(201, app.create_mission(body))
+                if route == "/api/missions/checkpoint":
+                    return self._json(200, app.mission_checkpoint(body))
+                if route == "/api/memory/capture":
+                    return self._json(201, app.memory_capture(body))
+                if route == "/api/settings":
+                    return self._json(200, app.save_settings(body))
+                return self._json(404, {"error": "not found"})
+            except ApiError as exc:
+                return self._json(exc.status, {"error": exc.message})
+            except BrokenPipeError:
+                pass
+            except Exception as exc:
+                return self._json(500, {"error": f"internal: {type(exc).__name__}"})
+
+        def _chat(self) -> None:
+            body = self._body()
+            session_id = str(body.get("session_id") or "")
+            text = str(body.get("text") or "")
+            binding = body.get("model") or None
+            # Validate before committing to a 200 NDJSON stream: provider,
+            # concurrency, and input errors must be plain HTTP errors.
+            try:
+                session_id = app.session_store().validate_id(session_id)
+            except ValueError as exc:
+                raise ApiError(400, f"invalid session id: {exc}") from None
+            retry = body.get("retry") is True
+            continue_turn = body.get("continue") is True
+            if retry and continue_turn:
+                raise ApiError(400, "retry and continue are mutually exclusive")
+            if continue_turn:
+                try:
+                    stored_text = _dangling_turn_text(
+                        app.session_store().load(session_id))
+                except Exception:
+                    stored_text = None
+                if stored_text is None:
+                    raise ApiError(400, "nothing to continue: the last "
+                                        "turn completed")
+                text = stored_text
+            elif not text.strip():
+                raise ApiError(400, "empty message")
+            max_steps_override = body.get("max_steps")
+            if max_steps_override is not None:
+                from .preferences import (CHAT_MAX_STEPS_MAX,
+                                          CHAT_MAX_STEPS_MIN)
+                if (type(max_steps_override) is not int
+                        or not CHAT_MAX_STEPS_MIN <= max_steps_override
+                        <= CHAT_MAX_STEPS_MAX):
+                    raise ApiError(400, "max_steps must be an integer "
+                                        f"in {CHAT_MAX_STEPS_MIN}..{CHAT_MAX_STEPS_MAX}")
+            resolved = app._provider_for(str(binding) if binding else None)
+            if resolved[0].contains_key(text):
+                raise ApiError(400, "remove the provider credential from the message")
+            if retry:
+                try:
+                    dangling = _is_dangling_turn(
+                        app.session_store().load(session_id), text)
+                except Exception:
+                    dangling = False
+                if not dangling:
+                    raise ApiError(400, "nothing to retry: the last turn "
+                                        "completed or the message differs")
+            cancel = app._reserve_chat_slot(session_id)
+            handed_off = False
+            try:
+                self.connection.settimeout(300)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                gen = app.chat_turn(session_id, text,
+                                    str(binding) if binding else None,
+                                    resolved=resolved, cancel=cancel, retry=retry,
+                                    continue_turn=continue_turn,
+                                    max_steps=max_steps_override)
+                handed_off = True
+                try:
+                    for event in gen:
+                        line = (json.dumps(event, ensure_ascii=False) + "\n").encode()
+                        self.wfile.write(line)
+                        self.wfile.flush()
+                finally:
+                    close = getattr(gen, "close", None)
+                    if callable(close):
+                        close()
+            finally:
+                if not handed_off:
+                    with app._cancel_lock:
+                        if app._cancel.get(session_id) is cancel:
+                            app._cancel.pop(session_id, None)
+
+    return Handler
+
+
+def serve(app: WebApp, port: int = 8765):
+    """Start the loopback server; returns (server, token, url)."""
+    token = secrets.token_urlsafe(24)
+    server = ThreadingHTTPServer(("127.0.0.1", port), _make_handler(app, token))
+    server.daemon_threads = True
+    url = f"http://127.0.0.1:{server.server_address[1]}/#t={token}"
+    return server, token, url
+
+
+def run_web(app: WebApp, port: int = 8765) -> int:
+    server, _token, url = serve(app, port=port)
+    print(f"Unimatrix web: {url}")
+    print("Loopback only. Ctrl-C to stop; the server exists only while this runs.")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.shutdown()
+        server.server_close()
+    return 0

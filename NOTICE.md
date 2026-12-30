@@ -3,6 +3,13 @@
 `LICENSE` (MIT) covers this repo's own code, documentation, tests, and the
 frontend prototype in `frontend/prototype/test.html`.
 
+The standalone Unimatrix harness (`harness/`, `harness/webui/`,
+`bin/unimatrix`, its tests and `docs/unimatrix/`) was integrated from the
+`candidate/unimatrix-op03-web-ui` snapshot (standalone `0f9e696`) on the
+`ascension/collective-unimatrix` branch. It is original MIT code
+(`Copyright (c) 2026 jesussaves-dev`) derived from the qualified Collective
+baseline `ce1404e`; it now runs on this repo's single `brain/brain.py`.
+
 The standalone Unimatrix snapshot branches (`candidate/unimatrix-main`,
 `candidate/unimatrix-01-visual-ux`, `candidate/unimatrix-op02`,
 `candidate/unimatrix-op03-web-ui`) carry the same MIT terms
