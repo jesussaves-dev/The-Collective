@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import os
 import math
 import queue
 import secrets
@@ -1257,9 +1258,20 @@ def serve(app: WebApp, port: int = 8765):
     return server, token, url
 
 
-def run_web(app: WebApp, port: int = 8765) -> int:
+def run_web(app: WebApp, port: int = 8765, url_file: Optional[str] = None) -> int:
     server, _token, url = serve(app, port=port)
-    print(f"Unimatrix web: {url}")
+    if url_file:
+        # Service mode: the token is a credential, so it goes to a private
+        # file and never to stdout (which an init system may log).
+        path = Path(url_file).expanduser()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(url + "\n")
+        os.chmod(path, 0o600)
+        print(f"Unimatrix web listening on 127.0.0.1:{server.server_address[1]}; open the URL in {path}")
+    else:
+        print(f"Unimatrix web: {url}")
     try:  # continue missions whose runner ended (crash, shutdown, machine restart)
         recovered = app.mission_hub().recover()
         if recovered:
@@ -1267,6 +1279,15 @@ def run_web(app: WebApp, port: int = 8765) -> int:
     except Exception as exc:  # recovery must never keep the UI from starting
         print(f"Mission recovery skipped: {type(exc).__name__}")
     print("Loopback only. Ctrl-C to stop; the server exists only while this runs.")
+
+    def _graceful(_signum, _frame):  # an init system's stop: park missions like Ctrl-C does
+        raise KeyboardInterrupt
+
+    try:
+        import signal as _signal
+        _signal.signal(_signal.SIGTERM, _graceful)
+    except (ValueError, OSError):  # not the main thread (tests)
+        pass
     try:
         server.serve_forever()
     except KeyboardInterrupt:

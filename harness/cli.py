@@ -183,6 +183,9 @@ def _build_parser() -> argparse.ArgumentParser:
     web.add_argument("--vault", default=None, help="shared Obsidian vault path (default: UNIMATRIX_VAULT/COLLECTIVE_VAULT or <root>/vault)")
     web.add_argument("--db", default=None, help="shared derived SQLite index path (default: UNIMATRIX_DB/COLLECTIVE_DB)")
     web.add_argument("--port", type=int, default=8765, help="loopback port (default 8765; 0 = ephemeral)")
+    web.add_argument("--url-file", default=None,
+                     help="write the URL with its access token to this file (mode 0600) instead of stdout; "
+                          "for running as a service, so the token never lands in a log")
 
     gather = sub.add_parser("gather", help="read-only command-center terminal (one frame with --once)")
     gather.add_argument("--root", default=None, help="root dir (default: UNIMATRIX_ROOT or cwd)")
@@ -225,7 +228,7 @@ def main(argv: Optional[list] = None, transport=None) -> int:
             db=Path(args.db) if getattr(args, "db", None) else None,
             transport=transport,
         )
-        return run_web(app, port=args.port)
+        return run_web(app, port=args.port, url_file=args.url_file)
 
     if args.command == "sessions":
         for session_id in store.list_ids():

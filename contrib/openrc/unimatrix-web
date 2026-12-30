@@ -1,0 +1,41 @@
+#!/sbin/openrc-run
+# OpenRC service for the Unimatrix web UI (optional; Artix, Alpine, Gentoo).
+# Nothing in The Collective needs a service: `unimatrix web` can simply be
+# run by hand. This keeps it running for one user, loopback only.
+#
+#   install -m 755 contrib/openrc/unimatrix-web /etc/init.d/unimatrix-web
+#   install -m 644 contrib/openrc/unimatrix-web.conf /etc/conf.d/unimatrix-web   # set UNIMATRIX_USER etc.
+#   rc-service unimatrix-web start ; rc-update add unimatrix-web default
+#
+# The access URL (with its token) is written to $UNIMATRIX_URL_FILE (mode
+# 0600, owned by the user), never to the log. Stopping sends SIGTERM, which
+# parks running missions; the next start continues them.
+
+description="Unimatrix web UI for The Collective (loopback only)"
+
+: "${UNIMATRIX_USER:?set UNIMATRIX_USER in /etc/conf.d/unimatrix-web}"
+: "${UNIMATRIX_HOME:=/home/${UNIMATRIX_USER}/collective}"
+: "${UNIMATRIX_PORT:=8765}"
+: "${UNIMATRIX_URL_FILE:=/home/${UNIMATRIX_USER}/.config/unimatrix/web-url}"
+: "${UNIMATRIX_WORKSPACE:=/home/${UNIMATRIX_USER}}"
+
+command="${UNIMATRIX_HOME}/bin/unimatrix"
+command_args="web --root ${UNIMATRIX_HOME} --port ${UNIMATRIX_PORT} --url-file ${UNIMATRIX_URL_FILE}"
+command_user="${UNIMATRIX_USER}"
+command_background="yes"
+pidfile="/run/${RC_SVCNAME}.pid"
+directory="${UNIMATRIX_WORKSPACE}"
+output_log="/var/log/${RC_SVCNAME}.log"
+error_log="/var/log/${RC_SVCNAME}.log"
+retry="TERM/20/KILL/5"
+export HOME="/home/${UNIMATRIX_USER}"
+export UNIMATRIX_WORKSPACE
+
+depend() {
+	need localmount
+	after net
+}
+
+start_pre() {
+	checkpath --file --owner "${UNIMATRIX_USER}" --mode 0640 "${output_log}"
+}
