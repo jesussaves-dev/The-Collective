@@ -1284,7 +1284,7 @@ export const SELF_GRANT_LABEL = "approval self-grant (human only)";
 // Approving is a human act; mission control (deploy/run/dispatch/stop/
 // resume/reject/cancel) from inside a session shell would let a drone steer
 // its own mission or start a competing Queen, so it is human-only too.
-const SELF_GRANT_RE = /\bswarm\s+(?:approve|reject|resume|deploy|run|dispatch|stop|cancel)\b|\bdrones?\s+approve\b|\/drones\s+(?:approve|reject|resume|stop|cancel|retry)\b/i;
+const SELF_GRANT_RE = /\bswarm\s+(?:approve|reject|resume|recover|deploy|run|dispatch|stop|cancel)\b|\bdrones?\s+approve\b|\/drones\s+(?:approve|reject|resume|stop|cancel|retry)\b/i;
 
 const LOADER_ENV = /^(?:LD_[A-Z_]+|DYLD_[A-Z_]+|PYTHONPATH|PYTHONSTARTUP|PYTHONHOME|NODE_OPTIONS|NODE_PATH|PERL5LIB|PERL5OPT|RUBYOPT|RUBYLIB|PATH|BASH_ENV|ENV|GIT_SSH|GIT_SSH_COMMAND|GIT_EXEC_PATH|GIT_EDITOR|GIT_PAGER|EDITOR|VISUAL|PAGER)=/;
 const INTERPRETERS = new Set(["python", "python3", "python2", "node", "deno", "bun", "perl", "ruby", "php", "lua", "osascript"]);

@@ -1260,6 +1260,12 @@ def serve(app: WebApp, port: int = 8765):
 def run_web(app: WebApp, port: int = 8765) -> int:
     server, _token, url = serve(app, port=port)
     print(f"Unimatrix web: {url}")
+    try:  # continue missions whose runner ended (crash, shutdown, machine restart)
+        recovered = app.mission_hub().recover()
+        if recovered:
+            print(f"Continuing {len(recovered)} mission(s): {', '.join(recovered)}")
+    except Exception as exc:  # recovery must never keep the UI from starting
+        print(f"Mission recovery skipped: {type(exc).__name__}")
     print("Loopback only. Ctrl-C to stop; the server exists only while this runs.")
     try:
         server.serve_forever()

@@ -251,14 +251,29 @@ class MissionHub:
         return code, out
 
     def shutdown(self) -> None:
-        """Graceful checkpoint on process exit: stop local runners; their
-        drones are terminated and tasks return to pending (resumable)."""
+        """Graceful checkpoint on process exit: stop local runners (their
+        drones are terminated and tasks return to pending) and park the
+        missions, so the next interface that starts continues them."""
         with self._lock:
             runners = list(self._runners.items())
         for sid, (th, stop) in runners:
             if th.is_alive():
                 stop.set()
-                self.brain.queen_stop(self.store, sid, "interface shut down; resume to continue")
+        for sid, (th, _stop) in runners:
+            th.join(timeout=15)
+            self.brain.queen_park(self.store, sid, "interface shut down")
+
+    def recover(self) -> list:
+        """Continue missions whose runner ended (crash, shutdown, machine
+        restart). Missions a human stopped stay stopped. Opt out with
+        autoResumeMissions false in borg-settings.json."""
+        if self.settings().get("autoResumeMissions") is False:
+            return []
+        sids = self.brain.queen_recover(self.store)
+        for sid in sids:
+            self._emit(sid, {"type": "recovered"})
+            self.start(sid)
+        return sids
 
 
 def _reference(text: Any, limit: int = 1500) -> str:

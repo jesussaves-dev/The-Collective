@@ -3824,7 +3824,7 @@ _S_SAFE_GIT_READ_SUBCMDS = frozenset({
     "ls-files", "ls-tree", "blame", "cat-file", "merge-base", "shortlog",
     "grep",
 })
-_S_SELF_GRANT_RE = _lazy_re(r"\bswarm\s+(?:approve|reject|resume|deploy|run|dispatch|stop|cancel)\b|\bdrones?\s+approve\b"
+_S_SELF_GRANT_RE = _lazy_re(r"\bswarm\s+(?:approve|reject|resume|recover|deploy|run|dispatch|stop|cancel)\b|\bdrones?\s+approve\b"
                               r"|/drones\s+(?:approve|reject|resume|stop|cancel|retry)\b", re.I)
 
 
@@ -4762,13 +4762,74 @@ def _find_task(sw, task_id):
     return None, None
 
 
+_BOOT_ID = None
+
+
+def _boot_id():
+    """This boot of this machine (a pid from an earlier boot is meaningless)."""
+    global _BOOT_ID
+    if _BOOT_ID is None:
+        try:
+            _BOOT_ID = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        except OSError:
+            _BOOT_ID = ""
+    return _BOOT_ID
+
+
+def _proc_start(pid):
+    """Kernel start time of a process (guards against pid reuse), or None."""
+    try:
+        return Path(f"/proc/{int(pid)}/stat").read_text().rsplit(")", 1)[1].split()[19]
+    except (OSError, ValueError, IndexError, TypeError):
+        return None
+
+
+def _process_identity(pid):
+    return {"pid": int(pid), "boot": _boot_id(), "start": _proc_start(pid)}
+
+
+def _same_live_process(ident):
+    """True only if `ident` names a process that is still the same one."""
+    if not isinstance(ident, dict) or not isinstance(ident.get("pid"), int):
+        return False
+    if ident.get("boot") and _boot_id() and ident["boot"] != _boot_id():
+        return False  # the machine restarted since
+    start = _proc_start(ident["pid"])
+    if start is None:
+        return False
+    return ident.get("start") in (None, start)
+
+
+def _reap_orphan_drone(t):
+    """A drone whose owner died keeps running unsupervised: end it (and its
+    process group) before the task goes back to pending, so a resumed
+    mission never has two drones on one task."""
+    ident = t.get("drone")
+    if not _same_live_process(ident):
+        return
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(ident["pid"], sig)
+        except (OSError, ProcessLookupError):
+            try:
+                os.kill(ident["pid"], sig)
+            except OSError:
+                return
+        for _ in range(20):
+            if not _same_live_process(ident):
+                return
+            time.sleep(0.05)
+
+
 def _reset_stale_running(sw):
     for _w, t in _all_tasks(sw):
         if t.get("status") == "running" and not _is_live_owner(t):
+            _reap_orphan_drone(t)
             t["status"] = "pending"
             _clear_ownership(t)
             t.pop("startedAt", None)
             t.pop("jobId", None)
+            t.pop("drone", None)
 
 
 def _live_running_count(sw):
@@ -4943,6 +5004,7 @@ def borg_settings(store=None):
     if isinstance(v, int) and not isinstance(v, bool) and v > 0:
         out["globalMaxTokensPerDay"] = v
     out["allowUnmeteredDrones"] = raw.get("allowUnmeteredDrones") is True
+    out["autoResumeMissions"] = raw.get("autoResumeMissions") is not False
     return out
 
 
@@ -5342,6 +5404,15 @@ def _queen_execute(store, sid, task_id, prompt_text, timeout_s=None, run_stop=No
         return {"ok": False, "outcome": "failed", "reason": f"could not start drone: {e}"}
     with _queen_children_lock:
         _queen_children.add(proc)
+    try:  # so a later owner can reap it if this process dies
+        with _SwarmLock(store):
+            sw_b = _load_swarm(store, sid)
+            _wb, tb = _find_task(sw_b, task_id) if sw_b else (None, None)
+            if tb is not None and tb.get("status") == "running":
+                tb["drone"] = _process_identity(proc.pid)
+                _save_swarm(store, sw_b)
+    except _QueenLockUnavailable:
+        pass
     result = {}
     try:
         try:
@@ -5647,6 +5718,92 @@ def queen_run(store, sid, timeout=None, run_stop=None, on_event=None, layout=Non
     store = Path(store)
     stop = run_stop or _queen_stop
     dispatched = 0
+    _queen_mark_runner(store, sid, True)
+    try:
+        return _queen_run_loop(store, sid, timeout, stop, on_event, layout)
+    finally:
+        _queen_mark_runner(store, sid, False)
+
+
+def _queen_mark_runner(store, sid, running):
+    """Record which process drives a mission, so after a crash or restart the
+    next interface can tell a dead runner from a live one."""
+    try:
+        with _SwarmLock(store):
+            sw = _load_swarm(store, sid)
+            if sw is None:
+                return
+            if running:
+                sw["runner"] = {**_process_identity(os.getpid()), "at": _iso_now()}
+                sw.pop("parked", None)
+            elif isinstance(sw.get("runner"), dict) and sw["runner"].get("pid") == os.getpid():
+                sw.pop("runner", None)
+            _save_swarm(store, sw)
+    except _QueenLockUnavailable:
+        pass
+
+
+def queen_park(store, sid, reason="interface shut down"):
+    """Mark a mission for continuation by the next interface that starts
+    (graceful shutdown). Unlike a stop, a parked mission resumes by itself."""
+    store = Path(store)
+    with _SwarmLock(store):
+        sw = _load_swarm(store, sid)
+        if sw is None:
+            return 2, {"ok": False, "reason": f"no swarm '{sid}'"}
+        if sw.get("active") and not sw.get("halted") and not sw.get("stopRequested"):
+            sw["parked"] = {"at": _iso_now(), "reason": str(reason)[:160]}
+            sw["lastCheckpoint"] = f"Parked: {str(reason)[:120]}; continues when an interface starts"
+            _save_swarm(store, sw)
+        return 0, {"ok": True, "id": sid}
+
+
+def queen_recover(store):
+    """Missions to continue after a crash, shutdown or machine restart:
+    active, not halted, not stopped by a human, and either parked or driven
+    by a runner that no longer exists. Their stale tasks are reset (orphan
+    drones ended). Returns the mission ids; the caller starts runners."""
+    store = Path(store)
+    out = []
+    if not store.is_dir():
+        return out
+    try:
+        with _SwarmLock(store):
+            for p in sorted(store.glob("*.json")):
+                try:
+                    sw = json.loads(p.read_text())
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(sw, dict) or not sw.get("id"):
+                    continue
+                if not sw.get("active") or sw.get("halted") or sw.get("stopRequested"):
+                    continue
+                runner = sw.get("runner")
+                dead_runner = isinstance(runner, dict) and not _same_live_process(runner)
+                if not (sw.get("parked") or dead_runner):
+                    continue
+                if dead_runner:
+                    # Tasks owned by the dead runner are dead too, however
+                    # fresh their last heartbeat looks.
+                    for _w, t in _all_tasks(sw):
+                        if t.get("status") == "running" and t.get("ownerPid") == runner.get("pid"):
+                            t.pop("heartbeatAt", None)
+                            t["ownerPid"] = -1
+                _reset_stale_running(sw)
+                if any(t.get("status") == "running" for _w, t in _all_tasks(sw)):
+                    continue  # a live owner elsewhere still has work in flight
+                sw.pop("runner", None)
+                sw.pop("parked", None)
+                sw["lastCheckpoint"] = "Recovered after its runner ended; continuing"
+                _save_swarm(store, sw)
+                out.append(sw["id"])
+    except _QueenLockUnavailable:
+        return out
+    return out
+
+
+def _queen_run_loop(store, sid, timeout, stop, on_event, layout):
+    dispatched = 0
     while not stop.is_set():
         bound = []
         try:
@@ -5935,6 +6092,12 @@ def _queen_command(a, store):
         rc, out = queen_stop(store, a.id, a.reason or "stopped by operator")
     elif a.sw_cmd == "resume":
         rc, out = queen_resume(store, a.id, a.reset_failures)
+    elif a.sw_cmd == "recover":
+        sids = queen_recover(store)
+        out = {"ok": True, "recovered": sids}
+        if a.run:
+            out["runs"] = {sid: queen_run(store, sid, layout=_cli_layout())[1] for sid in sids}
+        rc = 0
     elif a.sw_cmd == "approve":
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
             print(json.dumps({"ok": False, "refused": True,
@@ -5962,13 +6125,13 @@ def _queen_command(a, store):
 def _swarm_command(a):
     """Shared Borg swarm state: same JSON store the OMP extension writes."""
     store = swarm_store_dir()
-    if a.sw_cmd in ("deploy", "dispatch", "run", "cancel", "stop", "resume", "approve", "reject") \
+    if a.sw_cmd in ("deploy", "dispatch", "run", "cancel", "stop", "resume", "approve", "reject", "recover") \
             and os.environ.get("BORG_DRONE") == "1":
         # Defence in depth behind the sandbox and the SELF_GRANT verdict: a
         # drone never steers missions (its own or another's).
         print("brain swarm: mission control is refused inside a drone (BORG_DRONE=1)", file=sys.stderr)
         return 2
-    if a.sw_cmd in ("deploy", "dispatch", "run", "cancel", "stop", "resume", "approve"):
+    if a.sw_cmd in ("deploy", "dispatch", "run", "cancel", "stop", "resume", "approve", "recover"):
         return _queen_command(a, store)
     settings_path = store.parent / "borg-settings.json"
     settings = None
@@ -6186,6 +6349,8 @@ def main(argv=None):
     p.add_argument("id"); p.add_argument("--reset-failures", action="store_true", help="clear a tripped circuit breaker")
     p = sw_sub.add_parser("approve", help="approve one gated task (interactive terminal only; human act)")
     p.add_argument("id"); p.add_argument("task_id")
+    p = sw_sub.add_parser("recover", help="continue missions whose runner ended (crash, shutdown, reboot)")
+    p.add_argument("--run", action="store_true", help="drive the recovered missions in this process")
 
     a = ap.parse_args(argv)
     _root = a.root or os.environ.get("UNIMATRIX_ROOT") or os.environ.get("COLLECTIVE_ROOT") or None
