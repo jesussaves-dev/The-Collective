@@ -190,13 +190,23 @@ def available_backend() -> Optional[str]:
 
 
 def install_refusal(workspace: Path) -> Optional[str]:
-    """A workspace that contains this install could rewrite the sandbox
-    itself, and the next contained command would then run uncontained."""
+    """Workspaces the sandbox will not give a drone: one that overlaps this
+    install (a drone could rewrite the sandbox, and the next contained
+    command would run uncontained), and the operator's home, the filesystem
+    root or a shared temp root (everything they hold would be writable)."""
     workspace = Path(os.path.realpath(workspace))
-    if _under(INSTALL_ROOT, workspace):
-        return (f"the drone workspace {workspace} contains the Collective install running the sandbox "
-                f"({INSTALL_ROOT}); a drone could rewrite the sandbox. Run drones on a separate checkout "
+    install = Path(os.path.realpath(INSTALL_ROOT))
+    if _under(install, workspace) or _under(workspace, install):
+        return (f"the drone workspace {workspace} overlaps the Collective install running the sandbox "
+                f"({install}); a drone could rewrite the sandbox. Run drones on a separate checkout "
                 "(for example `git worktree add ../the-collective-dev`) or run the Collective from another install.")
+    home = Path(os.path.realpath(os.path.expanduser("~")))
+    if workspace == Path("/") or _under(home, workspace):
+        return f"the drone workspace {workspace} is or contains your home directory; give drones a project directory"
+    for h in HIDE_ALWAYS:
+        hp = Path(os.path.realpath(h))
+        if workspace == hp or (h == "/run/user" and _under(workspace, hp)):
+            return f"the drone workspace {workspace} is a shared system directory; give drones a project directory"
     return None
 
 
@@ -250,6 +260,7 @@ ENV_ALLOW = frozenset({
     "CC", "CXX", "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS", "PKG_CONFIG_PATH", "MAKEFLAGS",
     "JAVA_HOME", "GOFLAGS", "GOOS", "GOARCH", "CARGO_TARGET_DIR", "RUSTFLAGS",
     "VIRTUAL_ENV", "CONDA_PREFIX", "PYTHONDONTWRITEBYTECODE", "PYTHONUNBUFFERED",
+    "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
     "BORG_SWARM_ID", "BORG_TASK_ID",
 })
 ENV_ALLOW_PREFIX = ("LC_",)
@@ -265,7 +276,9 @@ def scrubbed_env(base: Optional[dict] = None) -> dict:
     for k, v in src.items():
         if not (k in ENV_ALLOW or k in extra or k.startswith(ENV_ALLOW_PREFIX)):
             continue
-        if k not in extra and SECRET_ENV.search(k):
+        # Names on the allowlist are known not to be credentials (SSL_CERT_FILE,
+        # GIT_AUTHOR_NAME); only prefix matches are screened by the denylist.
+        if k not in ENV_ALLOW and k not in extra and SECRET_ENV.search(k):
             continue
         if URL_WITH_USERINFO.search(v):
             continue
@@ -275,6 +288,18 @@ def scrubbed_env(base: Optional[dict] = None) -> dict:
     return env
 
 
+def _die_with_parent() -> None:
+    """In the launcher child: if whoever started it dies (an abort that kills
+    only the caller), the kernel kills the launcher, and with it the whole
+    contained tree (unshare --kill-child; bwrap --die-with-parent)."""
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.prctl(1, 9, 0, 0, 0)  # PR_SET_PDEATHSIG, SIGKILL
+    except Exception:  # not Linux: the process group is still killed on timeout and on signals
+        pass
+
+
 def run_argv(argv: list, cwd: str, env: dict, timeout: Optional[float] = None, capture: bool = False,
              stdin=None):
     """Run a launcher in its own process group, so a timeout kills the whole
@@ -282,12 +307,19 @@ def run_argv(argv: list, cwd: str, env: dict, timeout: Optional[float] = None, c
     timeout, stdout, stderr)."""
     import signal
     proc = subprocess.Popen(argv, cwd=cwd, env=env, start_new_session=True, stdin=stdin,
+                            preexec_fn=_die_with_parent,
                             stdout=subprocess.PIPE if capture else None,
                             stderr=subprocess.PIPE if capture else None)
     try:
         out, err = proc.communicate(timeout=timeout)
         return proc.returncode, out, err
-    except subprocess.TimeoutExpired:
+    except BaseException as exc:
+        if not isinstance(exc, subprocess.TimeoutExpired):
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            raise
         for sig in (signal.SIGTERM, signal.SIGKILL):
             try:
                 os.killpg(proc.pid, sig)
@@ -303,6 +335,136 @@ def run_argv(argv: list, cwd: str, env: dict, timeout: Optional[float] = None, c
         except subprocess.TimeoutExpired:
             out, err = b"", b""
         return None, out, err
+
+
+def _index_gitlinks(git_dir: Path) -> set:
+    """Paths of gitlink (submodule) entries in a git index, read directly:
+    running git on a drone-touched repo is exactly what must not happen."""
+    import struct
+    try:
+        data = (git_dir / "index").read_bytes()
+    except OSError:
+        return set()
+    if len(data) < 12 or data[:4] != b"DIRC":
+        return set()
+    version, count = struct.unpack(">II", data[4:12])
+    try:
+        cfg = (git_dir / "config").read_text(errors="replace").lower()
+    except OSError:
+        cfg = ""
+    hlen = 32 if "objectformat = sha256" in cfg or "objectformat=sha256" in cfg else 20
+    out: set = set()
+    pos, prev = 12, b""
+    try:
+        for _ in range(count):
+            start = pos
+            mode = struct.unpack(">I", data[pos + 24:pos + 28])[0]
+            pos += 40 + hlen
+            flags = struct.unpack(">H", data[pos:pos + 2])[0]
+            pos += 2
+            if version >= 3 and flags & 0x4000:
+                pos += 2
+            if version == 4:
+                b = data[pos]  # git's offset varint (varint.c)
+                pos += 1
+                strip = b & 0x7F
+                while b & 0x80:
+                    b = data[pos]
+                    pos += 1
+                    strip = ((strip + 1) << 7) + (b & 0x7F)
+                end = data.index(b"\0", pos)
+                name = prev[:len(prev) - strip] + data[pos:end]
+                pos = end + 1
+            else:
+                end = data.index(b"\0", pos)
+                name = data[pos:end]
+                pos = start + ((end - start) // 8 + 1) * 8
+            prev = name
+            if mode >> 12 == 0o16:  # 0160000: gitlink
+                out.add(name.decode("utf-8", "replace"))
+    except (IndexError, ValueError, struct.error):
+        return out
+    return out
+
+
+def _sub_git_fingerprint(path: Path) -> str:
+    """What host git would read from a nested repository's own git dir."""
+    import hashlib
+    h = hashlib.sha256()
+    g = path / ".git"
+    if g.is_file():
+        try:
+            h.update(b"file:" + g.read_bytes()[:4096])
+        except OSError:
+            pass
+    elif g.is_dir():
+        for rel in ("config", "config.worktree", "commondir"):
+            try:
+                h.update(rel.encode() + b":" + (g / rel).read_bytes()[:65536])
+            except OSError:
+                h.update(rel.encode() + b":-")
+        try:
+            h.update(b"hooks:" + "|".join(sorted(os.listdir(g / "hooks"))).encode())
+        except OSError:
+            pass
+    else:
+        return ""
+    return h.hexdigest()
+
+
+def git_snapshot(workspace: Path) -> dict:
+    """The git metadata a contained command must leave as it found it.
+    Missing control directories are created first (empty) so the sandbox can
+    make them read-only: a drone cannot add hooks to a repo that had none."""
+    ws = Path(workspace)
+    git = ws / ".git"
+    snap = {"git": git.is_dir() and not git.is_symlink(), "gitfile": git.is_file(), "commondir": False,
+            "gitlinks": {}}
+    if snap["git"]:
+        for d in ("hooks", "info", "modules", "worktrees"):
+            try:
+                (git / d).mkdir(exist_ok=True)
+            except OSError:
+                pass
+        snap["commondir"] = (git / "commondir").exists()
+        for p in _index_gitlinks(git):
+            snap["gitlinks"][p] = _sub_git_fingerprint(ws / p)
+    return snap
+
+
+def _quarantine(path: Path) -> str:
+    import time as _time
+    dest = path.with_name(f"{path.name}.quarantined-by-borg-{int(_time.time())}")
+    os.rename(path, dest)
+    return str(dest)
+
+
+def git_guard(workspace: Path, before: dict) -> list:
+    """After a contained command: find git metadata the drone planted that
+    host git would run code from, move it aside, and say what was done.
+    Covers a new or replaced repository at the workspace root, a commondir
+    redirect, and nested repositories registered as gitlinks (host
+    `git status` and `git diff` descend into those)."""
+    ws = Path(workspace)
+    git = ws / ".git"
+    notes = []
+    try:
+        if not before["git"] and not before["gitfile"] and (git.exists() or git.is_symlink()):
+            notes.append(f"a new repository appeared at the workspace root; moved to {_quarantine(git)}")
+            return notes
+        if before["git"]:
+            cd = git / "commondir"
+            if not before["commondir"] and (cd.exists() or cd.is_symlink()):
+                notes.append(f"a commondir redirect appeared in .git; moved to {_quarantine(cd)}")
+            for p in _index_gitlinks(git):
+                sub_ = ws / p
+                fp = _sub_git_fingerprint(sub_)
+                if fp and before["gitlinks"].get(p) != fp:
+                    notes.append(f"nested repository {p} (a gitlink) is new or changed; its git dir moved to "
+                                 f"{_quarantine(sub_ / '.git')}")
+    except OSError as exc:
+        notes.append(f"git metadata check failed ({exc}); inspect the workspace before running git there")
+    return notes
 
 
 def collective_hidden_paths(root: Optional[Path] = None) -> list[Path]:
@@ -334,7 +496,11 @@ def run_contained(command: str, workspace: Path, extra_hide: Iterable[Path] = ()
         print("borg-sandbox: no sandbox backend (bubblewrap or unprivileged user namespaces) on this host; "
               "refusing to run unconfined (operator opt-out: BORG_SANDBOX=off)", file=sys.stderr)
         return 126
-    env = scrubbed_env()
+    base = dict(os.environ)
+    if base.get("BORG_CALLER_PATH"):  # the launcher ran with a fixed PATH; the command gets the caller's
+        base["PATH"] = base.pop("BORG_CALLER_PATH")
+    env = scrubbed_env(base)
+    before = git_snapshot(workspace)  # first: it creates missing control dirs the sandbox then protects
     if mode == "off":
         argv = ["bash", "-c", command]
     else:
@@ -344,6 +510,11 @@ def run_contained(command: str, workspace: Path, extra_hide: Iterable[Path] = ()
             print(f"borg-sandbox: refused: {exc}", file=sys.stderr)
             return 126
     rc, _out, _err = run_argv(argv, str(workspace), env, timeout)
+    notes = git_guard(workspace, before)
+    for n in notes:
+        print(f"borg-sandbox: git safety: {n}", file=sys.stderr)
+    if notes:
+        return 125
     return 124 if rc is None else rc
 
 
@@ -371,6 +542,12 @@ def main(argv: Optional[list] = None) -> int:
     if not ws.is_dir():
         print(f"borg-sandbox: workspace {ws} is not a directory", file=sys.stderr)
         return 2
+    import signal
+
+    def _stop(signum, _frame):  # an abort of the launcher ends the contained tree too
+        raise SystemExit(128 + signum)
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, _stop)
     return run_contained(a.command, ws, [Path(h) for h in a.hide], setting, a.timeout)
 
 

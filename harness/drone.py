@@ -239,6 +239,7 @@ def register_drone_tools(registry: ToolRegistry, ctx: DroneContext) -> None:
                 "droneSandbox to \"off\" in borg-settings.json to run unsandboxed.")})
         ctx.authorize(command)
         timeout_seconds = max(5, min(1800, int(timeout_seconds)))
+        before = sandbox.git_snapshot(ctx.cwd)  # first: it creates control dirs the sandbox then protects
         if mode == "sandbox":
             try:
                 argv, env = sandbox.build(backend, command, ctx.cwd, ctx.hidden_paths(), _child_env())
@@ -248,6 +249,10 @@ def register_drone_tools(registry: ToolRegistry, ctx: DroneContext) -> None:
             argv, env = ["bash", "-c", command], _child_env()
         rc, so, se = sandbox.run_argv(argv, str(ctx.cwd), env, timeout_seconds, capture=True,
                                       stdin=subprocess.DEVNULL)
+        notes = sandbox.git_guard(ctx.cwd, before)
+        if notes:
+            return json.dumps({"exit": rc, "error": "git safety: " + "; ".join(notes) +
+                               ". Host git would have run code from this; do not plant git metadata."})
         if rc is None:
             return json.dumps({"exit": None, "error": f"timed out after {timeout_seconds}s"})
         proc = type("Done", (), {"returncode": rc, "stdout": so or b"", "stderr": se or b""})

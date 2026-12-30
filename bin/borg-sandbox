@@ -4,6 +4,12 @@
 # from PATH: a PATH entry inside the drone workspace (an activated virtualenv,
 # node_modules/.bin) would otherwise let a drone plant a fake python3 that
 # runs this launcher uncontained.
+# Nothing below may come from the caller's PATH (a drone could have put a
+# fake readlink or dirname on it); the contained command gets it back.
+BORG_CALLER_PATH=$PATH
+export BORG_CALLER_PATH
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
 script=$(readlink -f "$0")
 py=${BORG_PYTHON:-}
 if [ -z "$py" ]; then

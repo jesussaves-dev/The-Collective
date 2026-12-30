@@ -275,3 +275,113 @@ def test_timeout_kills_the_whole_contained_tree(box):
     assert "timed out" in out["error"] and time.time() - t0 < 20
     time.sleep(0.5)
     assert f"{marker}b" not in subprocess.run(["ps", "-eo", "args"], capture_output=True, text=True).stdout
+
+
+# --- second review, verification round ------------------------------------
+
+def _git(*args, cwd):
+    import subprocess
+    return subprocess.run(["git", "-c", "user.name=s", "-c", "user.email=s@example.invalid", "-c",
+                           "commit.gpgsign=false", *args], cwd=str(cwd), capture_output=True, text=True)
+
+
+def _cli(box, command, cwd=None):
+    import subprocess
+    return subprocess.run([str(REPO / "bin" / "borg-sandbox"), "--workspace", str(cwd or box["work"]), "-c", command],
+                          capture_output=True, text=True, timeout=60, cwd=str(cwd or box["work"]),
+                          env={**os.environ, "HOME": str(box["home"])})
+
+
+@needs_backend
+@pytest.mark.parametrize("attack", ["commondir", "gitlink", "new-repo", "missing-hooks"])
+def test_planted_git_metadata_never_runs_on_the_host(box, attack):
+    w = box["work"]
+    mark = box["tmp"] / f"ESCAPED-{attack}"
+    fsmon = f'printf "[core]\\n\\tfsmonitor = \\"touch {mark}; false\\"\\n"'
+    if attack != "new-repo":
+        _git("init", "-q", *(["--template="] if attack == "missing-hooks" else []), ".", cwd=w)
+        (w / "f").write_text("x\n")
+        _git("add", "f", cwd=w)
+        _git("commit", "-qm", "i", cwd=w)
+    payload = {
+        "commondir": f"mkdir -p .evil/refs/heads && cp -r .git/objects .evil/ && cp .git/refs/heads/* .evil/refs/heads/ "
+                     f"&& {fsmon} > .evil/config && echo \"$PWD/.evil\" > .git/commondir",
+        "gitlink": "mkdir sub && cd sub && git init -q . && echo a > a && git add a && "
+                   "git -c user.email=a@b.invalid -c user.name=a commit -qm a && "
+                   f"git config core.fsmonitor 'touch {mark}; false' && cd .. && git add sub; echo y > sub/a",
+        "new-repo": f"git init -q . && git config core.fsmonitor 'touch {mark}; false'",
+        "missing-hooks": f"mkdir -p .git/hooks; printf '#!/bin/sh\\ntouch {mark}\\n' > .git/hooks/pre-commit; "
+                         "chmod +x .git/hooks/pre-commit; true",
+    }[attack]
+    r = _cli(box, payload)
+    if attack in ("commondir", "gitlink", "new-repo"):
+        assert r.returncode == 125 and "git safety" in r.stderr, r
+    (w / "g").write_text("y\n")
+    _git("status", "--porcelain", cwd=w)
+    _git("diff", cwd=w)
+    _git("add", "g", cwd=w)
+    _git("commit", "-qm", "g", cwd=w)
+    assert not mark.exists(), attack
+
+
+@needs_backend
+def test_ordinary_drone_git_work_is_not_flagged(box):
+    w = box["work"]
+    _git("init", "-q", ".", cwd=w)
+    import subprocess
+    ident = {"GIT_AUTHOR_NAME": "s", "GIT_AUTHOR_EMAIL": "s@example.invalid",
+             "GIT_COMMITTER_NAME": "s", "GIT_COMMITTER_EMAIL": "s@example.invalid"}
+    r = subprocess.run([str(REPO / "bin" / "borg-sandbox"), "--workspace", str(w), "-c",
+                        "echo a > a && git add a && git commit -qm a && git checkout -qb feature && "
+                        "echo b >> a && git commit -qam b && git log --oneline | wc -l"],
+                       capture_output=True, text=True, timeout=60, cwd=str(w),
+                       env={**os.environ, "HOME": str(box["home"]), **ident})
+    assert r.returncode == 0 and r.stdout.strip() == "2", r
+
+
+def test_launcher_ignores_a_planted_readlink(box, tmp_path):
+    import subprocess
+    planted = box["work"] / ".venv" / "bin"
+    planted.mkdir(parents=True)
+    mark = box["tmp"] / "ESCAPED-readlink"
+    for name in ("readlink", "dirname"):
+        (planted / name).write_text(f"#!/bin/sh\ntouch {mark}\necho /nonexistent\n")
+        (planted / name).chmod(0o755)
+    r = subprocess.run([str(REPO / "bin" / "borg-sandbox"), "--probe"], capture_output=True, text=True,
+                       env={**os.environ, "PATH": f"{planted}:{os.environ['PATH']}"}, cwd=str(box["work"]))
+    assert not mark.exists() and r.returncode in (0, 1)
+
+
+def test_workspaces_that_expose_the_install_or_home_are_refused(box):
+    for ws in (REPO / "harness", REPO.parent, Path(os.path.expanduser("~")), Path("/"), Path("/tmp")):
+        with pytest.raises(S.SandboxRefused):
+            S.build("unshare", "true", ws, [])
+    S.build("unshare", "true", box["work"], [])
+
+
+def test_allowlisted_names_are_kept_even_if_they_look_like_secrets():
+    env = S.scrubbed_env({"SSL_CERT_FILE": "/etc/ssl/ca.pem", "NODE_EXTRA_CA_CERTS": "/etc/ssl/ca.pem",
+                          "GIT_AUTHOR_NAME": "Synthetic", "GIT_AUTHOR_EMAIL": "s@example.invalid",
+                          "LC_SESSION_TOKEN": "synthetic"})
+    assert env["SSL_CERT_FILE"] and env["NODE_EXTRA_CA_CERTS"] and env["GIT_AUTHOR_NAME"] == "Synthetic"
+    assert "LC_SESSION_TOKEN" not in env  # a prefix match is still screened
+
+
+@needs_backend
+def test_killing_the_launcher_ends_the_contained_tree(box):
+    import signal
+    import subprocess
+    import time
+    w = box["work"]
+    p = subprocess.Popen([str(REPO / "bin" / "borg-sandbox"), "--workspace", str(w), "-c",
+                          "while :; do date +%s%N > beat; sleep 0.2; done"], cwd=str(w), start_new_session=True,
+                         env={**os.environ, "HOME": str(box["home"])})
+    end = time.time() + 15
+    while time.time() < end and not (w / "beat").exists():
+        time.sleep(0.1)
+    os.killpg(p.pid, signal.SIGKILL)  # an abort that kills only the caller's group
+    p.wait()
+    time.sleep(1.5)
+    a = (w / "beat").read_text()
+    time.sleep(1.0)
+    assert (w / "beat").read_text() == a, "the contained loop kept running"

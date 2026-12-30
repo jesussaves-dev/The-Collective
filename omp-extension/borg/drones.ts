@@ -24,6 +24,7 @@ import {
   dronePathArgs,
   droneOpaquePath,
   droneReadRefusal,
+  droneWritePathArgs,
   authorizeEval,
   effectivePolicy,
   noteWriterModel,
@@ -1579,6 +1580,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
    * workspace, reads stay out of home, /proc and the Collective's data. */
   function droneFileRefusal(toolName: string, cls: string, input: Record<string, unknown>, ctx: unknown): string | null {
     const paths = dronePathArgs(input);
+    const writes = new Set(droneWritePathArgs(input));
     if (cls === "write" && paths.length === 0) return `Drone ${toolName} refused: no target path to check`;
     const cwd = realOrSelf(cwdOf(ctx));
     const store = swarmDirOf();
@@ -1588,8 +1590,10 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     // they drop out (the write must be inside the workspace anyway). Reads:
     // every root applies; the workspace itself is always readable.
     const writeRoots = all.filter(p => p !== cwd && !cwd.startsWith(`${p}/`));
-    for (let raw of paths) {
-      if (raw.startsWith("file://")) {
+    for (const original of paths) {
+      let raw = original;
+      if (/^file:\/\//i.test(raw)) {
+        raw = `file://${raw.slice(7)}`;
         try { raw = fileURLToPath(raw); } catch { return `Drone ${toolName} refused: unreadable file URL (${raw})`; }
       } else if (cls !== "write" && /^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) {
         continue; // a web address in a read tool is not a local path
@@ -1597,7 +1601,8 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
       const opaque = droneOpaquePath(raw);
       if (opaque) return `Drone ${toolName} refused: ${opaque} (${raw})`;
       const target = realOrSelf(raw.startsWith("/") ? raw : join(cwd, raw));
-      const why = cls === "write" ? droneWriteRefusal(target, cwd, writeRoots) : droneReadRefusal(target, cwd, all);
+      const isWrite = cls === "write" || writes.has(original);
+      const why = isWrite ? droneWriteRefusal(target, cwd, writeRoots) : droneReadRefusal(target, cwd, all);
       if (why) return `Drone ${toolName} refused: ${why}`;
     }
     return null;
@@ -1638,6 +1643,15 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
           ? (typeof input.command === "string" ? input.command : "")
           : (typeof input.code === "string" ? input.code : "");
         if (toolName === "bash") {
+          // The contained executor's writable root is the directory bash runs
+          // in: a drone may not choose another one.
+          for (const k of ["cwd", "workdir", "working_dir", "workingDirectory", "dir", "directory"]) {
+            const v = input[k];
+            if (v === undefined || v === null || v === "") continue;
+            const want = realOrSelf(cwdOf(ctx));
+            const got = typeof v === "string" ? realOrSelf(v.startsWith("/") ? v : join(want, v)) : "";
+            if (got !== want) return { block: true, reason: `Drone bash refused: it runs in the workspace (${want}), not in ${String(v)}` };
+          }
           const c = containDroneBash(payload);
           if ("refuse" in c) return { block: true, reason: c.refuse };
           payload = c.inner;

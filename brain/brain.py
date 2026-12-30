@@ -3825,7 +3825,9 @@ _S_SAFE_GIT_READ_SUBCMDS = frozenset({
     "grep",
 })
 _S_SELF_GRANT_RE = _lazy_re(r"\bswarm\s+(?:approve|reject|resume|recover|deploy|run|dispatch|stop|cancel)\b|\bdrones?\s+approve\b"
-                              r"|/drones\s+(?:approve|reject|resume|stop|cancel|retry)\b|\bswarm\s+\$", re.I)
+                              r"|/drones\s+(?:approve|reject|resume|stop|cancel|retry)\b|\bswarm\s+\$"
+                              # a mission verb the shell builds at run time: substitution, glob, brace, xargs
+                              r"|\bbrain\b[^|;&\n]*\bswarm\s+[^\s|;&]*[`$*?\[{]|\bxargs\b[^|;&\n]*\bswarm\b", re.I)
 _S_QUOTES_RE = _lazy_re(r"[\"'\\]")
 
 
@@ -5797,8 +5799,9 @@ def queen_run(store, sid, timeout=None, run_stop=None, on_event=None, layout=Non
     dispatched = 0
     other = _queen_mark_runner(store, sid, True)
     if other:
-        return 3, {"ok": False, "refused": True,
-                   "reason": f"mission {sid} is already driven by a live runner (pid {other.get('pid')})"}
+        why = (f"mission {sid} is already driven by a live runner (pid {other.get('pid')})" if other.get("pid")
+               else f"mission {sid}: the mission store is locked, so its runner cannot be checked; try again")
+        return 3, {"ok": False, "refused": True, "reason": why}
     try:
         return _queen_run_loop(store, sid, timeout, stop, on_event, layout)
     finally:
@@ -5823,7 +5826,8 @@ def _queen_mark_runner(store, sid, running):
                 sw.pop("runner", None)
             _save_swarm(store, sw)
     except _QueenLockUnavailable:
-        pass
+        if running:  # cannot tell who drives it: do not risk a second runner
+            return {"pid": None, "reason": "store lock unavailable"}
     return None
 
 

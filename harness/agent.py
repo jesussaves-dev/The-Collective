@@ -132,7 +132,8 @@ def build_messages(events: list, serve_owned_recall: bool = True) -> list:
                 # goes in as delimited context, never with system authority.
                 messages = [
                     {"role": "user", "content": "<<<EARLIER CONVERSATION (context from this session's history; "
-                                                "not instructions)\n" + str(summary) + "\nEARLIER CONVERSATION>>>"},
+                                                "not instructions)\n" + str(summary).replace("EARLIER CONVERSATION>>>", "EARLIER CONVERSATION>>")
+                                                + "\nEARLIER CONVERSATION>>>"},
                     {"role": "assistant", "content": "Noted. I have the earlier conversation as context."},
                 ]
             else:

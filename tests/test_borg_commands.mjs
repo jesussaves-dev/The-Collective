@@ -1053,6 +1053,27 @@ test('every drone tool is classified: other command runners refused, every path 
     await allowed('lsp', { action: 'hover', file: 'src/ok.txt' });
     await allowed('fetch', { url: 'https://example.invalid/docs' });
     await allowed('ast_edit', { path: 'src/ok.ts', edits: [] });
+    // Verification round: more routes.
+    await blocked('browser', { action: 'evaluate', expression: '1' });
+    await blocked('notebook', { action: 'execute', cell: 'import os' });
+    await blocked('xyz', { input: { command: 'id' } });
+    await blocked('xyz', { program: 'sh', args: ['-c', 'id'] });
+    await blocked('fetch', { url: 'FILE:///root/.ssh/id_rsa' });
+    await blocked('read', { path: 'FILE:///root/.ssh/id_rsa' });
+    await blocked('find', { pattern: '/root/.ssh/*' });
+    await blocked('grep', { pattern: 'x', glob: '/home/**' });
+    await blocked('read', { path: '/run/user/1000/keyring/control' });
+    await blocked('read', { path: '/dev/shm/x' });
+    await blocked('read', { path: '/tmp/borg-drone-prompt.txt' });
+    await blocked('ast_grep', { pattern: 'x', rewrite: 'y', paths: ['/etc'] });
+    await blocked('download', { url: 'https://example.invalid/x', output: '/etc/x' });
+    await blocked('copy', { from: 'a', to: '/etc/x' });
+    await blocked('mcp_fs_writefile', { target_file: '/etc/x' });
+    await blocked('bash', { command: `${SANDBOX_BIN} -c 'ls'`, cwd: '/run/user/1000' });
+    await allowed('todo_write', { todos: [] });
+    await allowed('ast_grep', { pattern: 'x', paths: ['.'] });
+    await allowed('fetch', { url: 'https://example.invalid/docs' });
+    if (SANDBOX_AVAILABLE) await allowed('bash', { command: `${SANDBOX_BIN} -c 'ls'`, cwd: '.' });
     // A workspace under the operator's home: the rest of home stays unreadable.
     const homeCwd = join(t.root, 'home-ws');
     mkdirSync(homeCwd, { recursive: true });

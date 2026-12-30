@@ -1284,7 +1284,7 @@ export const SELF_GRANT_LABEL = "approval self-grant (human only)";
 // Approving is a human act; mission control (deploy/run/dispatch/stop/
 // resume/reject/cancel) from inside a session shell would let a drone steer
 // its own mission or start a competing Queen, so it is human-only too.
-const SELF_GRANT_RE = /\bswarm\s+(?:approve|reject|resume|recover|deploy|run|dispatch|stop|cancel)\b|\bdrones?\s+approve\b|\/drones\s+(?:approve|reject|resume|stop|cancel|retry)\b|\bswarm\s+\$/i;
+const SELF_GRANT_RE = /\bswarm\s+(?:approve|reject|resume|recover|deploy|run|dispatch|stop|cancel)\b|\bdrones?\s+approve\b|\/drones\s+(?:approve|reject|resume|stop|cancel|retry)\b|\bswarm\s+\$|\bbrain\b[^|;&\n]*\bswarm\s+[^\s|;&]*[`$*?[{]|\bxargs\b[^|;&\n]*\bswarm\b/i;
 /** Mission control in a command, also when quoting hides the verb. Mirrors brain.py _s_self_grant. */
 function selfGrant(text: string): boolean {
   return SELF_GRANT_RE.test(text) || SELF_GRANT_RE.test(text.replace(/["'\\]/g, ""));
@@ -1531,10 +1531,17 @@ const DRONE_WRITE_TOOLS = new Set(["write", "edit", "multiedit", "multi_edit", "
 const DRONE_EXEC_TOOLS = new Set(["python", "ipython", "ssh", "shell", "sh", "exec", "terminal", "repl", "js",
   "javascript", "node", "run", "run_command", "jupyter", "kernel"]);
 const EXEC_NAME = /(^|[_-])(exec|execute|shell|bash|python|ssh|eval|repl|terminal|script|cmd|command|spawn|process|run|kernel)([_-]|$)/;
-const WRITE_NAME = /(^|[_-])(write|edit|patch|rename|move|mv|delete|remove|rm|mkdir|create|save|replace|apply|upload)([_-]|$)/;
+const WRITE_NAME = /(write|edit|patch|rename|move|delete|remove|mkdir|create|save|replace|apply|upload|download|copy)|(^|[_-])(mv|rm|cp)([_-]|$)/;
+const WRITE_FLAG = /^(rewrite|replace|replacement|apply|write|fix|in_?place)$/i;
+const ACTION_RUN = /^(eval|evaluate|execute|exec|run|script|javascript|js)/i;
 const LSP_WRITE_ACTION = /rename|code_?action|format|fix|apply|edit|organize/i;
-const PATH_KEY = /^(path|paths|file|files|file_?path|filepath|filename|notebook_?path|target|target_?path|destination|dest|dir|directory|cwd|uri|old_?path|new_?path|source|src)$/i;
-const CODE_KEY = /^(command|cmd|code|script|source_?code|cell|cells)$/i;
+const PATH_KEY = /^(path|paths|file|files|file_?path|filepath|filename|notebook_?path|target|target_?path|destination|dest|dir|directory|cwd|workdir|working_?dir(ectory)?|uri|old_?path|new_?path|source|src|output|output_?path|out_?file|out)$/i;
+const CODE_KEY = /^(command|commands|cmd|code|script|source_?code|cell|cells|program|argv|args|exec|shell)$/i;
+const URL_KEY = /^(url|uri|href|link)$/i;
+/** Keys that name where a tool puts its output: always checked as writes. */
+const WRITE_KEY = /^(output|output_?path|out_?file|out|destination|dest|to|target|target_?path|target_?file|new_?path)$/i;
+const GLOB_KEY = /^(glob|globs|include|exclude|pattern)$/i;
+const NOTEBOOK_RUN = /exec|run|kernel|evaluate/i;
 
 export function classifyDroneTool(toolName: string, input: Record<string, unknown>): DroneToolClass {
   const n = String(toolName ?? "").toLowerCase();
@@ -1545,24 +1552,61 @@ export function classifyDroneTool(toolName: string, input: Record<string, unknow
     const action = [input.action, input.op, input.operation, input.method].find(v => typeof v === "string") as string | undefined;
     return action && LSP_WRITE_ACTION.test(action) ? "write" : "other";
   }
+  const action = [input.action, input.op, input.operation, input.mode, input.method].find(v => typeof v === "string") as string | undefined;
+  if (action && ACTION_RUN.test(action)) return "exec";
+  if (n.startsWith("notebook") || n === "jupyter") {
+    const action = [input.action, input.op, input.mode, input.operation].find(v => typeof v === "string") as string | undefined;
+    if ((action && NOTEBOOK_RUN.test(action)) || input.execute === true || input.run === true) return "exec";
+  }
+  // Task lists and plans are the agent's own notes, not files.
+  if (/^todo/.test(n) || n === "plan" || n === "update_plan") return "other";
   if (DRONE_WRITE_TOOLS.has(n) || WRITE_NAME.test(n)) return "write";
-  // A tool we do not know that carries code to run is a command runner.
-  for (const [k, v] of Object.entries(input ?? {})) if (CODE_KEY.test(k) && typeof v === "string" && v.trim()) return "exec";
+  for (const [k, v] of Object.entries(input ?? {})) if (WRITE_FLAG.test(k) && v !== undefined && v !== null && v !== false && v !== "") return "write";
+  // A tool we do not know that carries code or a program to run is a command runner.
+  const carriesCode = (o: unknown, depth: number): boolean => {
+    if (depth > 8 || !o || typeof o !== "object") return false;
+    for (const [k, v] of Object.entries(o as Record<string, unknown>)) {
+      if (CODE_KEY.test(k) && ((typeof v === "string" && v.trim()) || (Array.isArray(v) && v.length > 0))) return true;
+      if (v && typeof v === "object" && carriesCode(v, depth + 1)) return true;
+    }
+    return false;
+  };
+  if (carriesCode(input, 0)) return "exec";
   return "other";
 }
 
 /** Every path-like string in a tool's input (nested edits included). */
 export function dronePathArgs(input: unknown, depth = 0): string[] {
   const out: string[] = [];
-  if (depth > 4 || input === null || typeof input !== "object") return out;
+  if (depth > 8 || input === null || typeof input !== "object") return out;
   for (const [k, v] of Object.entries(input as Record<string, unknown>)) {
     if (PATH_KEY.test(k)) {
       if (typeof v === "string") out.push(v);
       else if (Array.isArray(v)) for (const x of v) if (typeof x === "string") out.push(x);
+    } else if (URL_KEY.test(k) && typeof v === "string" && /^file:/i.test(v)) {
+      out.push(v); // a file: URL in a fetch-like tool is a local path
+    } else if (GLOB_KEY.test(k) && typeof v === "string" && /^[\/~]/.test(v)) {
+      out.push(v.split(/[*?[{]/)[0] || "/"); // an absolute glob reads from its fixed prefix
+    } else if (WRITE_KEY.test(k) && typeof v === "string") {
+      out.push(v);
     }
     if (v && typeof v === "object") {
       if (Array.isArray(v)) for (const x of v) out.push(...dronePathArgs(x, depth + 1));
       else out.push(...dronePathArgs(v, depth + 1));
+    }
+  }
+  return out;
+}
+
+/** Paths a tool will write to whatever its class: its output keys. */
+export function droneWritePathArgs(input: unknown, depth = 0): string[] {
+  const out: string[] = [];
+  if (depth > 8 || input === null || typeof input !== "object") return out;
+  for (const [k, v] of Object.entries(input as Record<string, unknown>)) {
+    if (WRITE_KEY.test(k) && typeof v === "string") out.push(v);
+    if (v && typeof v === "object") {
+      if (Array.isArray(v)) for (const x of v) out.push(...droneWritePathArgs(x, depth + 1));
+      else out.push(...droneWritePathArgs(v, depth + 1));
     }
   }
   return out;
@@ -1594,7 +1638,15 @@ export function droneReadRefusal(path: string, cwd: string, hiddenRoots: readonl
   const root = norm(cwd);
   const abs = norm(path.startsWith("/") ? path : `${root}/${path}`);
   if (abs === root || abs.startsWith(`${root}/`)) return null;
-  if (abs === "/proc" || abs.startsWith("/proc/")) return "process information is not readable by drones";
+  const under = (p: string) => abs === p || abs.startsWith(`${p}/`);
+  if (under("/proc") || under("/sys") || under("/dev")) return "process and device information is not readable by drones";
+  // What the sandboxed shell cannot see either: shared temp and runtime
+  // directories (other missions' prompt files, agent sockets) and every
+  // user's home directory.
+  for (const p of ["/var/tmp", "/dev/shm", "/run/user", "/home", "/root", "/Users"]) {
+    if (under(p)) return `drones cannot read ${p} outside the workspace`;
+  }
+  if (under("/tmp") && /^\/tmp\/(borg|collective|unimatrix)/i.test(abs)) return "other drones' files in /tmp are not readable";
   for (const h of hiddenRoots) {
     const p = norm(h);
     if (abs === p || abs.startsWith(`${p}/`)) return `drones cannot read ${p} outside the workspace`;
