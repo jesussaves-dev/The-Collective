@@ -1,0 +1,4 @@
+#!/bin/sh
+# Resolve through the ~/.local/bin/brain symlink so $0-relative paths work anywhere.
+script=$(readlink -f "$0")
+exec python3 "$(dirname "$script")/../brain/brain.py" "$@"

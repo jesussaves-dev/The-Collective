@@ -1,0 +1,20 @@
+# private knowledge never committed
+vault/**
+!vault/_meta/
+!vault/_meta/schema.md
+index/
+backups/
+__pycache__/
+*.pyc
+.brain/
+vault/.obsidian/
+vault/.brain/
+# staging/publication safety (never ship runtime state)
+index/
+*.db
+*.db-journal
+metrics.jsonl
+node_modules/
+.env
+*.pem
+*.key

@@ -1,0 +1,58 @@
+# Research — Obsidian second brain for OMP (2026-12-29)
+
+Local host facts (inspected): no Obsidian app/vault installed; `~/collective` empty;
+OMP skills = `~/.omp/agent/skills/<name>/SKILL.md`; Python 3.14 + SQLite 3.55 (FTS5 OK),
+ripgrep 15/16, 15 GiB RAM, Ollama present but **no embedding model** (qwen3:4b only).
+
+## Existing implementations (all MIT, all immature — 0–6 stars, checked via GitHub API)
+
+| Project | Idea | Why not adopt wholesale |
+|---|---|---|
+| seyhunak/mnemosyne | Markdown-canonical, Obsidian-native memory | 1★; own runtime/deps |
+| macbyclp/memorry | SQLite+FTS5 MCP, no LLM/embeddings, optional Obsidian sync | 3★; MCP server = long-lived process |
+| Memstem/memstem | Markdown canonical + SQLite hybrid + MCP, watcher ingestion | 6★; watcher daemon against "no background processes" |
+| AstinSeverino/obsidian-mcp-server | BM25+sqlite-vec hybrid, wikilink graph, RRF | 0★; TypeScript/Node, vectors need embedding model we lack |
+| CoMfUcIoS/second-brain-mcp, remember-md/mcp, debashishthakur/brain-mcp | Read-only MCP over vault | Read-only; MCP overhead vs one CLI call |
+
+Pattern convergence (the useful part): **Markdown files are truth, SQLite is a
+rebuildable derived index, BM25/FTS5 first, vectors optional.** We adopt that
+pattern in one stdlib-only Python file — no daemon, no Node, no API keys.
+
+## Retrieval evidence
+
+- GraphRAG vs plain/hybrid RAG: GraphRAG is *not* generally superior — embedding
+  RAG beat GraphRAG on page-level QA (arXiv:2509.16780: voyage-3-large 99.4% top-10,
+  BM25 a strong baseline); WildGraphBench (arXiv:2602.02053) shows NaiveRAG/BM25
+  competitive, graph methods win mainly on multi-fact aggregation. For a personal
+  notes vault (exact names, error strings, decisions), lexical BM25 matches the
+  query distribution; graph expansion is kept as cheap 1-hop wikilink follow.
+- Hybrid BM25+dense+RRF helps on BEIR-like semantic queries (tiny-hybrid-rag reports
+  Recall@5 ≈0.95 both BM25-only and hybrid on its corpus; hybrid-rag-benchmark on
+  BEIR NFCorpus: hybrid 0.170 vs BM25 0.153 Recall@10 — small gain, needs an
+  embedding model + vector store). Deferred: add embeddings only if Phase-4
+  benchmark on *our* queries shows lexical recall failing.
+- Agent memory papers/systems: Mem0 (2025) token-efficient curated memory beats
+  full-context on LoCoMo/LongMemEval at ~7k tokens vs ~100k+; Letta/MemGPT shows a
+  filesystem + tiered memory (core/archival) reaches 74% LoCoMo with a small model —
+  "filesystem is all you need" for retrieval, curation is the hard part. Hence:
+  retrieve *passages within a token budget*, never whole vault; curate status/type.
+
+## Obsidian itself
+
+Obsidian app is free/proprietary; CLI exists (obsidian.md/cli, incl. headless beta)
+but requires the app. Vault = plain `.md` + optional `.obsidian/` — our system must
+work with Obsidian **closed** (requirement) ⇒ plain Markdown + our own index,
+Obsidian as optional human viewer/editor later. No Obsidian installation made
+(needs user decision; nothing here depends on it).
+
+## Licensing
+
+All borrowed *ideas* are MIT; code here is new, stdlib-only (Python PSF, SQLite
+public domain). No paid APIs, no network at runtime.
+
+## Decision
+
+Markdown vault + SQLite FTS5/BM25 derived index + heading-chunk passages +
+status/recency/project reranking + token budget + flock/atomic writes +
+secret scan. Baselines measured in
+`tests/bench.py` before any future embedding/graph complexity is justified.
