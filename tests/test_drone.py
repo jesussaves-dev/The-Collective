@@ -63,6 +63,15 @@ def test_builder_writes_inside_workspace_and_reports_provider_usage(ws):
     assert all(r["messages"][0]["role"] == "system" for r in fake.requests)
 
 
+def test_retry_accounts_only_the_new_dispatch(ws):
+    with FakeProvider() as fake:
+        for _ in range(2):
+            code, result = run(ws, "WRITE the greeting", fake=fake, swarm="s", task="same")
+            assert code == D.EXIT_DONE
+            assert result["usage"]["promptTokens"] == 240
+            assert result["usage"]["costUsd"] == pytest.approx(0.001)
+
+
 def test_read_only_roles_get_no_write_tools(ws):
     with FakeProvider() as fake:
         code, res = run(ws, "WRITE the greeting", role="auditor", fake=fake)

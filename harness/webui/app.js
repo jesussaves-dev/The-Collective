@@ -650,6 +650,7 @@ async function loadDetail(id) {
 async function refreshSelectedDetail() {
   if (!STATE.selectedMission) return;
   await loadDetail(STATE.selectedMission);
+  renderDrawer();
   if (STATE.view === "command") renderMissionDetail();
 }
 
@@ -761,9 +762,10 @@ function stateTag(state, m) {
   // ACTIVE in the store but with no drone running anywhere and no runner
   // here: deployed without starting, or waiting for another interface.
   if (state === "ACTIVE" && m && m.engaged === false) return tag("STANDBY", "amber");
-  return tag(state || "?", state === "ACTIVE" ? "emerald" : state === "HALTED" ? "crimson" : "");
+  return tag(state || "?", state === "ACTIVE" || state === "COMPLETE" ? "emerald" : state === "HALTED" ? "crimson" : "");
 }
 function taskTone(t) {
+  if (t.rejected || t.status === "cancelled") return "failed";
   if (t.requiresApproval && !t.approved && t.status !== "done" && t.status !== "failed") return "blocked";
   if (t.status === "blocked-approval") return "blocked";
   if (t.status === "running" || t.status === "done" || t.status === "failed") return t.status;
@@ -778,8 +780,7 @@ function statusTag(t) {
 function openMission(id, taskId) {
   STATE.selectedMission = id;
   showView("command");
-  loadDetail(id).then(() => {
-    renderCommand();
+  refreshSelectedDetail().then(() => {
     if (taskId) flashTask(taskId);
   });
 }
@@ -804,7 +805,7 @@ function renderCommand() {
   if (!missions.length) list.appendChild(empty("No missions yet. Deploy one, or ask the Queen to plan one."));
   if (!STATE.selectedMission && missions.length) {
     STATE.selectedMission = (missions.find((m) => m.state === "ACTIVE") || missions[0]).id;
-    loadDetail(STATE.selectedMission).then(renderMissionDetail);
+    refreshSelectedDetail();
   }
   for (const m of missions) {
     const card = el("button", "mission-card" + (m.id === STATE.selectedMission ? " selected" : ""));
@@ -931,7 +932,7 @@ function renderMissionDetail() {
 
 function missionControls(m) {
   const row = el("div", "btn-row");
-  if (m.state !== "HALTED" && !m.running_here) {
+  if ((m.state === "STAGED" || m.state === "ACTIVE") && !m.running_here) {
     const label = m.state === "STAGED" ? "▸ START" : "▸ START RUNNER";
     const b = button(label, "btn", async () => {
       b.disabled = true;

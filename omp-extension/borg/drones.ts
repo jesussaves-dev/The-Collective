@@ -2020,8 +2020,10 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
           lines.push("swarm: idle (default OMP / omp-hybrid / omp-go routing undisturbed)");
         } else {
           const wave = sw.waves[sw.currentWave - 1];
+          const complete = sw.waves.length > 0 && sw.waves.every(w => w.tasks.length > 0 && w.tasks.every(t => t.status === "done"));
+          const status = sw.active ? "ACTIVE" : sw.halted ? "HALTED (blocking)" : complete ? "COMPLETE" : "STAGED";
           lines.push(
-            `swarm: ${sw.id} [${sw.active ? "ACTIVE" : sw.halted ? "HALTED (blocking)" : "STAGED"}] policy=${effectivePolicy(sw.policy, presetOf(ctx))}`,
+            `swarm: ${sw.id} [${status}] policy=${effectivePolicy(sw.policy, presetOf(ctx))}`,
             ...(sw.halted && sw.haltReason ? [`halt reason: ${sw.haltReason}`] : []),
             `goal: ${sw.goal}`,
             `limits: in-flight=${liveSlots.length}/${sw.maxConcurrency}${liveSlots.length ? ` (${liveSlots.map(s => s.jobId || s.requestedName || s.agent).join(", ")})` : ""} | dispatches=${sw.dispatchesUsed}/${sw.maxDispatches} | failures=${sw.failures}/${sw.maxFailures} | autonomy=${sw.autonomy ? "on" : "off"} | review-reserve=${sw.reserveReview}`,

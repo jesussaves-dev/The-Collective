@@ -71,6 +71,8 @@ def test_queen_delegates_and_drones_complete_the_mission(env, monkeypatch):
     assert all(t["status"] == "done" for t in tasks.values()), tasks
     assert (env["work"] / "hello.txt").read_text() == "assimilated\n"
     assert view["usage"]["reported"] == 3
+    assert view["state"] == "COMPLETE"
+    assert hub.list()[0]["state"] == "COMPLETE"
     # The Queen's own provider calls carried the directive as the first message.
     queen_calls = [r for r in fake.requests if any(t["function"]["name"] == "mission_deploy"
                                                    for t in r.get("tools") or [])]

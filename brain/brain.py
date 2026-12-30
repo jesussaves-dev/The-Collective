@@ -3705,12 +3705,17 @@ def _graph_command(a):
             db.close()
 
 def swarm_store_dir():
-    return Path(os.environ.get("BORG_SWARM_DIR") or ROOT / "index" / "swarms")
+    return Path(os.environ.get("BORG_SWARM_DIR") or DB.parent / "swarms")
 
 def _swarm_summary(s):
     state = "ACTIVE" if s.get("active") else "HALTED" if s.get("halted") else "STAGED"
     goal = s.get("goal") if isinstance(s.get("goal"), str) else ""
     waves = s.get("waves") if isinstance(s.get("waves"), list) else []
+    if state == "STAGED" and waves and all(
+            isinstance(w, dict) and w.get("tasks") and
+            all(isinstance(t, dict) and t.get("status") == "done" for t in w["tasks"])
+            for w in waves):
+        state = "COMPLETE"
     return {
         "id": s.get("id"), "state": state, "cwd": s.get("cwd"),
         "goal": goal[:120],
@@ -5117,17 +5122,22 @@ def _global_refusal(sw, store):
     st = borg_settings(store)
     limited = any(x is not None for x in (st["globalMaxCostUsdPerDay"], st["globalMaxTokensPerDay"],
                                          sw.get("maxCostUsd"), sw.get("maxTokens")))
+    # A daily limit the ledger already proves spent is the reported reason,
+    # whatever executor would run the next drone.
+    g = None
+    tokens = 0
+    if st["globalMaxCostUsdPerDay"] is not None or st["globalMaxTokensPerDay"] is not None:
+        g = global_usage(store)
+        if st["globalMaxCostUsdPerDay"] is not None and g["costUsd"] >= st["globalMaxCostUsdPerDay"]:
+            return f"Daily spending limit reached across all missions (${g['costUsd']:.4f} of ${st['globalMaxCostUsdPerDay']:.4f})."
+        tokens = g["promptTokens"] + g["completionTokens"]
+        if st["globalMaxTokensPerDay"] is not None and tokens >= st["globalMaxTokensPerDay"]:
+            return f"Daily token limit reached across all missions ({tokens}/{st['globalMaxTokensPerDay']})."
     if limited and not st["allowUnmeteredDrones"] and not _executor_is_metered(sw, store):
         return ("Spending or token limits are set, but this drone executor does not report usage, so they "
                 "could not be enforced. Use droneExecutor \"unimatrix\", or set allowUnmeteredDrones true.")
-    if st["globalMaxCostUsdPerDay"] is None and st["globalMaxTokensPerDay"] is None:
+    if g is None:
         return None
-    g = global_usage(store)
-    if st["globalMaxCostUsdPerDay"] is not None and g["costUsd"] >= st["globalMaxCostUsdPerDay"]:
-        return f"Daily spending limit reached across all missions (${g['costUsd']:.4f} of ${st['globalMaxCostUsdPerDay']:.4f})."
-    tokens = g["promptTokens"] + g["completionTokens"]
-    if st["globalMaxTokensPerDay"] is not None and tokens >= st["globalMaxTokensPerDay"]:
-        return f"Daily token limit reached across all missions ({tokens}/{st['globalMaxTokensPerDay']})."
     # Drones already in flight have not reported yet: reserve for each the
     # day's average so far. Before any drone has reported there is nothing to
     # average, so only one runs at a time until the first one does.
@@ -5401,7 +5411,7 @@ def _queen_run_subprocess(sw, task, prompt_path, result_path=None, store=None, l
             argv += ["--result", result_path]
         return subprocess.Popen(argv, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                 start_new_session=True)
-    ext = ROOT / "omp-extension" / "second-brain.ts"
+    ext = Path(__file__).resolve().parents[1] / "omp-extension" / "second-brain.ts"
     argv = ["omp", "--profile", os.environ.get("BORG_DRONE_PROFILE", "borgqual"),
             "--no-extensions", "-e", str(ext), "--cwd", str(sw.get("cwd") or ""),
             "-p", f"@{prompt_path}"]
@@ -5410,6 +5420,10 @@ def _queen_run_subprocess(sw, task, prompt_path, result_path=None, store=None, l
     # out-of-workspace writes, and spends only this task's approval.
     env = dict(os.environ, BORG_DRONE="1", BORG_SWARM_ID=str(sw.get("id") or ""),
                BORG_TASK_ID=str(task.get("id") or ""), BORG_SWARM_DIR=str(store or swarm_store_dir()))
+    if layout:
+        for key in ("root", "vault", "db"):
+            if layout.get(key):
+                env[f"UNIMATRIX_{key.upper()}"] = str(layout[key])
     return subprocess.Popen(argv, cwd=cwd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             start_new_session=True)
 
@@ -5478,6 +5492,8 @@ def _queen_execute(store, sid, task_id, prompt_text, timeout_s=None, run_stop=No
         with _SwarmLock(store):
             sw2 = _load_swarm(store, sid)
             if sw2:
+                _w0, t0 = _find_task(sw2, task_id)
+                _ledger_append(store, sid, t0, {"executor": "lost"})
                 _queen_settle(sw2, task_id, "failed", f"could not start drone: {e}")
                 _save_swarm(store, sw2)
         return {"ok": False, "outcome": "failed", "reason": f"could not start drone: {e}"}
@@ -5757,7 +5773,7 @@ def queen_dispatch(store, sid, agent="task", task_text="", timeout=None, run_sto
                 return 2, {"ok": False, "reason": f"no swarm '{sid}'"}
             if sw.get("halted") or not sw.get("active"):
                 return 3, {"ok": False, "reason": sw.get("haltReason") or "swarm not active"}
-            _reset_stale_running(sw)
+            _reset_stale_running(sw, store)
             refusal = _queen_refusal(sw, role, store)
             if refusal:
                 return 3, {"ok": False, "refused": True, "reason": refusal}
@@ -5884,6 +5900,10 @@ def queen_recover(store):
                             t["ownerPid"] = -1
                 _reset_stale_running(sw, store)
                 if any(t.get("status") == "running" for _w, t in _all_tasks(sw)):
+                    # Persist the stale resets (and their ledger rows) even
+                    # though this mission is not recovered yet; otherwise the
+                    # next pass would ledger the same lost drone again.
+                    _save_swarm(store, sw)
                     continue  # a live owner elsewhere still has work in flight
                 sw.pop("runner", None)
                 sw.pop("parked", None)
@@ -5906,7 +5926,7 @@ def _queen_run_loop(store, sid, timeout, stop, on_event, layout):
                     return 2, {"ok": False, "reason": f"no swarm '{sid}'"}
                 if sw.get("halted") or not sw.get("active") or sw.get("stopRequested"):
                     break
-                _reset_stale_running(sw)
+                _reset_stale_running(sw, store)
                 waves = sw.get("waves") or []
                 cur = int(sw.get("currentWave") or 1)
                 if not (1 <= cur <= len(waves)):
@@ -5932,13 +5952,24 @@ def _queen_run_loop(store, sid, timeout, stop, on_event, layout):
                 slots = int(sw.get("maxConcurrency") or 3) - _live_running_count(sw)
                 if slots <= 0:
                     break
-                for t in pending[:slots]:
+                refusal_seen = None
+                for t in pending:
+                    if len(bound) >= slots:
+                        break
                     refusal = _queen_refusal(sw, t.get("role") or "builder", store)
                     if refusal:
+                        # The review reserve refuses only non-review roles:
+                        # skip those tasks so a reviewer later in the wave
+                        # can still spend the reserved slot.
+                        if "reserved for independent review" in refusal:
+                            refusal_seen = refusal
+                            continue
                         sw["lastCheckpoint"] = refusal
                         break
                     _queen_bind_task(sw, t, t.get("prompt") or t.get("title") or t["id"])
                     bound.append((t["id"], t.get("prompt") or t.get("title") or t["id"]))
+                if not bound and refusal_seen:
+                    sw["lastCheckpoint"] = refusal_seen
                 _save_swarm(store, sw)
         except _QueenLockUnavailable as e:
             return 3, {"ok": False, "reason": str(e)}
@@ -5981,13 +6012,21 @@ def queen_cancel(store, sid, task_id):
                 return 3, {"ok": False, "refused": True,
                            "reason": f"task {task_id} already terminal ({task.get('status')})"}
             if task.get("status") == "running":
+                # Stale owner: end the orphan drone and ledger the lost
+                # dispatch, as _reset_stale_running would.
+                _reap_orphan_drone(task)
+                _ledger_append(store, sid, task, {"executor": "lost"})
                 task["status"] = "pending"
                 _clear_ownership(task)
                 task.pop("startedAt", None)
                 task.pop("jobId", None)
-                task.pop("cancelRequested", None)
-                task["note"] = "cancelled by queen (stale owner)"
-                _save_swarm(store, sw)
+                task.pop("drone", None)
+            # An operator cancel holds the task (pending ones included) until
+            # a human resumes the mission; it is never silently re-dispatched.
+            task.pop("cancelRequested", None)
+            task["held"] = True
+            task["note"] = "cancelled by operator; held until resume"
+            _save_swarm(store, sw)
             return 0, {"ok": True, "taskId": task_id, "status": task.get("status")}
     except _QueenLockUnavailable as e:
         return 3, {"ok": False, "refused": True, "reason": str(e)}
@@ -6032,7 +6071,7 @@ def queen_resume(store, sid, reset_failures=False):
             sw["active"] = True
             sw["halted"] = False
             sw["haltReason"] = None
-            _reset_stale_running(sw)
+            _reset_stale_running(sw, store)
             for _w, t in _all_tasks(sw):
                 t.pop("cancelRequested", None)
                 t.pop("held", None)

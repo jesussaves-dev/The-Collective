@@ -80,14 +80,12 @@ def bwrap_argv(command: str, workspace: Path, hide: list[Path]) -> list[str]:
     ws = str(workspace)
     argv = ["bwrap", "--die-with-parent", "--unshare-pid", "--unshare-ipc", "--unshare-uts",
             "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
-    for h in [*map(Path, HIDE_ALWAYS), *hide]:
-        if h.is_dir() and not _under(workspace, h) and not _under(h, workspace):
-            argv += ["--tmpfs", str(h)]
-    # Ancestors of the workspace that must be hidden (e.g. $HOME): a tmpfs
-    # over them, then the workspace bound back on top.
-    for h in [*map(Path, HIDE_ALWAYS), *hide]:
-        if h.is_dir() and h != workspace and workspace in h.parents:
-            argv += ["--tmpfs", str(h)]
+    # Hide ancestors (including /tmp or HOME) before binding back just the
+    # workspace. Paths inside it must instead be masked after the bind.
+    outer = [h for h in [*map(Path, HIDE_ALWAYS), *hide]
+             if h.is_dir() and not _under(h, workspace)]
+    for h in sorted(outer, key=lambda p: len(p.parts)):
+        argv += ["--tmpfs", str(h)]
     argv += ["--bind", ws, ws]
     for h in hide:  # hidden paths inside the workspace (e.g. the Collective's index/)
         if h.is_dir() and workspace in h.parents:

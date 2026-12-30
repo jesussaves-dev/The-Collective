@@ -13,7 +13,10 @@
 
 description="Unimatrix web UI for The Collective (loopback only)"
 
-: "${UNIMATRIX_USER:?set UNIMATRIX_USER in /etc/conf.d/unimatrix-web}"
+# UNIMATRIX_USER is mandatory, but the check lives in start_pre: openrc-run
+# also sources this file for `depend`, `describe` and `status`, and a fatal
+# expansion here would abort those too (and dependency resolution with them).
+: "${UNIMATRIX_USER:=}"
 : "${UNIMATRIX_HOME:=/home/${UNIMATRIX_USER}/collective}"
 : "${UNIMATRIX_PORT:=8765}"
 : "${UNIMATRIX_URL_FILE:=/home/${UNIMATRIX_USER}/.config/unimatrix/web-url}"
@@ -38,5 +41,9 @@ depend() {
 }
 
 start_pre() {
+	if [ -z "${UNIMATRIX_USER}" ]; then
+		eerror "set UNIMATRIX_USER in /etc/conf.d/unimatrix-web"
+		return 1
+	fi
 	checkpath --file --owner "${UNIMATRIX_USER}" --mode 0640 "${output_log}"
 }

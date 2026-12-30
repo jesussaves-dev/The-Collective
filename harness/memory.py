@@ -85,21 +85,16 @@ def resolve_memory_paths(
     1. Explicit arguments (`vault`, `db`)
     2. Environment variables (`UNIMATRIX_VAULT`/`COLLECTIVE_VAULT`,
        `UNIMATRIX_DB`/`COLLECTIVE_DB`)
-    3. Local `<root>/vault` when present (keeps isolated roots & tests isolated)
-    4. `COLLECTIVE_ROOT` when `<root>/vault` does not exist and `COLLECTIVE_ROOT/vault` exists
+    3. The selected root, even before its first vault write.
     """
     eff_root = Path(root) if root is not None else Path(
-        os.environ.get("UNIMATRIX_ROOT") or os.environ.get("COLLECTIVE_ROOT") or os.getcwd()
+        os.environ.get("UNIMATRIX_ROOT") or os.environ.get("COLLECTIVE_ROOT") or Path(__file__).resolve().parents[1]
     )
     vault_env = os.environ.get("UNIMATRIX_VAULT") or os.environ.get("COLLECTIVE_VAULT")
     db_env = os.environ.get("UNIMATRIX_DB") or os.environ.get("COLLECTIVE_DB")
     eff_vault = Path(vault) if vault is not None else (Path(vault_env) if vault_env else None)
     eff_db = Path(db) if db is not None else (Path(db_env) if db_env else None)
 
-    if eff_vault is None and not (eff_root / "vault").is_dir():
-        coll_root = os.environ.get("COLLECTIVE_ROOT")
-        if coll_root and (Path(coll_root) / "vault").is_dir():
-            eff_root = Path(coll_root)
     return eff_root, eff_vault, eff_db
 
 

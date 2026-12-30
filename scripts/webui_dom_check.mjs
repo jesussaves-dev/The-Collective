@@ -56,6 +56,9 @@ async function load(width) {
   });
   const win = dom.window;
   stubMedia(win, width);
+  // Node's fetch validates the signal against its own realm.
+  win.AbortController = globalThis.AbortController;
+  win.AbortSignal = globalThis.AbortSignal;
   win.fetch = (input, init) => fetch(new URL(String(input), base), init);
   win.TextDecoder = TextDecoder;
   win.TextEncoder = TextEncoder;
@@ -116,7 +119,7 @@ async function main() {
   $('#composer-text').value = 'Hello Queen, report status in `code`.';
   $('#composer').dispatchEvent(new win.Event('submit', { cancelable: true, bubbles: true }));
   const reply = await waitFor(() => /SUMMARY/.test(text('#messages')) && text('#messages'), 15000);
-  check('Queen chat streams a reply from the (synthetic) provider', reply, String(reply).slice(-160));
+  check('Queen chat streams a reply from the (synthetic) provider', reply, text('#messages').slice(-160));
   const sessions = await waitFor(() => $('#session-select')?.options.length > 0);
   check('chat created a session that the session list shows', sessions);
 

@@ -73,22 +73,25 @@ What changes for an install at `main` (`a2a7e51`):
 
 Steps:
 
-1. **Back up first.** `cp -a ~/collective/index ~/collective-index-backup-$(date +%F)`.
-   The vault keeps its own history in `vault/.brain/history.git`; note its
-   HEAD too.
-2. Record provenance: `git -C ~/collective rev-parse HEAD`, and confirm
-   `git -C ~/collective status --porcelain` shows nothing unexpected.
-3. Land the branch by your chosen route (review the PR, merge it yourself,
-   or cherry-pick). Do not rewrite shared history.
-4. `brain index --full` is **not** required (no schema change), but is safe.
-5. Restart OMP so the updated extension loads. In a scratch session:
-   `/drones status` shows idle; `brain swarm list` returns JSON.
-6. Optional: create `index/borg-settings.json` to change limits, for
-   example `{"maxCostUsd": 2, "droneExecutor": "unimatrix"}`.
-   `droneExecutor: "unimatrix"` is the executor with the OS sandbox.
-7. Smoke test with one trivial mission in a scratch repository (never your
-   real projects first): `bin/unimatrix web`, deploy a two-task mission,
-   watch it advance, approve one gated task, stop and resume it.
+1. Stop writers (including OMP sessions and any web service). Record the old
+   revision, executable paths, extension path and all root/vault/db overrides.
+   Keep a private, offline snapshot of the complete data tree, including
+   `vault/.brain`, `index/`, sessions, local project registry and any external
+   vault or index. Keep credentials in the existing provider store, not Git.
+2. Stage the candidate in a separate checkout. Never merge unrelated private
+   and sanitized histories to deploy it. Copy the frozen data into a private
+   staging root, without hard links or symlinks back to live state. Keep the
+   original installation intact. Disable mission auto-resume during evaluation.
+3. Point `UNIMATRIX_ROOT` at that staging root for **every** interface; remove
+   stale `COLLECTIVE_*`, `UNIMATRIX_VAULT`, `UNIMATRIX_DB` and `BORG_SWARM_DIR`
+   overrides unless explicitly mapped to staged paths. Use candidate `bin/`
+   first in PATH and load only its `omp-extension/second-brain.ts`.
+4. Compare `brain doctor`, `brain list`, representative searches, objectives,
+   graph counts and `brain swarm list` against the snapshot. Older revisions
+   may not have `swarm`. Rebuild only a disposable copy when testing reindexing.
+5. Test a small mission in a separate scratch workspace, not the install.
+   After approval, repeat the copy from a fresh frozen snapshot before
+   switching the launch paths. Never run both writers against different copies.
 
 Existing missions in `index/swarms/` keep working: unknown fields are
 preserved, plan-supplied approval reasons in *new* missions are ignored.
@@ -110,26 +113,16 @@ missions whose runner ended.
 
 ## Rollback
 
-1. Stop any running `unimatrix web`/`chat` (they checkpoint their missions
-   on exit) and OMP sessions.
-2. `git -C ~/collective checkout <recorded HEAD> -- brain bin omp-extension`
-   (or revert the merge commit). Remove `harness/` and `bin/unimatrix` if
-   you want the old tree exactly.
-3. Missions created under this branch stay readable by the old code (same
-   JSON); to be safe, move them aside:
-   `mkdir -p ~/collective/index/swarms-ascension && mv ~/collective/index/swarms/swarm-*.json ~/collective/index/swarms-ascension/`
-   (only the ones you created during evaluation).
-4. Restore `index/` from step 1 of the migration if anything there looks
-   wrong, then `brain index --full` and `brain doctor`.
-5. Restart OMP; `/drones status` idle, `brain doctor` healthy.
-
-Rollback needs no data migration: the vault format and the index schema are
-unchanged, and the mission store only gained optional fields.
+Stop the candidate and its drones. Preserve its entire data tree separately,
+including unfinished missions and the spending ledger. Restore the old PATH,
+OMP extension, provider settings and data paths together, then restart with
+the untouched old installation. Compare doctor, list and search to the
+pre-switch results. Do not delete new missions or overwrite newly written
+notes: reconcile post-switch work separately before resuming writes.
 
 ## Screenshots of the web views
 
-This container has no browser (the Playwright browser download is blocked
-here), so no screenshots were taken. On a machine with a browser:
+To reproduce the views on a machine with a browser:
 
 ```sh
 python3 -m pip install playwright && python3 -m playwright install chromium
@@ -137,4 +130,4 @@ python3 scripts/screenshot_views.py --out docs/ascension/screenshots
 ```
 
 The script starts `unimatrix web` on a disposable synthetic root and saves
-one PNG per view. It was written here but has **not** been run.
+one PNG per view.

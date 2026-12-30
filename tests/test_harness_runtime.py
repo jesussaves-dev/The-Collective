@@ -10,7 +10,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from harness.agent import AgentError, build_messages, run_agent
-from harness.cli import main
+from harness.cli import main, resolve_root
 from harness.provider import (
     DEFAULT_BASE_URL,
     Provider,
@@ -21,6 +21,22 @@ from harness.sessions import SessionStore
 from harness.tools import ToolRegistry
 
 SECRET = "sk-test-secret-never-leak"
+
+
+def test_workspace_does_not_select_private_state(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("UNIMATRIX_ROOT", raising=False)
+    monkeypatch.delenv("COLLECTIVE_ROOT", raising=False)
+    assert resolve_root() == Path(__file__).resolve().parents[1]
+    monkeypatch.setenv("COLLECTIVE_ROOT", str(tmp_path / "shared"))
+    assert resolve_root() == tmp_path / "shared"
+    monkeypatch.setenv("UNIMATRIX_ROOT", str(tmp_path / "isolated"))
+    assert resolve_root() == tmp_path / "isolated"
+    assert resolve_root("explicit") == tmp_path / "explicit"
+    from harness.memory import resolve_memory_paths
+    (tmp_path / "shared" / "vault").mkdir(parents=True)
+    assert resolve_memory_paths(tmp_path / "explicit")[0] == tmp_path / "explicit"
+    assert resolve_memory_paths()[0] == tmp_path / "isolated"
 
 
 # ---------------------------------------------------------------- fakes

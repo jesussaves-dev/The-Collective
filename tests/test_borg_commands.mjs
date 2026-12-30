@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 const SANDBOX_BIN = fileURLToPath(new URL('../bin/borg-sandbox', import.meta.url));
 const SANDBOX_AVAILABLE = spawnSync(SANDBOX_BIN, ['--probe']).status === 0;
 
-function setupEnv() {
+function setupEnv(sharedDb = false) {
   const root = mkdtempSync(join(tmpdir(), 'collective-borg-'));
   const cwd = join(root, 'workspace', 'demo');
   const notes = join(root, 'vault', 'projects', 'demo');
@@ -24,7 +24,8 @@ function setupEnv() {
   writeFileSync(brainWrapper, `#!/bin/sh\nexec python3 "${join(brainDir, 'brain.py')}" "$@"\n`, { mode: 0o755 });
 
   // Isolated shared swarm store for this harness root (OMP extension + brain CLI read the same dir).
-  process.env.BORG_SWARM_DIR = join(root, 'index', 'swarms');
+  const indexDir = join(root, sharedDb ? 'shared-index' : 'index');
+  process.env.BORG_SWARM_DIR = join(indexDir, 'swarms');
   const env = { ...process.env, BRAIN_NO_METRICS: '1', BRAIN_PROJECT: 'demo' };
   delete env.BRAIN_HOME;
   const runBrain = (...args) =>
@@ -64,7 +65,18 @@ function setupEnv() {
     },
   };
 
-  register(pi);
+  if (sharedDb) {
+    const previous = process.env.UNIMATRIX_DB;
+    delete process.env.BORG_SWARM_DIR;
+    process.env.UNIMATRIX_DB = join(indexDir, 'brain.db');
+    try {
+      register(pi);
+    } finally {
+      if (previous === undefined) delete process.env.UNIMATRIX_DB;
+      else process.env.UNIMATRIX_DB = previous;
+      process.env.BORG_SWARM_DIR = env.BORG_SWARM_DIR;
+    }
+  } else register(pi);
 
   const makeCtx = (overrides = {}) => ({
     cwd,
@@ -93,8 +105,8 @@ function setupEnv() {
 
   return {
     root,
-    swarmDir: join(root, 'index', 'swarms'),
-    indexDir: join(root, 'index'),
+    swarmDir: join(indexDir, 'swarms'),
+    indexDir,
     cwd,
     notes,
     env,
@@ -692,6 +704,20 @@ test('/unimatrix and unimatrix_explore incrementally refresh stale graphs and fa
     assert.match(t.notices.at(-1)?.msg ?? '', /disabled/i);
     const disTool = await t.tools.unimatrix_explore.execute('um-dis-1', { action: 'hubs' }, null, null, ctx);
     assert.notEqual(disTool.details.code, 0);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test('an explicit DB puts OMP and CLI missions beside the same index', async () => {
+  const t = setupEnv(true);
+  try {
+    await t.commands.drones.handler('deploy inspect the demo modules', t.makeCtx());
+    const env = { ...t.env, UNIMATRIX_DB: join(t.indexDir, 'brain.db') };
+    delete env.BORG_SWARM_DIR;
+    const result = spawnSync(join(t.root, 'bin', 'brain'), ['swarm', 'list'], { env, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /inspect the demo modules/);
   } finally {
     t.cleanup();
   }

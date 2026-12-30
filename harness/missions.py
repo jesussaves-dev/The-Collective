@@ -67,6 +67,8 @@ class MissionHub:
         self.store = Path(os.environ.get("BORG_SWARM_DIR") or self.db.parent / "swarms")
         self.workspace = Path(workspace or os.environ.get("UNIMATRIX_WORKSPACE") or os.getcwd())
         self._runners: dict[str, tuple[threading.Thread, threading.Event]] = {}
+        self._pending_restarts: set[str] = set()
+        self._closed = False
         self._lock = threading.Lock()
         self._feed: deque = deque(maxlen=400)
         self._seq = 0
@@ -137,7 +139,7 @@ class MissionHub:
                     tasks.append({k: t.get(k) for k in (
                         "id", "role", "title", "status", "attempts", "note", "model", "executor",
                         "usage", "result", "requiresApproval", "approvalReasons", "approved",
-                        "approvedConsumed", "approvedBy", "held", "startedAt", "finishedAt",
+                        "approvedConsumed", "approvedBy", "rejected", "held", "startedAt", "finishedAt",
                         "ownerSession") if t.get(k) is not None})
                 waves.append({"index": w.get("index"), "name": w.get("name"), "tasks": tasks})
             summary["waves"] = waves
@@ -189,16 +191,31 @@ class MissionHub:
 
     def start(self, sid: str, timeout: Optional[float] = None) -> dict:
         with self._lock:
-            r = self._runners.get(sid)
-            if r and r[0].is_alive():
+            if self._closed:
+                return {"ok": False, "error": "mission hub shut down"}
+            if sid in self._runners:
+                # An approval/resume may arrive after the last dispatch check.
+                # Keep waiters on the same thread across the hand-off.
+                self._pending_restarts.add(sid)
                 return {"ok": True, "already": True}
             stop = threading.Event()
 
             def runner():
                 try:
-                    self.brain.queen_run(self.store, sid, timeout=timeout, run_stop=stop,
-                                         on_event=lambda e: self._emit(sid, e), layout=self.layout())
+                    while True:
+                        self.brain.queen_run(self.store, sid, timeout=timeout, run_stop=stop,
+                                             on_event=lambda e: self._emit(sid, e), layout=self.layout())
+                        with self._lock:
+                            if self._closed or sid not in self._pending_restarts:
+                                self._runners.pop(sid)
+                                return
+                            self._pending_restarts.remove(sid)
+                            stop.clear()  # resume requested after a stop
                 finally:
+                    with self._lock:
+                        if self._runners.get(sid, (None,))[0] is threading.current_thread():
+                            self._runners.pop(sid)
+                            self._pending_restarts.discard(sid)
                     self._emit(sid, {"type": "runner-exit"})
 
             th = threading.Thread(target=runner, name=f"queen-{sid}", daemon=True)
@@ -207,20 +224,60 @@ class MissionHub:
         self._emit(sid, {"type": "started"})
         return {"ok": True}
 
+    def _externally_driven(self, sid: str) -> bool:
+        """True while another process/interface is driving this mission:
+        a task with a live owner, or a runner record for a live foreign pid."""
+        try:
+            sw = self.brain._load_swarm(self.store, sid)
+        except Exception:
+            return False
+        if not sw:
+            return False
+        is_live = getattr(self.brain, "_is_live_owner", None)
+        if callable(is_live):
+            for w in sw.get("waves") or []:
+                for t in w.get("tasks") or []:
+                    if t.get("status") == "running" and is_live(t):
+                        return True
+        runner = sw.get("runner")
+        if isinstance(runner, dict) and runner.get("pid") not in (None, os.getpid()):
+            same_live = getattr(self.brain, "_same_live_process", None)
+            if callable(same_live) and same_live(runner):
+                return True
+        return False
+
     def wait(self, sid: str, seconds: float = 60.0) -> Optional[dict]:
-        with self._lock:
-            r = self._runners.get(sid)
-        if r:
-            r[0].join(timeout=max(0.0, min(seconds, 600.0)))
-        return self.get(sid)
+        """Wait for this mission to settle, whichever process drives it.
+
+        A local runner is joined in slices; with no local runner (another
+        interface started the mission) the store is polled instead of
+        returning a still-running snapshot at once."""
+        deadline = time.monotonic() + max(0.0, min(float(seconds), 600.0))
+        while True:
+            with self._lock:
+                r = self._runners.get(sid)
+            if r and r[0].is_alive():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return self.get(sid)
+                r[0].join(timeout=min(remaining, 0.5))
+                continue
+            if not self._externally_driven(sid):
+                return self.get(sid)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return self.get(sid)
+            time.sleep(min(0.25, remaining))
 
     def stop(self, sid: str, reason: str = "stopped by operator") -> tuple[int, dict]:
         with self._lock:
+            self._pending_restarts.discard(sid)
             r = self._runners.get(sid)
-        if r:
-            r[1].set()
+            if r:
+                r[1].set()
         code, out = self.brain.queen_stop(self.store, sid, reason)
-        self._emit(sid, {"type": "stopped"})
+        if code == 0:
+            self._emit(sid, {"type": "stopped"})
         return code, out
 
     def resume(self, sid: str, reset_failures: bool = False, start: bool = True) -> tuple[int, dict]:
@@ -242,12 +299,18 @@ class MissionHub:
     def reject(self, sid: str, task_id: str, reason: str, actor: str) -> tuple[int, dict]:
         """Human-only (token-protected UI)."""
         code, out = self.brain.queen_reject(self.store, sid, task_id, reason=reason, actor=actor)
-        self._emit(sid, {"type": "rejected", "taskId": task_id})
+        if code == 0:
+            self._emit(sid, {"type": "rejected", "taskId": task_id})
         return code, out
 
     def cancel(self, sid: str, task_id: str) -> tuple[int, dict]:
         code, out = self.brain.queen_cancel(self.store, sid, task_id)
-        self._emit(sid, {"type": "cancel", "taskId": task_id})
+        if code == 0:
+            self._emit(sid, {"type": "cancel", "taskId": task_id})
+        elif out.get("cancelRequested"):
+            # Live owner asked to terminate on its next heartbeat; the task
+            # is not held yet, so the feed must not claim it cancelled.
+            self._emit(sid, {"type": "cancel-requested", "taskId": task_id})
         return code, out
 
     def shutdown(self) -> None:
@@ -255,6 +318,8 @@ class MissionHub:
         drones are terminated and tasks return to pending) and park the
         missions, so the next interface that starts continues them."""
         with self._lock:
+            self._closed = True
+            self._pending_restarts.clear()
             runners = [(sid, th, stop) for sid, (th, stop) in self._runners.items() if th.is_alive()]
         for _sid, _th, stop in runners:
             stop.set()

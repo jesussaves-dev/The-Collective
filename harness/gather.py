@@ -297,7 +297,9 @@ def build_view(root, session_id: Optional[str] = None,
                      "role": task.get("role") or "builder",
                      "name": task.get("id") or "—",
                      "status": task.get("status") or "pending"}
-            if task.get("requiresApproval") and not task.get("approved"):
+            if (task.get("requiresApproval") and not task.get("approved")
+                    and not task.get("rejected")
+                    and task.get("status") not in ("done", "failed", "cancelled")):
                 entry["status"] = "blocked-approval"
             lane = LANE_OF_ROLE.get(entry["role"])
             if lane is None:
@@ -1230,6 +1232,10 @@ def run_gather(root, session_id=None, *, once=False, instream=None,
 
     def _switch_session(new_sid: str, label: str):
         nonlocal active_session, last_sig, reload, forced, offset, focus, notice
+        if turn:
+            notice = "Wait for the turn or cancel with ^X before switching"
+            forced = True
+            return
         active_session = new_sid
         if chat:
             chat.session = new_sid
@@ -1270,7 +1276,7 @@ def run_gather(root, session_id=None, *, once=False, instream=None,
                 reload = False
             if forced or size != last_size:
                 status = notice
-                if turn:
+                if turn and not notice:
                     status = ("◉" if reduced else "◐◓◑◒"[phase % 4]) + "  Transmitting  ·  ^X cancel"
                 if chat and draft and chat.sensitive(draft):
                     draft = ""
@@ -1293,8 +1299,11 @@ def run_gather(root, session_id=None, *, once=False, instream=None,
                 sources.append(watch.fd)
             if turn:
                 sources.append(turn.fd)
-            fallback = watch.fd < 0 or not watch.complete
-            delay = 0.16 if turn and not reduced else (1.0 if fallback else None)
+            # Always re-stat on a short cadence: the mission store is a
+            # subdirectory inotify does not watch, so a complete watch
+            # would otherwise leave autonomous dispatch/approval changes
+            # invisible until the next keypress.
+            delay = 0.16 if turn and not reduced else 1.0
             ready, _, _ = select.select(sources, [], [], delay)
             if watch.fd in ready:
                 watch.drain()
@@ -1302,7 +1311,7 @@ def run_gather(root, session_id=None, *, once=False, instream=None,
                 if not reduced:
                     phase = (phase + 1) % 24
             if not ready:
-                reload = fallback
+                reload = True
                 if turn and not reduced:
                     phase, forced = (phase + 1) % 24, True
             if turn and turn.fd in ready and not os.read(turn.fd, 4096):
@@ -1418,6 +1427,13 @@ def run_gather(root, session_id=None, *, once=False, instream=None,
                         notice = turn.finish(cancel=True)
                         turn = None
                         reload = forced = True
+                    elif ch == "\t":
+                        # Before the sessions/chat branches below: theirs
+                        # would swallow Tab, making the cycle unreachable
+                        # from either focus.
+                        idx = focus_cycle.index(focus) if focus in focus_cycle else -1
+                        focus = focus_cycle[(idx + 1) % len(focus_cycle)]
+                        offset, forced = 0, True
                     elif focus == "sessions":
                         catalog = (view or {}).get("session_catalog") or []
                         if ch in ("j", "J"):
@@ -1516,10 +1532,6 @@ def run_gather(root, session_id=None, *, once=False, instream=None,
                         forced = True
                     elif ch == "m" and focus == "settings":
                         reduced, forced = not reduced, True
-                    elif ch == "\t":
-                        idx = focus_cycle.index(focus) if focus in focus_cycle else -1
-                        focus = focus_cycle[(idx + 1) % len(focus_cycle)]
-                        offset, forced = 0, True
                     elif ch in _FOCUS_KEYS:
                         focus = _FOCUS_KEYS[ch]
                         offset, forced = 0, True

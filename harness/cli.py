@@ -1,6 +1,6 @@
 """CLI: ``python -m harness.cli chat|session|sessions ...``.
 
-Root defaults to ``UNIMATRIX_ROOT`` or the current directory.
+Root defaults to the Collective installation, not the drone workspace.
 Provider-config errors fail closed: clear stderr message (naming the
 missing variable, never any value) and exit code 2, before any session
 event is written.
@@ -22,10 +22,8 @@ __all__ = ["main", "resolve_root", "resolve_designation"]
 
 
 def resolve_root(root: Optional[str] = None) -> Path:
-    if root:
-        return Path(root)
-    env_root = os.environ.get("UNIMATRIX_ROOT")
-    return Path(env_root) if env_root else Path.cwd()
+    selected = root or os.environ.get("UNIMATRIX_ROOT") or os.environ.get("COLLECTIVE_ROOT")
+    return Path(selected).expanduser().resolve() if selected else Path(__file__).resolve().parents[1]
 
 
 def resolve_designation(root: Path, display: Optional[str]) -> Optional[dict]:
@@ -152,7 +150,7 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     chat = sub.add_parser("chat", help="open the console or run one chat turn")
-    chat.add_argument("--root", default=None, help="root dir (default: UNIMATRIX_ROOT or cwd)")
+    chat.add_argument("--root", default=None, help="root dir (default: UNIMATRIX_ROOT, COLLECTIVE_ROOT or installation)")
     chat.add_argument("--vault", default=None, help="shared Obsidian vault path (default: UNIMATRIX_VAULT/COLLECTIVE_VAULT or <root>/vault)")
     chat.add_argument("--db", default=None, help="shared derived SQLite index path (default: UNIMATRIX_DB/COLLECTIVE_DB)")
     sub.add_parser("providers", help="manage providers, models and drone roles")
@@ -169,17 +167,17 @@ def _build_parser() -> argparse.ArgumentParser:
     chat.add_argument("--no-recall", action="store_true", help="skip vault recall injection")
 
     compact = sub.add_parser("compact", help="append a documented-only compaction marker")
-    compact.add_argument("--root", default=None, help="root dir (default: UNIMATRIX_ROOT or cwd)")
+    compact.add_argument("--root", default=None, help="root dir (default: UNIMATRIX_ROOT, COLLECTIVE_ROOT or installation)")
     compact.add_argument("--session", required=True, help="session id [a-z0-9-]{1,64}")
     compact.add_argument("--objective", default=None, help="bound objective (preserveData + context)")
     compact.add_argument("--checkpoint", default=None, help="last checkpoint summary (truncated to 200 chars)")
     compact.add_argument("--swarm-line", default=None, help="active swarm line (preserveData + context)")
 
     sessions = sub.add_parser("sessions", help="list session ids and event counts")
-    sessions.add_argument("--root", default=None, help="root dir (default: UNIMATRIX_ROOT or cwd)")
+    sessions.add_argument("--root", default=None, help="root dir (default: UNIMATRIX_ROOT, COLLECTIVE_ROOT or installation)")
 
     web = sub.add_parser("web", help="local web UI (loopback only, runs until stopped)")
-    web.add_argument("--root", default=None, help="root dir (default: UNIMATRIX_ROOT or cwd)")
+    web.add_argument("--root", default=None, help="root dir (default: UNIMATRIX_ROOT, COLLECTIVE_ROOT or installation)")
     web.add_argument("--vault", default=None, help="shared Obsidian vault path (default: UNIMATRIX_VAULT/COLLECTIVE_VAULT or <root>/vault)")
     web.add_argument("--db", default=None, help="shared derived SQLite index path (default: UNIMATRIX_DB/COLLECTIVE_DB)")
     web.add_argument("--port", type=int, default=8765, help="loopback port (default 8765; 0 = ephemeral)")
@@ -188,7 +186,7 @@ def _build_parser() -> argparse.ArgumentParser:
                           "for running as a service, so the token never lands in a log")
 
     gather = sub.add_parser("gather", help="read-only command-center terminal (one frame with --once)")
-    gather.add_argument("--root", default=None, help="root dir (default: UNIMATRIX_ROOT or cwd)")
+    gather.add_argument("--root", default=None, help="root dir (default: UNIMATRIX_ROOT, COLLECTIVE_ROOT or installation)")
     gather.add_argument("--vault", default=None, help="shared Obsidian vault path (default: UNIMATRIX_VAULT/COLLECTIVE_VAULT)")
     gather.add_argument("--db", default=None, help="shared derived SQLite index path (default: UNIMATRIX_DB/COLLECTIVE_DB)")
     gather.add_argument("--session", default=None, help="session id for recall provenance (default: latest)")
@@ -206,7 +204,9 @@ def main(argv: Optional[list] = None, transport=None) -> int:
     """Entry point. ``transport`` is a test seam: an injectable
     ``(request_dict, timeout) -> response_dict`` callable."""
     args = _build_parser().parse_args((sys.argv[1:] if argv is None else argv) or ["chat"])
-    root = resolve_root(getattr(args, "root", None))
+    selected = getattr(args, "root", None) or os.environ.get("UNIMATRIX_ROOT") or os.environ.get("COLLECTIVE_ROOT")
+    vault = getattr(args, "vault", None) or os.environ.get("UNIMATRIX_VAULT") or os.environ.get("COLLECTIVE_VAULT")
+    root = Path(vault).expanduser().resolve().parent if vault and not selected else resolve_root(selected)
     store = SessionStore(root)
 
     if args.command == "gather":

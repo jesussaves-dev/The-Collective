@@ -38,6 +38,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from uuid import uuid4
 from pathlib import Path
 from typing import Optional
 
@@ -237,9 +238,7 @@ def register_drone_tools(registry: ToolRegistry, ctx: DroneContext) -> None:
                 "the shell is unavailable: no sandbox backend (bubblewrap or unprivileged user "
                 "namespaces) on this host. Use the file tools, or the operator can set "
                 "droneSandbox to \"off\" in borg-settings.json to run unsandboxed.")})
-        ctx.authorize(command)
         timeout_seconds = max(5, min(1800, int(timeout_seconds)))
-        before = sandbox.git_snapshot(ctx.cwd)  # first: it creates control dirs the sandbox then protects
         if mode == "sandbox":
             try:
                 argv, env = sandbox.build(backend, command, ctx.cwd, ctx.hidden_paths(), _child_env())
@@ -247,6 +246,11 @@ def register_drone_tools(registry: ToolRegistry, ctx: DroneContext) -> None:
                 return json.dumps({"exit": None, "error": f"the shell is unavailable: {exc}"})
         else:
             argv, env = ["bash", "-c", command], _child_env()
+        before = sandbox.git_snapshot(ctx.cwd)  # before exec: it creates control dirs the sandbox then protects
+        # Authorize last, immediately before execution: a single-use human
+        # approval must not be spent on a command that never ran (sandbox
+        # refusal, bad timeout, snapshot failure above).
+        ctx.authorize(command)
         rc, so, se = sandbox.run_argv(argv, str(ctx.cwd), env, timeout_seconds, capture=True,
                                       stdin=subprocess.DEVNULL)
         notes = sandbox.git_guard(ctx.cwd, before)
@@ -405,8 +409,14 @@ def run_drone(prompt_text: str, role: str, cwd: Path, *, store: Optional[Path] =
     except OSError:
         sessions_root = Path(tempfile.mkdtemp(prefix="drone-"))
     sess = SessionStore(sessions_root)
-    sid = re.sub(r"[^a-z0-9-]", "-", f"{swarm or 'adhoc'}-{task or 'task'}".lower())[:64].strip("-") or "drone"
+    # Each dispatch has its own transcript. Replaying a previous attempt
+    # would count its usage twice and mix independent ad-hoc tasks.
+    prefix = re.sub(r"[^a-z0-9-]", "-", f"{swarm or 'adhoc'}-{task or 'task'}".lower())
+    sid = f"{prefix[:51].strip('-') or 'drone'}-{uuid4().hex[:12]}"
     steps = max_steps or DEFAULT_STEPS.get(role, 24)
+    # OpenCode Go requires the same opaque conversation header as chat.
+    from .cli import _conversation_id
+    provider.session_header = _conversation_id(sessions_root, sid)
     final, status = "", EXIT_DONE
     try:
         final = run_agent(sess, sid, prompt_text, provider, registry, max_steps=steps, log=lambda _m: None,

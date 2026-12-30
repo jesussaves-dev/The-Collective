@@ -373,11 +373,15 @@ export default function (pi: ExtensionAPI) {
   registerCollectiveCommands(pi, { brainBin: BRAIN, stateFor, bindObjective, unbindObjective, checkpointViaCli });
   registerUnimatrix(pi, BRAIN);
   registerAssimilate(pi, { brainBin: BRAIN, bindObjective });
+  const root = process.env.UNIMATRIX_ROOT || process.env.COLLECTIVE_ROOT;
+  const db = process.env.UNIMATRIX_DB || process.env.COLLECTIVE_DB;
+  const vault = process.env.UNIMATRIX_VAULT || process.env.COLLECTIVE_VAULT;
+  const dataRoot = root || (vault ? dirname(vault) : join(dirname(BRAIN), ".."));
   const drones = registerDrones(pi, {
     stateFor,
     checkpointViaCli,
     // Shared with standalone `brain swarm`: <collective>/index/swarms (env-overridable for isolated dev/tests).
-    swarmDir: process.env.BORG_SWARM_DIR ?? join(dirname(BRAIN), "..", "index", "swarms"),
+    swarmDir: process.env.BORG_SWARM_DIR || join(db ? dirname(db) : join(dataRoot, "index"), "swarms"),
   });
 
   const restore = async (_event: unknown, ctx: unknown) => {

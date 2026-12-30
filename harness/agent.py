@@ -749,6 +749,10 @@ def _run_agent_turn(
     """Turn body; see ``run_agent`` for the public contract."""
     if max_steps < 1:
         raise ValueError("max_steps must be >= 1")
+    # Cancelled while waiting for the turn lock: append nothing (no
+    # compaction, recall or user event), as for a pre-cancelled turn.
+    if _is_cancelled(cancel_event):
+        raise AgentError(f"agent cancelled while waiting for session={session_id}")
     if append_user and hasattr(store, "append_compaction"):
         auto_compact(store, session_id)
     if reserve_steps < 0:
@@ -829,6 +833,8 @@ def _run_agent_turn(
         vfn = verify_context_fn or getattr(context_fn, "verify", None)
         _revalidate_contexts(store, session_id, vfn, emit)
         _apply_context(store, session_id, context_fn, str(user_text), raw_recall, objective, emit)
+    if _is_cancelled(cancel_event):
+        raise AgentError(f"agent cancelled before user event for session={session_id}")
     if append_user:
         store.append(
             session_id,
