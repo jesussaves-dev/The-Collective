@@ -660,7 +660,11 @@ class WebApp:
                             "threads": threading.active_count(),
                             "uptime_s": round(time.monotonic() - self._started, 1)},
                 "drones_live": len(self.mission_hub().live_drones()),
-                "missions": len(missions), "mission_usage": totals}
+                "missions": len(missions), "mission_usage": totals,
+                # Every interface's settled drones, today (UTC), from the shared ledger.
+                "global_usage": self.mission_hub().global_usage(),
+                "global_limits": {k: self.mission_hub().settings().get(k)
+                                  for k in ("globalMaxCostUsdPerDay", "globalMaxTokensPerDay", "allowUnmeteredDrones")}}
 
     # -- missions (objectives) ---------------------------------------------
     def _run_cli_json(self, argv: list) -> Any:

@@ -4894,7 +4894,8 @@ class _SwarmLock:
 _BORG_DEFAULTS = {"autonomy": True, "maxConcurrency": 3, "maxDispatches": 12, "maxFailures": 4,
                   "maxWaves": 6, "reserveReview": 1, "taskRetries": 1, "maxCostUsd": None,
                   "maxTokens": None, "droneExecutor": None, "droneTimeoutSeconds": 1800,
-                  "droneSandbox": "auto"}
+                  "droneSandbox": "auto", "globalMaxCostUsdPerDay": None, "globalMaxTokensPerDay": None,
+                  "allowUnmeteredDrones": False}
 _BORG_EXECUTORS = ("omp", "unimatrix")
 _BORG_SANDBOX = ("auto", "off")
 
@@ -4935,7 +4936,92 @@ def borg_settings(store=None):
     # refuse the shell when none does.
     if raw.get("droneSandbox") in _BORG_SANDBOX:
         out["droneSandbox"] = raw["droneSandbox"]
+    v = raw.get("globalMaxCostUsdPerDay")
+    if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0:
+        out["globalMaxCostUsdPerDay"] = float(v)
+    v = raw.get("globalMaxTokensPerDay")
+    if isinstance(v, int) and not isinstance(v, bool) and v > 0:
+        out["globalMaxTokensPerDay"] = v
+    out["allowUnmeteredDrones"] = raw.get("allowUnmeteredDrones") is True
     return out
+
+
+# --- Global resource ledger ---------------------------------------------------
+# Every settled drone result appends one line to <store>/usage-ledger.jsonl
+# under the store lock (all interfaces, all missions). Daily limits in
+# borg-settings.json are checked against it before every dispatch.
+
+_LEDGER = "usage-ledger.jsonl"
+
+
+def _ledger_append(store, sid, task, result):
+    u = (result or {}).get("usage")
+    entry = {"at": _iso_now(), "swarm": sid, "task": (task or {}).get("id"),
+             "executor": (result or {}).get("executor"), "model": (result or {}).get("model"),
+             "reported": isinstance(u, dict)}
+    if isinstance(u, dict):
+        entry["promptTokens"] = int(u.get("promptTokens") or 0)
+        entry["completionTokens"] = int(u.get("completionTokens") or 0)
+        if isinstance(u.get("costUsd"), (int, float)) and math.isfinite(u["costUsd"]):
+            entry["costUsd"] = float(u["costUsd"])
+    try:
+        with open(Path(store) / _LEDGER, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, sort_keys=True) + "\n")
+    except OSError:
+        pass
+
+
+def global_usage(store, since=None):
+    """Totals over the ledger since `since` (ISO time; default: today UTC)."""
+    since = since or datetime.now(timezone.utc).strftime("%Y-%m-%dT00:00:00")
+    out = {"since": since, "dispatches": 0, "reported": 0, "unreported": 0, "promptTokens": 0,
+           "completionTokens": 0, "costUsd": 0.0}
+    try:
+        with open(Path(store) / _LEDGER, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(e, dict) or str(e.get("at") or "") < since:
+                    continue
+                out["dispatches"] += 1
+                out["reported" if e.get("reported") else "unreported"] += 1
+                out["promptTokens"] += int(e.get("promptTokens") or 0)
+                out["completionTokens"] += int(e.get("completionTokens") or 0)
+                out["costUsd"] += float(e.get("costUsd") or 0.0)
+    except OSError:
+        pass
+    out["costUsd"] = round(out["costUsd"], 6)
+    return out
+
+
+def _executor_is_metered(sw, store):
+    """Only `unimatrix drone` reports provider usage. An operator template
+    (BORG_DRONE_CMD) or an omp drone does not, so a cost or token limit
+    cannot be enforced for them."""
+    template = os.environ.get("BORG_DRONE_CMD")
+    if template:
+        return "{result}" in template  # a template that writes the result file can report usage
+    return _queen_executor(sw, store) == "unimatrix"
+
+
+def _global_refusal(sw, store):
+    st = borg_settings(store)
+    limited = any(x is not None for x in (st["globalMaxCostUsdPerDay"], st["globalMaxTokensPerDay"],
+                                         sw.get("maxCostUsd"), sw.get("maxTokens")))
+    if limited and not st["allowUnmeteredDrones"] and not _executor_is_metered(sw, store):
+        return ("Spending or token limits are set, but this drone executor does not report usage, so they "
+                "could not be enforced. Use droneExecutor \"unimatrix\", or set allowUnmeteredDrones true.")
+    if st["globalMaxCostUsdPerDay"] is None and st["globalMaxTokensPerDay"] is None:
+        return None
+    g = global_usage(store)
+    if st["globalMaxCostUsdPerDay"] is not None and g["costUsd"] >= st["globalMaxCostUsdPerDay"]:
+        return f"Daily spending limit reached across all missions (${g['costUsd']:.4f} of ${st['globalMaxCostUsdPerDay']:.4f})."
+    tokens = g["promptTokens"] + g["completionTokens"]
+    if st["globalMaxTokensPerDay"] is not None and tokens >= st["globalMaxTokensPerDay"]:
+        return f"Daily token limit reached across all missions ({tokens}/{st['globalMaxTokensPerDay']})."
+    return None
 
 
 def _usage_totals(sw):
@@ -4971,9 +5057,13 @@ def _queen_auto_advance(sw):
     sw["lastCheckpoint"] = f"Auto-advanced to wave {cur + 1}: {nxt.get('name')}"
 
 
-def _queen_refusal(sw, role):
+def _queen_refusal(sw, role, store=None):
     """Budget/reserve/breaker/spending checks mirroring routeDrone. Returns a
     reason or None. Caller must already have reset stale running tasks."""
+    if store is not None:
+        why = _global_refusal(sw, store)
+        if why:
+            return why
     used = int(sw.get("dispatchesUsed") or 0)
     maxd = int(sw.get("maxDispatches") or 12)
     if sw.get("stopRequested"):
@@ -5156,7 +5246,8 @@ def _queen_run_subprocess(sw, task, prompt_path, result_path=None, store=None, l
         cmd = template
         for k, v in subs.items():
             cmd = cmd.replace(k, shlex.quote(v))
-        return subprocess.Popen(cmd, shell=True, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return subprocess.Popen(cmd, shell=True, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                start_new_session=True)
     if _queen_executor(sw, store) == "unimatrix":
         argv = [sys.executable, str(Path(__file__).resolve().parent.parent / "bin" / "unimatrix"), "drone",
                 "--prompt-file", prompt_path, "--role", str(task.get("role") or "builder"),
@@ -5167,7 +5258,8 @@ def _queen_run_subprocess(sw, task, prompt_path, result_path=None, store=None, l
                 argv += [f"--{flag}", str(layout[flag])]
         if result_path:
             argv += ["--result", result_path]
-        return subprocess.Popen(argv, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return subprocess.Popen(argv, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                start_new_session=True)
     ext = ROOT / "omp-extension" / "second-brain.ts"
     argv = ["omp", "--profile", os.environ.get("BORG_DRONE_PROFILE", "borgqual"),
             "--no-extensions", "-e", str(ext), "--cwd", str(sw.get("cwd") or ""),
@@ -5177,7 +5269,26 @@ def _queen_run_subprocess(sw, task, prompt_path, result_path=None, store=None, l
     # out-of-workspace writes, and spends only this task's approval.
     env = dict(os.environ, BORG_DRONE="1", BORG_SWARM_ID=str(sw.get("id") or ""),
                BORG_TASK_ID=str(task.get("id") or ""), BORG_SWARM_DIR=str(store or swarm_store_dir()))
-    return subprocess.Popen(argv, cwd=cwd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return subprocess.Popen(argv, cwd=cwd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            start_new_session=True)
+
+
+def _terminate_drone(proc, grace=5.0):
+    """Stop a drone and everything it started: SIGTERM to its process group
+    (drones run in their own session), then SIGKILL after a grace period."""
+    def _signal(sig):
+        try:
+            os.killpg(proc.pid, sig)
+        except (OSError, AttributeError):
+            try:
+                proc.send_signal(sig)
+            except OSError:
+                pass
+    _signal(signal.SIGTERM)
+    try:
+        proc.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        _signal(signal.SIGKILL)
 
 
 def _queen_refresh_loop(stop_evt, interval, store, sid, task_id, proc=None, run_stop=None):
@@ -5201,10 +5312,7 @@ def _queen_refresh_loop(stop_evt, interval, store, sid, task_id, proc=None, run_
         except Exception:
             pass
         if kill and proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-            except OSError:
-                pass
+            _terminate_drone(proc)
 
 
 def _queen_execute(store, sid, task_id, prompt_text, timeout_s=None, run_stop=None, layout=None):
@@ -5250,12 +5358,8 @@ def _queen_execute(store, sid, task_id, prompt_text, timeout_s=None, run_stop=No
             rc = proc.wait(timeout=timeout_s)
         except subprocess.TimeoutExpired:
             timed_out = True
-            proc.terminate()
-            try:
-                rc = proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                rc = proc.wait()
+            _terminate_drone(proc)
+            rc = proc.wait()
         stop_evt.set()
         refresher.join(timeout=2)
         result = _read_drone_result(result_path)
@@ -5280,6 +5384,8 @@ def _queen_execute(store, sid, task_id, prompt_text, timeout_s=None, run_stop=No
     with _SwarmLock(store):
         sw2 = _load_swarm(store, sid)
         if sw2:
+            _w0, t0 = _find_task(sw2, task_id)
+            _ledger_append(store, sid, t0, result)
             _queen_settle(sw2, task_id, outcome, reason, result)
             if rc == 75:
                 _w2, t2 = _find_task(sw2, task_id)
@@ -5502,7 +5608,7 @@ def queen_dispatch(store, sid, agent="task", task_text="", timeout=None, run_sto
             if sw.get("halted") or not sw.get("active"):
                 return 3, {"ok": False, "reason": sw.get("haltReason") or "swarm not active"}
             _reset_stale_running(sw)
-            refusal = _queen_refusal(sw, role)
+            refusal = _queen_refusal(sw, role, store)
             if refusal:
                 return 3, {"ok": False, "refused": True, "reason": refusal}
             waves = sw.get("waves") or []
@@ -5577,7 +5683,7 @@ def queen_run(store, sid, timeout=None, run_stop=None, on_event=None, layout=Non
                 if slots <= 0:
                     break
                 for t in pending[:slots]:
-                    refusal = _queen_refusal(sw, t.get("role") or "builder")
+                    refusal = _queen_refusal(sw, t.get("role") or "builder", store)
                     if refusal:
                         sw["lastCheckpoint"] = refusal
                         break
@@ -5882,7 +5988,8 @@ def _swarm_command(a):
     if getattr(a, "cwd", None):
         swarms = [s for s in swarms if s.get("cwd") == a.cwd]
     print(json.dumps({"store": str(store), "settings": settings, "effective": borg_settings(store),
-                      "skipped": skipped, "swarms": [_swarm_summary(s) for s in swarms]}, indent=2))
+                      "today": global_usage(store), "skipped": skipped,
+                      "swarms": [_swarm_summary(s) for s in swarms]}, indent=2))
     return 0
 
 

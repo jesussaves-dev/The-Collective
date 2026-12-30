@@ -29,6 +29,11 @@ prompt, result = sys.argv[1], sys.argv[2]
 t = open(prompt).read()
 out = {"summary": "did: " + t.splitlines()[0][:60], "model": "fake/model-1", "executor": "fake",
        "usage": {"promptTokens": 100, "completionTokens": 50, "costUsd": 0.01, "steps": 2}}
+if "SPAWNCHILD" in t:
+    import subprocess
+    child = subprocess.Popen(["sleep", "60"])
+    open("child.pid", "w").write(str(child.pid))
+    time.sleep(30)
 if "SLEEPME" in t:
     time.sleep(30)
 if "BLOCKME" in t:
@@ -214,6 +219,69 @@ class MissionStore(unittest.TestCase):
         self.assertIn("held", sw["lastCheckpoint"])
         B.queen_resume(self.store, sid)
         self.assertNotIn("held", self.task(self.load(sid), "s"))
+
+    def test_every_settled_drone_lands_in_the_shared_ledger(self):
+        sid = self.deploy(self.plan([{"id": "a", "role": "gatherer", "title": "one"},
+                                     {"id": "b", "role": "gatherer", "title": "two"}]))
+        rc, _ = B.queen_run(self.store, sid)
+        self.assertEqual(rc, 0)
+        g = B.global_usage(self.store)
+        self.assertEqual((g["dispatches"], g["reported"], g["promptTokens"], g["completionTokens"]), (2, 2, 200, 100))
+        self.assertAlmostEqual(g["costUsd"], 0.02)
+
+    def test_daily_limit_holds_across_missions(self):
+        self.store.mkdir(parents=True, exist_ok=True)
+        (self.store.parent / "borg-settings.json").write_text(json.dumps({"globalMaxCostUsdPerDay": 0.015}))
+        first = self.deploy(self.plan([{"id": "a", "role": "gatherer", "title": "one"},
+                                       {"id": "b", "role": "gatherer", "title": "two"}]))
+        B.queen_run(self.store, first)
+        sw = self.load(first)
+        # 0.01 spent after the first drone, still under; 0.02 after the second, over.
+        self.assertEqual(sw["dispatchesUsed"], 2)
+        second = self.deploy(self.plan([{"id": "c", "role": "gatherer", "title": "three"}]))
+        rc, out = B.queen_dispatch(self.store, second)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("Daily spending limit", json.dumps(out))
+        self.assertEqual(self.load(second)["dispatchesUsed"], 0)
+
+    def test_limits_refuse_executors_that_cannot_report_usage(self):
+        os.environ["BORG_DRONE_CMD"] = "true {prompt}"  # writes no result file
+        sid = self.deploy(self.plan([{"id": "a", "role": "gatherer", "title": "one"}]), max_cost_usd=1.0)
+        rc, out = B.queen_dispatch(self.store, sid)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("does not report usage", json.dumps(out))
+        (self.store.parent / "borg-settings.json").write_text(json.dumps({"allowUnmeteredDrones": True}))
+        rc, out = B.queen_dispatch(self.store, sid)
+        self.assertEqual(rc, 0, out)
+
+    def test_stop_terminates_everything_the_drone_started(self):
+        sid = self.deploy(self.plan([{"id": "s", "role": "gatherer", "title": "SPAWNCHILD"}]))
+        th = threading.Thread(target=lambda: B.queen_run(self.store, sid))
+        th.start()
+        marker = None
+        deadline = time.time() + 10
+        while time.time() < deadline and marker is None:
+            try:
+                marker = int((self.cwd / "child.pid").read_text())
+            except (OSError, ValueError):
+                time.sleep(0.05)
+        self.assertIsNotNone(marker, "fake drone never started its child")
+        B.queen_stop(self.store, sid, "operator test stop")
+        th.join(timeout=20)
+        self.assertFalse(th.is_alive())
+        for _ in range(50):
+            try:
+                os.kill(marker, 0)
+            except ProcessLookupError:
+                break
+            try:
+                if Path(f"/proc/{marker}/stat").read_text().split()[2] == "Z":
+                    break
+            except OSError:
+                break
+            time.sleep(0.1)
+        else:
+            self.fail("the drone's child survived the stop")
 
     def test_invalid_plans_fail_closed(self):
         for plan in ({"waves": []}, {"waves": [{"tasks": [{"id": "x"}, {"id": "x"}]}]},

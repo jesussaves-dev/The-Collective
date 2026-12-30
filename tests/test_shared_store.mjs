@@ -12,20 +12,41 @@ const base = {
 };
 
 test('OMP honours stop requests and spending limits from the shared store', () => {
+  const allow = { allowUnmeteredDrones: true };
   assert.equal(sharedStoreRefusal(base), null);
   assert.match(sharedStoreRefusal({ ...base, stopRequested: true }), /stop requested/);
   assert.match(
-    sharedStoreRefusal({ ...base, maxCostUsd: 0.5, usage: { promptTokens: 1, completionTokens: 1, costUsd: 0.5 } }),
+    sharedStoreRefusal({ ...base, maxCostUsd: 0.5, usage: { promptTokens: 1, completionTokens: 1, costUsd: 0.5 } }, allow),
     /spending limit/,
   );
   assert.match(
-    sharedStoreRefusal({ ...base, maxTokens: 10, usage: { promptTokens: 6, completionTokens: 4, costUsd: 0 } }),
+    sharedStoreRefusal({ ...base, maxTokens: 10, usage: { promptTokens: 6, completionTokens: 4, costUsd: 0 } }, allow),
     /token limit/,
   );
   assert.equal(
-    sharedStoreRefusal({ ...base, maxCostUsd: 1, usage: { promptTokens: 6, completionTokens: 4, costUsd: 0.2 } }),
+    sharedStoreRefusal({ ...base, maxCostUsd: 1, usage: { promptTokens: 6, completionTokens: 4, costUsd: 0.2 } }, allow),
     null,
   );
+});
+
+test('limits OMP cannot meter are refused, and daily limits hold across missions', async () => {
+  const { ledgerToday } = await import('../omp-extension/borg/drones.ts');
+  // An OMP drone reports no usage: with any limit set and no opt-in, refuse.
+  assert.match(sharedStoreRefusal({ ...base, maxCostUsd: 1 }), /do not report usage/);
+  assert.match(sharedStoreRefusal(base, { globalMaxTokensPerDay: 100 }), /do not report usage/);
+  const now = new Date('2026-12-30T15:00:00Z');
+  const ledger = [
+    JSON.stringify({ at: '2026-12-29T23:59:00', swarm: 'old', costUsd: 9, promptTokens: 900 }),
+    JSON.stringify({ at: '2026-12-30T01:00:00', swarm: 'a', costUsd: 0.6, promptTokens: 40, completionTokens: 10 }),
+    JSON.stringify({ at: '2026-12-30T02:00:00', swarm: 'b', costUsd: 0.5, promptTokens: 30, completionTokens: 20 }),
+    '{"at": "2026-12-30T03:00', // torn concurrent append
+  ].join('\n');
+  const today = ledgerToday(ledger, now);
+  assert.deepEqual(today, { costUsd: 1.1, promptTokens: 70, completionTokens: 30 });
+  const allow = { allowUnmeteredDrones: true, today };
+  assert.match(sharedStoreRefusal(base, { ...allow, globalMaxCostUsdPerDay: 1 }), /Daily spending limit/);
+  assert.match(sharedStoreRefusal(base, { ...allow, globalMaxTokensPerDay: 100 }), /Daily token limit/);
+  assert.equal(sharedStoreRefusal(base, { ...allow, globalMaxCostUsdPerDay: 2, globalMaxTokensPerDay: 101 }), null);
 });
 
 test('hydrateSwarm keeps standalone-Queen fields so OMP writes never drop them', async () => {

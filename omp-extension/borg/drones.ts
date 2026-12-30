@@ -128,8 +128,49 @@ export type SwarmState = {
 };
 
 /** Refusal from the standalone Queen's spending/stop fields, honoured by OMP too. */
-export function sharedStoreRefusal(sw: SwarmState): string | null {
+export type GlobalLimits = {
+  globalMaxCostUsdPerDay?: number;
+  globalMaxTokensPerDay?: number;
+  allowUnmeteredDrones?: boolean;
+  /** Today's totals from the shared ledger (index/swarms/usage-ledger.jsonl). */
+  today?: { costUsd: number; promptTokens: number; completionTokens: number };
+};
+
+/** Sum the shared usage ledger since UTC midnight (same file the brain Queen writes). */
+export function ledgerToday(text: string, now = new Date()): { costUsd: number; promptTokens: number; completionTokens: number } {
+  const since = `${now.toISOString().slice(0, 10)}T00:00:00`;
+  const out = { costUsd: 0, promptTokens: 0, completionTokens: 0 };
+  for (const line of text.split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      const e = JSON.parse(line);
+      if (!e || typeof e !== "object" || String(e.at ?? "") < since) continue;
+      out.promptTokens += Number(e.promptTokens) || 0;
+      out.completionTokens += Number(e.completionTokens) || 0;
+      out.costUsd += Number.isFinite(e.costUsd) ? e.costUsd : 0;
+    } catch {
+      // A torn last line from a concurrent append: skip it.
+    }
+  }
+  return out;
+}
+
+export function sharedStoreRefusal(sw: SwarmState, limits: GlobalLimits = {}): string | null {
   if (sw.stopRequested) return "Swarm stop requested by operator. Resume it from Unimatrix or start a new swarm.";
+  // OMP in-process drones report no provider usage, so a cost or token
+  // limit cannot be enforced for them: refuse rather than overspend.
+  const limited = typeof sw.maxCostUsd === "number" || typeof sw.maxTokens === "number" ||
+    typeof limits.globalMaxCostUsdPerDay === "number" || typeof limits.globalMaxTokensPerDay === "number";
+  if (limited && limits.allowUnmeteredDrones !== true) {
+    return "Spending or token limits are set, but OMP drones do not report usage, so the limits could not be enforced. Run the mission through the Unimatrix Queen (droneExecutor \"unimatrix\") or set allowUnmeteredDrones true.";
+  }
+  const g = limits.today;
+  if (g && typeof limits.globalMaxCostUsdPerDay === "number" && g.costUsd >= limits.globalMaxCostUsdPerDay) {
+    return `Daily spending limit reached across all missions ($${g.costUsd.toFixed(4)} of $${limits.globalMaxCostUsdPerDay.toFixed(4)}).`;
+  }
+  if (g && typeof limits.globalMaxTokensPerDay === "number" && g.promptTokens + g.completionTokens >= limits.globalMaxTokensPerDay) {
+    return `Daily token limit reached across all missions (${g.promptTokens + g.completionTokens}/${limits.globalMaxTokensPerDay}).`;
+  }
   const u = sw.usage;
   if (u && typeof sw.maxCostUsd === "number" && u.costUsd >= sw.maxCostUsd) {
     return `Swarm spending limit reached ($${u.costUsd.toFixed(4)} of $${sw.maxCostUsd.toFixed(4)}).`;
@@ -725,6 +766,28 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     } catch {
       return { ...DEFAULT_BORG_SETTINGS };
     }
+  }
+
+  function globalLimits(): GlobalLimits {
+    const out: GlobalLimits = {};
+    try {
+      const raw = rec(JSON.parse(readFileSync(join(dirname(swarmDirOf()), "borg-settings.json"), "utf8")));
+      const cost = raw.globalMaxCostUsdPerDay;
+      if (typeof cost === "number" && Number.isFinite(cost) && cost >= 0) out.globalMaxCostUsdPerDay = cost;
+      const tok = raw.globalMaxTokensPerDay;
+      if (typeof tok === "number" && Number.isInteger(tok) && tok > 0) out.globalMaxTokensPerDay = tok;
+      out.allowUnmeteredDrones = raw.allowUnmeteredDrones === true;
+    } catch {
+      // No settings: no global limits.
+    }
+    if (out.globalMaxCostUsdPerDay !== undefined || out.globalMaxTokensPerDay !== undefined) {
+      try {
+        out.today = ledgerToday(readFileSync(join(swarmDirOf(), "usage-ledger.jsonl"), "utf8"));
+      } catch {
+        out.today = { costUsd: 0, promptTokens: 0, completionTokens: 0 };
+      }
+    }
+    return out;
   }
 
   function syncEnforced(key: string, swarm: SwarmState | null): void {
@@ -1670,7 +1733,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
         notify(ctx, `Drones BLOCKED spawn (${agent}): ${reason}`, "warning");
         return { block: true, reason };
       }
-      const shared = sharedStoreRefusal(curSw);
+      const shared = sharedStoreRefusal(curSw, globalLimits());
       if (shared) {
         notify(ctx, `Drones BLOCKED spawn (${agent}): ${shared}`, "warning");
         return { block: true, reason: shared };

@@ -110,6 +110,9 @@ class MissionHub:
     def settings(self) -> dict:
         return self.brain.borg_settings(self.store)
 
+    def global_usage(self) -> dict:
+        return self.brain.global_usage(self.store)
+
     def _project(self, sw: dict, full: bool = False) -> dict:
         summary = self.brain._swarm_summary(sw)
         summary["cwd"] = _leaf(sw.get("cwd"))
