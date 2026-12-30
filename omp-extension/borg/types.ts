@@ -5,8 +5,10 @@ import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 
 export const RECALL_TYPE = "collective.recall";
+export const CONTEXT_TYPE = "collective.context";
 export const BIND_TYPE = "collective.objective";
 export const SWARM_TYPE = "borg.swarm";
+export const BRAIN_PROTOCOL_VERSION = "2.0";
 // No machine-specific default: sibling ../bin/brain wins (resolveBrainBin),
 // otherwise the `brain` command on PATH (or $BRAIN_BIN at the call site).
 export const DEFAULT_BRAIN_BIN = "brain";
@@ -23,6 +25,10 @@ export type Entry = {
 export type SessionState = {
   content: string | null;
   warmRecalls: string[];
+  contextContent: string | null;
+  warmContexts: string[];
+  warmContextHashes: Record<string, Record<string, string>>;
+  lastContextSha: string | null;
   suppressed: boolean;
   cwd: string;
   objective: string | null;
