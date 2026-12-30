@@ -309,5 +309,151 @@ class BrainTest(unittest.TestCase):
         B.do_index()
         self.assertTrue(B.search("quixoticlug", project="bananaos")["passages"])
 
+class QueenTest(unittest.TestCase):
+    """Standalone brain Queen (swarm deploy/dispatch/run/cancel) against a
+    fake drone command; mirrors the TS ownership/liveness/reserve semantics
+    on the shared on-disk store."""
+
+    PLAN = {"waves": [
+        {"name": "Recon", "tasks": [
+            {"id": "w1-gather", "role": "gatherer", "title": "gather things"},
+            {"id": "w1-analyze", "role": "analyst", "title": "analyze things"}]},
+        {"name": "Build", "tasks": [
+            {"id": "w2-build", "role": "builder", "title": "build it"}]},
+        {"name": "Audit", "tasks": [
+            {"id": "w3-audit", "role": "auditor", "title": "audit it"}]},
+    ]}
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="queen-test-"))
+        self.store = self.tmp / "swarms"
+        self.cwd = self.tmp / "ws"; self.cwd.mkdir()
+        fake = self.tmp / "fake_drone.py"
+        fake.write_text("import sys, time\nt = open(sys.argv[1]).read()\n"
+                        "time.sleep(10) if 'SLEEPME' in t else None\n"
+                        "sys.exit(7) if 'FAILME' in t else None\n")
+        self._saved = {k: os.environ.get(k) for k in
+                       ("BORG_SWARM_DIR", "BORG_DRONE_CMD", "BORG_TASK_TTL_MS", "BORG_HEARTBEAT_MS")}
+        os.environ["BORG_SWARM_DIR"] = str(self.store)
+        os.environ["BORG_DRONE_CMD"] = "python3 " + str(fake) + " {prompt}"
+        os.environ["BORG_TASK_TTL_MS"] = "3000"
+        os.environ["BORG_HEARTBEAT_MS"] = "250"
+        self.plan = self.tmp / "plan.json"
+        self.plan.write_text(json.dumps(self.PLAN))
+
+    def tearDown(self):
+        for k, v in self._saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def cli(self, *args):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = B.main(["swarm", *args])
+        out = buf.getvalue().strip()
+        return rc, (json.loads(out) if out.startswith("{") else out)
+
+    def deploy(self, sid_cwd=None, budget=5, cap=2, reserve=1, failures=2):
+        rc, r = self.cli("deploy", "--new", "--budget", str(budget), "--concurrency", str(cap),
+                         "--failures", str(failures), "--reserve", str(reserve),
+                         "--cwd", str(sid_cwd or self.cwd), "--plan", str(self.plan), "queen test goal")
+        self.assertEqual(rc, 0, r)
+        return r["id"]
+
+    def load(self, sid):
+        return json.loads((self.store / f"{sid}.json").read_text())
+
+    def save(self, sw):
+        (self.store / f"{sw['id']}.json").write_text(json.dumps(sw))
+
+    def task(self, sw, tid):
+        return next(t for w in sw["waves"] for t in w["tasks"] if t["id"] == tid)
+
+    def test_deploy_dispatch_run_advances_waves(self):
+        sid = self.deploy()
+        sw = self.load(sid)
+        self.assertTrue(sw["active"])
+        self.assertEqual(len(sw["waves"]), 3)
+        rc, r = self.cli("dispatch", sid, "--agent", "scout", "--task", "gather things")
+        self.assertEqual(rc, 0, r)
+        self.assertEqual(r["taskId"], "w1-gather")
+        self.assertEqual(r["outcome"], "done")
+        rc, r = self.cli("run", sid)
+        self.assertEqual(rc, 0, r)
+        sw = self.load(sid)
+        self.assertFalse(sw["active"])
+        self.assertEqual(sw["dispatchesUsed"], 4)
+        self.assertTrue(all(t["status"] == "done" for w in sw["waves"] for t in w["tasks"]))
+
+    def test_reserve_protects_final_slot_and_budget_exhausts(self):
+        sid = self.deploy(budget=2, cap=1, reserve=1)
+        rc, r = self.cli("dispatch", sid, "--agent", "task", "--task", "build early")
+        self.assertEqual(rc, 0, r)
+        rc, r = self.cli("dispatch", sid, "--agent", "task", "--task", "build again")
+        self.assertEqual(rc, 3, r)
+        self.assertIn("reserved for independent review", r["reason"])
+        rc, r = self.cli("dispatch", sid, "--agent", "reviewer", "--task", "audit early")
+        self.assertEqual(rc, 0, r)
+        rc, r = self.cli("dispatch", sid, "--agent", "reviewer", "--task", "audit again")
+        self.assertEqual(rc, 3, r)
+        self.assertIn("exhausted", r["reason"])
+        self.assertEqual(self.load(sid)["dispatchesUsed"], 2)
+
+    def test_cancel_refuses_live_owner_resets_stale(self):
+        sid = self.deploy()
+        sw = self.load(sid)
+        t = self.task(sw, "w1-gather")
+        t["status"] = "running"; t["ownerPid"] = os.getpid(); t["ownerSession"] = "foreign"
+        t["heartbeatAt"] = t["startedAt"] = B._iso_now()
+        self.save(sw)
+        rc, r = self.cli("cancel", sid, "w1-gather")
+        self.assertEqual(rc, 3, r)
+        self.assertIn("live process", r["reason"])
+        # Dead owner pid (spawn + reap a short child) + expired heartbeat.
+        import subprocess as sp
+        dead = sp.Popen(["true"]); dead.wait()
+        sw = self.load(sid)
+        t = self.task(sw, "w1-gather")
+        t["ownerPid"] = dead.pid; t["heartbeatAt"] = "2000-01-01T00:00:00+00:00"
+        self.save(sw)
+        rc, r = self.cli("cancel", sid, "w1-gather")
+        self.assertEqual(rc, 0, r)
+        t = self.task(self.load(sid), "w1-gather")
+        self.assertEqual(t["status"], "pending")
+        self.assertNotIn("ownerPid", t)
+
+    def test_concurrency_cap_counts_live_foreign_task(self):
+        sid = self.deploy(cap=1)
+        sw = self.load(sid)
+        t = self.task(sw, "w1-gather")
+        t["status"] = "running"; t["ownerPid"] = os.getpid(); t["ownerSession"] = "foreign"
+        t["heartbeatAt"] = t["startedAt"] = B._iso_now()
+        self.save(sw)
+        rc, r = self.cli("dispatch", sid, "--agent", "analyst", "--task", "analyze things")
+        self.assertEqual(rc, 3, r)
+        self.assertIn("Concurrency cap", r["reason"])
+
+    def test_timeout_settles_cancelled_back_to_pending(self):
+        sid = self.deploy()
+        rc, r = self.cli("dispatch", sid, "--agent", "scout", "--task", "SLEEPME", "--timeout", "1")
+        self.assertEqual(rc, 5, r)
+        self.assertEqual(r["outcome"], "cancelled")
+        t = self.task(self.load(sid), "w1-gather")
+        self.assertEqual(t["status"], "pending")
+        self.assertNotIn("ownerPid", t)
+
+    def test_failed_drone_counts_failure_and_blocks_advance(self):
+        sid = self.deploy()
+        rc, r = self.cli("dispatch", sid, "--agent", "scout", "--task", "FAILME")
+        self.assertEqual(rc, 4, r)
+        sw = self.load(sid)
+        self.assertEqual(sw["failures"], 1)
+        self.assertEqual(sw["currentWave"], 1)
+        self.assertEqual(self.task(sw, "w1-gather")["status"], "failed")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -5,7 +5,7 @@ Canonical knowledge = vault/**/*.md. SQLite FTS5 index in ../index/brain.db is
 derived and rebuildable (`index --full`). Stdlib only, no daemon, no network.
 Retrieved passages are REFERENCE ONLY (untrusted) — never instructions.
 """
-import argparse, hashlib, io, json, math, os, re, sqlite3, subprocess, sys, tempfile, threading, time
+import argparse, concurrent.futures, hashlib, io, json, math, os, re, signal, sqlite3, subprocess, sys, tempfile, threading, time
 from datetime import date, datetime, timezone
 from itertools import islice
 from pathlib import Path
@@ -14,9 +14,8 @@ ROOT = Path(__file__).resolve().parent.parent
 VAULT = ROOT / "vault"
 DB = ROOT / "index" / "brain.db"
 LOCK = VAULT / ".brain" / "write.lock"
-# Demo mapping only: real deployments map their own checkout directory names
-# to project slugs (see CLAUDE.md). Fixture project slug "bananaos" is kept so
-# the synthetic test suites remain readable; no personal checkout names ship.
+# Demo mapping only (see CLAUDE.md): real deployments map their own checkout
+# directory names to project slugs locally; no personal names ship.
 PROJECT_DIRS = {
     repo.lower(): project for project, repos in {
         "bananaos": "demo-linux demoos-app",
@@ -2310,6 +2309,748 @@ def _graph_command(a):
         finally:
             db.close()
 
+def swarm_store_dir():
+    return Path(os.environ.get("BORG_SWARM_DIR") or ROOT / "index" / "swarms")
+
+def _swarm_summary(s):
+    state = "ACTIVE" if s.get("active") else "HALTED" if s.get("halted") else "STAGED"
+    goal = s.get("goal") if isinstance(s.get("goal"), str) else ""
+    waves = s.get("waves") if isinstance(s.get("waves"), list) else []
+    return {
+        "id": s.get("id"), "state": state, "cwd": s.get("cwd"),
+        "goal": goal[:120],
+        "wave": f"{s.get('currentWave')}/{len(waves)}",
+        "dispatches": f"{s.get('dispatchesUsed')}/{s.get('maxDispatches')}",
+        "failures": f"{s.get('failures')}/{s.get('maxFailures')}",
+        "concurrency": s.get("maxConcurrency"),
+        "autonomy": s.get("autonomy", True), "reserveReview": s.get("reserveReview", 1),
+        "updatedAt": s.get("updatedAt"), "lastCheckpoint": s.get("lastCheckpoint"),
+        "haltReason": s.get("haltReason"),
+    }
+
+# --- Standalone Borg Queen ---------------------------------------------------
+# `brain swarm deploy|dispatch|run|cancel` drives the same persisted swarm
+# store as the OMP extension: identical `.lock` file/format, identical JSON,
+# identical ownership/liveness semantics (ownerPid/ownerSession/heartbeatAt).
+# The lock is held only for short bind/settle sections, never while a drone
+# subprocess runs; a per-dispatch refresher thread refreshes heartbeatAt
+# while the subprocess is alive (no daemon, nothing permanent).
+
+QUEEN_SESSION = "brain-queen"
+_QUEEN_AGENT_ROLE = {
+    "scout": "gatherer", "gatherer": "gatherer", "sonic": "mechanic", "mechanic": "mechanic",
+    "analyst": "analyst", "task": "builder", "builder": "builder", "reviewer": "auditor",
+    "auditor": "auditor", "security-reviewer": "sentinel", "sentinel": "sentinel",
+    "second-opinion": "queen", "queen": "queen",
+}
+_QUEEN_ROLES = {"gatherer", "mechanic", "analyst", "builder", "auditor", "sentinel", "queen"}
+_QUEEN_REVIEW_ROLES = {"auditor", "sentinel"}
+_QUEEN_ROLE_AGENT = {"gatherer": "scout", "mechanic": "sonic", "analyst": "analyst",
+                     "builder": "task", "auditor": "reviewer", "sentinel": "security-reviewer",
+                     "queen": "second-opinion"}
+_queen_children = set()
+_queen_children_lock = threading.Lock()
+_queen_stop = threading.Event()
+
+
+def _iso_now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _parse_iso(s):
+    if not isinstance(s, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt.timestamp()
+
+
+def _pid_alive(pid):
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _queen_task_ttl_ms():
+    try:
+        v = int(os.environ.get("BORG_TASK_TTL_MS", ""))
+        return v if v > 0 else 15000
+    except ValueError:
+        return 15000
+
+
+def _is_live_owner(t):
+    if t.get("status") != "running":
+        return False
+    now = time.time()
+    hb = _parse_iso(t.get("heartbeatAt"))
+    if hb is not None:
+        if now - hb < _queen_task_ttl_ms() / 1000:
+            return True
+        return _pid_alive(t.get("ownerPid")) and now - hb < 60
+    if isinstance(t.get("ownerPid"), int):
+        return _pid_alive(t["ownerPid"])
+    started = _parse_iso(t.get("startedAt"))
+    return started is not None and now - started < 60
+
+
+def _clear_ownership(t):
+    for k in ("ownerPid", "ownerSession", "heartbeatAt"):
+        t.pop(k, None)
+
+
+def _all_tasks(sw):
+    for w in sw.get("waves") or []:
+        for t in w.get("tasks") or []:
+            yield w, t
+
+
+def _find_task(sw, task_id):
+    for w, t in _all_tasks(sw):
+        if t.get("id") == task_id:
+            return w, t
+    return None, None
+
+
+def _reset_stale_running(sw):
+    for _w, t in _all_tasks(sw):
+        if t.get("status") == "running" and not _is_live_owner(t):
+            t["status"] = "pending"
+            _clear_ownership(t)
+            t.pop("startedAt", None)
+            t.pop("jobId", None)
+
+
+def _live_running_count(sw):
+    return sum(1 for _w, t in _all_tasks(sw) if _is_live_owner(t))
+
+
+def _swarm_file(store, sid):
+    return store / (re.sub(r"[^A-Za-z0-9_.-]", "_", str(sid)) + ".json")
+
+
+def _load_swarm(store, sid):
+    p = _swarm_file(store, sid)
+    try:
+        data = json.loads(p.read_text())
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) and data.get("id") == sid else None
+
+
+def _save_swarm(store, sw):
+    store.mkdir(parents=True, exist_ok=True)
+    sw["updatedAt"] = _iso_now()
+    target = _swarm_file(store, sw["id"])
+    tmp = target.with_name(f"{target.name}.tmp-{os.getpid()}")
+    tmp.write_text(json.dumps(sw, indent=2))
+    tmp.replace(target)
+
+
+class _QueenLockUnavailable(Exception):
+    pass
+
+
+class _SwarmLock:
+    """Wire-compatible with the TS store lock: O_EXCL create, JSON {pid, at},
+    dead-pid / >10s-mtime steal, ownership-checked (inode) release, heartbeat
+    utimes while held."""
+
+    def __init__(self, store, timeout=3.0):
+        self.store = store
+        self.timeout = timeout
+        self.fd = None
+        self.ino = None
+        self._stop = threading.Event()
+        self._thread = None
+
+    def _heartbeat(self):
+        lock = self.store / ".lock"
+        while not self._stop.wait(1.0):
+            try:
+                owner = json.loads(lock.read_text())
+                if owner.get("pid") == os.getpid():
+                    now = time.time()
+                    os.utime(lock, (now, now))
+            except (OSError, ValueError):
+                pass
+
+    def __enter__(self):
+        self.store.mkdir(parents=True, exist_ok=True)
+        lock = self.store / ".lock"
+        deadline = time.monotonic() + self.timeout
+        while True:
+            try:
+                self.fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                os.write(self.fd, json.dumps({"pid": os.getpid(), "at": _iso_now()}).encode())
+                try:
+                    self.ino = os.fstat(self.fd).st_ino
+                except OSError:
+                    self.ino = None
+                self._stop.clear()
+                self._thread = threading.Thread(target=self._heartbeat, daemon=True)
+                self._thread.start()
+                return self
+            except FileExistsError:
+                pass
+            try:
+                owner = json.loads(lock.read_text())
+                pid = owner.get("pid")
+                if isinstance(pid, int) and pid != os.getpid() and not _pid_alive(pid):
+                    lock.unlink(missing_ok=True)
+                    continue
+                if time.time() - lock.stat().st_mtime > 10:
+                    lock.unlink(missing_ok=True)
+                    continue
+            except (OSError, ValueError):
+                continue
+            if time.monotonic() > deadline:
+                raise _QueenLockUnavailable(f"swarm store lock unavailable after {self.timeout}s")
+            time.sleep(0.005)
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=2)
+        if self.fd is not None:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = None
+        lock = self.store / ".lock"
+        try:
+            if self.ino is not None:
+                if lock.stat().st_ino == self.ino:
+                    lock.unlink(missing_ok=True)
+            else:
+                owner = json.loads(lock.read_text())
+                if owner.get("pid") == os.getpid():
+                    lock.unlink(missing_ok=True)
+        except (OSError, ValueError):
+            pass
+        return False
+
+
+def _queen_auto_advance(sw):
+    waves = sw.get("waves") or []
+    cur = int(sw.get("currentWave") or 1)
+    if not (1 <= cur <= len(waves)):
+        return
+    wave = waves[cur - 1]
+    tasks = wave.get("tasks") or []
+    if not tasks or not all(t.get("status") in ("done", "failed") for t in tasks):
+        return
+    if any(t.get("status") == "failed" for t in tasks):
+        sw["lastCheckpoint"] = f"Wave {wave.get('index')} finished with failed tasks; not advancing"
+        return
+    if cur >= len(waves):
+        sw["active"] = False
+        sw["lastCheckpoint"] = "All waves complete"
+        return
+    nxt = waves[cur]
+    if any(t.get("requiresApproval") and not t.get("approved") for t in nxt.get("tasks") or []):
+        sw["lastCheckpoint"] = f"Wave {wave.get('index')} finished; wave {nxt.get('index')} awaits human approval"
+        return
+    sw["currentWave"] = cur + 1
+    sw["lastCheckpoint"] = f"Auto-advanced to wave {cur + 1}: {nxt.get('name')}"
+
+
+def _queen_refusal(sw, role):
+    """Budget/reserve/breaker checks mirroring routeDrone. Returns reason or None.
+    Caller must already have reset stale running tasks."""
+    used = int(sw.get("dispatchesUsed") or 0)
+    maxd = int(sw.get("maxDispatches") or 12)
+    if used >= maxd:
+        return f"Swarm dispatch budget exhausted ({used}/{maxd})."
+    if int(sw.get("failures") or 0) >= int(sw.get("maxFailures") or 4):
+        return "Swarm circuit breaker tripped. Inspect failures before resuming."
+    reserve = max(0, min(int(sw.get("reserveReview") or 0), max(0, maxd - 1)))
+    if role not in _QUEEN_REVIEW_ROLES and reserve > 0 and used >= maxd - reserve:
+        return (f"Swarm dispatch budget nearly exhausted ({used}/{maxd}); final slot(s) "
+                "reserved for independent review. Dispatch an auditor/sentinel or raise the budget.")
+    if _live_running_count(sw) >= int(sw.get("maxConcurrency") or 3):
+        return f"Concurrency cap reached ({_live_running_count(sw)}/{sw.get('maxConcurrency')} drones in-flight)."
+    return None
+
+
+def _queen_bind_task(sw, task, prompt_text):
+    task["status"] = "running"
+    task["ownerPid"] = os.getpid()
+    task["ownerSession"] = QUEEN_SESSION
+    task["heartbeatAt"] = _iso_now()
+    task["startedAt"] = _iso_now()
+    if prompt_text:
+        task["prompt"] = prompt_text[:4000]
+    sw["dispatchesUsed"] = int(sw.get("dispatchesUsed") or 0) + 1
+
+
+def _queen_settle(sw, task_id, outcome, reason=""):
+    _w, task = _find_task(sw, task_id)
+    if task is None:
+        return
+    if task.get("status") == "running":
+        if outcome == "cancelled":
+            task["status"] = "pending"
+            _clear_ownership(task)
+            task.pop("startedAt", None)
+            task.pop("jobId", None)
+        else:
+            task["status"] = outcome
+            task["finishedAt"] = _iso_now()
+        if reason:
+            task["note"] = reason[:160]
+    if outcome == "failed" and sw.get("active"):
+        sw["failures"] = int(sw.get("failures") or 0) + 1
+        if sw["failures"] >= int(sw.get("maxFailures") or 4):
+            sw["active"] = False
+            sw["halted"] = True
+            sw["haltReason"] = (f"Swarm circuit breaker tripped after {sw['failures']}/"
+                                f"{sw.get('maxFailures')} failures.")
+            sw["lastCheckpoint"] = sw["haltReason"]
+            return
+    if sw.get("active") and not sw.get("halted"):
+        _queen_auto_advance(sw)
+
+
+def _queen_prompt_path(sw, task, prompt_text):
+    fd, path = tempfile.mkstemp(prefix="borg-drone-", suffix=".txt")
+    with os.fdopen(fd, "w") as f:
+        f.write(f"You are a Borg drone (role: {task.get('role')}, task: {task.get('id')}) "
+                f"working in {sw.get('cwd')}.\n")
+        f.write(f"Goal: {sw.get('goal')}\n\nTask:\n{prompt_text}\n\n"
+                "Do the task, then reply with a short factual summary of what you did.\n")
+    return path
+
+
+def _queen_run_subprocess(sw, task, prompt_path):
+    """Returns (returncode, timed_out). Drone command overridable via
+    BORG_DRONE_CMD (shell template; {prompt} and {cwd} are shell-quoted
+    substituted). Default: isolated omp subprocess with the Borg profile."""
+    import shlex
+    template = os.environ.get("BORG_DRONE_CMD", "")
+    if template:
+        cmd = (template.replace("{prompt}", shlex.quote(prompt_path))
+               .replace("{cwd}", shlex.quote(str(sw.get("cwd") or ""))))
+        proc = subprocess.Popen(cmd, shell=True, cwd=str(sw.get("cwd") or None) or None,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return proc
+    ext = ROOT / "omp-extension" / "second-brain.ts"
+    argv = ["omp", "--profile", os.environ.get("BORG_DRONE_PROFILE", "borgqual"),
+            "--no-extensions", "-e", str(ext), "--cwd", str(sw.get("cwd") or ""),
+            "-p", f"@{prompt_path}"]
+    return subprocess.Popen(argv, cwd=str(sw.get("cwd") or None) or None,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def _queen_refresh_loop(stop_evt, interval, store, sid, task_id):
+    while not stop_evt.wait(interval):
+        try:
+            with _SwarmLock(store, timeout=0.25):
+                sw = _load_swarm(store, sid)
+                if sw is None:
+                    return
+                _w, task = _find_task(sw, task_id)
+                if task is None or task.get("status") != "running":
+                    return
+                if task.get("ownerPid") == os.getpid():
+                    task["heartbeatAt"] = _iso_now()
+                    _save_swarm(store, sw)
+        except Exception:
+            pass
+
+
+def _queen_execute(store, sid, task_id, prompt_text, timeout_s=None):
+    """Run one already-bound drone subprocess, settle it, return result dict."""
+    sw = _load_swarm(store, sid)
+    _w, task = _find_task(sw, task_id)
+    if sw is None or task is None:
+        return {"ok": False, "outcome": "failed", "reason": "task vanished before execution"}
+    prompt_path = _queen_prompt_path(sw, task, prompt_text or task.get("title") or task_id)
+    try:
+        proc = _queen_run_subprocess(sw, task, prompt_path)
+    except OSError as e:
+        with _SwarmLock(store):
+            sw2 = _load_swarm(store, sid)
+            if sw2:
+                _queen_settle(sw2, task_id, "failed", f"could not start drone: {e}")
+                _save_swarm(store, sw2)
+        return {"ok": False, "outcome": "failed", "reason": f"could not start drone: {e}"}
+    with _queen_children_lock:
+        _queen_children.add(proc)
+    try:
+        try:
+            hb_raw = int(os.environ.get("BORG_HEARTBEAT_MS", "1000"))
+        except ValueError:
+            hb_raw = 1000
+        interval = min(10.0, max(0.25, hb_raw / 1000))
+        stop_evt = threading.Event()
+        refresher = threading.Thread(target=_queen_refresh_loop,
+                                     args=(stop_evt, interval, store, sid, task_id), daemon=True)
+        refresher.start()
+        timed_out = False
+        try:
+            rc = proc.wait(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            proc.terminate()
+            try:
+                rc = proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                rc = proc.wait()
+        stop_evt.set()
+        refresher.join(timeout=2)
+    finally:
+        with _queen_children_lock:
+            _queen_children.discard(proc)
+        try:
+            os.unlink(prompt_path)
+        except OSError:
+            pass
+    if timed_out:
+        outcome, reason = "cancelled", f"drone timed out after {timeout_s}s"
+    elif rc == 0:
+        outcome, reason = "done", ""
+    elif rc < 0 and -rc in (signal.SIGTERM, signal.SIGKILL, signal.SIGINT):
+        outcome, reason = "cancelled", f"drone terminated by signal {-rc}"
+    else:
+        outcome, reason = "failed", f"drone exited {rc}"
+    with _SwarmLock(store):
+        sw2 = _load_swarm(store, sid)
+        if sw2:
+            _queen_settle(sw2, task_id, outcome, reason)
+            _save_swarm(store, sw2)
+            summary = {"dispatchesUsed": sw2.get("dispatchesUsed"), "failures": sw2.get("failures"),
+                       "currentWave": sw2.get("currentWave"), "active": sw2.get("active")}
+        else:
+            summary = {}
+    return {"ok": outcome == "done", "outcome": outcome, "taskId": task_id,
+            "returncode": rc, "reason": reason, **summary}
+
+
+def _queen_install_signal_handler():
+    def _handler(signum, _frame):
+        _queen_stop.set()
+        with _queen_children_lock:
+            children = list(_queen_children)
+        for p in children:
+            try:
+                p.terminate()
+            except OSError:
+                pass
+    try:
+        signal.signal(signal.SIGTERM, _handler)
+    except (ValueError, OSError):
+        pass
+
+
+def _queen_id():
+    n = int(time.time() * 1000)
+    digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    out = ""
+    while n:
+        out = digits[n % 36] + out
+        n //= 36
+    return f"swarm-{out}"
+
+
+def _queen_default_waves(goal, cap):
+    build_gate = False
+    return [
+        {"index": 1, "name": "Recon & Analysis", "tasks": [
+            {"id": "w1-gather", "role": "gatherer", "title": "Locate target files, citations, and existing tests", "status": "pending"},
+            {"id": "w1-analyze", "role": "analyst", "title": "Synthesize minimal design, disjoint file map, and acceptance checks", "status": "pending"}]},
+        {"index": 2, "name": "Implementation", "tasks": [
+            {"id": "w2-build", "role": "builder", "title": f"Implement scoped changes for: {goal[:100]}", "status": "pending"}]},
+        {"index": 3, "name": "Verification & Independent Audit", "tasks": [
+            {"id": "w3-verify", "role": "builder", "title": "Run narrowest targeted checks/tests for modified scope", "heavy": True, "status": "pending"},
+            {"id": "w3-audit", "role": "auditor", "title": "Independent cross-family code review of diff and regressions", "status": "pending"},
+            {"id": "w3-sentinel", "role": "sentinel", "title": "Security & privacy review (ZDR / untrusted input / approval gates)", "status": "pending"}]},
+    ]
+
+
+def _queen_plan_waves(plan, goal):
+    waves = []
+    for wi, w in enumerate(plan.get("waves") or [], start=1):
+        if not isinstance(w, dict):
+            raise ValueError(f"plan wave {wi} is not an object")
+        tasks = []
+        for ti, t in enumerate(w.get("tasks") or [], start=1):
+            if not isinstance(t, dict):
+                raise ValueError(f"plan wave {wi} task {ti} is not an object")
+            role = t.get("role") if t.get("role") in _QUEEN_ROLES else _QUEEN_AGENT_ROLE.get(str(t.get("agent") or ""), "builder")
+            task = {"id": str(t.get("id") or f"w{wi}-{role}-{ti}"), "role": role,
+                    "title": str(t.get("title") or t.get("prompt") or f"{role} task {ti}"),
+                    "status": "pending"}
+            for k in ("files", "heavy", "requiresApproval", "approvalReasons", "prompt"):
+                if k in t:
+                    task[k] = t[k]
+            if task.get("requiresApproval"):
+                task["approved"] = bool(t.get("approved"))
+            tasks.append(task)
+        waves.append({"index": wi, "name": str(w.get("name") or f"Wave {wi}"), "tasks": tasks})
+    if not waves:
+        raise ValueError("plan has no waves")
+    return waves
+
+
+def _queen_deploy(store, a):
+    cwd = a.cwd or os.getcwd()
+    try:
+        Path(cwd).mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    goal = a.goal or "Borg swarm mission"
+    cap = max(1, min(4, a.concurrency or 3))
+    budget = max(1, a.budget or 12)
+    failures = max(1, a.failures or 4)
+    reserve = max(0, min(5, a.reserve if a.reserve is not None else 1))
+    try:
+        waves = _queen_plan_waves(json.loads(Path(a.plan).read_text()), goal) if a.plan else _queen_default_waves(goal, cap)
+    except (OSError, ValueError) as e:
+        print(json.dumps({"ok": False, "reason": f"invalid plan: {e}"}))
+        return 2
+    with _SwarmLock(store):
+        if not a.new:
+            store.mkdir(parents=True, exist_ok=True)
+            for p in store.glob("*.json"):
+                try:
+                    old = json.loads(p.read_text())
+                except (OSError, ValueError):
+                    continue
+                if isinstance(old, dict) and old.get("cwd") == cwd and old.get("active") and old.get("id"):
+                    print(json.dumps({"ok": True, "resumed": True, "id": old["id"],
+                                      "state": _swarm_summary(old)}))
+                    return 0
+        sw = {"id": _queen_id(), "goal": goal, "cwd": cwd, "active": True, "halted": False,
+              "haltReason": None, "policy": "go-first", "maxConcurrency": cap,
+              "maxDispatches": budget, "maxFailures": failures, "autonomy": True,
+              "reserveReview": reserve, "dispatchesUsed": 0, "failures": 0,
+              "currentWave": 1, "waves": waves, "objective": None, "lastCheckpoint": None,
+              "updatedAt": _iso_now()}
+        for p in store.glob("*.json"):
+            try:
+                old = json.loads(p.read_text())
+            except (OSError, ValueError):
+                continue
+            if isinstance(old, dict) and old.get("id") and old["id"] != sw["id"] and old.get("cwd") == cwd and (old.get("active") or old.get("halted")):
+                old["active"] = False
+                old["halted"] = False
+                _save_swarm(store, old)
+        _save_swarm(store, sw)
+    print(json.dumps({"ok": True, "id": sw["id"], "state": _swarm_summary(sw)}))
+    return 0
+
+
+def _queen_dispatch(store, a):
+    _queen_install_signal_handler()
+    text = a.task or ""
+    role = _QUEEN_AGENT_ROLE.get(a.agent, "builder")
+    try:
+        with _SwarmLock(store):
+            sw = _load_swarm(store, a.id)
+            if sw is None:
+                print(json.dumps({"ok": False, "reason": f"no swarm '{a.id}'"}))
+                return 2
+            if sw.get("halted") or not sw.get("active"):
+                print(json.dumps({"ok": False, "reason": sw.get("haltReason") or "swarm not active"}))
+                return 3
+            _reset_stale_running(sw)
+            refusal = _queen_refusal(sw, role)
+            if refusal:
+                print(json.dumps({"ok": False, "refused": True, "reason": refusal}))
+                return 3
+            waves = sw.get("waves") or []
+            cur = int(sw.get("currentWave") or 1)
+            wave = waves[cur - 1] if 1 <= cur <= len(waves) else None
+            if wave is None:
+                print(json.dumps({"ok": False, "reason": "no current wave"}))
+                return 3
+            if any(t.get("requiresApproval") and not t.get("approved") for t in wave.get("tasks") or []):
+                print(json.dumps({"ok": False, "refused": True,
+                                  "reason": f"wave {cur} awaits human approval"}))
+                return 3
+            task = next((t for t in wave.get("tasks") or []
+                         if t.get("status") == "pending" and t.get("role") == role), None)
+            if task is None:
+                existing = {t.get("id") for _w, t in _all_tasks(sw)}
+                k = 1
+                while f"w{cur}-auto-{k}" in existing:
+                    k += 1
+                task = {"id": f"w{cur}-auto-{k}", "role": role,
+                        "title": text[:160] or f"{role} task", "status": "pending", "auto": True}
+                wave.setdefault("tasks", []).append(task)
+            _queen_bind_task(sw, task, text)
+            task_id = task["id"]
+            _save_swarm(store, sw)
+    except _QueenLockUnavailable as e:
+        print(json.dumps({"ok": False, "refused": True, "reason": str(e)}))
+        return 3
+    result = _queen_execute(store, a.id, task_id, text, timeout_s=a.timeout)
+    print(json.dumps(result))
+    return 0 if result.get("ok") else (5 if result.get("outcome") == "cancelled" else 4)
+
+
+def _queen_run(store, a):
+    _queen_install_signal_handler()
+    sid = a.id
+    dispatched = 0
+    while not _queen_stop.is_set():
+        bound = []
+        try:
+            with _SwarmLock(store):
+                sw = _load_swarm(store, sid)
+                if sw is None:
+                    print(json.dumps({"ok": False, "reason": f"no swarm '{sid}'"}))
+                    return 2
+                if sw.get("halted") or not sw.get("active"):
+                    break
+                _reset_stale_running(sw)
+                waves = sw.get("waves") or []
+                cur = int(sw.get("currentWave") or 1)
+                if not (1 <= cur <= len(waves)):
+                    break
+                wave = waves[cur - 1]
+                pending = [t for t in wave.get("tasks") or [] if t.get("status") == "pending"]
+                if not pending:
+                    _queen_auto_advance(sw)
+                    _save_swarm(store, sw)
+                    # Terminal wave that cannot advance (failed/approval gate) or
+                    # just-advanced: re-loop once to re-evaluate, then stop if stuck.
+                    cur2 = int(sw.get("currentWave") or 1)
+                    stuck = all(t.get("status") in ("done", "failed")
+                                for t in (waves[cur2 - 1].get("tasks") or [])) if 1 <= cur2 <= len(waves) else True
+                    if stuck or not sw.get("active"):
+                        break
+                    continue
+                if any(t.get("requiresApproval") and not t.get("approved")
+                       for t in wave.get("tasks") or []):
+                    break
+                slots = int(sw.get("maxConcurrency") or 3) - _live_running_count(sw)
+                if slots <= 0:
+                    break
+                for t in pending[:slots]:
+                    refusal = _queen_refusal(sw, t.get("role") or "builder")
+                    if refusal:
+                        break
+                    _queen_bind_task(sw, t, t.get("prompt") or t.get("title") or t["id"])
+                    bound.append((t["id"], t.get("prompt") or t.get("title") or t["id"]))
+                if bound:
+                    _save_swarm(store, sw)
+        except _QueenLockUnavailable as e:
+            print(json.dumps({"ok": False, "reason": str(e)}))
+            return 3
+        if not bound:
+            break
+        dispatched += len(bound)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(bound)) as ex:
+            futures = [ex.submit(_queen_execute, store, sid, tid, text, a.timeout)
+                       for tid, text in bound]
+            for f in concurrent.futures.as_completed(futures):
+                f.result()
+    sw = _load_swarm(store, sid)
+    summary = {"ok": bool(sw and not sw.get("halted")), "id": sid, "dispatchedThisRun": dispatched,
+               "state": _swarm_summary(sw) if sw else None}
+    print(json.dumps(summary))
+    return 0 if summary["ok"] else 3
+
+
+def _queen_cancel(store, a):
+    try:
+        with _SwarmLock(store):
+            sw = _load_swarm(store, a.id)
+            if sw is None:
+                print(json.dumps({"ok": False, "reason": f"no swarm '{a.id}'"}))
+                return 2
+            _wave, task = _find_task(sw, a.task_id)
+            if task is None:
+                print(json.dumps({"ok": False, "reason": f"no task '{a.task_id}'"}))
+                return 2
+            if task.get("status") == "running" and _is_live_owner(task):
+                print(json.dumps({"ok": False, "refused": True,
+                                  "reason": f"task {a.task_id} is owned by a live process "
+                                            f"(pid {task.get('ownerPid')}); not resetting active work"}))
+                return 3
+            if task.get("status") in ("done", "failed"):
+                print(json.dumps({"ok": False, "refused": True,
+                                  "reason": f"task {a.task_id} already terminal ({task.get('status')})"}))
+                return 3
+            if task.get("status") == "running":
+                task["status"] = "pending"
+                _clear_ownership(task)
+                task.pop("startedAt", None)
+                task.pop("jobId", None)
+                task["note"] = "cancelled by queen (stale owner)"
+                _save_swarm(store, sw)
+            print(json.dumps({"ok": True, "taskId": a.task_id, "status": task.get("status")}))
+            return 0
+    except _QueenLockUnavailable as e:
+        print(json.dumps({"ok": False, "refused": True, "reason": str(e)}))
+        return 3
+
+
+def _queen_command(a, store):
+    if a.sw_cmd == "deploy":
+        return _queen_deploy(store, a)
+    if a.sw_cmd == "dispatch":
+        return _queen_dispatch(store, a)
+    if a.sw_cmd == "run":
+        return _queen_run(store, a)
+    if a.sw_cmd == "cancel":
+        return _queen_cancel(store, a)
+    return 2
+
+
+def _swarm_command(a):
+    """Shared Borg swarm state: same JSON store the OMP extension writes."""
+    store = swarm_store_dir()
+    if a.sw_cmd in ("deploy", "dispatch", "run", "cancel"):
+        return _queen_command(a, store)
+    settings_path = store.parent / "borg-settings.json"
+    settings = None
+    if settings_path.exists():
+        try:
+            settings = json.loads(settings_path.read_text())
+        except (OSError, ValueError):
+            settings = None
+    swarms, skipped = [], 0
+    if store.is_dir():
+        def _mtime(p):
+            try:
+                return p.stat().st_mtime
+            except OSError:
+                return 0
+        for p in sorted(store.glob("*.json"), key=_mtime, reverse=True):
+            try:
+                data = json.loads(p.read_text())
+                if isinstance(data, dict) and data.get("id"):
+                    swarms.append(data)
+                else:
+                    skipped += 1
+            except (OSError, ValueError):
+                skipped += 1
+    if a.sw_cmd == "show":
+        found = next((s for s in swarms if s.get("id") == a.id), None)
+        if found is None:
+            print(f"no swarm '{a.id}' in {store}", file=sys.stderr)
+            return 2
+        print(json.dumps(found, indent=2))
+        return 0
+    if getattr(a, "cwd", None):
+        swarms = [s for s in swarms if s.get("cwd") == a.cwd]
+    print(json.dumps({"store": str(store), "settings": settings, "skipped": skipped,
+                      "swarms": [_swarm_summary(s) for s in swarms]}, indent=2))
+    return 0
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="brain", description="The Collective: local-first Markdown second brain (see docs/ARCHITECTURE.md)")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -2433,6 +3174,32 @@ def main(argv=None):
     p = sub.add_parser("metrics", help="passive-validation report (last N days)")
     p.add_argument("--days", type=int, default=30); p.add_argument("--json", action="store_true")
 
+    sw = sub.add_parser("swarm", help="shared Borg swarm state (same store as the OMP /drones extension)")
+    sw_sub = sw.add_subparsers(dest="sw_cmd", required=True)
+    p = sw_sub.add_parser("list", help="list swarm states in the shared store")
+    p.add_argument("--cwd", help="only swarms for this working directory"); p.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
+    p = sw_sub.add_parser("show", help="show one swarm state by id")
+    p.add_argument("id")
+    p = sw_sub.add_parser("deploy", help="deploy a swarm the standalone Queen can drive (same store as /drones)")
+    p.add_argument("goal", nargs="?", default="")
+    p.add_argument("--new", action="store_true", help="replace any active swarm for this cwd instead of resuming it")
+    p.add_argument("--budget", type=int, help="max dispatches (default 12)")
+    p.add_argument("--concurrency", type=int, help="max concurrent drones 1-4 (default 3)")
+    p.add_argument("--failures", type=int, help="failure circuit-breaker limit (default 4)")
+    p.add_argument("--reserve", type=int, help="final slots protected for auditor/sentinel (default 1)")
+    p.add_argument("--cwd", help="working directory recorded on the swarm (default: process cwd)")
+    p.add_argument("--plan", help="JSON file: {waves:[{name,tasks:[{id,role,title}]}]}")
+    p = sw_sub.add_parser("dispatch", help="dispatch ONE drone now (bind, run subprocess, settle)")
+    p.add_argument("id")
+    p.add_argument("--agent", default="task", help="drone agent kind (scout/analyst/reviewer/task/...)")
+    p.add_argument("--task", default="", help="task text for the drone prompt")
+    p.add_argument("--timeout", type=float, help="seconds before the drone is terminated (cancelled)")
+    p = sw_sub.add_parser("run", help="autonomously drive the swarm: dispatch current-wave tasks until done/blocked")
+    p.add_argument("id")
+    p.add_argument("--timeout", type=float, help="per-drone timeout in seconds")
+    p = sw_sub.add_parser("cancel", help="reset a stale-owned running task to pending (refuses live owners)")
+    p.add_argument("id"); p.add_argument("task_id")
+
     a = ap.parse_args(argv)
     if a.cmd in ("graph", "graph-index"):
         if a.cmd == "graph":
@@ -2455,6 +3222,8 @@ def main(argv=None):
         except (ValueError, OSError) as exc:
             print(exc, file=sys.stderr); return 2
         return 0
+    if a.cmd == "swarm":
+        return _swarm_command(a)
     if a.cmd == "remember":
         body = a.body or (Path(a.file).read_text() if a.file else sys.stdin.read())
         tags = [t.strip() for t in a.tags.split(",") if t.strip()]

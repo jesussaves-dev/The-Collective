@@ -21,6 +21,7 @@
 //      while strictly excluding subagents).
 //   5. Tool parameter schemas provide both Zod and strict flat Draft-07 JSON Schema fallbacks.
 import { createHash } from "node:crypto";
+import { dirname, join } from "node:path";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { registerAssimilate } from "./borg/assimilate.ts";
 import { registerCollectiveCommands } from "./borg/collective.ts";
@@ -250,7 +251,12 @@ export default function (pi: ExtensionAPI) {
   registerCollectiveCommands(pi, { brainBin: BRAIN, stateFor, bindObjective, unbindObjective, checkpointViaCli });
   registerUnimatrix(pi, BRAIN);
   registerAssimilate(pi, { brainBin: BRAIN, bindObjective });
-  const drones = registerDrones(pi, { stateFor, checkpointViaCli });
+  const drones = registerDrones(pi, {
+    stateFor,
+    checkpointViaCli,
+    // Shared with standalone `brain swarm`: <collective>/index/swarms (env-overridable for isolated dev/tests).
+    swarmDir: process.env.BORG_SWARM_DIR ?? join(dirname(BRAIN), "..", "index", "swarms"),
+  });
 
   const restore = async (_event: unknown, ctx: unknown) => {
     if (!isMain(ctx)) return;
