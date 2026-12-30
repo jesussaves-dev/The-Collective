@@ -1,4 +1,9 @@
 #!/bin/sh
 # Resolve through the ~/.local/bin/brain symlink so $0-relative paths work anywhere.
+# brain.py is imported rather than run as a script so Python reuses its cached
+# bytecode (brain/__pycache__): compiling the 6k-line engine on every call cost
+# ~90 ms, and the OMP extension calls this on hot paths with 1.5-3 s timeouts.
+# If the cache directory is not writable Python simply compiles in memory.
 script=$(readlink -f "$0")
-exec python3 "$(dirname "$script")/../brain/brain.py" "$@"
+dir="$(dirname "$script")/../brain"
+exec python3 -c 'import sys; d = sys.argv.pop(1); sys.argv[0] = "brain"; sys.path.insert(0, d); import brain; sys.exit(brain.main())' "$dir" "$@"

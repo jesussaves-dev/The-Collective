@@ -16,6 +16,27 @@ from datetime import date, datetime, timezone
 from itertools import islice
 from pathlib import Path
 
+
+class _LazyRe:
+    """A module-level regex compiled on first use. brain.py runs as a script
+    (the entry module gets no cached bytecode) on every CLI call, and
+    compiling ~40 module patterns up front cost ~45 ms of each start."""
+    __slots__ = ("_args", "_rx")
+
+    def __init__(self, *args):
+        self._args = args
+        self._rx = None
+
+    def __getattr__(self, name):
+        rx = self._rx
+        if rx is None:
+            rx = self._rx = re.compile(*self._args)
+        return getattr(rx, name)
+
+
+def _lazy_re(*args):
+    return _LazyRe(*args)
+
 PROTOCOL_VERSION = "2.0"
 SCHEMA_VERSION = 3
 CAPABILITIES = (
@@ -125,7 +146,7 @@ SECRET_PATTERNS = [
     (r"\b\d{4}[- ]\d{4}[- ]\d{4}[- ]\d{4}\b", "card number"),
 ]
 # Credential assignment incl. JSON syntax and prefixed keys (db_password=, "api_key":)
-CRED_ASSIGN = re.compile(
+CRED_ASSIGN = _lazy_re(
     r'''(?i)["']?[\w-]*?(?:api[_-]?key|password|passwd|secret|token)["']?\s*[:=]\s*["']?([^\s"',}]{4,})''')
 PLACEHOLDER_VALUES = {"required", "string", "example", "redacted", "rotation",
                       "rotate", "optional", "changeme", "mandatory", "your-api-key",
@@ -400,7 +421,7 @@ def fact_label(row):
                     f"{row['claim']}={row['value']}]")
 
 # ---------- native claim & cross-artifact extraction ----------
-_CLAIM_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,119}$")
+_CLAIM_KEY_RE = _lazy_re(r"^[a-z0-9][a-z0-9._-]{1,119}$")
 _CODE_EXTS = (
     "py", "ts", "tsx", "js", "jsx", "mjs", "cjs", "c", "h", "cc", "cpp", "hpp",
     "rs", "go", "sh", "bash", "dts", "dtsi", "mk", "cmake", "toml", "yaml",
@@ -408,7 +429,7 @@ _CODE_EXTS = (
     "patch", "diff", "service", "conf", "ini", "cfg", "defconfig",
 )
 _CODE_EXT_GROUP = "|".join(_CODE_EXTS)
-_CODE_PATH_RE = re.compile(
+_CODE_PATH_RE = _lazy_re(
     rf"(?<![A-Za-z0-9_./:@-])"
     rf"((?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\.(?:{_CODE_EXT_GROUP})"
     rf"|[A-Za-z0-9_-]{{4,}}\.(?:{_CODE_EXT_GROUP})"
@@ -2805,7 +2826,7 @@ CREATE TRIGGER IF NOT EXISTS graph_forget AFTER DELETE ON notes BEGIN
 END;
 """
 
-_WIKI = re.compile(r"(?<!\\)\[\[([^\[\]\n]+)\]\]")
+_WIKI = _lazy_re(r"(?<!\\)\[\[([^\[\]\n]+)\]\]")
 
 def _graph_refs(text):
     meta, body = parse_note(text)
@@ -3729,65 +3750,65 @@ _S_GIT_PREFIX = (r"git(?:\s+(?:-[Cc]\s+\S+|--paginate|--no-pager|-p|--literal-pa
 _S_CMD_ANCHOR = (r"^\s*(?:\$\s*)?(?:(?:please|run|execute|then|and\s+then)\s+)*"
                  r"(?:[\w$]+(?:\.[\w$]+)*\s*\(\s*[\"']?)?")
 _S_STAGING_RULES = [
-    (re.compile(_S_CMD_ANCHOR + _S_GIT_PREFIX + r"\s+push\b", re.I), SENTINEL_LABEL_PUSH),
-    (re.compile(_S_CMD_ANCHOR + _S_GIT_PREFIX + r"\s+merge(?:\s|$)", re.I), SENTINEL_LABEL_MERGE),
-    (re.compile(_S_CMD_ANCHOR + _S_GIT_PREFIX + r"\s+(?:reset\s+--hard\b|checkout\s+--(?=\s|$|ours\b|theirs\b"
+    (_lazy_re(_S_CMD_ANCHOR + _S_GIT_PREFIX + r"\s+push\b", re.I), SENTINEL_LABEL_PUSH),
+    (_lazy_re(_S_CMD_ANCHOR + _S_GIT_PREFIX + r"\s+merge(?:\s|$)", re.I), SENTINEL_LABEL_MERGE),
+    (_lazy_re(_S_CMD_ANCHOR + _S_GIT_PREFIX + r"\s+(?:reset\s+--hard\b|checkout\s+--(?=\s|$|ours\b|theirs\b"
                 r"|pathspec-from-file\b)|clean\s+-[a-z]*f|branch\s+-D\b|stash\s+(?:drop|clear)\b|restore\b)", re.I),
      SENTINEL_LABEL_DESTRUCTIVE_GIT),
-    (re.compile(_S_CMD_ANCHOR + r"(?:" + _S_GIT_PREFIX + r"\s+)?force[- ]push\b|" + _S_CMD_ANCHOR + _S_GIT_PREFIX
+    (_lazy_re(_S_CMD_ANCHOR + r"(?:" + _S_GIT_PREFIX + r"\s+)?force[- ]push\b|" + _S_CMD_ANCHOR + _S_GIT_PREFIX
                 + r"\b[^;\n]*\s(?:--force(?:-with-lease)?\b|-f\b)", re.I), SENTINEL_LABEL_FORCE),
-    (re.compile(_S_CMD_ANCHOR + r"(?:gh\s+(?:pr|issue)\s+(?:create|merge|close|comment|edit)\b"
+    (_lazy_re(_S_CMD_ANCHOR + r"(?:gh\s+(?:pr|issue)\s+(?:create|merge|close|comment|edit)\b"
                 r"|gh\s+release\s+(?:create|upload|delete|edit)\b|(?:npm|cargo|pnpm|yarn)\s+(?:run\s+)?(?:deploy|release)\b"
                 r"|(?:cargo\s+release|docker\s+push|gem\s+push|twine\s+upload|uv\s+publish|mvn\s+deploy|gradle\s+publish)\b"
                 r"|(?:npm|cargo|pnpm|yarn|poetry|docker)\s+publish\b|deploy\s+(?:to|on|the\s+(?:server|host|device)|prod"
                 r"|production|staging)\b|[\w./-]*deploy[\w.-]*\.sh\b|make\s+release\b)", re.I), SENTINEL_LABEL_PUBLICATION),
-    (re.compile(_S_CMD_ANCHOR + r"(?:(?:sudo|doas)\s+)?(?:rm\b[^;|&]*?(?:-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r|(?<!\S)-r(?!\S)"
+    (_lazy_re(_S_CMD_ANCHOR + r"(?:(?:sudo|doas)\s+)?(?:rm\b[^;|&]*?(?:-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r|(?<!\S)-r(?!\S)"
                 r"[^;|&]*?(?<!\S)-f(?!\S)|(?<!\S)-f(?!\S)[^;|&]*?(?<!\S)-r(?!\S))|shred\b|wipefs\b|mkfs\b)", re.I),
      SENTINEL_LABEL_REMOVAL),
-    (re.compile(_S_CMD_ANCHOR + r"(?:(?:sudo|doas)\s+\S|flash\s+\S)", re.I), SENTINEL_LABEL_PRIVILEGED),
-    (re.compile(_S_CMD_ANCHOR + r"(?:delete\s+(?:branch|vault|backup|repo)\b|drop\s+(?:table|database)\b)", re.I),
+    (_lazy_re(_S_CMD_ANCHOR + r"(?:(?:sudo|doas)\s+\S|flash\s+\S)", re.I), SENTINEL_LABEL_PRIVILEGED),
+    (_lazy_re(_S_CMD_ANCHOR + r"(?:delete\s+(?:branch|vault|backup|repo)\b|drop\s+(?:table|database)\b)", re.I),
      SENTINEL_LABEL_DELETE),
 ]
 SENTINEL_LABEL_OPAQUE = "opaque code execution (piped into an interpreter)"
 SENTINEL_LABEL_UNCLASSIFIABLE = "opaque code execution (unclassifiable command)"
-_S_STDIN_CODE = re.compile(r"\|\s*(?:sudo\s+|env\s+)?(?:/\S*/)?(?:sh|bash|zsh|dash|ksh|fish|python[23]?|node|perl|ruby|php)(?:\s+-[A-Za-z-]*)*(?:\s+--\s.*)?\s*(?:$|[;&|)\n])", re.I | re.M)
+_S_STDIN_CODE = _lazy_re(r"\|\s*(?:sudo\s+|env\s+)?(?:/\S*/)?(?:sh|bash|zsh|dash|ksh|fish|python[23]?|node|perl|ruby|php)(?:\s+-[A-Za-z-]*)*(?:\s+--\s.*)?\s*(?:$|[;&|)\n])", re.I | re.M)
 _S_ANYWHERE_RULES = [
     (_S_STDIN_CODE, SENTINEL_LABEL_OPAQUE),
-    (re.compile(r"\bdd\b[^;\n]*\bof=\s*/dev/", re.I), SENTINEL_LABEL_PRIVILEGED),
-    (re.compile(r"(?:>|>>|\btee\b|\bcp\b|\bmv\b)[^;\n]*?/dev/(?:sd|nvme|mmcblk|vd|hd|loop|disk)", re.I),
+    (_lazy_re(r"\bdd\b[^;\n]*\bof=\s*/dev/", re.I), SENTINEL_LABEL_PRIVILEGED),
+    (_lazy_re(r"(?:>|>>|\btee\b|\bcp\b|\bmv\b)[^;\n]*?/dev/(?:sd|nvme|mmcblk|vd|hd|loop|disk)", re.I),
      SENTINEL_LABEL_PRIVILEGED),
 ]
-_S_IMPERATIVE_REMOTE = re.compile(
+_S_IMPERATIVE_REMOTE = _lazy_re(
     r"^\s*(?:please\s+)?(?:publish|deploy|ship|release|cut|tag|upload)\b[^\n]*\b(?:npm|pypi|crates?(?:\.io)?|registry"
     r"|staging|prod|production|server|host|release|tag|origin|github|dockerhub|docker\s+hub|store)\b", re.I)
-_S_SEGMENT_SPLIT = re.compile(r"[\n;`]+|\|\||&&|\|")
-_S_CMD_SPLIT = re.compile(r"&&|\|\||;|\||\r?\n")
+_S_SEGMENT_SPLIT = _lazy_re(r"[\n;`]+|\|\||&&|\|")
+_S_CMD_SPLIT = _lazy_re(r"&&|\|\||;|\||\r?\n")
 
 _S_LEGACY_GIT = (r"\bgit(?:\s+(?:-[Cc]\s+\S+|--git-dir(?:=\S+|\s+\S+)|--work-tree(?:=\S+|\s+\S+)|--no-pager))*")
 _S_OPAQUE_FALLBACK = [
-    (re.compile(_S_LEGACY_GIT + r"\s+push\b", re.I), SENTINEL_LABEL_PUSH),
-    (re.compile(_S_LEGACY_GIT + r"\s+merge\b", re.I), SENTINEL_LABEL_MERGE),
-    (re.compile(_S_LEGACY_GIT + r"\s+(?:reset\s+--hard\b|checkout\s+--(?=\s|$|ours\b|theirs\b|pathspec-from-file\b)"
+    (_lazy_re(_S_LEGACY_GIT + r"\s+push\b", re.I), SENTINEL_LABEL_PUSH),
+    (_lazy_re(_S_LEGACY_GIT + r"\s+merge\b", re.I), SENTINEL_LABEL_MERGE),
+    (_lazy_re(_S_LEGACY_GIT + r"\s+(?:reset\s+--hard\b|checkout\s+--(?=\s|$|ours\b|theirs\b|pathspec-from-file\b)"
                 r"|clean\s+-[a-z]*f|branch\s+-D\b|stash\s+(?:drop|clear)\b|restore\b)", re.I), SENTINEL_LABEL_DESTRUCTIVE_GIT),
-    (re.compile(r"\bforce[- ]push\b|(?<!\S)--force(?:-with-lease)?(?!\S)|(?<!\S)-f(?!\S)(?=.*\bpush\b)", re.I),
+    (_lazy_re(r"\bforce[- ]push\b|(?<!\S)--force(?:-with-lease)?(?!\S)|(?<!\S)-f(?!\S)(?=.*\bpush\b)", re.I),
      SENTINEL_LABEL_FORCE),
-    (re.compile(r"\bgh\s+(?:pr|issue|release)\s+(?:create|merge|close|comment|delete|upload|edit)\b|\bpublish\b"
+    (_lazy_re(r"\bgh\s+(?:pr|issue|release)\s+(?:create|merge|close|comment|delete|upload|edit)\b|\bpublish\b"
                 r"|\bdeploy\b|\brelease\b", re.I), SENTINEL_LABEL_PUBLICATION),
-    (re.compile(r"\brm\b[^;|&]*(?:-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r|(?<!\S)-r(?!\S)[^;|&]*(?<!\S)-f(?!\S)|(?<!\S)-f(?!\S)"
+    (_lazy_re(r"\brm\b[^;|&]*(?:-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r|(?<!\S)-r(?!\S)[^;|&]*(?<!\S)-f(?!\S)|(?<!\S)-f(?!\S)"
                 r"[^;|&]*(?<!\S)-r(?!\S))|\bshred\b|\bwipefs\b|\bmkfs\b", re.I), SENTINEL_LABEL_REMOVAL),
-    (re.compile(r"\bsudo\b|\bdoas\b|\bdd\b[^;|&]*\b(?:if|of)=|\bflash(?:ing)?\b", re.I), SENTINEL_LABEL_PRIVILEGED),
-    (re.compile(r"\bdelete\s+(?:branch|vault|backup|repo)\b|\bdrop\s+(?:table|database)\b", re.I), SENTINEL_LABEL_DELETE),
+    (_lazy_re(r"\bsudo\b|\bdoas\b|\bdd\b[^;|&]*\b(?:if|of)=|\bflash(?:ing)?\b", re.I), SENTINEL_LABEL_PRIVILEGED),
+    (_lazy_re(r"\bdelete\s+(?:branch|vault|backup|repo)\b|\bdrop\s+(?:table|database)\b", re.I), SENTINEL_LABEL_DELETE),
 ]
-_S_LOADER_ENV = re.compile(r"^(?:LD_[A-Z_]+|DYLD_[A-Z_]+|PYTHONPATH|PYTHONSTARTUP|PYTHONHOME|NODE_OPTIONS|NODE_PATH|PERL5LIB"
+_S_LOADER_ENV = _lazy_re(r"^(?:LD_[A-Z_]+|DYLD_[A-Z_]+|PYTHONPATH|PYTHONSTARTUP|PYTHONHOME|NODE_OPTIONS|NODE_PATH|PERL5LIB"
                            r"|PERL5OPT|RUBYOPT|RUBYLIB|PATH|BASH_ENV|ENV|GIT_SSH|GIT_SSH_COMMAND|GIT_EXEC_PATH|GIT_EDITOR"
                            r"|GIT_PAGER|EDITOR|VISUAL|PAGER)=")
 _S_INTERPRETERS = {"python", "python3", "python2", "node", "deno", "bun", "perl", "ruby", "php", "lua", "osascript"}
 _S_SHELLS = {"sh", "bash", "zsh", "dash", "fish", "ksh"}
-_S_PIPE_INTERP = re.compile(r"\|\s*(?:sudo\s+|env\s+)?(?:/\S*/)?(?:sh|bash|zsh|dash|ksh|fish|python[23]?|node|perl|ruby|php|eval"
+_S_PIPE_INTERP = _lazy_re(r"\|\s*(?:sudo\s+|env\s+)?(?:/\S*/)?(?:sh|bash|zsh|dash|ksh|fish|python[23]?|node|perl|ruby|php|eval"
                             r"|xargs\s+(?:-\S+\s+)*(?:sh|bash))\b")
-_S_BLOCK_DEV = re.compile(r"^/dev/(sd|nvme|mmcblk|vd|hd|loop|disk)")
-_S_BLOCK_DEV_ARG = re.compile(r"/dev/(?:sd|nvme|mmcblk|vd|hd|loop|disk)", re.I)
-_S_ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_S_BLOCK_DEV = _lazy_re(r"^/dev/(sd|nvme|mmcblk|vd|hd|loop|disk)")
+_S_BLOCK_DEV_ARG = _lazy_re(r"/dev/(?:sd|nvme|mmcblk|vd|hd|loop|disk)", re.I)
+_S_ENV_ASSIGN = _lazy_re(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _S_LOCAL_BRAIN_SUBCOMMANDS = frozenset({
     "remember", "capture", "checkpoint", "triage", "search", "resume", "context",
     "show", "list", "doctor", "metrics", "index", "graph-index", "graph",
@@ -3803,7 +3824,7 @@ _S_SAFE_GIT_READ_SUBCMDS = frozenset({
     "ls-files", "ls-tree", "blame", "cat-file", "merge-base", "shortlog",
     "grep",
 })
-_S_SELF_GRANT_RE = re.compile(r"\bswarm\s+(?:approve|reject|resume|deploy|run|dispatch|stop|cancel)\b|\bdrones?\s+approve\b"
+_S_SELF_GRANT_RE = _lazy_re(r"\bswarm\s+(?:approve|reject|resume|deploy|run|dispatch|stop|cancel)\b|\bdrones?\s+approve\b"
                               r"|/drones\s+(?:approve|reject|resume|stop|cancel|retry)\b", re.I)
 
 
@@ -4135,14 +4156,14 @@ _S_SENSITIVE_EXES = frozenset({"git", "hub", "gh", "rm", "npm", "pnpm", "yarn", 
                                "mvn", "gradle", "docker", "podman", "make", "rsync", "scp", "dd", "kubectl",
                                "terraform", "tofu", "helm", "flash", "shred", "wipefs", "mkfs", "sh", "bash", "zsh",
                                "dash", "eval", "python", "python3", "node", "perl", "ruby"})
-_S_RM_LONG_DANGEROUS = re.compile(r"^--(?:r|re|rec|recu|recur|recurs|recursi|recursiv|recursive|no-preserve-root)$")
-_S_GIT_EXEC_CONFIG = re.compile(r"^(?:alias\.|core\.(?:hookspath|fsmonitor|sshcommand|pager|editor|askpass|gitproxy|worktree)"
+_S_RM_LONG_DANGEROUS = _lazy_re(r"^--(?:r|re|rec|recu|recur|recurs|recursi|recursiv|recursive|no-preserve-root)$")
+_S_GIT_EXEC_CONFIG = _lazy_re(r"^(?:alias\.|core\.(?:hookspath|fsmonitor|sshcommand|pager|editor|askpass|gitproxy|worktree)"
                                 r"|include\.|includeif\.|url\.|uploadpack\.|receivepack\.|protocol\.|credential\."
                                 r"|sequence\.editor|gpg\.program|filter\.|diff\.[^.=]+\.(?:textconv|command)"
                                 r"|merge\.[^.=]+\.driver|[^=]*\.(?:helper|command|cmd)(?:=|$))", re.I)
 _S_GH_MUTATING_HOSTS = frozenset({"pr", "issue", "release", "repo", "label", "secret", "variable", "workflow", "run",
                                   "gist", "cache", "ruleset", "project", "codespace", "ssh-key", "gpg-key", "extension"})
-_S_GH_MUTATING_VERB = re.compile(r"^(?:create|merge|close|comment|edit|upload|review|ready|reopen|delete|lock|unlock"
+_S_GH_MUTATING_VERB = _lazy_re(r"^(?:create|merge|close|comment|edit|upload|review|ready|reopen|delete|lock|unlock"
                                  r"|transfer|pin|unpin|develop|archive|unarchive|rename|fork|sync|set|remove|run|enable"
                                  r"|disable|rerun|cancel|add|install|upgrade|clone-template|deploy-key)")
 
@@ -4510,14 +4531,14 @@ def _s_segment_opacity(tokens, reasons, depth):
     return opaque
 
 
-_S_RECURSIVE_DELETE_API = re.compile(
+_S_RECURSIVE_DELETE_API = _lazy_re(
     r"\bshutil\.rmtree\b|\brmtree\s*\(|\b(?:rm|rmdir)(?:Sync)?\s*\([^)]*recursive|\brimraf\b"
     r"|\bremove_tree\b|\bFileUtils\.(?:rm_r|rm_rf|remove_dir|remove_entry)\b|\bDeno\.remove\s*\([^)]*recursive")
-_S_SPAWN_API = re.compile(
+_S_SPAWN_API = _lazy_re(
     r"\bos\.(?:system|popen|exec\w*|spawn\w*|posix_spawn\w*)\s*\(|\bsubprocess\b|\bpty\.spawn\b|\bchild_process\b"
     r"|\bBun\.(?:spawn|spawnSync|\$)|\bDeno\.(?:run|Command)\b"
     r"|\b(?:system|exec|qx|popen|spawn|execSync|spawnSync|execFile|execFileSync)\s*\(|`")
-_S_NONLITERAL_ARG = re.compile(
+_S_NONLITERAL_ARG = _lazy_re(
     r"""(?:\bos\.(?:system|popen|exec\w*|spawn\w*)|\bsubprocess\.\w+|\bpty\.spawn|\bBun\.spawn(?:Sync)?|\bDeno\.run"""
     r"""|\bDeno\.Command|\bsystem|\bexec(?:Sync|File(?:Sync)?)?|\bspawn(?:Sync)?|\bpopen)\s*\(\s*\[?\s*(?![\s"'`\]{]|f["'])"""
     r"""|["']\s*\+|\+\s*["']|\bf["']|%\s*[(\w]|\.format\s*\(|\$\{|\bjoin\s*\(|\bchr\s*\(|\bbase64\b|\bdecode\s*\("""
@@ -4572,10 +4593,10 @@ def sentinel_authorize_command(raw, depth=0):
 
 
 _S_NONLITERAL_EXEC = [
-    re.compile(r"""\b(?:execSync|exec|execFile|execFileSync|spawn|spawnSync|sh|system|popen|Bun\.spawn|Bun\.spawnSync"""
+    _lazy_re(r"""\b(?:execSync|exec|execFile|execFileSync|spawn|spawnSync|sh|system|popen|Bun\.spawn|Bun\.spawnSync"""
                r"""|Deno\.run|Deno\.Command)\s*\(\s*(?![\s"'`])"""),
-    re.compile(r"(?:\bsh|\$)`[^`]*\$\{"),
-    re.compile(r"""\b(?:new\s+Function|Function\s*\(|eval\s*\(|require\s*\(\s*["']child_process["']\s*\)\s*\[)"""),
+    _lazy_re(r"(?:\bsh|\$)`[^`]*\$\{"),
+    _lazy_re(r"""\b(?:new\s+Function|Function\s*\(|eval\s*\(|require\s*\(\s*["']child_process["']\s*\)\s*\[)"""),
 ]
 
 
