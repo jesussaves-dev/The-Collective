@@ -1,0 +1,198 @@
+"""User-scoped provider bindings. Never load credentials or endpoints from a project."""
+import fcntl
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import tempfile
+import uuid
+from contextlib import closing, contextmanager
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from . import router
+from .discovery import valid_model
+from .provider import DEFAULT_BASE_URL, Provider, ProviderConfigError, _validate_base_url
+
+ENDPOINTS = {'opencode-go': DEFAULT_BASE_URL, 'openai': 'https://api.openai.com/v1',
+             'openrouter': 'https://openrouter.ai/api/v1', 'deepseek': 'https://api.deepseek.com/v1',
+             'groq': 'https://api.groq.com/openai/v1', 'mistral': 'https://api.mistral.ai/v1'}
+KEYRING = '/usr/bin/secret-tool'
+ERROR = 'Invalid provider preferences. Repair or move unimatrix/providers.json in your user config.'
+
+
+def path():
+    parent = Path(os.environ.get('XDG_CONFIG_HOME', ''))
+    if not parent.is_absolute():
+        parent = Path.home() / '.config'
+    return parent / 'unimatrix' / 'providers.json'
+
+
+def endpoint(url):
+    try:
+        parts = urlsplit(_validate_base_url(url))
+        if (parts.query or parts.fragment or parts.username is not None or not url.isascii()
+                or '\\' in url or parts.port == 0):
+            raise ValueError
+    except ValueError:
+        raise ProviderConfigError('Use an HTTPS API base URL without credentials, query or fragment.') from None
+    return url.rstrip('/')
+
+
+def valid_name(name):
+    return bool(re.fullmatch('[a-z][a-z0-9-]{0,39}', name))
+
+
+def _validate(data):
+    if not isinstance(data, dict) or set(data) != {'active', 'profiles', 'roles'}:
+        raise ValueError
+    profiles = data['profiles']
+    if not isinstance(profiles, dict) or not isinstance(data['roles'], dict):
+        raise ValueError
+    if data['active'] not in profiles and (profiles or data['active'] is not None):
+        raise ValueError
+    for name, item in profiles.items():
+        if not valid_name(name) or not isinstance(item, dict) or set(item) != {'url', 'auth', 'model', 'models'}:
+            raise ValueError
+        url, auth, models = item['url'], item['auth'], item['models']
+        if not isinstance(url, str) or endpoint(url) != ENDPOINTS.get(name, url):
+            raise ValueError
+        if not isinstance(models, list) or item['model'] not in models or not all(map(valid_model, models)):
+            raise ValueError
+        if type(auth) is int:
+            if auth <= 0 or name not in ENDPOINTS or url != ENDPOINTS[name]:
+                raise ValueError
+        elif not isinstance(auth, str) or not re.fullmatch('[0-9a-f]{32}', auth):
+            raise ValueError
+    for role, model in data['roles'].items():
+        if role not in router.WRITER_ROLES or not isinstance(model, str):
+            raise ValueError
+        name, _, mid = model.partition('/')
+        if mid not in profiles.get(name, {}).get('models', []):
+            raise ValueError
+
+
+def load() -> dict:
+    try:
+        data = json.loads(path().read_text(encoding='utf-8'))
+        _validate(data)
+        return data
+    except FileNotFoundError:
+        return {'active': None, 'profiles': {}, 'roles': {}}
+    except (OSError, ValueError, TypeError, RecursionError, ProviderConfigError):
+        raise ProviderConfigError(ERROR) from None
+
+
+def save(data, previous):
+    dest = path()
+    try:
+        _validate(data)
+        dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with dest.with_suffix('.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if load() != previous:
+                raise ProviderConfigError('Preferences changed elsewhere. Reopen providers and retry.')
+            with tempfile.NamedTemporaryFile('w', dir=dest.parent, delete=False) as tmp:
+                try:
+                    json.dump(data, tmp, indent=2)
+                    tmp.flush()
+                    os.fsync(tmp.fileno())
+                    os.replace(tmp.name, dest)
+                finally:
+                    Path(tmp.name).unlink(missing_ok=True)
+    except (OSError, ValueError, TypeError):
+        raise ProviderConfigError('Cannot save providers. Check configuration values and user config permissions.') from None
+
+
+def role_models():
+    return load()['roles']
+
+
+@contextmanager
+def _omp():
+    # Never initialize, migrate, refresh or write the OMP database. Use live WAL
+    # snapshots only when the sidecars already exist; immutable ignores WAL.
+    db = Path.home() / '.omp/agent/agent.db'
+    wal = db.with_name('agent.db-wal').exists()
+    if wal and not db.with_name('agent.db-shm').exists():
+        raise ProviderConfigError('OMP database is busy. Open OMP and retry the link.')
+    uri = db.as_uri() + ('?mode=ro' if wal else '?mode=ro&immutable=1')
+    try:
+        with closing(sqlite3.connect(uri, uri=True, timeout=1)) as conn:
+            yield conn
+    except sqlite3.Error:
+        raise ProviderConfigError('Cannot read OMP provider metadata. Check OMP or add an API key.') from None
+
+
+def candidates():
+    if not (Path.home() / '.omp/agent/agent.db').is_file():
+        return [], 0
+    with _omp() as db:
+        rows = db.execute('SELECT id, provider, credential_type, salt IS NULL FROM auth_credentials '
+                          'WHERE disabled_cause IS NULL ORDER BY provider, id').fetchall()
+    available = [(name, ident) for ident, name, kind, plain in rows
+                 if kind == 'api_key' and plain and name in ENDPOINTS and type(ident) is int]
+    return available, len(rows) - len(available)
+
+
+def _keyring(action, url, ident, key=None):
+    args = [KEYRING, action]
+    if action == 'store':
+        args.append('--label=Unimatrix provider')
+    args += ['application', 'unimatrix', 'endpoint', url, 'binding', ident]
+    try:
+        result = subprocess.run(args, input=key or '', text=True, timeout=20, check=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        return result.stdout.rstrip('\n')
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        raise ProviderConfigError('Keyring unavailable. Install secret-tool, unlock Secret Service or link OMP.') from None
+
+
+def store_key(url, key):
+    ident = uuid.uuid4().hex
+    _keyring('store', url, ident, key)
+    return ident
+
+
+def forget(item):
+    if isinstance(item['auth'], str):
+        _keyring('clear', item['url'], item['auth'])
+
+
+def credential(name, item):
+    ident = item['auth']
+    if isinstance(ident, str):
+        return _keyring('lookup', item['url'], ident)
+    if name in ENDPOINTS and item['url'] == ENDPOINTS[name]:
+        with _omp() as db:
+            row = db.execute("SELECT data FROM auth_credentials WHERE id=? AND provider=? AND "
+                             "credential_type='api_key' AND disabled_cause IS NULL AND salt IS NULL",
+                             (ident, name)).fetchone()
+        try:
+            value = json.loads(row[0])['key'] if row else None
+            if isinstance(value, str) and value.strip():
+                return value
+        except (ValueError, TypeError, KeyError, RecursionError):
+            pass
+    raise ProviderConfigError('OMP key unavailable. Relink the account or add a new key.')
+
+
+def resolve(transport=None, binding=None):
+    # Environment and saved configurations are separate units. Never combine
+    # a saved credential with a shell-supplied destination (or vice versa).
+    if binding == 'env' or (binding is None and any(os.getenv(k) for k in
+            ('UNIMATRIX_MODEL', 'UNIMATRIX_BASE_URL', 'UNIMATRIX_API_KEY', 'OPENCODE_API_KEY'))):
+        return Provider(transport=transport), 'env'
+    data = load()
+    name = data['active']
+    if not name and binding is None:
+        return Provider(transport=transport), 'env'
+    if binding:
+        name, _, mid = binding.partition('/')
+    item = data['profiles'].get(name)
+    if not item or (binding and mid not in item['models']):
+        raise ProviderConfigError('Selected provider changed. Reopen providers to select a model.')
+    model = mid if binding else item['model']
+    return Provider(api_key=credential(name, item), base_url=item['url'], model=model,
+                    transport=transport, environ={}), f'{name}/{model}'
