@@ -88,11 +88,14 @@ def test_gated_command_blocks_with_exit_75_and_never_runs(ws):
 
 def test_human_approval_is_spent_once_at_the_boundary(ws):
     (ws["work"] / "build").mkdir()
-    plan = {"waves": [{"name": "W", "tasks": [{"id": "rm", "role": "builder", "title": "clean",
-                                               "requiresApproval": True,
-                                               "approvalReasons": ["destructive file/disk removal"]}]}]}
+    # A plan's own approvalReasons are ignored; the staging gate infers them
+    # from the task text, so the human sees what the approval covers.
+    plan = {"waves": [{"name": "W", "tasks": [{"id": "rm", "role": "builder", "title": "rm -rf build",
+                                               "approvalReasons": ["remote git push"]}]}]}
     rc, out = B.queen_deploy(ws["store"], "g", cwd=str(ws["work"]), plan=plan, new=True)
     sid = out["id"]
+    staged = json.loads((ws["store"] / f"{sid}.json").read_text())["waves"][0]["tasks"][0]
+    assert staged["approvalReasons"] == ["destructive file/disk removal"]
     assert B.queen_approve(ws["store"], sid, "rm", actor="test-human")[0] == 0
     with FakeProvider() as fake:
         code, res = run(ws, "REMOVE the build dir", fake=fake, store=ws["store"], swarm=sid, task="rm")
@@ -155,3 +158,14 @@ def test_queen_drives_real_drone_subprocesses_end_to_end(ws, monkeypatch):
     assert tasks["a1"]["executor"] == "unimatrix" and "assimilated" in tasks["a1"]["result"]
     assert sw["usage"]["reported"] == 3 and sw["usage"]["costUsd"] == pytest.approx(0.003)
     assert not sw["active"] and sw["lastCheckpoint"] == "All waves complete"
+
+
+def test_blocked_command_is_recorded_for_the_human(ws):
+    (ws["work"] / "build").mkdir()
+    plan = {"waves": [{"name": "W", "tasks": [{"id": "c", "role": "builder", "title": "tidy up"}]}]}
+    rc, out = B.queen_deploy(ws["store"], "g", cwd=str(ws["work"]), plan=plan, new=True)
+    sid = out["id"]
+    with FakeProvider() as fake:
+        code, res = run(ws, "REMOVE the build dir", fake=fake, store=ws["store"], swarm=sid, task="c")
+    assert code == D.EXIT_BLOCKED
+    assert res["blockedCommand"] and "rm" in res["blockedCommand"]

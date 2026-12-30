@@ -118,11 +118,14 @@ class MissionHub:
                              "taskRetries": sw.get("taskRetries")}
         summary["origin"] = sw.get("origin")
         summary["running_here"] = self.is_running(sw.get("id"))
+        summary["engaged"] = bool(summary["running_here"]) or any(
+            t.get("status") == "running" for w in sw.get("waves") or [] for t in w.get("tasks") or [])
         summary["approvals"] = [
             {"taskId": t.get("id"), "role": t.get("role"), "title": t.get("title"),
-             "reasons": t.get("approvalReasons") or []}
+             "reasons": t.get("approvalReasons") or [], "blockedCommand": t.get("blockedCommand")}
             for w in sw.get("waves") or [] for t in w.get("tasks") or []
-            if t.get("requiresApproval") and not t.get("approved")]
+            if t.get("requiresApproval") and not t.get("approved") and not t.get("rejected")
+            and t.get("status") not in ("done", "failed", "cancelled")]
         if full:
             waves = []
             for w in sw.get("waves") or []:

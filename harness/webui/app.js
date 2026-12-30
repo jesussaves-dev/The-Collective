@@ -757,7 +757,10 @@ function renderFeed() {
 /* =====================================================================
  * 9. Command Center
  * ===================================================================== */
-function stateTag(state) {
+function stateTag(state, m) {
+  // ACTIVE in the store but with no drone running anywhere and no runner
+  // here: deployed without starting, or waiting for another interface.
+  if (state === "ACTIVE" && m && m.engaged === false) return tag("STANDBY", "amber");
   return tag(state || "?", state === "ACTIVE" ? "emerald" : state === "HALTED" ? "crimson" : "");
 }
 function taskTone(t) {
@@ -812,7 +815,7 @@ function renderCommand() {
     const tags = el("span", "btn-row");
     if (m.approvals && m.approvals.length) tags.appendChild(tag(m.approvals.length + " gate" + (m.approvals.length > 1 ? "s" : ""), "amber"));
     if (m.running_here) tags.appendChild(tag("runner here", "cyan"));
-    tags.appendChild(stateTag(m.state));
+    tags.appendChild(stateTag(m.state, m));
     top.appendChild(tags);
     card.appendChild(top);
     card.appendChild(el("div", "mission-goal", truncate(m.goal || "(no goal)", 140)));
@@ -869,7 +872,7 @@ function renderMissionDetail() {
   const left = el("div");
   const idRow = el("div", "btn-row");
   idRow.appendChild(el("span", "mission-id", m.id));
-  idRow.appendChild(stateTag(m.state));
+  idRow.appendChild(stateTag(m.state, m));
   if (m.running_here) idRow.appendChild(tag("runner in this UI", "cyan"));
   if (m.origin) idRow.appendChild(tag("origin " + m.origin));
   left.appendChild(idRow);
@@ -1194,6 +1197,12 @@ function renderSentinel() {
     if (!(a.reasons || []).length) reasons.appendChild(el("li", null, "(the engine recorded no reason text)"));
     card.appendChild(el("div", "untrusted-label", "GATED BECAUSE (engine's words)"));
     card.appendChild(reasons);
+    if (a.blockedCommand) {
+      card.appendChild(el("div", "untrusted-label", "COMMAND THE DRONE TRIED (drone output, untrusted)"));
+      const pre = el("pre", "approval-command");
+      pre.textContent = a.blockedCommand;
+      card.appendChild(pre);
+    }
     const actions = el("div", "approval-actions");
     const reason = el("input");
     reason.type = "text";

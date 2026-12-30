@@ -108,6 +108,7 @@ class DroneContext:
         self.cancel = threading.Event()
         self.tool_calls = 0
         self.approvals_spent: list = []
+        self.blocked_command: Optional[str] = None
 
     # -- path confinement -------------------------------------------------
     def resolve(self, raw: str, *, write: bool = False) -> Path:
@@ -155,6 +156,8 @@ class DroneContext:
             for r in reasons:
                 if r not in self.blocked:
                     self.blocked.append(r)
+            if self.blocked_command is None:
+                self.blocked_command = self.scrub(command[:500], "blocked command")
             self.cancel.set()
             raise DroneBlocked(reasons)
         self.approvals_spent.append({"task": spent, "reasons": reasons})
@@ -415,7 +418,8 @@ def run_drone(prompt_text: str, role: str, cwd: Path, *, store: Optional[Path] =
     usage = {**info["usage"], "toolCalls": ctx.tool_calls}
     write_result(result_path, {"summary": (final or "").strip()[:4000], "model": info["model"] or label,
                                "provider": (label or "").split("/")[0] or None, "executor": "unimatrix",
-                               "usage": usage, "blocked": ctx.blocked})
+                               "usage": usage, "blocked": ctx.blocked,
+                               "blockedCommand": ctx.blocked_command})
     return status
 
 

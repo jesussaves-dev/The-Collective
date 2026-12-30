@@ -4992,6 +4992,10 @@ def _queen_record_result(sw, task, result):
             task[k] = result[k]
     if result.get("blocked"):
         task["blocked"] = result["blocked"]
+    if isinstance(result.get("blockedCommand"), str) and result["blockedCommand"]:
+        # Shown to the human deciding the approval; the drone already
+        # scrubbed it. It is data, never re-executed from here.
+        task["blockedCommand"] = result["blockedCommand"][:500]
     u = result.get("usage")
     if isinstance(u, dict):
         task["usage"] = u
@@ -5258,10 +5262,11 @@ def _queen_id():
 
 
 def _queen_gate_task(task, goal=""):
-    """Advisory staging gate on a plan task (never trusts a plan's own
-    `approved`; strips self-grant labels a plan might carry)."""
-    reasons = [r for r in (task.get("approvalReasons") or []) if r in _SENTINEL_APPROVABLE] \
-        if isinstance(task.get("approvalReasons"), list) else []
+    """Advisory staging gate on a plan task. Never trusts a plan's own
+    `approved` or `approvalReasons`: the reasons an approval can cover come
+    only from this gate or from what the execution boundary blocked, so a
+    plan cannot pre-widen what one human approval unlocks."""
+    reasons = []
     for r in sentinel_staging_reasons(f"{task.get('title') or ''}\n{task.get('prompt') or ''}", "subagent"):
         if r in _SENTINEL_APPROVABLE and r not in reasons:
             reasons.append(r)
@@ -5322,8 +5327,6 @@ def _queen_plan_waves(plan, goal):
                 task["prompt"] = t["prompt"][:4000]
             if t.get("requiresApproval") is True:
                 task["requiresApproval"] = True
-            if isinstance(t.get("approvalReasons"), list):
-                task["approvalReasons"] = [str(r) for r in t["approvalReasons"]]
             tasks.append(_queen_gate_task(task, goal))
         if len(tasks) > 4:
             raise ValueError(f"plan wave {wi} has {len(tasks)} tasks; max 4 parallel tasks per wave")

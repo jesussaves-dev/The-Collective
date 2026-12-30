@@ -644,13 +644,16 @@ class WebApp:
         except (OSError, ValueError, IndexError):
             rss_kb = None
         missions = self.mission_hub().list()
-        totals = {"promptTokens": 0, "completionTokens": 0, "costUsd": 0.0, "costKnown": True}
+        # "reported" counts drone results whose provider reported usage; a
+        # zero total with reported == 0 means "unknown", never "free".
+        totals = {"promptTokens": 0, "completionTokens": 0, "costUsd": 0.0, "costKnown": True, "reported": 0}
         for m in missions:
             u = m.get("usage") or {}
             totals["promptTokens"] += int(u.get("promptTokens") or 0)
             totals["completionTokens"] += int(u.get("completionTokens") or 0)
             totals["costUsd"] += float(u.get("costUsd") or 0.0)
             totals["costKnown"] = totals["costKnown"] and u.get("costKnown", True)
+            totals["reported"] += int(u.get("reported") or 0)
         return {"process": {"rss_mb": round(rss_kb / 1024, 1) if rss_kb else None,
                             "max_rss_mb": round(usage.ru_maxrss / 1024, 1),
                             "cpu_user_s": round(usage.ru_utime, 3), "cpu_sys_s": round(usage.ru_stime, 3),
