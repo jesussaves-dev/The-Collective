@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtempSync, mkdirSync, copyFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, copyFileSync, rmSync, writeFileSync, readFileSync, readdirSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -19,6 +19,8 @@ function setupEnv() {
   const brainWrapper = join(binDir, 'brain');
   writeFileSync(brainWrapper, `#!/bin/sh\nexec python3 "${join(brainDir, 'brain.py')}" "$@"\n`, { mode: 0o755 });
 
+  // Isolated shared swarm store for this harness root (OMP extension + brain CLI read the same dir).
+  process.env.BORG_SWARM_DIR = join(root, 'index', 'swarms');
   const env = { ...process.env, BRAIN_NO_METRICS: '1', BRAIN_PROJECT: 'demo' };
   delete env.BRAIN_HOME;
   const runBrain = (...args) =>
@@ -87,6 +89,8 @@ function setupEnv() {
 
   return {
     root,
+    swarmDir: join(root, 'index', 'swarms'),
+    indexDir: join(root, 'index'),
     cwd,
     notes,
     env,
@@ -421,7 +425,8 @@ test('/drones orchestrates waves, routes OpenCode Go-first, enforces human appro
     assert.ok(t.notices.at(-1)?.msg.includes('Verify Borg swarm'));
 
     // Fail-closed budget halt: deploy a 1-dispatch swarm, exhaust budget, verify BOTH 2nd AND 3rd spawns are blocked
-    await t.commands.drones.handler('deploy --budget 1 "Budget cap test"', ctx);
+    // (--new: a plain deploy now resumes the existing swarm instead of replacing it)
+    await t.commands.drones.handler('deploy --new --budget 1 "Budget cap test"', ctx);
     const d1 = await spawnTask('scout', 'First dispatch', ['antigravity-cli/gemini-4-hydrogen:low']);
     assert.equal(d1?.block, undefined);
     const d2 = await spawnTask('scout', 'Over budget', ['antigravity-cli/gemini-4-hydrogen:low']);
@@ -634,7 +639,9 @@ test('live concurrency enforcement, multi-channel slot release, cancellation, an
     assert.match(statusFinal, /in-flight=0\/2/);
     assert.match(statusFinal, /\[done\].*Audit findings/);
     assert.match(statusFinal, /w1-gather \(gatherer\) \[done\].*<ScoutAlpha-job1@/);
-    assert.match(statusFinal, /w1-auto-3 \(gatherer\) \[failed\] ScoutBeta/);
+    // ScoutBeta was killed: cancellation returns the task to pending (not failed),
+    // and a later retry dispatch binds and completes it.
+    assert.match(statusFinal, /w1-auto-3 \(gatherer\) \[done\]/);
   } finally {
     t.cleanup();
   }
@@ -681,6 +688,264 @@ test('/unimatrix and unimatrix_explore incrementally refresh stale graphs and fa
     assert.match(t.notices.at(-1)?.msg ?? '', /disabled/i);
     const disTool = await t.tools.unimatrix_explore.execute('um-dis-1', { action: 'hubs' }, null, null, ctx);
     assert.notEqual(disTool.details.code, 0);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test('swarm state persists to shared disk store, recovers by id, and resumes instead of recreating', async () => {
+  const t = setupEnv();
+  try {
+    const ctx = t.makeCtx();
+    await t.commands.drones.handler('deploy --concurrency 2 research the demo modules', ctx);
+    const filesAfterDeploy = readdirSync(t.swarmDir).filter(f => f.endsWith('.json'));
+    assert.equal(filesAfterDeploy.length, 1);
+    const persisted = JSON.parse(readFileSync(join(t.swarmDir, filesAfterDeploy[0]), 'utf8'));
+    assert.equal(persisted.cwd, t.cwd);
+    assert.equal(persisted.active, true);
+    assert.equal(persisted.autonomy, true);
+    assert.equal(persisted.maxConcurrency, 2);
+    assert.equal(persisted.maxDispatches, 12);
+    assert.equal(persisted.maxFailures, 4);
+    assert.equal(persisted.reserveReview, 1);
+    const swarmId = persisted.id;
+
+    // Standalone brain CLI sees the identical state (shared store, W3).
+    const list = t.runBrain('swarm', 'list');
+    assert.equal(list.status, 0, list.stderr);
+    const listed = JSON.parse(list.stdout);
+    assert.ok(listed.swarms.some(s => s.id === swarmId && s.state === 'ACTIVE'), list.stdout);
+
+    // Second deploy resumes the existing swarm; it must NOT mint a new id.
+    await t.commands.drones.handler('deploy a different goal entirely', ctx);
+    assert.match(t.notices.at(-1)?.msg ?? '', new RegExp(`Resumed existing swarm ${swarmId}`));
+    assert.equal(readdirSync(t.swarmDir).filter(f => f.endsWith('.json')).length, 1);
+
+    // Simulate a lost session branch: recovery by id reloads the same swarm.
+    t.entries.length = 0;
+    await t.commands.drones.handler(`recover ${swarmId}`, ctx);
+    assert.match(t.notices.at(-1)?.msg ?? '', new RegExp(`Recovered swarm ${swarmId}`));
+
+    // Unknown id fails closed and creates nothing.
+    await t.commands.drones.handler('recover swarm-doesnotexist', ctx);
+    assert.equal(t.notices.at(-1)?.level, 'warning');
+    assert.equal(readdirSync(t.swarmDir).filter(f => f.endsWith('.json')).length, 1);
+
+    // --new explicitly replaces.
+    await t.commands.drones.handler('deploy --new replacement goal', ctx);
+    assert.match(t.notices.at(-1)?.msg ?? '', /DEPLOYED/);
+    assert.equal(readdirSync(t.swarmDir).filter(f => f.endsWith('.json')).length, 2);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test('recover preserves live foreign-owned running tasks; stale owners reset and free the global cap', async () => {
+  const t = setupEnv();
+  try {
+    const ctx = t.makeCtx();
+    await t.commands.drones.handler('deploy --concurrency 1 ownership probe goal', ctx);
+    const f = readdirSync(t.swarmDir).filter(x => x.endsWith('.json'))[0];
+    const p = join(t.swarmDir, f);
+    const sw0 = JSON.parse(readFileSync(p, 'utf8'));
+    const gather = sw0.waves[0].tasks.find(x => x.id === 'w1-gather');
+    gather.status = 'running';
+    gather.ownerPid = process.pid;
+    gather.ownerSession = 'foreign-session';
+    gather.heartbeatAt = new Date().toISOString();
+    gather.startedAt = new Date().toISOString();
+    writeFileSync(p, JSON.stringify(sw0, null, 2));
+
+    // Fresh session after branch loss: recovery must NOT reset the genuinely
+    // active foreign-owned task.
+    t.entries.length = 0;
+    await t.commands.drones.handler(`recover ${sw0.id}`, ctx);
+    let sw = JSON.parse(readFileSync(p, 'utf8'));
+    assert.equal(sw.waves[0].tasks.find(x => x.id === 'w1-gather').status, 'running');
+
+    // Global cap (1) is consumed by the live foreign task: spawn blocked.
+    await t.emit('tool_call', { toolCallId: 'own-tc', toolName: 'task', input: { tasks: [{ agent: 'scout', task: 'probe gather' }] } }, ctx);
+    const blocked = await t.emit('before_subagent_spawn', { agent: 'scout', patterns: ['antigravity-cli/gemini-4-hydrogen:low'], parentToolCallId: 'own-tc', itemIndex: 0 }, ctx);
+    assert.equal(blocked?.block, true);
+    assert.match(blocked?.reason ?? '', /Concurrency cap/);
+
+    // Stale owner (dead pid + expired heartbeat): recovery resets to pending.
+    sw = JSON.parse(readFileSync(p, 'utf8'));
+    const g2 = sw.waves[0].tasks.find(x => x.id === 'w1-gather');
+    g2.ownerPid = 2147483647;
+    g2.heartbeatAt = new Date(Date.now() - 120000).toISOString();
+    writeFileSync(p, JSON.stringify(sw, null, 2));
+    t.entries.length = 0;
+    await t.commands.drones.handler(`recover ${sw.id}`, ctx);
+    sw = JSON.parse(readFileSync(p, 'utf8'));
+    assert.equal(sw.waves[0].tasks.find(x => x.id === 'w1-gather').status, 'pending');
+
+    // Cap is free again: spawn binds the gatherer task.
+    await t.emit('tool_call', { toolCallId: 'own-tc2', toolName: 'task', input: { tasks: [{ agent: 'scout', task: 'probe gather' }] } }, ctx);
+    const ok = await t.emit('before_subagent_spawn', { agent: 'scout', patterns: ['antigravity-cli/gemini-4-hydrogen:low'], parentToolCallId: 'own-tc2', itemIndex: 0 }, ctx);
+    assert.equal(ok?.block, undefined);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test('nested drone bash may spend a matching single-use approval exactly once', async () => {
+  const t = setupEnv();
+  try {
+    const ctx = t.makeCtx();
+    await t.commands.drones.handler('deploy nested approval probe goal', ctx);
+    await t.commands.drones.handler('wave add task "rm -rf /tmp/x"', ctx);
+    assert.equal(t.notices.at(-1)?.level, 'warning');
+    const subCtx = t.makeCtx({ agent: { kind: 'subagent', name: 'task' } });
+    // No approval yet: nested destructive bash blocked.
+    const blocked1 = await t.emit('tool_call', { toolCallId: 'nest-1', toolName: 'bash', input: { command: 'rm -rf /tmp/x' } }, subCtx);
+    assert.equal(blocked1?.block, true);
+    // Approve the gated task (first wave-add id) -> nested command spends it once.
+    await t.commands.drones.handler('approve w1-t3', ctx);
+    assert.equal(t.notices.at(-1)?.level, 'info');
+    const allowed = await t.emit('tool_call', { toolCallId: 'nest-2', toolName: 'bash', input: { command: 'rm -rf /tmp/x' } }, subCtx);
+    assert.equal(allowed?.block, undefined);
+    // Single-use: second identical nested command blocked again.
+    const blocked2 = await t.emit('tool_call', { toolCallId: 'nest-3', toolName: 'bash', input: { command: 'rm -rf /tmp/x' } }, subCtx);
+    assert.equal(blocked2?.block, true);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test('borg settings file drives defaults; CLI flags override', async () => {
+  const t = setupEnv();
+  try {
+    const ctx = t.makeCtx();
+    mkdirSync(t.indexDir, { recursive: true });
+    writeFileSync(join(t.indexDir, 'borg-settings.json'), JSON.stringify({
+      autonomy: true, maxConcurrency: 2, maxDispatches: 5, maxFailures: 2, reserveReview: 2,
+    }));
+    await t.commands.drones.handler('deploy settings driven goal', ctx);
+    await t.commands.drones.handler('status', ctx);
+    const status = t.notices.at(-1)?.msg ?? '';
+    assert.match(status, /dispatches=0\/5/);
+    assert.match(status, /failures=0\/2/);
+    assert.match(status, /review-reserve=2/);
+
+    // CLI flag wins over the settings file, and --new allows the replacement.
+    await t.commands.drones.handler('deploy --new --budget 9 --failures 3 flag driven goal', ctx);
+    await t.commands.drones.handler('status', ctx);
+    const status2 = t.notices.at(-1)?.msg ?? '';
+    assert.match(status2, /dispatches=0\/9/);
+    assert.match(status2, /failures=0\/3/);
+
+    // Autonomy off must NOT deactivate guardrails: deploy still ACTIVATES routing,
+    // autonomy only disables automatic wave progression (review finding P1-1).
+    await t.commands.drones.handler('deploy --new --autonomy off autonomy off goal', ctx);
+    await t.commands.drones.handler('status', ctx);
+    const status3 = t.notices.at(-1)?.msg ?? '';
+    assert.match(status3, /\[ACTIVE\]/);
+    assert.match(status3, /autonomy=off/);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test('failed wave tasks never auto-advance', async () => {
+  const t = setupEnv();
+  try {
+    const ctx = t.makeCtx();
+    await t.commands.drones.handler('deploy --concurrency 1 --budget 5 --failures 3 failure wave goal', ctx);
+    const disk = () => {
+      const f = readdirSync(t.swarmDir).find(x => x.endsWith('.json'));
+      return JSON.parse(readFileSync(join(t.swarmDir, f), 'utf8'));
+    };
+    await t.emit('tool_call', { toolCallId: 'fail-tc-1', toolName: 'task', input: { tasks: [{ agent: 'scout', task: 'gather evidence' }] } }, ctx);
+    const sp = await t.emit('before_subagent_spawn', { agent: 'scout', patterns: ['antigravity-cli/gemini-4-hydrogen:low'], parentToolCallId: 'fail-tc-1', itemIndex: 0 }, ctx);
+    assert.equal(sp?.block, undefined);
+    await t.emit('tool_execution_end', { toolCallId: 'fail-tc-1', toolName: 'task', isError: false, result: { details: { results: [{ index: 0, status: 'failed' }] } } }, ctx);
+    await new Promise(r => setTimeout(r, 60));
+    const sw = disk();
+    assert.equal(sw.currentWave, 1);
+    assert.equal(sw.halted ?? false, false);
+    assert.match(sw.lastCheckpoint ?? '', /failed tasks; not advancing/);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test('cancelled drone returns its task to pending and a retry completes the wave', async () => {
+  const t = setupEnv();
+  try {
+    const ctx = t.makeCtx();
+    await t.commands.drones.handler('deploy --concurrency 1 --budget 5 --failures 3 cancelled retry goal', ctx);
+    const disk = () => {
+      const f = readdirSync(t.swarmDir).find(x => x.endsWith('.json'));
+      return JSON.parse(readFileSync(join(t.swarmDir, f), 'utf8'));
+    };
+    await t.emit('tool_call', { toolCallId: 'cx-tc-1', toolName: 'task', input: { tasks: [{ agent: 'scout', task: 'gather evidence' }] } }, ctx);
+    const sp1 = await t.emit('before_subagent_spawn', { agent: 'scout', patterns: ['antigravity-cli/gemini-4-hydrogen:low'], parentToolCallId: 'cx-tc-1', itemIndex: 0 }, ctx);
+    assert.equal(sp1?.block, undefined);
+    // Operator cancellation: slot freed, task retryable (pending), NOT failed.
+    await t.emit('tool_execution_end', { toolCallId: 'cx-tc-1', toolName: 'task', isError: false, result: { details: { results: [{ index: 0, status: 'cancelled' }] } } }, ctx);
+    let sw = disk();
+    assert.equal(sw.waves[0].tasks[0].status, 'pending');
+    assert.equal(sw.failures, 0);
+    // Retry dispatch binds the same task and completes; wave then advances.
+    await t.emit('tool_call', { toolCallId: 'cx-tc-2', toolName: 'task', input: { tasks: [{ agent: 'scout', task: 'gather evidence retry' }] } }, ctx);
+    const sp2 = await t.emit('before_subagent_spawn', { agent: 'scout', patterns: ['antigravity-cli/gemini-4-hydrogen:low'], parentToolCallId: 'cx-tc-2', itemIndex: 0 }, ctx);
+    assert.equal(sp2?.block, undefined);
+    await t.emit('tool_execution_end', { toolCallId: 'cx-tc-2', toolName: 'task', isError: false, result: { details: { results: [{ index: 0, status: 'completed' }] } } }, ctx);
+    await new Promise(r => setTimeout(r, 60));
+    sw = disk();
+    assert.equal(sw.waves[0].tasks[0].status, 'done');
+    assert.equal(sw.currentWave, 2);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test('waves auto-advance on settle and the review reserve protects the final slot', async () => {
+  const t = setupEnv();
+  try {
+    const ctx = t.makeCtx();
+    await t.commands.drones.handler('deploy --concurrency 1 --budget 3 --failures 2 autonomous wave goal', ctx);
+    const swarmFile = () => {
+      const f = readdirSync(t.swarmDir).find(x => x.endsWith('.json'));
+      return JSON.parse(readFileSync(join(t.swarmDir, f), 'utf8'));
+    };
+    assert.equal(swarmFile().currentWave, 1);
+
+    let seq = 0;
+    async function spawnAndSettle(agent, text) {
+      const toolCallId = `auto-tc-${++seq}`;
+      await t.emit('tool_call', { toolCallId, toolName: 'task', input: { tasks: [{ agent, task: text }] } }, ctx);
+      const sp = await t.emit('before_subagent_spawn', { agent, patterns: ['antigravity-cli/gemini-4-hydrogen:low'], parentToolCallId: toolCallId, itemIndex: 0 }, ctx);
+      assert.equal(sp?.block, undefined, JSON.stringify(sp));
+      await t.emit('tool_execution_end', { toolCallId, toolName: 'task', isError: false, result: 'finished' }, ctx);
+      return sp;
+    }
+
+    // Wave 1 (gatherer) settles -> wave 2 begins with no human command.
+    await spawnAndSettle('scout', 'gather evidence');
+    await new Promise(r => setTimeout(r, 30));
+    assert.equal(swarmFile().currentWave, 2);
+
+    // Dispatch 2 of 3: writer still allowed, settles -> wave 3.
+    await spawnAndSettle('task', 'implement scoped change');
+    await new Promise(r => setTimeout(r, 30));
+    assert.equal(swarmFile().currentWave, 3);
+    assert.equal(swarmFile().dispatchesUsed, 2);
+
+    // Final slot is reserved: a writer spawn is blocked, an auditor is not.
+    const blockedCall = `auto-tc-${++seq}`;
+    await t.emit('tool_call', { toolCallId: blockedCall, toolName: 'task', input: { tasks: [{ agent: 'task', task: 'one more writer task' }] } }, ctx);
+    const writerAttempt = await t.emit('before_subagent_spawn', { agent: 'task', patterns: ['antigravity-cli/gemini-4-hydrogen:low'], parentToolCallId: blockedCall, itemIndex: 0 }, ctx);
+    assert.equal(writerAttempt?.block, true);
+    assert.match(writerAttempt?.reason ?? '', /reserved for independent review/);
+    assert.equal(swarmFile().halted ?? false, false);
+
+    const reviewCall = `auto-tc-${++seq}`;
+    await t.emit('tool_call', { toolCallId: reviewCall, toolName: 'task', input: { tasks: [{ agent: 'reviewer', task: 'independent review of the change' }] } }, ctx);
+    const reviewSpawn = await t.emit('before_subagent_spawn', { agent: 'reviewer', patterns: ['antigravity-cli/gemini-4-hydrogen:low'], parentToolCallId: reviewCall, itemIndex: 0 }, ctx);
+    assert.equal(reviewSpawn?.block, undefined, JSON.stringify(reviewSpawn));
+    assert.equal(swarmFile().dispatchesUsed, 3);
   } finally {
     t.cleanup();
   }

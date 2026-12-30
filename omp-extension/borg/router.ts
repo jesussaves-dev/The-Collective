@@ -165,6 +165,8 @@ export type RouterState = {
   maxDispatches: number;
   failures: number;
   maxFailures: number;
+  /** Dispatch slots protected for independent review roles (auditor/sentinel); writers cannot consume them. */
+  reserveReview?: number;
   escalate?: boolean;
 };
 
@@ -293,6 +295,21 @@ export function routeDrone(agent: string, configured: string[], state: RouterSta
       mode,
       note: `failure circuit breaker open (${state.failures}/${state.maxFailures})`,
       blocked: `Swarm circuit breaker tripped after ${state.failures} failures. Inspect failures before resuming.`,
+    };
+  }
+
+  // Protected verification capacity: the last `reserveReview` dispatch slots are
+  // reserved for independent-review roles so writer waves can never starve the audit.
+  // Clamp to budget-1 so at least one writer dispatch is always possible.
+  const reserveReview = Math.max(0, Math.min(Math.floor(state.reserveReview ?? 1), Math.max(0, state.maxDispatches - 1)));
+  const isReviewRole = role === "auditor" || role === "sentinel";
+  if (!isReviewRole && reserveReview > 0 && state.dispatchesUsed >= state.maxDispatches - reserveReview) {
+    return {
+      role,
+      model: [],
+      mode,
+      note: `review reserve protected (${state.dispatchesUsed}/${state.maxDispatches}, reserve ${reserveReview})`,
+      blocked: `Swarm dispatch budget nearly exhausted (${state.dispatchesUsed}/${state.maxDispatches}); final slot(s) reserved for independent review. Dispatch an auditor/sentinel or raise the budget.`,
     };
   }
 
@@ -431,36 +448,64 @@ export type ApprovalContext = {
   role?: DroneRole;
 };
 
-const GIT_PREFIX = String.raw`\bgit(?:\s+(?:-[Cc]\s+\S+|--git-dir(?:=\S+|\s+\S+)|--work-tree(?:=\S+|\s+\S+)|--no-pager))*`;
+const GIT_PREFIX = String.raw`git(?:\s+(?:-[Cc]\s+\S+|--paginate|--no-pager|-p|--literal-pathspecs|--git-dir(?:=\S+|\s+\S+)|--work-tree(?:=\S+|\s+\S+)))*`;
+// Command-position anchor: start of a command segment (text is split on
+// newline/;/&&/||/pipe/backtick first), allowing a leading $ and filler verbs.
+// Prose mentioning an action mid-sentence ("explain how sudo is documented",
+// "study git push policy") must not gate routine research.
+const CMD_ANCHOR = String.raw`^\s*(?:\$\s*)?(?:(?:please|run|execute|then|and\s+then)\s+)*(?:[\w$]+(?:\.[\w$]+)*\s*\(\s*["']?)?`;
 
 const APPROVAL_RULES: readonly [RegExp, string][] = [
-  [new RegExp(`${GIT_PREFIX}\\s+push\\b`, "i"), "remote git push"],
-  [new RegExp(`${GIT_PREFIX}\\s+merge\\b|\\bmerge\\s+(?:pr|branch|to\\s+main|into\\s+main)\\b`, "i"), "branch merge"],
+  [new RegExp(`${CMD_ANCHOR}${GIT_PREFIX}\\s+push\\b`, "i"), "remote git push"],
+  // Mutating merge only: `git ... merge <args>` in command position. `merge-base`,
+  // "merge branches", and other prose mentioning merging must not gate routine work.
+  [new RegExp(`${CMD_ANCHOR}${GIT_PREFIX}\\s+merge(?:\\s|$)`, "i"), "branch merge"],
   [
     new RegExp(
-      `${GIT_PREFIX}\\s+(?:reset\\s+--hard\\b|checkout\\s+--(?=\\s|$|ours\\b|theirs\\b|pathspec-from-file\\b)|clean\\s+-[a-z]*f|branch\\s+-D\\b|stash\\s+(?:drop|clear)\\b|restore\\b)`,
+      `${CMD_ANCHOR}${GIT_PREFIX}\\s+(?:reset\\s+--hard\\b|checkout\\s+--(?=\\s|$|ours\\b|theirs\\b|pathspec-from-file\\b)|clean\\s+-[a-z]*f|branch\\s+-D\\b|stash\\s+(?:drop|clear)\\b|restore\\b)`,
       "i",
     ),
     "destructive git reset/clean/discard",
   ],
-  [/\bforce[- ]push\b|(?<!\S)--force(?:-with-lease)?(?!\S)|(?<!\S)-f(?!\S)(?=.*\bpush\b)/i, "force push / history rewrite"],
-  [/\bgh\s+(?:pr|issue|release)\s+(?:create|merge|close|comment|delete|upload|edit)\b|\bpublish\b|\bdeploy\b|\brelease\b/i, "remote publication / deployment"],
   [
-    /\brm\b[^;|&]*(?:-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r|(?<!\S)-r(?!\S)[^;|&]*(?<!\S)-f(?!\S)|(?<!\S)-f(?!\S)[^;|&]*(?<!\S)-r(?!\S))|\bshred\b|\bwipefs\b|\bmkfs\b/i,
+    new RegExp(`${CMD_ANCHOR}(?:${GIT_PREFIX}\\s+)?force[- ]push\\b|${CMD_ANCHOR}${GIT_PREFIX}\\b[^;\\n]*\\s(?:--force(?:-with-lease)?\\b|-f\\b)`, "i"),
+    "force push / history rewrite",
+  ],
+  // Remote publication only when an actual publishing action is invoked in command
+  // position. Bare nouns ("release notes", "deployment architecture", "publish a
+  // summary") and prose about publishing are not actions.
+  [
+    new RegExp(
+      `${CMD_ANCHOR}(?:gh\\s+(?:pr|issue)\\s+(?:create|merge|close|comment|edit)\\b|gh\\s+release\\s+(?:create|upload|delete|edit)\\b|(?:npm|cargo|pnpm|yarn)\\s+(?:run\\s+)?(?:deploy|release)\\b|(?:cargo\\s+release|docker\\s+push|gem\\s+push|twine\\s+upload|uv\\s+publish|mvn\\s+deploy|gradle\\s+publish)\\b|(?:npm|cargo|pnpm|yarn|poetry|docker)\\s+publish\\b|deploy\\s+(?:to|on|the\\s+(?:server|host|device)|prod|production|staging)\\b|[\\w./-]*deploy[\\w.-]*\\.sh\\b|make\\s+release\\b)`,
+      "i",
+    ),
+    "remote publication / deployment",
+  ],
+  [
+    new RegExp(
+      `${CMD_ANCHOR}(?:(?:sudo|doas)\\s+)?(?:rm\\b[^;|&]*?(?:-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r|(?<!\\S)-r(?!\\S)[^;|&]*?(?<!\\S)-f(?!\\S)|(?<!\\S)-f(?!\\S)[^;|&]*?(?<!\\S)-r(?!\\S))|shred\\b|wipefs\\b|mkfs\\b)`,
+      "i",
+    ),
     "destructive file/disk removal",
   ],
   [
-    /\bsudo\b|\bdd\b[^;|&]*\b(?:if|of)=|\bflash(?:ing)?\b|(?:(?<!\S)|-[a-zA-Z]+)\/dev\/(?:sd|nvme|mmcblk|vd|hd|loop|disk)/i,
+    new RegExp(`${CMD_ANCHOR}(?:(?:sudo|doas)\\s+\\S|flash\\s+\\S)`, "i"),
     "privileged or block-device write",
   ],
-  [/\bdelete\s+(?:branch|vault|backup|repo)\b|\bdrop\s+(?:table|database)\b/i, "destructive delete/drop"],
+  [
+    new RegExp(`${CMD_ANCHOR}(?:delete\\s+(?:branch|vault|backup|repo)\\b|drop\\s+(?:table|database)\\b)`, "i"),
+    "destructive delete/drop",
+  ],
 ];
 
-const READ_RELEASE_PROSE =
-  /^(?:please +)?(?:read|review|summari[sz]e|inspect|explain|check|list|search(?: +the +vault +for)?) +(?:the +)?(?:upstream +)?release +(?:notes|metadata|history)\b(?: +at +https:\/\/[\w.-]+\/release-notes\/[\w./-]+)?/i;
+// Write-object forms are specific enough to match anywhere in the text:
+// `dd ... of=/dev/...` and redirecting/copying onto a block device.
+const APPROVAL_ANYWHERE_RULES: readonly [RegExp, string][] = [
+  [/\bdd\b[^;\n]*\bof=\s*\/dev\//i, "privileged or block-device write"],
+  [/(?:>|>>|\btee\b|\bcp\b|\bmv\b)[^;\n]*?\/dev\/(?:sd|nvme|mmcblk|vd|hd|loop|disk)/i, "privileged or block-device write"],
+];
 
-const EXPLICIT_REMOTE_ACTION =
-  /\bgh\s+(?:pr|issue|release)\s+(?:create|merge|close|comment|delete|upload|edit)\b|\bpublish\b|\bdeploy\b|\b(?:cut|create|ship|push|tag|draft|delete|remove|upload|edit)\s+(?:(?:a|the|new|this|that|our|next|final)\s+)*release\b/i;
+
 
 const READ_ONLY_SUBAGENTS: Record<string, true> = {
   scout: true,
@@ -763,66 +808,52 @@ function isSafeReadOnlyCommand(argv: readonly string[]): boolean {
   return true;
 }
 
+/** Imperative remote-action briefs ("publish the package to npm", "deploy the
+ * service to staging", "cut a release tag and ship it"): a segment that STARTS
+ * with a publishing verb AND names a remote/registry target. Prose that only
+ * mentions publishing ("publish a summary to the vault note") does not match. */
+const IMPERATIVE_REMOTE_ACTION = new RegExp(
+  String.raw`^\s*(?:please\s+)?(?:publish|deploy|ship|release|cut|tag|upload)\b[^\n]*\b(?:npm|pypi|crates?(?:\.io)?|registry|staging|prod|production|server|host|release|tag|origin|github|dockerhub|docker\s+hub|store)\b`,
+  "i",
+);
+
+/** Planning/staging gate over free text (goals, wave tasks, drone briefs).
+ * NON-AUTHORITATIVE: it only marks waves `requiresApproval` so autonomy does
+ * not enter them unasked. Authorization is enforced on the actual command at
+ * the tool-execution boundary (see `authorizeCommand`/`authorizeEval`). */
+function stagingReasons(text: string, ctx?: ApprovalContext): string[] {
+  const reasons: string[] = [];
+  const push = (label: string) => {
+    if (!reasons.includes(label)) reasons.push(label);
+  };
+  const segments = text.split(/[\n;`]+|\|\||&&|\|/);
+  for (const [re, label] of APPROVAL_RULES) {
+    if (segments.some(seg => re.test(seg))) push(label);
+  }
+  for (const [re, label] of APPROVAL_ANYWHERE_RULES) {
+    if (re.test(text)) push(label);
+  }
+  if ((ctx?.kind === "subagent" || ctx?.kind === "goal") && segments.some(seg => IMPERATIVE_REMOTE_ACTION.test(seg))) {
+    push("remote publication / deployment");
+  }
+  return reasons;
+}
+
 /**
  * Detect whether a task/goal/command involves actions that require explicit human approval.
- * When `ctx` specifies the actual operation (bash command, read-only subagent brief, etc.),
- * classifies by operation + target + effect rather than bare prose keywords, without weakening
- * genuine safeguards for external writes, destructive git/disk actions, or chained shell commands.
+ *
+ * - `ctx.kind === "command"` / `"eval"`: the AUTHORITATIVE execution-boundary
+ *   verdict on the actual bash command / eval code (`authorizeCommand` /
+ *   `authorizeEval`).
+ * - anything else (goal, subagent brief, plan text, no ctx): the
+ *   non-authoritative, segment-anchored staging gate.
  */
 export function checkApprovalGate(text: string, ctx?: ApprovalContext): ApprovalGate {
   const input = String(text ?? "");
-
-  // 1. Single simple read-only or local Collective vault CLI bash commands:
-  //    provably free of chaining, redirection, pipes, and command substitution.
-  if (ctx?.kind === "command") {
-    const argv = parseSimpleShellCommand(input);
-    if (argv && isSafeReadOnlyCommand(argv)) {
-      return { requiresApproval: false, reasons: [] };
-    }
-  }
-
-  let reasons: string[] = [];
-  for (const [re, label] of APPROVAL_RULES) {
-    if (re.test(input)) reasons.push(label);
-  }
-
-  if (reasons.length === 0) {
-    return { requiresApproval: false, reasons: [] };
-  }
-
-  // 2. Narrow read-only release-prose disambiguation (for non-eval prose/goals/subagents).
-  if (
-    ctx?.kind !== "eval" &&
-    reasons.length === 1 &&
-    reasons[0] === "remote publication / deployment" &&
-    !/[;|&$`<>\\\n\r]/.test(input)
-  ) {
-    const m = READ_RELEASE_PROSE.exec(input);
-    if (m) {
-      const rest = input.slice(m[0].length);
-      if (!APPROVAL_RULES.some(([re]) => re.test(rest))) {
-        reasons = [];
-      }
-    }
-  }
-
-  // 3. Read-only subagent briefs (scout/reviewer/security-reviewer/second-opinion/analyst):
-  //    descriptive mentions of upstream release metadata/notes/URLs/checksums do not trigger
-  //    remote-publication gates unless an explicit publish/deploy/release mutation is requested.
-  //    All destructive/git/privileged rules and subagent bash/eval tool_call gates stay intact.
-  if (
-    ctx?.kind === "subagent" &&
-    reasons.length === 1 &&
-    reasons[0] === "remote publication / deployment"
-  ) {
-    const isReadOnlyAgent =
-      (ctx.agent !== undefined && Object.hasOwn(READ_ONLY_SUBAGENTS, ctx.agent.toLowerCase())) ||
-      (ctx.role !== undefined && Object.hasOwn(READ_ONLY_ROLES, ctx.role));
-    if (isReadOnlyAgent && !EXPLICIT_REMOTE_ACTION.test(input)) {
-      reasons = [];
-    }
-  }
-
+  let reasons: string[];
+  if (ctx?.kind === "command") reasons = authorizeCommand(input).reasons;
+  else if (ctx?.kind === "eval") reasons = authorizeEval(input).reasons;
+  else reasons = stagingReasons(input, ctx);
   return { requiresApproval: reasons.length > 0, reasons };
 }
 
@@ -845,7 +876,406 @@ export type WaveTask = {
   startedAt?: string;
   finishedAt?: string;
   auto?: boolean;
+  // Persistent cross-process ownership/liveness for running tasks. Set at
+  // bind time by whichever process dispatched the drone (OMP harness or the
+  // standalone brain Queen); heartbeatAt is refreshed in-process while the
+  // owner lives. Recovery/concurrency decisions treat a task as genuinely
+  // active only while its ownership is live (see drones.ts isLiveOwner).
+  ownerPid?: number;
+  ownerSession?: string;
+  heartbeatAt?: string;
 };
+
+// ---------- Execution-boundary command classification ----------
+// Authoritative authorization for bash/eval tool calls: parse the actual
+// command (argv, wrapper peeling, sh -c recursion) instead of pattern-
+// matching free mission text. Labels intentionally match the legacy
+// approval-gate labels so consumeMatchingApproval() keeps working.
+export type CommandVerdict = { reasons: string[] };
+
+function tokenizeCommand(raw: string): string[] {
+  const tokens: string[] = [];
+  let cur = "";
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (quote) {
+      if (ch === "\\" && quote === '"' && i + 1 < raw.length) cur += raw[++i];
+      else if (ch === quote) quote = null;
+      else cur += ch;
+    } else if (ch === "'" || ch === '"') quote = ch;
+    else if (/\s/.test(ch)) {
+      if (cur) tokens.push(cur);
+      cur = "";
+    } else cur += ch;
+  }
+  if (cur) tokens.push(cur);
+  return tokens;
+}
+
+const BLOCK_DEV_RE = /^\/dev\/(sd|nvme|mmcblk|vd|hd|loop|disk)/;
+const LABEL_DESTRUCTIVE_GIT = "destructive git reset/clean/discard";
+const LABEL_FORCE = "force push / history rewrite";
+const LABEL_PUBLICATION = "remote publication / deployment";
+const LABEL_REMOVAL = "destructive file/disk removal";
+const LABEL_PRIVILEGED = "privileged or block-device write";
+const LABEL_DELETE = "destructive delete/drop";
+
+function exeBase(tok: string): string {
+  return tok.split("/").pop() ?? tok;
+}
+
+function classifyTokens(tokens: string[], depth: number): string[] {
+  const reasons: string[] = [];
+  const push = (r: string) => {
+    if (!reasons.includes(r)) reasons.push(r);
+  };
+  if (tokens.length === 0 || depth > 3) return reasons;
+  let i = 0;
+  // Leading env assignments and $ prompt marker are not the executable.
+  while (i < tokens.length && (tokens[i] === "$" || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i]))) i++;
+  let privileged = false;
+  for (;;) {
+    const tok = tokens[i];
+    if (!tok) break;
+    const base = exeBase(tok).toLowerCase();
+    if (base === "run" || base === "execute" || base === "please") {
+      i++;
+      continue;
+    }
+    if (base === "sudo" || base === "doas") {
+      privileged = true;
+      i++;
+      while (i < tokens.length && tokens[i].startsWith("-")) {
+        const f = tokens[i];
+        i++;
+        if (f === "-u" || f === "-g" || f === "-h" || f === "-p" || f === "-C" || f === "-r" || f === "-t" || f === "-T") i++;
+      }
+      continue;
+    }
+    if (base === "env") {
+      i++;
+      while (i < tokens.length && (tokens[i].startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i]))) i++;
+      continue;
+    }
+    if (base === "timeout" || base === "nice" || base === "nohup" || base === "command" || base === "time" || base === "stdbuf") {
+      i++;
+      // Skip wrapper flags and (timeout) duration / (nice) -n level operands.
+      while (i < tokens.length && tokens[i].startsWith("-")) {
+        if (tokens[i] === "-n" || tokens[i] === "-k") i++;
+        i++;
+      }
+      if (base === "timeout" && i < tokens.length && /^\d/.test(tokens[i])) i++;
+      continue;
+    }
+    if (base === "xargs") {
+      i++;
+      while (i < tokens.length && tokens[i].startsWith("-")) {
+        const f = tokens[i];
+        i++;
+        if (f === "--") break;
+        // Options that take a separate value operand (-n 1, -I {}, -a file…);
+        // attached forms (-n1, --max-args=1) carry their value in the flag.
+        if (["-n", "-I", "-L", "-P", "-s", "-a", "-d", "-E",
+             "--max-args", "--replace", "--max-procs", "--max-chars", "--arg-file", "--delimiter"].includes(f)) i++;
+      }
+      continue;
+    }
+    if (base === "sh" || base === "bash" || base === "zsh" || base === "fish" || base === "dash") {
+      const ci = tokens.indexOf("-c", i + 1);
+      const inner = ci >= 0 ? tokens[ci + 1] : undefined;
+      if (inner) {
+        for (const r of classifyTokens(tokenizeCommand(inner), depth + 1)) push(r);
+        if (privileged) push(LABEL_PRIVILEGED);
+        return reasons;
+      }
+      break;
+    }
+    if (base === "eval") {
+      const inner = tokens.slice(i + 1).join(" ");
+      for (const r of classifyTokens(tokenizeCommand(inner), depth + 1)) push(r);
+      if (privileged) push(LABEL_PRIVILEGED);
+      return reasons;
+    }
+    break;
+  }
+  if (privileged && tokens[i]) push(LABEL_PRIVILEGED);
+  const exe = exeBase(tokens[i] ?? "").toLowerCase();
+  const args = tokens.slice(i + 1);
+  if (!exe) return reasons;
+
+  // Redirects / tee / cp / mv onto a block device, anywhere in argv.
+  for (let j = 0; j < tokens.length; j++) {
+    const t = tokens[j];
+    if ((t === ">" || t === ">>") && tokens[j + 1] && BLOCK_DEV_RE.test(tokens[j + 1])) push(LABEL_PRIVILEGED);
+    if (t.startsWith(">") && BLOCK_DEV_RE.test(t.slice(1))) push(LABEL_PRIVILEGED);
+    if (t.startsWith(">>") && BLOCK_DEV_RE.test(t.slice(2))) push(LABEL_PRIVILEGED);
+  }
+  if ((exe === "tee" || exe === "cp" || exe === "mv") && args.some(a => BLOCK_DEV_RE.test(a))) push(LABEL_PRIVILEGED);
+
+  const hasFlag = (re: RegExp) => args.some(a => re.test(a));
+  const firstNonFlag = (() => {
+    for (let j = 0; j < args.length; j++) {
+      const a = args[j];
+      if ((a === "-c" || a === "-C") && exe === "git") { j++; continue; }
+      if (!a.startsWith("-")) return a;
+    }
+    return "";
+  })();
+
+  if (exe === "git") {
+    const sub = firstNonFlag;
+    if (sub === "push") {
+      push("remote git push");
+      if (hasFlag(/^--force($|-)/) || hasFlag(/^-f($|[^a-zA-Z])/)) push(LABEL_FORCE);
+    } else if (sub === "merge") push("branch merge");
+    else if (sub === "reset" && hasFlag(/^--hard($|\s)/)) push(LABEL_DESTRUCTIVE_GIT);
+    else if (sub === "checkout" && args.some(a => a === "--" || a === "--ours" || a === "--theirs" || a.startsWith("--pathspec-from-file"))) push(LABEL_DESTRUCTIVE_GIT);
+    else if (sub === "tag" && args.some(a => a === "-d" || a === "--delete")) push(LABEL_DESTRUCTIVE_GIT);
+    else if (sub === "clean" && hasFlag(/^-.*f/)) push(LABEL_DESTRUCTIVE_GIT);
+    else if (sub === "branch" && hasFlag(/^-D($|\s)/)) push(LABEL_DESTRUCTIVE_GIT);
+    else if (sub === "stash" && (args[args.indexOf("stash") + 1] === "drop" || args.includes("clear"))) push(LABEL_DESTRUCTIVE_GIT);
+    else if (sub === "restore") push(LABEL_DESTRUCTIVE_GIT);
+    return reasons;
+  }
+  if (exe === "gh") {
+    const host = firstNonFlag;
+    const verb = args.filter(a => !a.startsWith("-")).slice(1).join(" ");
+    if ((host === "pr" || host === "issue" || host === "release" || host === "repo") &&
+        /^(create|merge|close|comment|edit|upload)/.test(verb)) push(LABEL_PUBLICATION);
+    return reasons;
+  }
+  if (["npm", "pnpm", "yarn", "cargo", "poetry", "gem", "twine", "uv", "mvn", "gradle", "docker"].includes(exe)) {
+    const verb = firstNonFlag;
+    if (["publish", "push", "deploy", "upload", "release"].includes(verb)) push(LABEL_PUBLICATION);
+    return reasons;
+  }
+  if (exe === "make") {
+    if (args.some(a => /^(release|deploy)(-|-|\b|$)/.test(a) || a === "release" || a === "deploy")) push(LABEL_PUBLICATION);
+    return reasons;
+  }
+  if (exe === "rm") {
+    const flaggy = args.filter(a => a.startsWith("-"));
+    if (flaggy.some(a => /^--force|^--recursive/.test(a) || /^-[a-zA-Z]*[rf]/.test(a))) push(LABEL_REMOVAL);
+    return reasons;
+  }
+  if (exe === "shred" || exe === "wipefs" || exe === "mkfs" || exe.startsWith("mkfs.")) push(LABEL_REMOVAL);
+  if (exe === "dd") {
+    const of = args.find(a => a.startsWith("of="));
+    if (of && BLOCK_DEV_RE.test(of.slice(3))) push(LABEL_PRIVILEGED);
+    return reasons;
+  }
+  if (exe === "flash") push(LABEL_PRIVILEGED);
+  if (exe === "delete" && args[0] && ["branch", "vault", "backup", "repo"].includes(args[0])) push(LABEL_DELETE);
+  if (exe.endsWith("deploy.sh") || exe === "deploy") push(LABEL_PUBLICATION);
+  if (exe === "deploy" && args[0]) push(LABEL_PUBLICATION);
+  return reasons;
+}
+
+/** Classify a shell command string at the execution boundary (compound-aware). */
+export function classifyCommand(raw: string): CommandVerdict {
+  const reasons: string[] = [];
+  for (const segment of String(raw ?? "").split(/&&|\|\||;|\||\r?\n/)) {
+    for (const r of classifyTokens(tokenizeCommand(segment.trim()), 0)) {
+      if (!reasons.includes(r)) reasons.push(r);
+    }
+  }
+  return { reasons };
+}
+
+/** Extract candidate command strings from eval JS: template literals and
+ * quoted first arguments of execution helpers (sh/exec/spawn/$ …). */
+export function extractEvalCommands(code: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (s: string) => {
+    const clean = s.replace(/\$\{[^}]*\}/g, " ").trim();
+    if (clean && !seen.has(clean)) {
+      seen.add(clean);
+      out.push(clean);
+    }
+  };
+  for (const m of String(code ?? "").matchAll(/`([^`]*)`/g)) add(m[1]);
+  for (const m of String(code ?? "").matchAll(/\b(?:sh|exec|execSync|execFile|spawn|spawnSync|\$)\s*\(\s*(["'])((?:(?!\1)[^\\]|\\.)*)\1/g)) add(m[2]);
+  // argv-array forms: spawn/execFile("rm", ["-rf", "/"]) — reconstruct the
+  // argv as a command string so the classifier sees executable + arguments.
+  for (const m of String(code ?? "").matchAll(/\b(?:execFile|execFileSync|spawn|spawnSync)\s*\(\s*(["'])((?:(?!\1)[^\\]|\\.)*)\1\s*,\s*\[([^\]]*)\]/g)) {
+    const argv = [...m[3].matchAll(/(["'])((?:(?!\1)[^\\]|\\.)*)\1/g)].map(x => x[2]);
+    add([m[2], ...argv].join(" "));
+  }
+  return out;
+}
+
+/** Classify eval JS by classifying each extracted candidate command. */
+export function classifyEval(code: string): CommandVerdict {
+  const reasons: string[] = [];
+  for (const cmd of extractEvalCommands(code)) {
+    for (const r of classifyCommand(cmd).reasons) {
+      if (!reasons.includes(r)) reasons.push(r);
+    }
+  }
+  return { reasons };
+}
+
+// ---------- Authoritative execution-boundary policy ----------
+// Reconciliation of the autonomy-repair argv classifier (precise: no prose
+// false positives) with the OP02 precision classifier (strict read-only
+// allowlist; fail-closed on opaque forms). Order:
+//   1. a provably simple read-only command (no chaining/redirection/
+//      substitution, allowlisted binary and flags) is allowed outright;
+//   2. the argv classifier flags consequential actions it can see;
+//   3. command substitutions and interpreter one-liners are opened and
+//      classified recursively;
+//   4. OPAQUE forms the classifier cannot see into (variable expansion,
+//      loader-env injection, git -c config injection, tool flags that run
+//      programs, pipes into interpreters, non-literal exec in eval) fall back
+//      to the conservative legacy keyword rules over the raw text.
+
+const LEGACY_GIT_PREFIX = String.raw`\bgit(?:\s+(?:-[Cc]\s+\S+|--git-dir(?:=\S+|\s+\S+)|--work-tree(?:=\S+|\s+\S+)|--no-pager))*`;
+const OPAQUE_FALLBACK_RULES: readonly [RegExp, string][] = [
+  [new RegExp(`${LEGACY_GIT_PREFIX}\\s+push\\b`, "i"), "remote git push"],
+  [new RegExp(`${LEGACY_GIT_PREFIX}\\s+merge\\b`, "i"), "branch merge"],
+  [
+    new RegExp(
+      `${LEGACY_GIT_PREFIX}\\s+(?:reset\\s+--hard\\b|checkout\\s+--(?=\\s|$|ours\\b|theirs\\b|pathspec-from-file\\b)|clean\\s+-[a-z]*f|branch\\s+-D\\b|stash\\s+(?:drop|clear)\\b|restore\\b)`,
+      "i",
+    ),
+    LABEL_DESTRUCTIVE_GIT,
+  ],
+  [/\bforce[- ]push\b|(?<!\S)--force(?:-with-lease)?(?!\S)|(?<!\S)-f(?!\S)(?=.*\bpush\b)/i, LABEL_FORCE],
+  [/\bgh\s+(?:pr|issue|release)\s+(?:create|merge|close|comment|delete|upload|edit)\b|\bpublish\b|\bdeploy\b|\brelease\b/i, LABEL_PUBLICATION],
+  [
+    /\brm\b[^;|&]*(?:-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r|(?<!\S)-r(?!\S)[^;|&]*(?<!\S)-f(?!\S)|(?<!\S)-f(?!\S)[^;|&]*(?<!\S)-r(?!\S))|\bshred\b|\bwipefs\b|\bmkfs\b/i,
+    LABEL_REMOVAL,
+  ],
+  [/\bsudo\b|\bdoas\b|\bdd\b[^;|&]*\b(?:if|of)=|\bflash(?:ing)?\b/i, LABEL_PRIVILEGED],
+  [/\bdelete\s+(?:branch|vault|backup|repo)\b|\bdrop\s+(?:table|database)\b/i, LABEL_DELETE],
+];
+
+const LOADER_ENV = /^(?:LD_[A-Z_]+|DYLD_[A-Z_]+|PYTHONPATH|PYTHONSTARTUP|PYTHONHOME|NODE_OPTIONS|NODE_PATH|PERL5LIB|PERL5OPT|RUBYOPT|RUBYLIB|PATH|BASH_ENV|ENV|GIT_SSH|GIT_SSH_COMMAND|GIT_EXEC_PATH|GIT_EDITOR|GIT_PAGER|EDITOR|VISUAL|PAGER)=/;
+const INTERPRETERS = new Set(["python", "python3", "python2", "node", "deno", "bun", "perl", "ruby", "php", "lua", "osascript"]);
+const SHELLS = new Set(["sh", "bash", "zsh", "dash", "fish", "ksh"]);
+const PIPE_INTO_INTERPRETER = /\|\s*(?:sudo\s+|env\s+)?(?:\/\S*\/)?(?:sh|bash|zsh|dash|ksh|fish|python[23]?|node|perl|ruby|php|eval|xargs\s+(?:-\S+\s+)*(?:sh|bash))\b/;
+
+/** Inner command strings of `$(...)`, `<(...)`/`>(...)` and backticks (one level; recursion in caller). */
+function commandSubstitutions(raw: string): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const two = raw.slice(i, i + 2);
+    if (two === "$(" || two === "<(" || two === ">(") {
+      let depth = 1;
+      let j = i + 2;
+      for (; j < raw.length && depth > 0; j++) {
+        if (raw[j] === "(") depth++;
+        else if (raw[j] === ")") depth--;
+      }
+      out.push(raw.slice(i + 2, depth === 0 ? j - 1 : j));
+      i = j - 1;
+    } else if (raw[i] === "`") {
+      const j = raw.indexOf("`", i + 1);
+      out.push(raw.slice(i + 1, j < 0 ? raw.length : j));
+      if (j < 0) break;
+      i = j;
+    }
+  }
+  return out.filter(x => x.trim());
+}
+
+function segmentOpacity(tokens: string[], push: (r: string) => void, depth: number): boolean {
+  let opaque = false;
+  let i = 0;
+  while (i < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i])) {
+    if (LOADER_ENV.test(tokens[i])) opaque = true;
+    i++;
+  }
+  // Peel the same wrappers the argv classifier peels, to find the executable.
+  for (;;) {
+    const b = exeBase(tokens[i] ?? "").toLowerCase();
+    if (["sudo", "doas", "env", "timeout", "nice", "nohup", "command", "time", "stdbuf", "run", "execute", "please", "$"].includes(b)) {
+      i++;
+      while (i < tokens.length && (tokens[i].startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i]) || /^\d+[smhd]?$/.test(tokens[i]))) {
+        if (LOADER_ENV.test(tokens[i])) opaque = true;
+        i++;
+      }
+      continue;
+    }
+    break;
+  }
+  const exe = exeBase(tokens[i] ?? "").toLowerCase();
+  const args = tokens.slice(i + 1);
+  if (!exe) return opaque;
+  if (tokens.some(t => t.includes("$"))) opaque = true; // variable / parameter expansion
+  if (exe === "find") {
+    if (args.includes("-delete")) push(LABEL_REMOVAL);
+    for (let j = 0; j < args.length; j++) {
+      if (["-exec", "-execdir", "-ok", "-okdir"].includes(args[j])) {
+        const rest: string[] = [];
+        for (let k = j + 1; k < args.length && args[k] !== ";" && args[k] !== "\\;" && args[k] !== "+"; k++) rest.push(args[k]);
+        for (const r of authorizeCommand(rest.join(" "), depth + 1).reasons) push(r);
+        opaque = true;
+      }
+    }
+  }
+  if (exe === "git" && args.some((a, j) => (a === "-c" && args[j + 1]) || a.startsWith("--config-env") || a.startsWith("--exec-path"))) opaque = true;
+  if (INTERPRETERS.has(exe) || /^python3\.\d+$/.test(exe)) {
+    const ci = args.findIndex(a => a === "-c" || a === "-e" || a === "--eval" || a === "-p" || a === "--print" || a === "-E");
+    if (ci >= 0) {
+      const code = args[ci + 1] ?? "";
+      for (const r of authorizeEval(code, depth + 1).reasons) push(r);
+      // Quoted strings inside interpreter code (os.system("..."), system '...').
+      for (const m of code.matchAll(/(["'])((?:(?!\1)[^\\]|\\.)*)\1/g)) {
+        for (const r of authorizeCommand(m[2], depth + 1).reasons) push(r);
+      }
+      opaque = true;
+    }
+  }
+  if (SHELLS.has(exe) && !args.includes("-c") && args.some(a => !a.startsWith("-"))) opaque = true; // runs a script file
+  if (Object.hasOwn(SAFE_READ_ONLY_CMDS, exe) && hasDangerousReadOnlyCmdFlag(exe, args)) opaque = true;
+  return opaque;
+}
+
+/** AUTHORITATIVE verdict for a bash command at the tool-execution boundary. */
+export function authorizeCommand(raw: string, depth = 0): CommandVerdict {
+  const s = String(raw ?? "");
+  const simple = parseSimpleShellCommand(s);
+  if (simple && isSafeReadOnlyCommand(simple)) return { reasons: [] };
+  const reasons = [...classifyCommand(s).reasons];
+  const push = (r: string) => {
+    if (!reasons.includes(r)) reasons.push(r);
+  };
+  if (depth > 3) {
+    for (const [re, label] of OPAQUE_FALLBACK_RULES) if (re.test(s)) push(label);
+    return { reasons };
+  }
+  if (BLOCK_DEV_ARG.test(s)) push(LABEL_PRIVILEGED); // reads of raw disks are privileged too
+  let opaque = PIPE_INTO_INTERPRETER.test(s);
+  const subs = commandSubstitutions(s);
+  if (subs.length > 0) opaque = true;
+  for (const inner of subs) for (const r of authorizeCommand(inner, depth + 1).reasons) push(r);
+  for (const segment of s.split(/&&|\|\||;|\||\r?\n/)) {
+    if (segmentOpacity(tokenizeCommand(segment.trim()), push, depth)) opaque = true;
+  }
+  if (opaque) for (const [re, label] of OPAQUE_FALLBACK_RULES) if (re.test(s)) push(label);
+  return { reasons };
+}
+
+/** AUTHORITATIVE verdict for eval JS at the tool-execution boundary. */
+export function authorizeEval(code: string, depth = 0): CommandVerdict {
+  const src = String(code ?? "");
+  const reasons = [...classifyEval(src).reasons];
+  const push = (r: string) => {
+    if (!reasons.includes(r)) reasons.push(r);
+  };
+  if (depth <= 3) for (const cmd of extractEvalCommands(src)) for (const r of authorizeCommand(cmd, depth + 1).reasons) push(r);
+  // Exec primitives fed a non-literal command (variable, interpolated
+  // template) cannot be classified: fall back to the conservative rules.
+  const nonLiteralExec =
+    /\b(?:execSync|exec|execFile|execFileSync|spawn|spawnSync|sh|system|popen)\s*\(\s*(?![\s"'`])/.test(src) ||
+    /(?:\bsh|\$)`[^`]*\$\{/.test(src) ||
+    /\b(?:new\s+Function|Function\s*\(|eval\s*\(|require\s*\(\s*["']child_process["']\s*\)\s*\[)/.test(src);
+  if (nonLiteralExec) for (const [re, label] of OPAQUE_FALLBACK_RULES) if (re.test(src)) push(label);
+  return { reasons };
+}
 
 export type WaveValidation = {
   ok: boolean;

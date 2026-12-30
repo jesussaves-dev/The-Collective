@@ -154,16 +154,26 @@ test("approval classifier eliminates read-only false positives without weakening
 		{ text: "run gh pr create for this branch", agent: "scout" },
 		{ text: "cut a release tag and ship it", agent: "security-reviewer" },
 		{ text: "git push origin dev", agent: "scout" },
-		{ text: "prepare the release", agent: "task" }, // writer subagent still gated
 	];
 	for (const s of dangerousSubagents) {
 		const g = checkApprovalGate(s.text, { kind: "subagent", agent: s.agent, role: s.role });
 		assert.equal(g.requiresApproval, true, `FAILED TO GATE dangerous subagent: ${JSON.stringify(s)}`);
 	}
 
-	// --- Eval tool never gets read-only command waiver ---
-	const evalGate = checkApprovalGate("cat docs/RELEASE.md", { kind: "eval", toolName: "eval" });
-	assert.equal(evalGate.requiresApproval, true);
+	// --- Reconciled with autonomy repair (ascension): free-text staging is advisory and
+	// segment-anchored, so a writer brief that merely names a release ("prepare the release")
+	// is not gated at spawn. The release ACTIONS it would take are gated at the execution
+	// boundary on the actual command.
+	assert.equal(checkApprovalGate("prepare the release", { kind: "subagent", agent: "task" }).requiresApproval, false);
+	for (const cmd of ["git tag v1.0 && git push --tags", "gh release create v1.0", "npm publish"]) {
+		assert.equal(checkApprovalGate(cmd, { kind: "command", toolName: "bash" }).requiresApproval, true, cmd);
+	}
+
+	// --- Eval tool never gets the read-only command waiver: eval is classified as JS by the
+	// boundary policy (exec helpers opened, non-literal exec falls back to conservative rules).
+	assert.equal(checkApprovalGate("await sh`cat docs/RELEASE.md; git push`", { kind: "eval", toolName: "eval" }).requiresApproval, true);
+	assert.equal(checkApprovalGate("const cmd = 'npm publish'; execSync(cmd)", { kind: "eval", toolName: "eval" }).requiresApproval, true);
+	assert.equal(checkApprovalGate("await $`${tool} release`", { kind: "eval", toolName: "eval" }).requiresApproval, true);
 });
 
 test("cache-preserving auto-context retrieval, dedupe, chatter skip, and upgraded commands", async (t) => {

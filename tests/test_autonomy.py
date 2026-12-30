@@ -376,6 +376,10 @@ class GraphEnrollment(UniCase):
         # Rebuilt database: enrollment is gone, so its page is withdrawn, not left to go stale.
         for p in (self.root / 'index').glob('brain.db*'):
             p.unlink()
+        if hasattr(os, 'geteuid') and os.geteuid() == 0:
+            # chmod cannot deny root, so the permission-failure half of this
+            # test is meaningless as root (CI containers). Ordinary users run it.
+            self.skipTest('permission-denial path untestable as root')
         self.html().parent.chmod(0o500)
         try: self.assertIn('pending', self.ok('index').stderr)
         finally: self.html().parent.chmod(0o700)
