@@ -1,0 +1,48 @@
+# Operation Unimatrix — Collective Ascension: master plan & checkpoints
+
+Branch: `ascension/collective-unimatrix` (from `main` `a2a7e51`). Never merged
+to `main` by the agent; the owner reviews the integration PR.
+
+Resume rule: read this file, then `git log --oneline main..HEAD`. Each
+milestone lists its exit evidence; a milestone is only ticked with that
+evidence in a commit.
+
+## Baseline (measured 2026-12-30, this container, Python 3.13, Node 22, root)
+
+| Tree | Python | Node | Notes |
+|---|---|---|---|
+| main | 167 pass, 1 fail | 30/30 | the failure is a chmod-denial test that cannot fail as root |
+| candidate/borg-autonomy-repair | 173 pass, 1 fail | 41/41 | same root-only test |
+| candidate/op02-unified-consciousness | 174 pass, 1 fail | 32/32 | same root-only test |
+| candidate/unimatrix-op03-web-ui | 584 pass, 2 fail, 6 skip | — | root-only test + M0 scaffold pin to a missing production tree |
+
+## Architecture decisions
+
+1. **One brain.** The standalone OP02/OP03 `brain/brain.py` is the Collective
+   OP02 brain byte-for-byte; the integrated repo keeps one copy.
+2. **OP02 + autonomy repair reconcile, neither supersedes.** OP02 supplies
+   protocol 2.0/schema v3, claim discovery, configurable roots; autonomy
+   repair supplies the shared swarm store, cross-process ownership, global
+   cap and the standalone Queen.
+3. **One authoritative execution-boundary policy** (`authorizeCommand`/
+   `authorizeEval` in TS, ported to Python for the harness): strict
+   read-only allowlist, argv classifier, recursive opening of substitutions
+   and one-liners, conservative keyword fallback only for opaque forms.
+   Free-text staging gates are advisory.
+4. **One mission store.** `index/swarms/<id>.json` (autonomy contract) is the
+   only mission/swarm state. The standalone pool store
+   (`harness/swarm.py`, `.unimatrix/swarm-state.json`) is superseded; its
+   protected verification pool maps to `reserveReview`.
+5. **Provider-independent drones.** Drones are executed by `unimatrix drone`
+   (harness agent, OpenAI-compatible provider, role-scoped tools gated at
+   the execution boundary) or by OMP; `BORG_DRONE_CMD` selects.
+
+## Milestones
+
+- [x] M1 Reconcile Collective candidates (commit "Merge candidate/borg-autonomy-repair onto OP02"): node 43/43, python 180.
+- [x] M2 Standalone harness on the one brain (commit "Integrate the standalone Unimatrix harness"): python 584 pass, parity 4/4.
+- [ ] M3 One mission store: brain swarm approve/stop/settings/cost limits/results; harness client; web + CLI on it.
+- [ ] M4 Drone executor `unimatrix drone` with boundary-gated tools and usage accounting.
+- [ ] M5 Autonomous Queen tools (deploy/run/status/stop) with delegation guidance.
+- [ ] M6 Borg web interface from the prototype, all panels on real endpoints.
+- [ ] M7 Benchmarks, independent review, docs (install/migration/rollback), PR.
