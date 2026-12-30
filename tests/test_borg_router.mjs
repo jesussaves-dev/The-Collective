@@ -526,6 +526,10 @@ test('classifyCommand flags consequential actions in argv position (incl. wrappe
     'git reset --hard HEAD~1',
     'flash board.img',
     'xargs git push',
+    'xargs -n 1 rm -rf',
+    'echo /tmp/x | xargs -n 1 rm -rf',
+    'sudo -u root rm -rf /tmp/x',
+    'xargs -I {} sh -c "rm -rf /tmp/{}"',
   ]];
   for (const cmd of flagged) {
     const v = classifyCommand(cmd);
@@ -560,10 +564,12 @@ test('classifyCommand allows benign commands and prose-shaped text', () => {
 test('classifyEval extracts shell strings from execution helpers only', () => {
   assert.ok(classifyEval('await sh`git push origin main`').reasons.length > 0);
   assert.ok(classifyEval('execSync("rm -rf /tmp/x")').reasons.length > 0);
-  // spawn argv form passes 'sudo'/'apt' as separate non-shell strings: the
-  // extractor only sees the first-arg string 'sudo' alone, which is not a
-  // command with arguments, so it must not flag.
-  assert.deepEqual(classifyEval("spawn('sudo', ['apt'])").reasons, []);
+  // argv-array form is reconstructed as argv and classified: sudo apt flags
+  // privileged; rm -rf flags removal; benign argv stays clean.
+  assert.ok(classifyEval("spawn('sudo', ['apt'])").reasons.includes('privileged or block-device write'));
+  assert.ok(classifyEval('execFile("rm", ["-rf", "/tmp/x"])').reasons.length > 0);
+  assert.ok(classifyEval('spawn("git", ["push", "origin", "main"])').reasons.includes('remote git push'));
+  assert.deepEqual(classifyEval("spawn('ls', ['-la'])").reasons, []);
   assert.deepEqual(classifyEval('const note = "git push policy"; return note').reasons, []);
   assert.deepEqual(classifyEval('await sh`git log --oneline`').reasons, []);
 });

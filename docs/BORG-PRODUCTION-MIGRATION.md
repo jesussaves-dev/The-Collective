@@ -24,7 +24,7 @@ Run in the dev worktree, one suite at a time:
 ```sh
 cd /tmp/collective-borg-dev
 node tests/test_borg_router.mjs      # 22/22
-node tests/test_borg_commands.mjs    # 14/14
+node tests/test_borg_commands.mjs    # 15/15
 node tests/test_extension.mjs        # 4/4
 python3 -m pytest tests/test_brain.py -q   # 32 passed
 python3 brain/brain.py doctor        # or production bin/brain doctor equivalent
@@ -83,8 +83,10 @@ branch entries, and the new store files are additive.
   `checkApprovalGate` staging heuristics remain only to mark waves
   `requiresApproval` (auto-advance already refuses to enter unapproved gated
   waves). Residual evasion surface: commands hidden inside files/scripts the
-  fuzz cannot see, and argv forms split across variables — the boundary gate
-  sees what the shell actually receives in the common cases, not a proof.
+  classifier cannot see, argv split across variables, and pipelines into
+  decoders/interpreters (`… | base64 -d | bash`) whose inner command is
+  data, not argv — the boundary gate sees what the shell actually receives
+  in the common cases, not a proof.
 - Cross-process ownership is persisted, not per-session: a running task
   records `ownerPid`/`ownerSession`/`heartbeatAt` at bind time in both the
   OMP extension and the standalone Queen; the owner refreshes the heartbeat
@@ -130,4 +132,5 @@ heartbeat TTL expired, OMP recovery reset it to `pending`; an OMP-harness
 dispatch retried and completed wave 2; a writer dispatch at 4/5 was refused
 by the review reserve; a fresh Queen process dispatched the wave-3 auditor
 (#5, audit marker verified). Race probe re-run: cap exact across 6 parallel
-processes. Suites: router 22/22, commands 14/14, extension 4/4, brain 32/32.
+processes (artifact: `/tmp/borg-live/race-probe.log`). Suites: router 22/22,
+commands 14/14, extension 4/4, brain 32/32.

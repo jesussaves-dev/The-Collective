@@ -789,6 +789,30 @@ test('recover preserves live foreign-owned running tasks; stale owners reset and
   }
 });
 
+test('nested drone bash may spend a matching single-use approval exactly once', async () => {
+  const t = setupEnv();
+  try {
+    const ctx = t.makeCtx();
+    await t.commands.drones.handler('deploy nested approval probe goal', ctx);
+    await t.commands.drones.handler('wave add task "rm -rf /tmp/x"', ctx);
+    assert.equal(t.notices.at(-1)?.level, 'warning');
+    const subCtx = t.makeCtx({ agent: { kind: 'subagent', name: 'task' } });
+    // No approval yet: nested destructive bash blocked.
+    const blocked1 = await t.emit('tool_call', { toolCallId: 'nest-1', toolName: 'bash', input: { command: 'rm -rf /tmp/x' } }, subCtx);
+    assert.equal(blocked1?.block, true);
+    // Approve the gated task (first wave-add id) -> nested command spends it once.
+    await t.commands.drones.handler('approve w1-t3', ctx);
+    assert.equal(t.notices.at(-1)?.level, 'info');
+    const allowed = await t.emit('tool_call', { toolCallId: 'nest-2', toolName: 'bash', input: { command: 'rm -rf /tmp/x' } }, subCtx);
+    assert.equal(allowed?.block, undefined);
+    // Single-use: second identical nested command blocked again.
+    const blocked2 = await t.emit('tool_call', { toolCallId: 'nest-3', toolName: 'bash', input: { command: 'rm -rf /tmp/x' } }, subCtx);
+    assert.equal(blocked2?.block, true);
+  } finally {
+    t.cleanup();
+  }
+});
+
 test('borg settings file drives defaults; CLI flags override', async () => {
   const t = setupEnv();
   try {

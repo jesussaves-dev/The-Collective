@@ -544,6 +544,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
           continue;
         }
         const held = acquireStoreLock(250);
+        if (!held) continue;
         try {
           const sw = reloadSwarmFromDisk(k, cached);
           let owned = 0;
@@ -561,7 +562,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
         } catch {
           // Best-effort liveness; next tick retries.
         } finally {
-          if (held) releaseStoreLock();
+          releaseStoreLock();
         }
       }
       if (heartbeatKeys.size === 0 && heartbeatTimer) {
@@ -1228,7 +1229,30 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
           : (typeof input.code === "string" ? input.code : "");
         const gateReasons = toolName === "bash" ? classifyCommand(payload).reasons : classifyEval(payload).reasons;
         if (gateReasons.length > 0) {
-          return { block: true, reason: `Drone ${toolName} blocked pending human approval: ${gateReasons.join(", ")}` };
+          // A drone may spend a matching single-use approval on its actual
+          // command (serialized cross-process, fail-closed), mirroring the
+          // main-session boundary; otherwise block.
+          if (!acquireStoreLock()) {
+            return { block: true, reason: `Drone ${toolName} blocked pending human approval: approval store lock unavailable (fail-closed)` };
+          }
+          let matched = false;
+          try {
+            for (const ek of enforcedSessions) {
+              const cached = swarms.get(ek);
+              if (!cached) continue;
+              const fresh = reloadSwarmFromDisk(ek, cached);
+              if (consumeMatchingApproval(fresh, gateReasons)) {
+                persistSwarmToDisk(fresh);
+                matched = true;
+                break;
+              }
+            }
+          } finally {
+            releaseStoreLock();
+          }
+          if (!matched) {
+            return { block: true, reason: `Drone ${toolName} blocked pending human approval: ${gateReasons.join(", ")}` };
+          }
         }
       }
       return undefined;

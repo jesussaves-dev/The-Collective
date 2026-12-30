@@ -603,7 +603,11 @@ function classifyTokens(tokens: string[], depth: number): string[] {
     if (base === "sudo" || base === "doas") {
       privileged = true;
       i++;
-      while (i < tokens.length && tokens[i].startsWith("-")) i++;
+      while (i < tokens.length && tokens[i].startsWith("-")) {
+        const f = tokens[i];
+        i++;
+        if (f === "-u" || f === "-g" || f === "-h" || f === "-p" || f === "-C" || f === "-r" || f === "-t" || f === "-T") i++;
+      }
       continue;
     }
     if (base === "env") {
@@ -623,7 +627,15 @@ function classifyTokens(tokens: string[], depth: number): string[] {
     }
     if (base === "xargs") {
       i++;
-      while (i < tokens.length && tokens[i].startsWith("-")) i++;
+      while (i < tokens.length && tokens[i].startsWith("-")) {
+        const f = tokens[i];
+        i++;
+        if (f === "--") break;
+        // Options that take a separate value operand (-n 1, -I {}, -a file…);
+        // attached forms (-n1, --max-args=1) carry their value in the flag.
+        if (["-n", "-I", "-L", "-P", "-s", "-a", "-d", "-E",
+             "--max-args", "--replace", "--max-procs", "--max-chars", "--arg-file", "--delimiter"].includes(f)) i++;
+      }
       continue;
     }
     if (base === "sh" || base === "bash" || base === "zsh" || base === "fish" || base === "dash") {
@@ -741,6 +753,12 @@ export function extractEvalCommands(code: string): string[] {
   };
   for (const m of String(code ?? "").matchAll(/`([^`]*)`/g)) add(m[1]);
   for (const m of String(code ?? "").matchAll(/\b(?:sh|exec|execSync|execFile|spawn|spawnSync|\$)\s*\(\s*(["'])((?:(?!\1)[^\\]|\\.)*)\1/g)) add(m[2]);
+  // argv-array forms: spawn/execFile("rm", ["-rf", "/"]) — reconstruct the
+  // argv as a command string so the classifier sees executable + arguments.
+  for (const m of String(code ?? "").matchAll(/\b(?:execFile|execFileSync|spawn|spawnSync)\s*\(\s*(["'])((?:(?!\1)[^\\]|\\.)*)\1\s*,\s*\[([^\]]*)\]/g)) {
+    const argv = [...m[3].matchAll(/(["'])((?:(?!\1)[^\\]|\\.)*)\1/g)].map(x => x[2]);
+    add([m[2], ...argv].join(" "));
+  }
   return out;
 }
 
