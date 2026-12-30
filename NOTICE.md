@@ -3,6 +3,15 @@
 `LICENSE` (MIT) covers this repo's own code, documentation, tests, and the
 frontend prototype in `frontend/prototype/test.html`.
 
+The standalone Unimatrix snapshot branches (`candidate/unimatrix-main`,
+`candidate/unimatrix-01-visual-ux`, `candidate/unimatrix-op02`,
+`candidate/unimatrix-op03-web-ui`) carry the same MIT terms
+(`Copyright (c) 2026 jesussaves-dev`; see each branch's `LICENSE`/`NOTICE.md`).
+Their code is stdlib-only Python plus a dependency-free vanilla
+HTML/CSS/JS web UI — no third-party code is vendored. Sanitization and
+source commits are recorded in `docs/PROVENANCE.md`; mission framing in
+`docs/ASCENSION.md`.
+
 Upstream components this project *interoperates with or was inspired by* —
 **none of their code is vendored in this repo**:
 
