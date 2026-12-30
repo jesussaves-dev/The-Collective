@@ -1,0 +1,12 @@
+# Isolated dev vaults and derived indexes are never committed.
+dev-vault/
+vault/
+index/
+sessions/
+.brain/
+__pycache__/
+*.pyc
+.pytest_cache/
+designations.local.json
+project-registry.local.json
+.unimatrix/
