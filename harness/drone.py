@@ -42,6 +42,7 @@ from pathlib import Path
 from typing import Optional
 
 from . import router
+from . import sandbox
 from .agent import AgentError, StepBudgetExhausted, run_agent
 from .memory import SharedMemoryClient, load_brain_module, register_collective_tools, resolve_memory_paths
 from .provider import ProviderConfigError, ProviderError
@@ -93,8 +94,10 @@ class DroneContext:
     """Per-drone authorization state shared by the tool closures."""
 
     def __init__(self, brain, cwd: Path, role: str, store: Optional[Path], swarm: Optional[str],
-                 protected_roots=()):
+                 protected_roots=(), task: Optional[str] = None, sandbox_setting: Optional[str] = None):
         self.brain = brain
+        self.task = task
+        self.sandbox_setting = sandbox_setting
         self.cwd = cwd.resolve()
         self.role = role
         self.store = store
@@ -126,6 +129,14 @@ class DroneContext:
             raise PermissionError(f"credential-shaped file is never read or written by drones: {rel}")
         return real
 
+    def hidden_paths(self) -> list:
+        """What the shell sandbox makes invisible: the mission store (so a
+        drone cannot grant itself an approval by editing it), the vault and
+        index (only changed through brain), plus HOME and the shared temp
+        dirs that sandbox.build always hides."""
+        out = [self.store, *self.protected_roots]
+        return [Path(p) for p in out if p]
+
     def scrub(self, text: str, label: str) -> str:
         hits = self.brain.find_secrets(text) if hasattr(self.brain, "find_secrets") else []
         if hits:
@@ -139,7 +150,7 @@ class DroneContext:
             return
         spent = None
         if self.store is not None and self.swarm:
-            spent = self.brain.queen_consume_approval(self.store, self.swarm, reasons)
+            spent = self.brain.queen_consume_approval(self.store, self.swarm, reasons, self.task)
         if spent is None:
             for r in reasons:
                 if r not in self.blocked:
@@ -218,10 +229,20 @@ def register_drone_tools(registry: ToolRegistry, ctx: DroneContext) -> None:
         return ctx.scrub("\n".join(out) or "(no matches)", "search results")
 
     def run_command(command: str, timeout_seconds: int = 300):
+        mode, backend = sandbox.mode_for(ctx.sandbox_setting)
+        if mode == "disabled":
+            return json.dumps({"exit": None, "error": (
+                "the shell is unavailable: no sandbox backend (bubblewrap or unprivileged user "
+                "namespaces) on this host. Use the file tools, or the operator can set "
+                "droneSandbox to \"off\" in borg-settings.json to run unsandboxed.")})
         ctx.authorize(command)
         timeout_seconds = max(5, min(1800, int(timeout_seconds)))
+        if mode == "sandbox":
+            argv, env = sandbox.build(backend, command, ctx.cwd, ctx.hidden_paths(), _child_env())
+        else:
+            argv, env = ["bash", "-c", command], _child_env()
         try:
-            proc = subprocess.run(["bash", "-c", command], cwd=str(ctx.cwd), env=_child_env(),
+            proc = subprocess.run(argv, cwd=str(ctx.cwd), env=env,
                                   stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout_seconds)
         except subprocess.TimeoutExpired:
             return json.dumps({"exit": None, "error": f"timed out after {timeout_seconds}s"})
@@ -347,8 +368,14 @@ def run_drone(prompt_text: str, role: str, cwd: Path, *, store: Optional[Path] =
     mem_root, ex_vault, ex_db = resolve_memory_paths(root, vault, db)
     vault = Path(ex_vault) if ex_vault else Path(mem_root) / "vault"
     db = Path(ex_db) if ex_db else Path(mem_root) / "index" / "brain.db"
+    sandbox_setting = None
+    if store:
+        try:
+            sandbox_setting = brain.borg_settings(Path(store)).get("droneSandbox")
+        except Exception:  # settings are advisory; "auto" is the safe default
+            sandbox_setting = None
     ctx = DroneContext(brain, Path(cwd), role, Path(store) if store else None, swarm,
-                       protected_roots=[vault, db.parent])
+                       protected_roots=[vault, db.parent], task=task, sandbox_setting=sandbox_setting)
     registry = ToolRegistry()
     register_drone_tools(registry, ctx)
     if vault.is_dir():

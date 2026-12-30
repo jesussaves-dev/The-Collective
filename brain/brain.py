@@ -4420,10 +4420,13 @@ def sentinel_check(text, kind=None):
     return sentinel_staging_reasons(text, kind)
 
 
-def sentinel_consume_approval(sw, reasons):
+def sentinel_consume_approval(sw, reasons, task_id=None):
     """Spend one matching single-use human approval in the current wave.
     Mirrors drones.ts consumeMatchingApproval; a self-grant verdict can never
-    be satisfied. Returns the task or None. Caller holds the store lock."""
+    be satisfied. When task_id is given (a drone executor knows which task it
+    runs) only that task's approval can be spent, so one approved task never
+    unlocks another drone's command. Returns the task or None. Caller holds
+    the store lock."""
     if not reasons or SENTINEL_SELF_GRANT in reasons:
         return None
     waves = sw.get("waves") or []
@@ -4432,6 +4435,8 @@ def sentinel_consume_approval(sw, reasons):
         return None
     for t in waves[cur - 1].get("tasks") or []:
         if not t.get("requiresApproval") or not t.get("approved") or t.get("approvedConsumed"):
+            continue
+        if task_id is not None and t.get("id") != task_id:
             continue
         allowed = t.get("approvalReasons") or []
         if all(r in allowed for r in reasons):
@@ -4654,8 +4659,10 @@ class _SwarmLock:
 
 _BORG_DEFAULTS = {"autonomy": True, "maxConcurrency": 3, "maxDispatches": 12, "maxFailures": 4,
                   "maxWaves": 6, "reserveReview": 1, "taskRetries": 1, "maxCostUsd": None,
-                  "maxTokens": None, "droneExecutor": None, "droneTimeoutSeconds": 1800}
+                  "maxTokens": None, "droneExecutor": None, "droneTimeoutSeconds": 1800,
+                  "droneSandbox": "auto"}
 _BORG_EXECUTORS = ("omp", "unimatrix")
+_BORG_SANDBOX = ("auto", "off")
 
 
 def borg_settings(store=None):
@@ -4689,6 +4696,11 @@ def borg_settings(store=None):
         out["maxTokens"] = v
     if raw.get("droneExecutor") in _BORG_EXECUTORS:
         out["droneExecutor"] = raw["droneExecutor"]
+    # "off" is an explicit operator opt-out of the drone shell sandbox; any
+    # other value (or none) means "auto": sandbox when a backend exists,
+    # refuse the shell when none does.
+    if raw.get("droneSandbox") in _BORG_SANDBOX:
+        out["droneSandbox"] = raw["droneSandbox"]
     return out
 
 
@@ -5474,16 +5486,17 @@ def queen_reject(store, sid, task_id, reason="", actor="operator"):
         return 3, {"ok": False, "refused": True, "reason": str(e)}
 
 
-def queen_consume_approval(store, sid, reasons):
+def queen_consume_approval(store, sid, reasons, task_id=None):
     """Execution-boundary helper for drone executors: spend one matching
-    single-use approval under the store lock. Fail closed."""
+    single-use approval (bound to task_id when given) under the store lock.
+    Fail closed."""
     store = Path(store)
     try:
         with _SwarmLock(store):
             sw = _load_swarm(store, sid)
             if sw is None:
                 return None
-            t = sentinel_consume_approval(sw, list(reasons))
+            t = sentinel_consume_approval(sw, list(reasons), task_id)
             if t is not None:
                 _save_swarm(store, sw)
                 return t.get("id")
