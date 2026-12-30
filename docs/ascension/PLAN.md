@@ -41,8 +41,8 @@ evidence in a commit.
 
 - [x] M1 Reconcile Collective candidates (commit "Merge candidate/borg-autonomy-repair onto OP02"): node 43/43, python 180.
 - [x] M2 Standalone harness on the one brain (commit "Integrate the standalone Unimatrix harness"): python 584 pass, parity 4/4.
-- [ ] M3 One mission store: brain swarm approve/stop/settings/cost limits/results; harness client; web + CLI on it.
-- [ ] M4 Drone executor `unimatrix drone` with boundary-gated tools and usage accounting.
-- [ ] M5 Autonomous Queen tools (deploy/run/status/stop) with delegation guidance.
+- [x] M3 One mission store (commits "One mission store", "Queen autonomy on the one store"): 11 store tests, cross-interface field preservation.
+- [x] M4 Drone executor (commit "Drone executor"): 9 tests incl. simulated end-to-end mission.
+- [x] M5 Queen tools + directive (commit "Queen autonomy"): test_queen_autonomy 4/4.
 - [ ] M6 Borg web interface from the prototype, all panels on real endpoints.
 - [ ] M7 Benchmarks, independent review, docs (install/migration/rollback), PR.

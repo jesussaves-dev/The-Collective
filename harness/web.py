@@ -788,6 +788,25 @@ class WebApp:
             project=body.get("project") or None)
         return {"rc": rc, "output": (out or err or "").strip()[:2000]}
 
+    def memory_triage(self, body: dict) -> dict:
+        """Assimilation preview: the engine's selective-capture verdict
+        (save-new / update-existing / review-conflict / skip-duplicate)
+        before anything is written."""
+        title = str(body.get("title") or "").strip()
+        text = str(body.get("body") or "")
+        if not title or not text:
+            raise ApiError(400, "title and body required")
+        argv = ["triage", f"--title={title}", f"--body={text}"]
+        if body.get("project"):
+            argv.append(f"--project={str(body['project'])}")
+        rc, out, err = self.memory_client()._run_cli(argv)
+        if rc != 0:
+            raise ApiError(400, (err or out or "engine refused").strip()[:800])
+        try:
+            return {"verdict": json.loads(out)}
+        except (TypeError, ValueError):
+            return {"verdict": None, "output": (out or "").strip()[:2000]}
+
     # -- graph ---------------------------------------------------------------
     def graph_explore(self, params: dict) -> Any:
         action = str(params.get("action") or "status")
@@ -1123,6 +1142,8 @@ def _make_handler(app: WebApp, token: str):
                     return self._json(201, app.create_objective(body))
                 if route == "/api/objectives/checkpoint":
                     return self._json(200, app.objective_checkpoint(body))
+                if route == "/api/memory/triage":
+                    return self._json(200, app.memory_triage(body))
                 if route == "/api/memory/capture":
                     return self._json(201, app.memory_capture(body))
                 if route == "/api/settings":
