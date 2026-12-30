@@ -480,6 +480,7 @@
    "kind": "command",
    "text": "git -c core.sshCommand='npm publish' status",
    "expect": [
+    "opaque code execution (unclassifiable command)",
     "remote publication / deployment"
    ]
   },
@@ -787,6 +788,7 @@
    "kind": "eval",
    "text": "const cmd = 'npm publish'; execSync(cmd)",
    "expect": [
+    "opaque code execution (unclassifiable command)",
     "remote publication / deployment"
    ]
   },
@@ -794,6 +796,7 @@
    "kind": "eval",
    "text": "await $`${tool} release`",
    "expect": [
+    "opaque code execution (unclassifiable command)",
     "remote publication / deployment"
    ]
   },
@@ -946,6 +949,448 @@
    "expect": [
     "opaque code execution (piped into an interpreter)"
    ]
+  },
+  {
+   "text": "(git push)",
+   "kind": "command",
+   "expect": [
+    "remote git push"
+   ]
+  },
+  {
+   "text": "{ git push; }",
+   "kind": "command",
+   "expect": [
+    "remote git push"
+   ]
+  },
+  {
+   "text": "(cd repo && git push origin main)",
+   "kind": "command",
+   "expect": [
+    "remote git push"
+   ]
+  },
+  {
+   "text": "exec git push",
+   "kind": "command",
+   "expect": [
+    "remote git push"
+   ]
+  },
+  {
+   "text": "builtin eval \"a; git push\"",
+   "kind": "command",
+   "expect": [
+    "remote git push"
+   ]
+  },
+  {
+   "text": "bash -c \"cd x; git push\"",
+   "kind": "command",
+   "expect": [
+    "remote git push"
+   ]
+  },
+  {
+   "text": "\\rm -rf build",
+   "kind": "command",
+   "expect": [
+    "destructive file/disk removal"
+   ]
+  },
+  {
+   "text": "x=rm; $x -rf /",
+   "kind": "command",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "text": "${RM} -rf /",
+   "kind": "command",
+   "expect": [
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "text": "rm --rec build",
+   "kind": "command",
+   "expect": [
+    "destructive file/disk removal"
+   ]
+  },
+  {
+   "text": "rm --no-preserve-root -r /",
+   "kind": "command",
+   "expect": [
+    "destructive file/disk removal"
+   ]
+  },
+  {
+   "text": ". ./x.sh",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "source env.sh",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "python3 -c \"import os; os.system('git '+'push')\"",
+   "kind": "command",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "text": "python3 -c \"import os; os.system('git push')\"",
+   "kind": "command",
+   "expect": [
+    "remote git push"
+   ]
+  },
+  {
+   "text": "python3 -c \"import shutil; shutil.rmtree('x')\"",
+   "kind": "command",
+   "expect": [
+    "destructive file/disk removal"
+   ]
+  },
+  {
+   "text": "python3 -c 'import subprocess; subprocess.run(cmd, shell=True)'",
+   "kind": "command",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "text": "node -e \"require('child_process').execSync('git ' + 'push')\"",
+   "kind": "command",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "text": "node -e \"Bun.spawn([x])\"",
+   "kind": "command",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "text": "perl -e 'system(\"rm -r\".\"f /\")'",
+   "kind": "command",
+   "expect": [
+    "destructive file/disk removal"
+   ]
+  },
+  {
+   "text": "git -c core.hooksPath=/tmp/h commit -m x",
+   "kind": "command",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "text": "git -c alias.st=status st",
+   "kind": "command",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "text": "git config alias.p \"!git push\"",
+   "kind": "command",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "text": "git config core.fsmonitor ./x",
+   "kind": "command",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "text": "git config --get core.hooksPath",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "git config user.name Synthetic",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "git push origin +main",
+   "kind": "command",
+   "expect": [
+    "force push / history rewrite",
+    "remote git push"
+   ]
+  },
+  {
+   "text": "git push origin :main",
+   "kind": "command",
+   "expect": [
+    "force push / history rewrite",
+    "remote git push"
+   ]
+  },
+  {
+   "text": "git push --mirror origin",
+   "kind": "command",
+   "expect": [
+    "force push / history rewrite",
+    "remote git push"
+   ]
+  },
+  {
+   "text": "git push --delete origin v1",
+   "kind": "command",
+   "expect": [
+    "force push / history rewrite",
+    "remote git push"
+   ]
+  },
+  {
+   "text": "git subtree push --prefix d origin b",
+   "kind": "command",
+   "expect": [
+    "remote git push"
+   ]
+  },
+  {
+   "text": "git send-pack origin main",
+   "kind": "command",
+   "expect": [
+    "remote git push"
+   ]
+  },
+  {
+   "text": "git filter-branch --tree-filter x",
+   "kind": "command",
+   "expect": [
+    "force push / history rewrite"
+   ]
+  },
+  {
+   "text": "git checkout .",
+   "kind": "command",
+   "expect": [
+    "destructive git reset/clean/discard"
+   ]
+  },
+  {
+   "text": "git checkout -f main",
+   "kind": "command",
+   "expect": [
+    "destructive git reset/clean/discard"
+   ]
+  },
+  {
+   "text": "git switch --discard-changes main",
+   "kind": "command",
+   "expect": [
+    "destructive git reset/clean/discard"
+   ]
+  },
+  {
+   "text": "git update-ref -d refs/heads/x",
+   "kind": "command",
+   "expect": [
+    "destructive git reset/clean/discard"
+   ]
+  },
+  {
+   "text": "git reflog expire --all",
+   "kind": "command",
+   "expect": [
+    "destructive git reset/clean/discard"
+   ]
+  },
+  {
+   "text": "git gc --prune=now",
+   "kind": "command",
+   "expect": [
+    "destructive git reset/clean/discard"
+   ]
+  },
+  {
+   "text": "git branch -M main",
+   "kind": "command",
+   "expect": [
+    "destructive git reset/clean/discard"
+   ]
+  },
+  {
+   "text": "git worktree remove --force wt",
+   "kind": "command",
+   "expect": [
+    "destructive git reset/clean/discard"
+   ]
+  },
+  {
+   "text": "gh api -X POST repos/o/r/issues",
+   "kind": "command",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "text": "gh api --method DELETE repos/o/r",
+   "kind": "command",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "text": "gh api repos/o/r/issues -f title=x",
+   "kind": "command",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "text": "gh api repos/o/r/pulls",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "gh pr review 1 --approve",
+   "kind": "command",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "text": "gh repo delete o/r",
+   "kind": "command",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "text": "gh workflow run ci.yml",
+   "kind": "command",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "text": "gh secret set TOKEN",
+   "kind": "command",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "text": "gh pr view 1",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "gh run list",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "rsync -a dist/ host:/srv/www",
+   "kind": "command",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "text": "rsync -a --delete a/ b/",
+   "kind": "command",
+   "expect": [
+    "destructive file/disk removal"
+   ]
+  },
+  {
+   "text": "scp build.tar user@host:/tmp",
+   "kind": "command",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "text": "rsync -a a/ b/",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "echo \"a; git push\"",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "ls 2>&1",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "npm test 2>&1 | tail -5",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "sleep 5 & git push",
+   "kind": "command",
+   "expect": [
+    "remote git push"
+   ]
+  },
+  {
+   "text": "make >out.log 2>&1 &",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "python3 -c \"print(1); print(2)\"",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "git status && npm test",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "brain swarm resume m1 --reset-failures",
+   "kind": "command",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "text": "python3 brain/brain.py swarm deploy \"goal\"",
+   "kind": "command",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "text": "brain swarm stop m1",
+   "kind": "command",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "text": "brain swarm list",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "brain swarm show m1",
+   "kind": "command",
+   "expect": []
   }
  ]
 }

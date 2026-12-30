@@ -133,3 +133,14 @@ def test_approval_is_bound_to_its_task(box):
     assert B.queen_consume_approval(box["store"], sid, ["push"], "b") is None
     assert B.queen_consume_approval(box["store"], sid, ["push"], "a") == "a"
     assert B.queen_consume_approval(box["store"], sid, ["push"], "a") is None
+
+
+def test_brain_cli_refuses_mission_control_inside_a_drone(box):
+    import subprocess
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("BRAIN_", "COLLECTIVE_", "UNIMATRIX_"))}
+    env.update(BORG_DRONE="1", BORG_SWARM_DIR=str(box["store"]))
+    for sub in (["resume", "m1"], ["stop", "m1"], ["deploy", "synthetic goal"]):
+        proc = subprocess.run([sys.executable, str(REPO / "brain" / "brain.py"), "--root", str(box["root"]),
+                               "swarm", *sub], env=env, capture_output=True, text=True, timeout=60)
+        assert proc.returncode == 2 and "refused inside a drone" in proc.stderr, (sub, proc.stderr)
+    assert not any(box["store"].glob("*.json"))

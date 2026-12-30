@@ -933,10 +933,71 @@ const LABEL_PUBLICATION = "remote publication / deployment";
 const LABEL_REMOVAL = "destructive file/disk removal";
 const LABEL_PRIVILEGED = "privileged or block-device write";
 const LABEL_DELETE = "destructive delete/drop";
+export const LABEL_UNCLASSIFIABLE = "opaque code execution (unclassifiable command)";
 
 function exeBase(tok: string): string {
   return tok.split("/").pop() ?? tok;
 }
+
+/** Split a command line into simple-command segments at unquoted control
+ * operators (; & && || | newline). Quoted text stays in its segment, so
+ * `python -c "a; b"` keeps its code and `echo "x; git push"` is one echo. */
+export function splitSegments(raw: string): string[] {
+  const out: string[] = [];
+  let cur = "";
+  let quote: "'" | '"' | null = null;
+  const src = String(raw ?? "");
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (quote) {
+      cur += ch;
+      if (ch === "\\" && quote === '"' && i + 1 < src.length) cur += src[++i];
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < src.length) { cur += ch + src[++i]; continue; }
+    if (ch === "'" || ch === '"') { quote = ch; cur += ch; continue; }
+    const prev = src[i - 1];
+    const next = src[i + 1];
+    if (ch === ";" || ch === "\n" || ch === "\r" || ch === "|" ||
+        (ch === "&" && prev !== ">" && prev !== "<" && next !== ">")) {
+      out.push(cur);
+      cur = "";
+      if ((ch === "|" && next === "|") || (ch === "&" && next === "&")) i++;
+      continue;
+    }
+    cur += ch;
+  }
+  out.push(cur);
+  return out;
+}
+
+/** Classify every segment of a (possibly compound) command line. */
+function classifySegments(raw: string, depth: number): string[] {
+  const reasons: string[] = [];
+  for (const segment of splitSegments(raw)) {
+    for (const r of classifyTokens(normalizeSegment(tokenizeCommand(segment.trim())), depth)) {
+      if (!reasons.includes(r)) reasons.push(r);
+    }
+  }
+  return reasons;
+}
+
+/** Shell grouping and escapes the argv classifier would otherwise read as
+ * part of the executable: `(git push)`, `{ git push; }`, `! cmd`, `\rm`. */
+export function normalizeSegment(tokens: string[]): string[] {
+  const out = tokens.slice();
+  while (out.length && /^[({!]+$/.test(out[0])) out.shift();
+  if (out.length) out[0] = out[0].replace(/^[({!]+/, "");
+  while (out.length && /^[)}]+$/.test(out[out.length - 1])) out.pop();
+  if (out.length) out[out.length - 1] = out[out.length - 1].replace(/[)}]+$/, "");
+  return out.filter(t => t !== "").map(t => (/^\\+[A-Za-z]/.test(t) ? t.replace(/^\\+/, "") : t));
+}
+
+const RM_LONG_DANGEROUS = /^--(?:r|re|rec|recu|recur|recurs|recursi|recursiv|recursive|f|fo|for|forc|force|no-preserve-root)$/;
+const GIT_EXEC_CONFIG = /^(?:alias\.|core\.(?:hookspath|fsmonitor|sshcommand|pager|editor|askpass|gitproxy|worktree)|include\.|includeif\.|url\.|uploadpack\.|receivepack\.|protocol\.|credential\.|sequence\.editor|gpg\.program|filter\.|diff\.[^.=]+\.(?:textconv|command)|merge\.[^.=]+\.driver|[^=]*\.(?:helper|command|cmd)(?:=|$))/i;
+const GH_MUTATING_HOSTS = new Set(["pr", "issue", "release", "repo", "label", "secret", "variable", "workflow", "run", "gist", "cache", "ruleset", "project", "codespace", "ssh-key", "gpg-key", "extension"]);
+const GH_MUTATING_VERB = /^(?:create|merge|close|comment|edit|upload|review|ready|reopen|delete|lock|unlock|transfer|pin|unpin|develop|archive|unarchive|rename|fork|sync|set|remove|run|enable|disable|rerun|cancel|add|install|upgrade|clone-template|deploy-key)/;
 
 function classifyTokens(tokens: string[], depth: number): string[] {
   const reasons: string[] = [];
@@ -971,7 +1032,7 @@ function classifyTokens(tokens: string[], depth: number): string[] {
       while (i < tokens.length && (tokens[i].startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i]))) i++;
       continue;
     }
-    if (base === "timeout" || base === "nice" || base === "nohup" || base === "command" || base === "time" || base === "stdbuf") {
+    if (base === "timeout" || base === "nice" || base === "nohup" || base === "command" || base === "time" || base === "stdbuf" || base === "exec" || base === "builtin") {
       i++;
       // Skip wrapper flags and (timeout) duration / (nice) -n level operands.
       while (i < tokens.length && tokens[i].startsWith("-")) {
@@ -998,7 +1059,7 @@ function classifyTokens(tokens: string[], depth: number): string[] {
       const ci = tokens.indexOf("-c", i + 1);
       const inner = ci >= 0 ? tokens[ci + 1] : undefined;
       if (inner) {
-        for (const r of classifyTokens(tokenizeCommand(inner), depth + 1)) push(r);
+        for (const r of classifySegments(inner, depth + 1)) push(r);
         if (privileged) push(LABEL_PRIVILEGED);
         return reasons;
       }
@@ -1006,7 +1067,7 @@ function classifyTokens(tokens: string[], depth: number): string[] {
     }
     if (base === "eval") {
       const inner = tokens.slice(i + 1).join(" ");
-      for (const r of classifyTokens(tokenizeCommand(inner), depth + 1)) push(r);
+      for (const r of classifySegments(inner, depth + 1)) push(r);
       if (privileged) push(LABEL_PRIVILEGED);
       return reasons;
     }
@@ -1038,10 +1099,27 @@ function classifyTokens(tokens: string[], depth: number): string[] {
 
   if (exe === "git") {
     const sub = firstNonFlag;
+    const subArgs = args.slice(Math.max(0, args.indexOf(sub)) + 1);
+    // Config that makes git run programs (aliases, hooks, ssh, pagers, helpers).
+    for (let j = 0; j < args.length && args[j] !== sub; j++) {
+      if (args[j] === "-c" && args[j + 1] && GIT_EXEC_CONFIG.test(args[j + 1])) push(LABEL_UNCLASSIFIABLE);
+    }
+    if (sub === "config" && !subArgs.some(a => /^(?:--get|--get-all|--get-regexp|--list|-l|--show-origin)$/.test(a)) &&
+        subArgs.some(a => GIT_EXEC_CONFIG.test(a))) push(LABEL_UNCLASSIFIABLE);
     if (sub === "push") {
       push("remote git push");
-      if (hasFlag(/^--force($|-)/) || hasFlag(/^-f($|[^a-zA-Z])/)) push(LABEL_FORCE);
-    } else if (sub === "merge") push("branch merge");
+      if (hasFlag(/^--force($|-)/) || hasFlag(/^-f($|[^a-zA-Z])/) || hasFlag(/^--(?:mirror|delete|prune)$/) ||
+          hasFlag(/^-d$/) || subArgs.some(a => !a.startsWith("-") && (a.startsWith("+") || a.startsWith(":")))) push(LABEL_FORCE);
+    } else if ((sub === "subtree" && subArgs.includes("push")) || sub === "send-pack") push("remote git push");
+    else if (sub === "filter-branch" || sub === "filter-repo") push(LABEL_FORCE);
+    else if (sub === "checkout" && subArgs.some(a => a === "." || a === "-f" || a === "--force")) push(LABEL_DESTRUCTIVE_GIT);
+    else if (sub === "switch" && subArgs.some(a => a === "--discard-changes" || a === "-f" || a === "--force" || a === "-C" || a === "--force-create")) push(LABEL_DESTRUCTIVE_GIT);
+    else if (sub === "update-ref" && subArgs.some(a => a === "-d" || a === "--stdin")) push(LABEL_DESTRUCTIVE_GIT);
+    else if (sub === "reflog" && subArgs.some(a => a === "expire" || a === "delete")) push(LABEL_DESTRUCTIVE_GIT);
+    else if ((sub === "gc" && subArgs.some(a => a.startsWith("--prune"))) || sub === "prune") push(LABEL_DESTRUCTIVE_GIT);
+    else if (sub === "branch" && (hasFlag(/^-[a-zA-Z]*[DMC]/) || (subArgs.some(a => a === "-d" || a === "--delete" || a === "-m" || a === "--move") && subArgs.some(a => a === "-f" || a === "--force")))) push(LABEL_DESTRUCTIVE_GIT);
+    else if (sub === "worktree" && subArgs.includes("remove") && subArgs.some(a => a === "-f" || a === "--force")) push(LABEL_DESTRUCTIVE_GIT);
+    else if (sub === "merge") push("branch merge");
     else if (sub === "reset" && hasFlag(/^--hard($|\s)/)) push(LABEL_DESTRUCTIVE_GIT);
     else if (sub === "checkout" && args.some(a => a === "--" || a === "--ours" || a === "--theirs" || a.startsWith("--pathspec-from-file"))) push(LABEL_DESTRUCTIVE_GIT);
     else if (sub === "tag" && args.some(a => a === "-d" || a === "--delete")) push(LABEL_DESTRUCTIVE_GIT);
@@ -1054,8 +1132,13 @@ function classifyTokens(tokens: string[], depth: number): string[] {
   if (exe === "gh") {
     const host = firstNonFlag;
     const verb = args.filter(a => !a.startsWith("-")).slice(1).join(" ");
-    if ((host === "pr" || host === "issue" || host === "release" || host === "repo") &&
-        /^(create|merge|close|comment|edit|upload)/.test(verb)) push(LABEL_PUBLICATION);
+    if (GH_MUTATING_HOSTS.has(host) && GH_MUTATING_VERB.test(verb)) push(LABEL_PUBLICATION);
+    if (host === "api") {
+      const mi = args.findIndex(a => a === "-X" || a === "--method");
+      const method = (mi >= 0 ? args[mi + 1] ?? "" : (args.find(a => /^(?:-X|--method=)/.test(a) && a !== "-X") ?? "").replace(/^(?:-X|--method=)/, "")).toUpperCase();
+      const hasBody = args.some(a => /^(?:-f|-F|--field|--raw-field|--input)(?:=|$)/.test(a) || /^-[fF].+/.test(a));
+      if ((method && method !== "GET" && method !== "HEAD") || (!method && hasBody)) push(LABEL_PUBLICATION);
+    }
     return reasons;
   }
   if (["npm", "pnpm", "yarn", "cargo", "poetry", "gem", "twine", "uv", "mvn", "gradle", "docker"].includes(exe)) {
@@ -1069,7 +1152,12 @@ function classifyTokens(tokens: string[], depth: number): string[] {
   }
   if (exe === "rm") {
     const flaggy = args.filter(a => a.startsWith("-"));
-    if (flaggy.some(a => /^--force|^--recursive/.test(a) || /^-[a-zA-Z]*[rf]/.test(a))) push(LABEL_REMOVAL);
+    if (flaggy.some(a => /^--force|^--recursive/.test(a) || RM_LONG_DANGEROUS.test(a) || /^-[a-zA-Z]*[rRf]/.test(a))) push(LABEL_REMOVAL);
+    return reasons;
+  }
+  if (exe === "rsync" || exe === "scp" || exe === "sftp") {
+    if (args.some(a => !a.startsWith("-") && (/^[\w.-]+(?:@[\w.-]+)?:/.test(a) || /^rsync:\/\//.test(a)))) push(LABEL_PUBLICATION);
+    if (exe === "rsync" && hasFlag(/^--(?:delete|remove-source-files)/)) push(LABEL_REMOVAL);
     return reasons;
   }
   if (exe === "shred" || exe === "wipefs" || exe === "mkfs" || exe.startsWith("mkfs.")) push(LABEL_REMOVAL);
@@ -1087,13 +1175,7 @@ function classifyTokens(tokens: string[], depth: number): string[] {
 
 /** Classify a shell command string at the execution boundary (compound-aware). */
 export function classifyCommand(raw: string): CommandVerdict {
-  const reasons: string[] = [];
-  for (const segment of String(raw ?? "").split(/&&|\|\||;|\||\r?\n/)) {
-    for (const r of classifyTokens(tokenizeCommand(segment.trim()), 0)) {
-      if (!reasons.includes(r)) reasons.push(r);
-    }
-  }
-  return { reasons };
+  return { reasons: classifySegments(String(raw ?? ""), 0) };
 }
 
 /** Extract candidate command strings from eval JS: template literals and
@@ -1168,7 +1250,10 @@ const OPAQUE_FALLBACK_RULES: readonly [RegExp, string][] = [
 /** A verdict carrying this label can never be satisfied by an approval:
  * approving is a human act (web UI token, interactive TTY, OMP command). */
 export const SELF_GRANT_LABEL = "approval self-grant (human only)";
-const SELF_GRANT_RE = /\bswarm\s+approve\b|\bdrones?\s+approve\b|\/drones\s+approve\b/i;
+// Approving is a human act; mission control (deploy/run/dispatch/stop/
+// resume/reject/cancel) from inside a session shell would let a drone steer
+// its own mission or start a competing Queen, so it is human-only too.
+const SELF_GRANT_RE = /\bswarm\s+(?:approve|reject|resume|deploy|run|dispatch|stop|cancel)\b|\bdrones?\s+approve\b|\/drones\s+(?:approve|reject|resume|stop|cancel|retry)\b/i;
 
 const LOADER_ENV = /^(?:LD_[A-Z_]+|DYLD_[A-Z_]+|PYTHONPATH|PYTHONSTARTUP|PYTHONHOME|NODE_OPTIONS|NODE_PATH|PERL5LIB|PERL5OPT|RUBYOPT|RUBYLIB|PATH|BASH_ENV|ENV|GIT_SSH|GIT_SSH_COMMAND|GIT_EXEC_PATH|GIT_EDITOR|GIT_PAGER|EDITOR|VISUAL|PAGER)=/;
 const INTERPRETERS = new Set(["python", "python3", "python2", "node", "deno", "bun", "perl", "ruby", "php", "lua", "osascript"]);
@@ -1209,7 +1294,7 @@ function segmentOpacity(tokens: string[], push: (r: string) => void, depth: numb
   // Peel the same wrappers the argv classifier peels, to find the executable.
   for (;;) {
     const b = exeBase(tokens[i] ?? "").toLowerCase();
-    if (["sudo", "doas", "env", "timeout", "nice", "nohup", "command", "time", "stdbuf", "run", "execute", "please", "$"].includes(b)) {
+    if (["sudo", "doas", "env", "timeout", "nice", "nohup", "command", "time", "stdbuf", "run", "execute", "please", "$", "exec", "builtin"].includes(b)) {
       i++;
       while (i < tokens.length && (tokens[i].startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i]) || /^\d+[smhd]?$/.test(tokens[i]))) {
         if (LOADER_ENV.test(tokens[i])) opaque = true;
@@ -1223,6 +1308,9 @@ function segmentOpacity(tokens: string[], push: (r: string) => void, depth: numb
   const args = tokens.slice(i + 1);
   if (!exe) return opaque;
   if (tokens.some(t => t.includes("$"))) opaque = true; // variable / parameter expansion
+  // The executable itself is a variable or substitution: nothing to classify.
+  if ((tokens[i] ?? "").startsWith("$") && !(tokens[i] ?? "").startsWith("$(")) push(LABEL_UNCLASSIFIABLE);
+  if (exe === "source" || exe === ".") opaque = true; // runs a script file in this shell
   if (exe === "find") {
     if (args.includes("-delete")) push(LABEL_REMOVAL);
     for (let j = 0; j < args.length; j++) {
@@ -1240,6 +1328,7 @@ function segmentOpacity(tokens: string[], push: (r: string) => void, depth: numb
     if (ci >= 0) {
       const code = args[ci + 1] ?? "";
       for (const r of authorizeEval(code, depth + 1).reasons) push(r);
+      for (const r of inlineCodeReasons(code)) push(r);
       // Quoted strings inside interpreter code (os.system("..."), system '...').
       for (const m of code.matchAll(/(["'])((?:(?!\1)[^\\]|\\.)*)\1/g)) {
         for (const r of authorizeCommand(m[2], depth + 1).reasons) push(r);
@@ -1250,6 +1339,20 @@ function segmentOpacity(tokens: string[], push: (r: string) => void, depth: numb
   if (SHELLS.has(exe) && !args.includes("-c") && args.some(a => !a.startsWith("-"))) opaque = true; // runs a script file
   if (Object.hasOwn(SAFE_READ_ONLY_CMDS, exe) && hasDangerousReadOnlyCmdFlag(exe, args)) opaque = true;
   return opaque;
+}
+
+const RECURSIVE_DELETE_API = /\bshutil\.rmtree\b|\brmtree\s*\(|\bfs(?:\.promises)?\.(?:rm|rmdir)(?:Sync)?\s*\([^)]*recursive|\brimraf\b|\bremove_tree\b|\bFileUtils\.(?:rm_r|rm_rf|remove_dir|remove_entry)\b|\bDeno\.remove\s*\([^)]*recursive/;
+const SPAWN_API = /\bos\.(?:system|popen|exec\w*|spawn\w*|posix_spawn\w*)\s*\(|\bsubprocess\b|\bpty\.spawn\b|\bchild_process\b|\bBun\.(?:spawn|spawnSync|\$)|\bDeno\.(?:run|Command)\b|\b(?:system|exec|qx|popen|spawn|execSync|spawnSync|execFile|execFileSync)\s*\(|`/;
+const NONLITERAL_ARG = /(?:\bos\.(?:system|popen|exec\w*|spawn\w*)|\bsubprocess\.\w+|\bpty\.spawn|\bBun\.spawn(?:Sync)?|\bDeno\.run|\bDeno\.Command|\bsystem|\bexec(?:Sync|File(?:Sync)?)?|\bspawn(?:Sync)?|\bpopen)\s*\(\s*\[?\s*(?![\s"'`\]{]|f["'])|["']\s*\+|\+\s*["']|\bf["']|%\s*[(\w]|\.format\s*\(|\$\{|\bjoin\s*\(|\bchr\s*\(|\bbase64\b|\bdecode\s*\(|\bfromCharCode\b|\batob\s*\(|\breversed?\s*\(|\[\s*::\s*-1\s*\]/;
+
+/** Interpreter one-liners: recursive-deletion APIs are removals; a process
+ * spawn whose command is built at run time cannot be classified. */
+export function inlineCodeReasons(code: string): string[] {
+  const out: string[] = [];
+  const src = String(code ?? "");
+  if (RECURSIVE_DELETE_API.test(src)) out.push(LABEL_REMOVAL);
+  if (SPAWN_API.test(src) && NONLITERAL_ARG.test(src)) out.push(LABEL_UNCLASSIFIABLE);
+  return out;
 }
 
 /** AUTHORITATIVE verdict for a bash command at the tool-execution boundary. */
@@ -1274,8 +1377,8 @@ export function authorizeCommand(raw: string, depth = 0): CommandVerdict {
   const subs = commandSubstitutions(s);
   if (subs.length > 0) opaque = true;
   for (const inner of subs) for (const r of authorizeCommand(inner, depth + 1).reasons) push(r);
-  for (const segment of s.split(/&&|\|\||;|\||\r?\n/)) {
-    if (segmentOpacity(tokenizeCommand(segment.trim()), push, depth)) opaque = true;
+  for (const segment of splitSegments(s)) {
+    if (segmentOpacity(normalizeSegment(tokenizeCommand(segment.trim())), push, depth)) opaque = true;
   }
   if (opaque) for (const [re, label] of OPAQUE_FALLBACK_RULES) if (re.test(s)) push(label);
   return { reasons };
@@ -1293,10 +1396,11 @@ export function authorizeEval(code: string, depth = 0): CommandVerdict {
   // Exec primitives fed a non-literal command (variable, interpolated
   // template) cannot be classified: fall back to the conservative rules.
   const nonLiteralExec =
-    /\b(?:execSync|exec|execFile|execFileSync|spawn|spawnSync|sh|system|popen)\s*\(\s*(?![\s"'`])/.test(src) ||
+    /\b(?:execSync|exec|execFile|execFileSync|spawn|spawnSync|sh|system|popen|Bun\.spawn|Bun\.spawnSync|Deno\.run|Deno\.Command)\s*\(\s*(?![\s"'`])/.test(src) ||
     /(?:\bsh|\$)`[^`]*\$\{/.test(src) ||
     /\b(?:new\s+Function|Function\s*\(|eval\s*\(|require\s*\(\s*["']child_process["']\s*\)\s*\[)/.test(src);
   if (nonLiteralExec) for (const [re, label] of OPAQUE_FALLBACK_RULES) if (re.test(src)) push(label);
+  for (const r of inlineCodeReasons(src)) push(r);
   return { reasons };
 }
 

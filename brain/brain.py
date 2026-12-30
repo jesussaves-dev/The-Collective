@@ -3749,6 +3749,7 @@ _S_STAGING_RULES = [
      SENTINEL_LABEL_DELETE),
 ]
 SENTINEL_LABEL_OPAQUE = "opaque code execution (piped into an interpreter)"
+SENTINEL_LABEL_UNCLASSIFIABLE = "opaque code execution (unclassifiable command)"
 _S_STDIN_CODE = re.compile(r"\|\s*(?:sudo\s+|env\s+)?(?:/\S*/)?(?:sh|bash|zsh|dash|ksh|fish|python[23]?|node|perl|ruby|php)(?:\s+-[A-Za-z-]*)*(?:\s+--\s.*)?\s*(?:$|[;&|)\n])", re.I | re.M)
 _S_ANYWHERE_RULES = [
     (_S_STDIN_CODE, SENTINEL_LABEL_OPAQUE),
@@ -3802,7 +3803,8 @@ _S_SAFE_GIT_READ_SUBCMDS = frozenset({
     "ls-files", "ls-tree", "blame", "cat-file", "merge-base", "shortlog",
     "grep",
 })
-_S_SELF_GRANT_RE = re.compile(r"\bswarm\s+approve\b|\bdrones?\s+approve\b|/drones\s+approve\b", re.I)
+_S_SELF_GRANT_RE = re.compile(r"\bswarm\s+(?:approve|reject|resume|deploy|run|dispatch|stop|cancel)\b|\bdrones?\s+approve\b"
+                              r"|/drones\s+(?:approve|reject|resume|stop|cancel|retry)\b", re.I)
 
 
 def _s_push(reasons, label):
@@ -4058,6 +4060,82 @@ def _s_exe_base(tok):
     return tok.split("/")[-1]
 
 
+def sentinel_split_segments(raw):
+    """Port of router.ts splitSegments: split at unquoted ; & && || | and
+    newlines, keeping quoted text (and its quotes) inside its segment."""
+    out, cur, quote, i = [], "", None, 0
+    src = str(raw or "")
+    while i < len(src):
+        ch = src[i]
+        if quote:
+            cur += ch
+            if ch == "\\" and quote == '"' and i + 1 < len(src):
+                i += 1
+                cur += src[i]
+            elif ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < len(src):
+            cur += ch + src[i + 1]
+            i += 2
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            cur += ch
+            i += 1
+            continue
+        prev = src[i - 1] if i > 0 else ""
+        nxt = src[i + 1] if i + 1 < len(src) else ""
+        if ch in (";", "\n", "\r", "|") or (ch == "&" and prev not in (">", "<") and nxt != ">"):
+            out.append(cur)
+            cur = ""
+            if (ch == "|" and nxt == "|") or (ch == "&" and nxt == "&"):
+                i += 1
+            i += 1
+            continue
+        cur += ch
+        i += 1
+    out.append(cur)
+    return out
+
+
+def _s_normalize_segment(tokens):
+    """Port of router.ts normalizeSegment: drop shell grouping/negation and a
+    leading backslash escape so `(git push)`, `{ git push; }`, `\rm` classify."""
+    out = list(tokens)
+    while out and re.fullmatch(r"[({!]+", out[0]):
+        out.pop(0)
+    if out:
+        out[0] = re.sub(r"^[({!]+", "", out[0])
+    while out and re.fullmatch(r"[)}]+", out[-1]):
+        out.pop()
+    if out:
+        out[-1] = re.sub(r"[)}]+$", "", out[-1])
+    return [re.sub(r"^\\+", "", t) if re.match(r"^\\+[A-Za-z]", t) else t for t in out if t != ""]
+
+
+def _s_classify_segments(raw, depth):
+    reasons = []
+    for seg in sentinel_split_segments(raw):
+        for r in _s_classify_tokens(_s_normalize_segment(_s_tokenize(seg.strip())), depth):
+            _s_push(reasons, r)
+    return reasons
+
+
+_S_RM_LONG_DANGEROUS = re.compile(r"^--(?:r|re|rec|recu|recur|recurs|recursi|recursiv|recursive|f|fo|for|forc|force"
+                                  r"|no-preserve-root)$")
+_S_GIT_EXEC_CONFIG = re.compile(r"^(?:alias\.|core\.(?:hookspath|fsmonitor|sshcommand|pager|editor|askpass|gitproxy|worktree)"
+                                r"|include\.|includeif\.|url\.|uploadpack\.|receivepack\.|protocol\.|credential\."
+                                r"|sequence\.editor|gpg\.program|filter\.|diff\.[^.=]+\.(?:textconv|command)"
+                                r"|merge\.[^.=]+\.driver|[^=]*\.(?:helper|command|cmd)(?:=|$))", re.I)
+_S_GH_MUTATING_HOSTS = frozenset({"pr", "issue", "release", "repo", "label", "secret", "variable", "workflow", "run",
+                                  "gist", "cache", "ruleset", "project", "codespace", "ssh-key", "gpg-key", "extension"})
+_S_GH_MUTATING_VERB = re.compile(r"^(?:create|merge|close|comment|edit|upload|review|ready|reopen|delete|lock|unlock"
+                                 r"|transfer|pin|unpin|develop|archive|unarchive|rename|fork|sync|set|remove|run|enable"
+                                 r"|disable|rerun|cancel|add|install|upgrade|clone-template|deploy-key)")
+
+
 def _s_classify_tokens(tokens, depth):
     """Port of router.ts classifyTokens (argv-position classifier)."""
     reasons = []
@@ -4089,7 +4167,7 @@ def _s_classify_tokens(tokens, depth):
             while i < len(tokens) and (tokens[i].startswith("-") or _S_ENV_ASSIGN.match(tokens[i])):
                 i += 1
             continue
-        if base in ("timeout", "nice", "nohup", "command", "time", "stdbuf"):
+        if base in ("timeout", "nice", "nohup", "command", "time", "stdbuf", "exec", "builtin"):
             i += 1
             while i < len(tokens) and tokens[i].startswith("-"):
                 if tokens[i] in ("-n", "-k"):
@@ -4116,14 +4194,14 @@ def _s_classify_tokens(tokens, depth):
                 ci = -1
             inner = tokens[ci + 1] if ci >= 0 and ci + 1 < len(tokens) else None
             if inner:
-                for r in _s_classify_tokens(_s_tokenize(inner), depth + 1):
+                for r in _s_classify_segments(inner, depth + 1):
                     push(r)
                 if privileged:
                     push(SENTINEL_LABEL_PRIVILEGED)
                 return reasons
             break
         if base == "eval":
-            for r in _s_classify_tokens(_s_tokenize(" ".join(tokens[i + 1:])), depth + 1):
+            for r in _s_classify_segments(" ".join(tokens[i + 1:]), depth + 1):
                 push(r)
             if privileged:
                 push(SENTINEL_LABEL_PRIVILEGED)
@@ -4158,10 +4236,41 @@ def _s_classify_tokens(tokens, depth):
         j += 1
     if exe == "git":
         sub = first_non_flag
+        sub_args = args[max(0, args.index(sub) if sub in args else -1) + 1:]
+        for j, a in enumerate(args):
+            if a == sub:
+                break
+            if a == "-c" and j + 1 < len(args) and args[j + 1] and _S_GIT_EXEC_CONFIG.search(args[j + 1]):
+                push(SENTINEL_LABEL_UNCLASSIFIABLE)
+        if sub == "config" and not any(re.match(r"^(?:--get|--get-all|--get-regexp|--list|-l|--show-origin)$", a)
+                                       for a in sub_args) and any(_S_GIT_EXEC_CONFIG.search(a) for a in sub_args):
+            push(SENTINEL_LABEL_UNCLASSIFIABLE)
         if sub == "push":
             push(SENTINEL_LABEL_PUSH)
-            if has_flag(r"^--force($|-)") or has_flag(r"^-f($|[^a-zA-Z])"):
+            if (has_flag(r"^--force($|-)") or has_flag(r"^-f($|[^a-zA-Z])") or has_flag(r"^--(?:mirror|delete|prune)$")
+                    or has_flag(r"^-d$") or any(not a.startswith("-") and (a.startswith("+") or a.startswith(":"))
+                                                for a in sub_args)):
                 push(SENTINEL_LABEL_FORCE)
+        elif (sub == "subtree" and "push" in sub_args) or sub == "send-pack":
+            push(SENTINEL_LABEL_PUSH)
+        elif sub in ("filter-branch", "filter-repo"):
+            push(SENTINEL_LABEL_FORCE)
+        elif sub == "checkout" and any(a in (".", "-f", "--force") for a in sub_args):
+            push(SENTINEL_LABEL_DESTRUCTIVE_GIT)
+        elif sub == "switch" and any(a in ("--discard-changes", "-f", "--force", "-C", "--force-create") for a in sub_args):
+            push(SENTINEL_LABEL_DESTRUCTIVE_GIT)
+        elif sub == "update-ref" and any(a in ("-d", "--stdin") for a in sub_args):
+            push(SENTINEL_LABEL_DESTRUCTIVE_GIT)
+        elif sub == "reflog" and any(a in ("expire", "delete") for a in sub_args):
+            push(SENTINEL_LABEL_DESTRUCTIVE_GIT)
+        elif (sub == "gc" and any(a.startswith("--prune") for a in sub_args)) or sub == "prune":
+            push(SENTINEL_LABEL_DESTRUCTIVE_GIT)
+        elif sub == "branch" and (has_flag(r"^-[a-zA-Z]*[DMC]") or (
+                any(a in ("-d", "--delete", "-m", "--move") for a in sub_args)
+                and any(a in ("-f", "--force") for a in sub_args))):
+            push(SENTINEL_LABEL_DESTRUCTIVE_GIT)
+        elif sub == "worktree" and "remove" in sub_args and any(a in ("-f", "--force") for a in sub_args):
+            push(SENTINEL_LABEL_DESTRUCTIVE_GIT)
         elif sub == "merge":
             push(SENTINEL_LABEL_MERGE)
         elif sub == "reset" and has_flag(r"^--hard($|\s)"):
@@ -4182,8 +4291,20 @@ def _s_classify_tokens(tokens, depth):
     if exe == "gh":
         host = first_non_flag
         verb = " ".join([a for a in args if not a.startswith("-")][1:])
-        if host in ("pr", "issue", "release", "repo") and re.match(r"^(create|merge|close|comment|edit|upload)", verb):
+        if host in _S_GH_MUTATING_HOSTS and _S_GH_MUTATING_VERB.match(verb):
             push(SENTINEL_LABEL_PUBLICATION)
+        if host == "api":
+            mi = next((j for j, a in enumerate(args) if a in ("-X", "--method")), -1)
+            if mi >= 0:
+                method = args[mi + 1] if mi + 1 < len(args) else ""
+            else:
+                attached = next((a for a in args if re.match(r"^(?:-X|--method=)", a) and a != "-X"), "")
+                method = re.sub(r"^(?:-X|--method=)", "", attached)
+            method = method.upper()
+            has_body = any(re.match(r"^(?:-f|-F|--field|--raw-field|--input)(?:=|$)", a) or re.match(r"^-[fF].+", a)
+                           for a in args)
+            if (method and method not in ("GET", "HEAD")) or (not method and has_body):
+                push(SENTINEL_LABEL_PUBLICATION)
         return reasons
     if exe in ("npm", "pnpm", "yarn", "cargo", "poetry", "gem", "twine", "uv", "mvn", "gradle", "docker"):
         if first_non_flag in ("publish", "push", "deploy", "upload", "release"):
@@ -4195,7 +4316,15 @@ def _s_classify_tokens(tokens, depth):
         return reasons
     if exe == "rm":
         flaggy = [a for a in args if a.startswith("-")]
-        if any(re.match(r"^--force|^--recursive", a) or re.match(r"^-[a-zA-Z]*[rf]", a) for a in flaggy):
+        if any(re.match(r"^--force|^--recursive", a) or _S_RM_LONG_DANGEROUS.match(a) or re.match(r"^-[a-zA-Z]*[rRf]", a)
+               for a in flaggy):
+            push(SENTINEL_LABEL_REMOVAL)
+        return reasons
+    if exe in ("rsync", "scp", "sftp"):
+        if any(not a.startswith("-") and (re.match(r"^[\w.-]+(?:@[\w.-]+)?:", a) or a.startswith("rsync://"))
+               for a in args):
+            push(SENTINEL_LABEL_PUBLICATION)
+        if exe == "rsync" and has_flag(r"^--(?:delete|remove-source-files)"):
             push(SENTINEL_LABEL_REMOVAL)
         return reasons
     if exe in ("shred", "wipefs", "mkfs") or exe.startswith("mkfs."):
@@ -4215,11 +4344,7 @@ def _s_classify_tokens(tokens, depth):
 
 
 def sentinel_classify_command(raw):
-    reasons = []
-    for seg in _S_CMD_SPLIT.split(str(raw or "")):
-        for r in _s_classify_tokens(_s_tokenize(seg.strip()), 0):
-            _s_push(reasons, r)
-    return reasons
+    return _s_classify_segments(str(raw or ""), 0)
 
 
 def sentinel_extract_eval_commands(code):
@@ -4286,7 +4411,7 @@ def _s_segment_opacity(tokens, reasons, depth):
     while i < len(tokens):
         b = _s_exe_base(tokens[i]).lower()
         if b in ("sudo", "doas", "env", "timeout", "nice", "nohup", "command", "time", "stdbuf",
-                 "run", "execute", "please", "$"):
+                 "run", "execute", "please", "$", "exec", "builtin"):
             i += 1
             while i < len(tokens) and (tokens[i].startswith("-") or _S_ENV_ASSIGN.match(tokens[i])
                                        or re.match(r"^\d+[smhd]?$", tokens[i])):
@@ -4300,6 +4425,11 @@ def _s_segment_opacity(tokens, reasons, depth):
     if not exe:
         return opaque
     if any("$" in t for t in tokens):
+        opaque = True
+    head = tokens[i] if i < len(tokens) else ""
+    if head.startswith("$") and not head.startswith("$("):
+        _s_push(reasons, SENTINEL_LABEL_UNCLASSIFIABLE)
+    if exe in ("source", "."):
         opaque = True
     if exe == "find":
         if "-delete" in args:
@@ -4323,6 +4453,8 @@ def _s_segment_opacity(tokens, reasons, depth):
             code = args[ci + 1] if ci + 1 < len(args) else ""
             for r in sentinel_authorize_eval(code, depth + 1):
                 _s_push(reasons, r)
+            for r in sentinel_inline_code_reasons(code):
+                _s_push(reasons, r)
             for m in re.finditer(r"""(["'])((?:(?!\1)[^\\]|\\.)*)\1""", code):
                 for r in sentinel_authorize_command(m.group(2), depth + 1):
                     _s_push(reasons, r)
@@ -4332,6 +4464,31 @@ def _s_segment_opacity(tokens, reasons, depth):
     if exe in _S_SAFE_READ_ONLY_CMDS and _s_dangerous_ro_flag(exe, args):
         opaque = True
     return opaque
+
+
+_S_RECURSIVE_DELETE_API = re.compile(
+    r"\bshutil\.rmtree\b|\brmtree\s*\(|\bfs(?:\.promises)?\.(?:rm|rmdir)(?:Sync)?\s*\([^)]*recursive|\brimraf\b"
+    r"|\bremove_tree\b|\bFileUtils\.(?:rm_r|rm_rf|remove_dir|remove_entry)\b|\bDeno\.remove\s*\([^)]*recursive")
+_S_SPAWN_API = re.compile(
+    r"\bos\.(?:system|popen|exec\w*|spawn\w*|posix_spawn\w*)\s*\(|\bsubprocess\b|\bpty\.spawn\b|\bchild_process\b"
+    r"|\bBun\.(?:spawn|spawnSync|\$)|\bDeno\.(?:run|Command)\b"
+    r"|\b(?:system|exec|qx|popen|spawn|execSync|spawnSync|execFile|execFileSync)\s*\(|`")
+_S_NONLITERAL_ARG = re.compile(
+    r"""(?:\bos\.(?:system|popen|exec\w*|spawn\w*)|\bsubprocess\.\w+|\bpty\.spawn|\bBun\.spawn(?:Sync)?|\bDeno\.run"""
+    r"""|\bDeno\.Command|\bsystem|\bexec(?:Sync|File(?:Sync)?)?|\bspawn(?:Sync)?|\bpopen)\s*\(\s*\[?\s*(?![\s"'`\]{]|f["'])"""
+    r"""|["']\s*\+|\+\s*["']|\bf["']|%\s*[(\w]|\.format\s*\(|\$\{|\bjoin\s*\(|\bchr\s*\(|\bbase64\b|\bdecode\s*\("""
+    r"""|\bfromCharCode\b|\batob\s*\(|\breversed?\s*\(|\[\s*::\s*-1\s*\]""")
+
+
+def sentinel_inline_code_reasons(code):
+    """Port of router.ts inlineCodeReasons."""
+    src = str(code or "")
+    out = []
+    if _S_RECURSIVE_DELETE_API.search(src):
+        out.append(SENTINEL_LABEL_REMOVAL)
+    if _S_SPAWN_API.search(src) and _S_NONLITERAL_ARG.search(src):
+        out.append(SENTINEL_LABEL_UNCLASSIFIABLE)
+    return out
 
 
 def sentinel_authorize_command(raw, depth=0):
@@ -4360,8 +4517,8 @@ def sentinel_authorize_command(raw, depth=0):
     for inner in subs:
         for r in sentinel_authorize_command(inner, depth + 1):
             _s_push(reasons, r)
-    for seg in _S_CMD_SPLIT.split(s):
-        if _s_segment_opacity(_s_tokenize(seg.strip()), reasons, depth):
+    for seg in sentinel_split_segments(s):
+        if _s_segment_opacity(_s_normalize_segment(_s_tokenize(seg.strip())), reasons, depth):
             opaque = True
     if opaque:
         for rx, label in _S_OPAQUE_FALLBACK:
@@ -4371,7 +4528,8 @@ def sentinel_authorize_command(raw, depth=0):
 
 
 _S_NONLITERAL_EXEC = [
-    re.compile(r"""\b(?:execSync|exec|execFile|execFileSync|spawn|spawnSync|sh|system|popen)\s*\(\s*(?![\s"'`])"""),
+    re.compile(r"""\b(?:execSync|exec|execFile|execFileSync|spawn|spawnSync|sh|system|popen|Bun\.spawn|Bun\.spawnSync"""
+               r"""|Deno\.run|Deno\.Command)\s*\(\s*(?![\s"'`])"""),
     re.compile(r"(?:\bsh|\$)`[^`]*\$\{"),
     re.compile(r"""\b(?:new\s+Function|Function\s*\(|eval\s*\(|require\s*\(\s*["']child_process["']\s*\)\s*\[)"""),
 ]
@@ -4391,6 +4549,8 @@ def sentinel_authorize_eval(code, depth=0):
         for rx, label in _S_OPAQUE_FALLBACK:
             if rx.search(src):
                 _s_push(reasons, label)
+    for r in sentinel_inline_code_reasons(src):
+        _s_push(reasons, r)
     return reasons
 
 
@@ -4627,8 +4787,17 @@ class _SwarmLock:
                 if time.time() - lock.stat().st_mtime > 10:
                     lock.unlink(missing_ok=True)
                     continue
+            except FileNotFoundError:
+                continue  # released between our create attempt and the read
             except (OSError, ValueError):
-                continue
+                # Empty or corrupt: a writer between create and write, or one
+                # that died there. Steal only once it is stale; otherwise wait.
+                try:
+                    if time.time() - lock.stat().st_mtime > 10:
+                        lock.unlink(missing_ok=True)
+                        continue
+                except OSError:
+                    continue
             if time.monotonic() > deadline:
                 raise _QueenLockUnavailable(f"swarm store lock unavailable after {self.timeout}s")
             time.sleep(0.005)
@@ -5058,7 +5227,8 @@ def _queen_execute(store, sid, task_id, prompt_text, timeout_s=None, run_stop=No
 
 _SENTINEL_APPROVABLE = {SENTINEL_LABEL_PUSH, SENTINEL_LABEL_MERGE, SENTINEL_LABEL_DESTRUCTIVE_GIT,
                         SENTINEL_LABEL_FORCE, SENTINEL_LABEL_PUBLICATION, SENTINEL_LABEL_REMOVAL,
-                        SENTINEL_LABEL_PRIVILEGED, SENTINEL_LABEL_DELETE, SENTINEL_LABEL_OPAQUE}
+                        SENTINEL_LABEL_PRIVILEGED, SENTINEL_LABEL_DELETE, SENTINEL_LABEL_OPAQUE,
+                        SENTINEL_LABEL_UNCLASSIFIABLE}
 
 
 def _queen_install_signal_handler():
@@ -5193,7 +5363,28 @@ def queen_deploy(store, goal, cwd=None, plan=None, new=False, budget=None, concu
         max_cost_usd = st["maxCostUsd"]
     if max_tokens is None:
         max_tokens = st["maxTokens"]
+    if max_cost_usd is not None:
+        if isinstance(max_cost_usd, bool) or not isinstance(max_cost_usd, (int, float)) \
+                or not math.isfinite(max_cost_usd) or max_cost_usd < 0:
+            return 2, {"ok": False, "reason": "max_cost_usd must be a finite number >= 0"}
+        max_cost_usd = float(max_cost_usd)
+    if max_tokens is not None:
+        if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0:
+            return 2, {"ok": False, "reason": "max_tokens must be a positive integer"}
     with _SwarmLock(store):
+        if origin == "queen":
+            # The Queen (a model) may start new work, but never displace a
+            # mission a human stopped or that halted on its limits: resuming
+            # or clearing that is the operator's call.
+            for p in store.glob("*.json") if store.is_dir() else []:
+                try:
+                    old = json.loads(p.read_text())
+                except (OSError, ValueError):
+                    continue
+                if isinstance(old, dict) and old.get("cwd") == cwd and (old.get("halted") or old.get("stopRequested")) \
+                        and (old.get("active") or old.get("halted")):
+                    return 2, {"ok": False, "reason": f"mission {old.get('id')} in this workspace is stopped or halted; "
+                                                      "an operator must resume or clear it before a new one"}
         if not new:
             store.mkdir(parents=True, exist_ok=True)
             for p in store.glob("*.json"):
@@ -5416,7 +5607,7 @@ def queen_resume(store, sid, reset_failures=False):
             for _w, t in _all_tasks(sw):
                 t.pop("cancelRequested", None)
                 t.pop("held", None)
-                if t.get("status") == "failed" and reset_failures:
+                if t.get("status") == "failed" and reset_failures and not t.get("rejected"):
                     t["status"] = "pending"
             sw["lastCheckpoint"] = "Resumed by operator"
             _save_swarm(store, sw)
@@ -5592,6 +5783,12 @@ def _queen_command(a, store):
 def _swarm_command(a):
     """Shared Borg swarm state: same JSON store the OMP extension writes."""
     store = swarm_store_dir()
+    if a.sw_cmd in ("deploy", "dispatch", "run", "cancel", "stop", "resume", "approve", "reject") \
+            and os.environ.get("BORG_DRONE") == "1":
+        # Defence in depth behind the sandbox and the SELF_GRANT verdict: a
+        # drone never steers missions (its own or another's).
+        print("brain swarm: mission control is refused inside a drone (BORG_DRONE=1)", file=sys.stderr)
+        return 2
     if a.sw_cmd in ("deploy", "dispatch", "run", "cancel", "stop", "resume", "approve"):
         return _queen_command(a, store)
     settings_path = store.parent / "borg-settings.json"
