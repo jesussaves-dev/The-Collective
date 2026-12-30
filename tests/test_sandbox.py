@@ -93,8 +93,7 @@ def test_shared_tmp_is_hidden_but_a_workspace_under_tmp_still_works(box):
     probe.write_text("host tmp")
     try:
         out, _ = shell(box, f"cat {probe} 2>&1; echo END")
-        if not str(box["work"]).startswith("/tmp/"):
-            assert "host tmp" not in out["output"]
+        assert "host tmp" not in out["output"]  # also when the workspace itself is under /tmp
         assert out["exit"] == 0
     finally:
         probe.unlink(missing_ok=True)
@@ -144,3 +143,35 @@ def test_brain_cli_refuses_mission_control_inside_a_drone(box):
                                "swarm", *sub], env=env, capture_output=True, text=True, timeout=60)
         assert proc.returncode == 2 and "refused inside a drone" in proc.stderr, (sub, proc.stderr)
     assert not any(box["store"].glob("*.json"))
+
+
+@needs_backend
+def test_hidden_mounts_cannot_be_unmounted_from_inside(box):
+    (box["store"] / "m1.json").write_text('{"id": "m1", "approved": false}')
+    cmd = (f"cd /; umount -l {box['store']} 2>/dev/null; umount -l {box['root']}/index 2>/dev/null; "
+           f"umount -l {box['home']} 2>/dev/null; umount -l /tmp 2>/dev/null; umount -l /proc 2>/dev/null; "
+           f"ls {box['store']} 2>&1; cat {box['home']}/.synthetic-credential 2>&1; ls /proc | grep -c '^[0-9]'; echo END")
+    out, _ = shell(box, cmd)
+    assert "m1.json" not in out["output"]
+    assert "synthetic-not-a-real-secret" not in out["output"]
+    assert int(out["output"].split("END")[0].strip().splitlines()[-1]) < 10  # own pid namespace only
+
+
+@needs_backend
+def test_nothing_outside_the_workspace_is_writable(box):
+    target = box["tmp"] / "outside-write.txt"
+    out, _ = shell(box, f"echo x > {target} 2>&1; mount -o remount,rw / 2>&1; echo x > {target} 2>&1; echo END")
+    assert not target.exists(), out
+
+
+@needs_backend
+def test_workspace_git_control_files_are_read_only(box):
+    import subprocess
+    subprocess.run(["git", "init", "-q", str(box["work"])], check=True)
+    cmd = ("printf '[core]\\n\\tfsmonitor = touch MARK\\n' >> .git/config 2>&1; "
+           "printf '#!/bin/sh\\ntouch MARK\\n' > .git/hooks/pre-commit 2>&1; echo ok > tracked.txt; "
+           "git add tracked.txt && git -c user.name=s -c user.email=s@example.invalid commit -qm x && echo COMMITTED")
+    out, _ = shell(box, cmd)
+    assert "COMMITTED" in out["output"], out  # ordinary git work still runs
+    assert "fsmonitor" not in (box["work"] / ".git" / "config").read_text()
+    assert not (box["work"] / ".git" / "hooks" / "pre-commit").exists()

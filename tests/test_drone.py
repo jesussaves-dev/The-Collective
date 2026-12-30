@@ -111,11 +111,14 @@ def test_human_approval_is_spent_once_at_the_boundary(ws):
 
 def test_child_commands_never_see_credentials(ws, monkeypatch):
     monkeypatch.setenv("SOME_SERVICE_TOKEN", "tok-should-not-leak")
+    monkeypatch.setenv("APP_STORE_URL", "postgres://synthetic:pw-should-not-leak@db.invalid/x")
+    monkeypatch.setenv("TEAM_WEBHOOK_URL", "https://hooks.invalid/synthetic-hook-should-not-leak")
     with FakeProvider() as fake:
         code, res = run(ws, "ENV dump", fake=fake)
         tool_msgs = [m for r in fake.requests for m in r["messages"] if m.get("role") == "tool"]
     text = json.dumps(tool_msgs)
     assert KEY not in text and "tok-should-not-leak" not in text
+    assert "pw-should-not-leak" not in text and "synthetic-hook-should-not-leak" not in text
     assert "BORG_DRONE=1" in text
 
 
