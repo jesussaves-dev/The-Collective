@@ -916,7 +916,8 @@ function tokenizeCommand(raw: string): string[] {
       if (ch === "\\" && quote === '"' && i + 1 < raw.length) cur += raw[++i];
       else if (ch === quote) quote = null;
       else cur += ch;
-    } else if (ch === "'" || ch === '"') quote = ch;
+    } else if (ch === "\\" && i + 1 < raw.length) cur += raw[++i]; // g\it, pu\sh, r\m
+    else if (ch === "'" || ch === '"') quote = ch;
     else if (/\s/.test(ch)) {
       if (cur) tokens.push(cur);
       cur = "";
@@ -987,6 +988,14 @@ function classifySegments(raw: string, depth: number): string[] {
  * part of the executable: `(git push)`, `{ git push; }`, `! cmd`, `\rm`. */
 export function normalizeSegment(tokens: string[]): string[] {
   const out = tokens.slice();
+  // Function definitions: `function p { git push; }`, `p() { git push; }`
+  // classify the body as the command.
+  if (out[0] === "function" && out.length > 1) {
+    const b = out.indexOf("{");
+    out.splice(0, b >= 0 ? b + 1 : 2);
+  } else if (out.length && /^[A-Za-z_][\w-]*\(\)\{?$/.test(out[0])) {
+    out.splice(0, out[1] === "{" ? 2 : 1);
+  }
   while (out.length && /^[({!]+$/.test(out[0])) out.shift();
   if (out.length) out[0] = out[0].replace(/^[({!]+/, "");
   while (out.length && /^[)}]+$/.test(out[out.length - 1])) out.pop();
@@ -994,7 +1003,12 @@ export function normalizeSegment(tokens: string[]): string[] {
   return out.filter(t => t !== "").map(t => (/^\\+[A-Za-z]/.test(t) ? t.replace(/^\\+/, "") : t));
 }
 
-const RM_LONG_DANGEROUS = /^--(?:r|re|rec|recu|recur|recurs|recursi|recursiv|recursive|f|fo|for|forc|force|no-preserve-root)$/;
+/** Executables whose verdict depends on their arguments: when those
+ * arguments arrive from stdin (xargs) or an expansion, nothing is classifiable. */
+const SENSITIVE_EXES = new Set(["git", "hub", "gh", "rm", "npm", "pnpm", "yarn", "cargo", "poetry", "gem", "twine", "uv",
+  "mvn", "gradle", "docker", "podman", "make", "rsync", "scp", "dd", "kubectl", "terraform", "tofu", "helm", "flash",
+  "shred", "wipefs", "mkfs", "sh", "bash", "zsh", "dash", "eval", "python", "python3", "node", "perl", "ruby"]);
+const RM_LONG_DANGEROUS = /^--(?:r|re|rec|recu|recur|recurs|recursi|recursiv|recursive|no-preserve-root)$/;
 const GIT_EXEC_CONFIG = /^(?:alias\.|core\.(?:hookspath|fsmonitor|sshcommand|pager|editor|askpass|gitproxy|worktree)|include\.|includeif\.|url\.|uploadpack\.|receivepack\.|protocol\.|credential\.|sequence\.editor|gpg\.program|filter\.|diff\.[^.=]+\.(?:textconv|command)|merge\.[^.=]+\.driver|[^=]*\.(?:helper|command|cmd)(?:=|$))/i;
 const GH_MUTATING_HOSTS = new Set(["pr", "issue", "release", "repo", "label", "secret", "variable", "workflow", "run", "gist", "cache", "ruleset", "project", "codespace", "ssh-key", "gpg-key", "extension"]);
 const GH_MUTATING_VERB = /^(?:create|merge|close|comment|edit|upload|review|ready|reopen|delete|lock|unlock|transfer|pin|unpin|develop|archive|unarchive|rename|fork|sync|set|remove|run|enable|disable|rerun|cancel|add|install|upgrade|clone-template|deploy-key)/;
@@ -1032,7 +1046,7 @@ function classifyTokens(tokens: string[], depth: number): string[] {
       while (i < tokens.length && (tokens[i].startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i]))) i++;
       continue;
     }
-    if (base === "timeout" || base === "nice" || base === "nohup" || base === "command" || base === "time" || base === "stdbuf" || base === "exec" || base === "builtin") {
+    if (base === "timeout" || base === "nice" || base === "nohup" || base === "command" || base === "time" || base === "stdbuf" || base === "exec" || base === "builtin" || base === "busybox" || base === "watch") {
       i++;
       // Skip wrapper flags and (timeout) duration / (nice) -n level operands.
       while (i < tokens.length && tokens[i].startsWith("-")) {
@@ -1043,6 +1057,8 @@ function classifyTokens(tokens: string[], depth: number): string[] {
       continue;
     }
     if (base === "xargs") {
+      // xargs appends stdin to the command: a sensitive command's arguments
+      // are then invisible. Classify what is visible and mark the rest.
       i++;
       while (i < tokens.length && tokens[i].startsWith("-")) {
         const f = tokens[i];
@@ -1053,6 +1069,7 @@ function classifyTokens(tokens: string[], depth: number): string[] {
         if (["-n", "-I", "-L", "-P", "-s", "-a", "-d", "-E",
              "--max-args", "--replace", "--max-procs", "--max-chars", "--arg-file", "--delimiter"].includes(f)) i++;
       }
+      if (tokens[i] && SENSITIVE_EXES.has(exeBase(tokens[i]).toLowerCase())) push(LABEL_UNCLASSIFIABLE);
       continue;
     }
     if (base === "sh" || base === "bash" || base === "zsh" || base === "fish" || base === "dash") {
@@ -1097,8 +1114,9 @@ function classifyTokens(tokens: string[], depth: number): string[] {
     return "";
   })();
 
-  if (exe === "git") {
+  if (exe === "git" || exe === "hub") {
     const sub = firstNonFlag;
+    if (sub.includes("$") || sub.includes("`")) push(LABEL_UNCLASSIFIABLE);
     const subArgs = args.slice(Math.max(0, args.indexOf(sub)) + 1);
     // Config that makes git run programs (aliases, hooks, ssh, pagers, helpers).
     for (let j = 0; j < args.length && args[j] !== sub; j++) {
@@ -1126,7 +1144,12 @@ function classifyTokens(tokens: string[], depth: number): string[] {
     else if (sub === "clean" && hasFlag(/^-.*f/)) push(LABEL_DESTRUCTIVE_GIT);
     else if (sub === "branch" && hasFlag(/^-D($|\s)/)) push(LABEL_DESTRUCTIVE_GIT);
     else if (sub === "stash" && (args[args.indexOf("stash") + 1] === "drop" || args.includes("clear"))) push(LABEL_DESTRUCTIVE_GIT);
-    else if (sub === "restore") push(LABEL_DESTRUCTIVE_GIT);
+    else if (sub === "restore" && !(subArgs.some(a => a === "--staged" || a === "-S") && !subArgs.some(a => a === "--worktree" || a === "-W"))) push(LABEL_DESTRUCTIVE_GIT);
+    else if (sub === "send-email") push(LABEL_PUBLICATION);
+    else if (sub === "submodule" && subArgs.includes("foreach")) {
+      const rest = subArgs.slice(subArgs.indexOf("foreach") + 1).filter((a, k, arr) => k >= arr.findIndex(x => !x.startsWith("-")));
+      for (const r of classifySegments(rest.join(" "), depth + 1)) push(r);
+    }
     return reasons;
   }
   if (exe === "gh") {
@@ -1141,18 +1164,26 @@ function classifyTokens(tokens: string[], depth: number): string[] {
     }
     return reasons;
   }
-  if (["npm", "pnpm", "yarn", "cargo", "poetry", "gem", "twine", "uv", "mvn", "gradle", "docker"].includes(exe)) {
-    const verb = firstNonFlag;
-    if (["publish", "push", "deploy", "upload", "release"].includes(verb)) push(LABEL_PUBLICATION);
+  if (["npm", "pnpm", "yarn", "cargo", "poetry", "gem", "twine", "uv", "mvn", "gradle", "docker", "podman"].includes(exe)) {
+    const words = args.filter(a => !a.startsWith("-"));
+    let verb = words[0] ?? "";
+    if ((verb === "run" || verb === "run-script" || verb === "npm" || verb === "exec") && words[1]) verb = words[1];
+    if (/^(?:publish|push|deploy|upload|release)(?:$|[:-])/.test(verb)) push(LABEL_PUBLICATION);
+    return reasons;
+  }
+  if (exe === "kubectl" || exe === "terraform" || exe === "tofu" || exe === "helm") {
+    const verb = args.find(a => !a.startsWith("-")) ?? "";
+    if (/^(?:apply|create|delete|replace|patch|rollout|scale|edit|annotate|label|drain|cordon|destroy|import|taint|install|upgrade|uninstall|rollback)$/.test(verb)) push(LABEL_PUBLICATION);
     return reasons;
   }
   if (exe === "make") {
-    if (args.some(a => /^(release|deploy)(-|-|\b|$)/.test(a) || a === "release" || a === "deploy")) push(LABEL_PUBLICATION);
+    if (args.some(a => /^(release|deploy|publish|upload)(-|\b|$)/.test(a))) push(LABEL_PUBLICATION);
     return reasons;
   }
   if (exe === "rm") {
     const flaggy = args.filter(a => a.startsWith("-"));
-    if (flaggy.some(a => /^--force|^--recursive/.test(a) || RM_LONG_DANGEROUS.test(a) || /^-[a-zA-Z]*[rRf]/.test(a))) push(LABEL_REMOVAL);
+    if (flaggy.some(a => /^--recursive/.test(a) || RM_LONG_DANGEROUS.test(a) || /^-[a-zA-Z]*[rR]/.test(a))) push(LABEL_REMOVAL);
+    if (args.some(a => a.includes("$") || a.includes("`"))) push(LABEL_UNCLASSIFIABLE);
     return reasons;
   }
   if (exe === "rsync" || exe === "scp" || exe === "sftp") {
@@ -1309,7 +1340,11 @@ function segmentOpacity(tokens: string[], push: (r: string) => void, depth: numb
   if (!exe) return opaque;
   if (tokens.some(t => t.includes("$"))) opaque = true; // variable / parameter expansion
   // The executable itself is a variable or substitution: nothing to classify.
-  if ((tokens[i] ?? "").startsWith("$") && !(tokens[i] ?? "").startsWith("$(")) push(LABEL_UNCLASSIFIABLE);
+  if (/[$`]/.test(tokens[i] ?? "")) push(LABEL_UNCLASSIFIABLE);
+  if (/^(?:awk|gawk|mawk|nawk)$/.test(exe) && args.some(a => /\bsystem\s*\(|\|\s*getline|\|\s*"|print[^;]*\|/.test(a))) {
+    push(LABEL_UNCLASSIFIABLE);
+    for (const a of args) for (const m of a.matchAll(/(["'])((?:(?!\1)[^\\]|\\.)*)\1/g)) for (const r of authorizeCommand(m[2], depth + 1).reasons) push(r);
+  }
   if (exe === "source" || exe === ".") opaque = true; // runs a script file in this shell
   if (exe === "find") {
     if (args.includes("-delete")) push(LABEL_REMOVAL);
@@ -1341,7 +1376,7 @@ function segmentOpacity(tokens: string[], push: (r: string) => void, depth: numb
   return opaque;
 }
 
-const RECURSIVE_DELETE_API = /\bshutil\.rmtree\b|\brmtree\s*\(|\bfs(?:\.promises)?\.(?:rm|rmdir)(?:Sync)?\s*\([^)]*recursive|\brimraf\b|\bremove_tree\b|\bFileUtils\.(?:rm_r|rm_rf|remove_dir|remove_entry)\b|\bDeno\.remove\s*\([^)]*recursive/;
+const RECURSIVE_DELETE_API = /\bshutil\.rmtree\b|\brmtree\s*\(|\b(?:rm|rmdir)(?:Sync)?\s*\([^)]*recursive|\brimraf\b|\bremove_tree\b|\bFileUtils\.(?:rm_r|rm_rf|remove_dir|remove_entry)\b|\bDeno\.remove\s*\([^)]*recursive/;
 const SPAWN_API = /\bos\.(?:system|popen|exec\w*|spawn\w*|posix_spawn\w*)\s*\(|\bsubprocess\b|\bpty\.spawn\b|\bchild_process\b|\bBun\.(?:spawn|spawnSync|\$)|\bDeno\.(?:run|Command)\b|\b(?:system|exec|qx|popen|spawn|execSync|spawnSync|execFile|execFileSync)\s*\(|`/;
 const NONLITERAL_ARG = /(?:\bos\.(?:system|popen|exec\w*|spawn\w*)|\bsubprocess\.\w+|\bpty\.spawn|\bBun\.spawn(?:Sync)?|\bDeno\.run|\bDeno\.Command|\bsystem|\bexec(?:Sync|File(?:Sync)?)?|\bspawn(?:Sync)?|\bpopen)\s*\(\s*\[?\s*(?![\s"'`\]{]|f["'])|["']\s*\+|\+\s*["']|\bf["']|%\s*[(\w]|\.format\s*\(|\$\{|\bjoin\s*\(|\bchr\s*\(|\bbase64\b|\bdecode\s*\(|\bfromCharCode\b|\batob\s*\(|\breversed?\s*\(|\[\s*::\s*-1\s*\]/;
 

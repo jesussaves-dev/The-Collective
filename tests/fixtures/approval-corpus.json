@@ -650,14 +650,16 @@
    "kind": "command",
    "text": "xargs -I {} sh -c \"rm -rf /tmp/{}\"",
    "expect": [
-    "destructive file/disk removal"
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
    ]
   },
   {
    "kind": "command",
    "text": "echo /tmp/x | xargs -n 1 rm -rf",
    "expect": [
-    "destructive file/disk removal"
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
    ]
   },
   {
@@ -1389,6 +1391,227 @@
   },
   {
    "text": "brain swarm show m1",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "g\\it push",
+   "kind": "command",
+   "expect": [
+    "remote git push"
+   ]
+  },
+  {
+   "text": "git pu\\sh",
+   "kind": "command",
+   "expect": [
+    "remote git push"
+   ]
+  },
+  {
+   "text": "r\\m -rf build",
+   "kind": "command",
+   "expect": [
+    "destructive file/disk removal"
+   ]
+  },
+  {
+   "text": "$(echo git) push",
+   "kind": "command",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "text": "git $'push'",
+   "kind": "command",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "text": "f=-rf; rm $f build",
+   "kind": "command",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "text": "echo push | xargs git",
+   "kind": "command",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "text": "xargs git <<< push",
+   "kind": "command",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "text": "function p { git push; }; p",
+   "kind": "command",
+   "expect": [
+    "remote git push"
+   ]
+  },
+  {
+   "text": "p() { git push; }; p",
+   "kind": "command",
+   "expect": [
+    "remote git push"
+   ]
+  },
+  {
+   "text": "watch git push",
+   "kind": "command",
+   "expect": [
+    "remote git push"
+   ]
+  },
+  {
+   "text": "busybox rm -rf build",
+   "kind": "command",
+   "expect": [
+    "destructive file/disk removal"
+   ]
+  },
+  {
+   "text": "awk 'BEGIN{system(\"git push\")}'",
+   "kind": "command",
+   "expect": [
+    "opaque code execution (unclassifiable command)",
+    "remote git push"
+   ]
+  },
+  {
+   "text": "node -e \"require('fs').rmSync('build',{recursive:true})\"",
+   "kind": "command",
+   "expect": [
+    "destructive file/disk removal"
+   ]
+  },
+  {
+   "text": "git submodule foreach git push",
+   "kind": "command",
+   "expect": [
+    "remote git push"
+   ]
+  },
+  {
+   "text": "git send-email x.patch",
+   "kind": "command",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "text": "hub push",
+   "kind": "command",
+   "expect": [
+    "remote git push"
+   ]
+  },
+  {
+   "text": "yarn npm publish",
+   "kind": "command",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "text": "kubectl apply -f x.yml",
+   "kind": "command",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "text": "terraform apply",
+   "kind": "command",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "text": "make publish",
+   "kind": "command",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "text": "rm -f build/x.o",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "rm -r build",
+   "kind": "command",
+   "expect": [
+    "destructive file/disk removal"
+   ]
+  },
+  {
+   "text": "git restore --staged x",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "git restore x",
+   "kind": "command",
+   "expect": [
+    "destructive git reset/clean/discard"
+   ]
+  },
+  {
+   "text": "find . -name \"*.pyc\" -delete",
+   "kind": "command",
+   "expect": [
+    "destructive file/disk removal"
+   ]
+  },
+  {
+   "text": "python3 -m pytest -q",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "make",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "git commit -m \"fix: push it\"",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "sed -i s/a/b/ f.txt",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "cargo test",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "awk '{print $1}' f",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "\"$PYTHON\" -m pytest",
+   "kind": "command",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "text": "find . -name x -exec rm {} \\;",
    "kind": "command",
    "expect": []
   }

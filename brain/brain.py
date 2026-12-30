@@ -4042,6 +4042,9 @@ def _s_tokenize(raw):
                 quote = None
             else:
                 cur += ch
+        elif ch == "\\" and i + 1 < len(raw):
+            i += 1
+            cur += raw[i]  # g\it, pu\sh, r\m
         elif ch in ("'", '"'):
             quote = ch
         elif ch.isspace():
@@ -4104,6 +4107,11 @@ def _s_normalize_segment(tokens):
     """Port of router.ts normalizeSegment: drop shell grouping/negation and a
     leading backslash escape so `(git push)`, `{ git push; }`, `\rm` classify."""
     out = list(tokens)
+    if out and out[0] == "function" and len(out) > 1:
+        b = out.index("{") if "{" in out else -1
+        del out[:b + 1 if b >= 0 else 2]
+    elif out and re.match(r"^[A-Za-z_][\w-]*\(\)\{?$", out[0]):
+        del out[:2 if len(out) > 1 and out[1] == "{" else 1]
     while out and re.fullmatch(r"[({!]+", out[0]):
         out.pop(0)
     if out:
@@ -4123,8 +4131,11 @@ def _s_classify_segments(raw, depth):
     return reasons
 
 
-_S_RM_LONG_DANGEROUS = re.compile(r"^--(?:r|re|rec|recu|recur|recurs|recursi|recursiv|recursive|f|fo|for|forc|force"
-                                  r"|no-preserve-root)$")
+_S_SENSITIVE_EXES = frozenset({"git", "hub", "gh", "rm", "npm", "pnpm", "yarn", "cargo", "poetry", "gem", "twine", "uv",
+                               "mvn", "gradle", "docker", "podman", "make", "rsync", "scp", "dd", "kubectl",
+                               "terraform", "tofu", "helm", "flash", "shred", "wipefs", "mkfs", "sh", "bash", "zsh",
+                               "dash", "eval", "python", "python3", "node", "perl", "ruby"})
+_S_RM_LONG_DANGEROUS = re.compile(r"^--(?:r|re|rec|recu|recur|recurs|recursi|recursiv|recursive|no-preserve-root)$")
 _S_GIT_EXEC_CONFIG = re.compile(r"^(?:alias\.|core\.(?:hookspath|fsmonitor|sshcommand|pager|editor|askpass|gitproxy|worktree)"
                                 r"|include\.|includeif\.|url\.|uploadpack\.|receivepack\.|protocol\.|credential\."
                                 r"|sequence\.editor|gpg\.program|filter\.|diff\.[^.=]+\.(?:textconv|command)"
@@ -4167,7 +4178,7 @@ def _s_classify_tokens(tokens, depth):
             while i < len(tokens) and (tokens[i].startswith("-") or _S_ENV_ASSIGN.match(tokens[i])):
                 i += 1
             continue
-        if base in ("timeout", "nice", "nohup", "command", "time", "stdbuf", "exec", "builtin"):
+        if base in ("timeout", "nice", "nohup", "command", "time", "stdbuf", "exec", "builtin", "busybox", "watch"):
             i += 1
             while i < len(tokens) and tokens[i].startswith("-"):
                 if tokens[i] in ("-n", "-k"):
@@ -4186,6 +4197,10 @@ def _s_classify_tokens(tokens, depth):
                 if f in ("-n", "-I", "-L", "-P", "-s", "-a", "-d", "-E", "--max-args", "--replace",
                          "--max-procs", "--max-chars", "--arg-file", "--delimiter"):
                     i += 1
+            # xargs appends stdin to the command: a sensitive command's
+            # arguments are then invisible.
+            if i < len(tokens) and _s_exe_base(tokens[i]).lower() in _S_SENSITIVE_EXES:
+                push(SENTINEL_LABEL_UNCLASSIFIABLE)
             continue
         if base in ("sh", "bash", "zsh", "fish", "dash"):
             try:
@@ -4234,8 +4249,10 @@ def _s_classify_tokens(tokens, depth):
             first_non_flag = a
             break
         j += 1
-    if exe == "git":
+    if exe in ("git", "hub"):
         sub = first_non_flag
+        if "$" in sub or "`" in sub:
+            push(SENTINEL_LABEL_UNCLASSIFIABLE)
         sub_args = args[max(0, args.index(sub) if sub in args else -1) + 1:]
         for j, a in enumerate(args):
             if a == sub:
@@ -4285,8 +4302,16 @@ def _s_classify_tokens(tokens, depth):
             push(SENTINEL_LABEL_DESTRUCTIVE_GIT)
         elif sub == "stash" and ((args.index("stash") + 1 < len(args) and args[args.index("stash") + 1] == "drop") or "clear" in args):
             push(SENTINEL_LABEL_DESTRUCTIVE_GIT)
-        elif sub == "restore":
+        elif sub == "restore" and not (any(a in ("--staged", "-S") for a in sub_args)
+                                       and not any(a in ("--worktree", "-W") for a in sub_args)):
             push(SENTINEL_LABEL_DESTRUCTIVE_GIT)
+        elif sub == "send-email":
+            push(SENTINEL_LABEL_PUBLICATION)
+        elif sub == "submodule" and "foreach" in sub_args:
+            rest = sub_args[sub_args.index("foreach") + 1:]
+            k = next((n for n, x in enumerate(rest) if not x.startswith("-")), len(rest))
+            for r in _s_classify_segments(" ".join(rest[k:]), depth + 1):
+                push(r)
         return reasons
     if exe == "gh":
         host = first_non_flag
@@ -4306,19 +4331,31 @@ def _s_classify_tokens(tokens, depth):
             if (method and method not in ("GET", "HEAD")) or (not method and has_body):
                 push(SENTINEL_LABEL_PUBLICATION)
         return reasons
-    if exe in ("npm", "pnpm", "yarn", "cargo", "poetry", "gem", "twine", "uv", "mvn", "gradle", "docker"):
-        if first_non_flag in ("publish", "push", "deploy", "upload", "release"):
+    if exe in ("npm", "pnpm", "yarn", "cargo", "poetry", "gem", "twine", "uv", "mvn", "gradle", "docker", "podman"):
+        words = [a for a in args if not a.startswith("-")]
+        verb = words[0] if words else ""
+        if verb in ("run", "run-script", "npm", "exec") and len(words) > 1:
+            verb = words[1]
+        if re.match(r"^(?:publish|push|deploy|upload|release)(?:$|[:-])", verb):
+            push(SENTINEL_LABEL_PUBLICATION)
+        return reasons
+    if exe in ("kubectl", "terraform", "tofu", "helm"):
+        verb = next((a for a in args if not a.startswith("-")), "")
+        if re.match(r"^(?:apply|create|delete|replace|patch|rollout|scale|edit|annotate|label|drain|cordon|destroy"
+                    r"|import|taint|install|upgrade|uninstall|rollback)$", verb):
             push(SENTINEL_LABEL_PUBLICATION)
         return reasons
     if exe == "make":
-        if any(re.match(r"^(release|deploy)(-|\b|$)", a) for a in args):
+        if any(re.match(r"^(release|deploy|publish|upload)(-|\b|$)", a) for a in args):
             push(SENTINEL_LABEL_PUBLICATION)
         return reasons
     if exe == "rm":
         flaggy = [a for a in args if a.startswith("-")]
-        if any(re.match(r"^--force|^--recursive", a) or _S_RM_LONG_DANGEROUS.match(a) or re.match(r"^-[a-zA-Z]*[rRf]", a)
+        if any(re.match(r"^--recursive", a) or _S_RM_LONG_DANGEROUS.match(a) or re.match(r"^-[a-zA-Z]*[rR]", a)
                for a in flaggy):
             push(SENTINEL_LABEL_REMOVAL)
+        if any("$" in a or "`" in a for a in args):
+            push(SENTINEL_LABEL_UNCLASSIFIABLE)
         return reasons
     if exe in ("rsync", "scp", "sftp"):
         if any(not a.startswith("-") and (re.match(r"^[\w.-]+(?:@[\w.-]+)?:", a) or a.startswith("rsync://"))
@@ -4427,8 +4464,15 @@ def _s_segment_opacity(tokens, reasons, depth):
     if any("$" in t for t in tokens):
         opaque = True
     head = tokens[i] if i < len(tokens) else ""
-    if head.startswith("$") and not head.startswith("$("):
+    if "$" in head or "`" in head:
         _s_push(reasons, SENTINEL_LABEL_UNCLASSIFIABLE)
+    if exe in ("awk", "gawk", "mawk", "nawk") and any(
+            re.search(r"""\bsystem\s*\(|\|\s*getline|\|\s*"|print[^;]*\|""", a) for a in args):
+        _s_push(reasons, SENTINEL_LABEL_UNCLASSIFIABLE)
+        for a in args:
+            for m in re.finditer(r"""(["'])((?:(?!\1)[^\\]|\\.)*)\1""", a):
+                for r in sentinel_authorize_command(m.group(2), depth + 1):
+                    _s_push(reasons, r)
     if exe in ("source", "."):
         opaque = True
     if exe == "find":
@@ -4467,7 +4511,7 @@ def _s_segment_opacity(tokens, reasons, depth):
 
 
 _S_RECURSIVE_DELETE_API = re.compile(
-    r"\bshutil\.rmtree\b|\brmtree\s*\(|\bfs(?:\.promises)?\.(?:rm|rmdir)(?:Sync)?\s*\([^)]*recursive|\brimraf\b"
+    r"\bshutil\.rmtree\b|\brmtree\s*\(|\b(?:rm|rmdir)(?:Sync)?\s*\([^)]*recursive|\brimraf\b"
     r"|\bremove_tree\b|\bFileUtils\.(?:rm_r|rm_rf|remove_dir|remove_entry)\b|\bDeno\.remove\s*\([^)]*recursive")
 _S_SPAWN_API = re.compile(
     r"\bos\.(?:system|popen|exec\w*|spawn\w*|posix_spawn\w*)\s*\(|\bsubprocess\b|\bpty\.spawn\b|\bchild_process\b"
