@@ -3825,7 +3825,14 @@ _S_SAFE_GIT_READ_SUBCMDS = frozenset({
     "grep",
 })
 _S_SELF_GRANT_RE = _lazy_re(r"\bswarm\s+(?:approve|reject|resume|recover|deploy|run|dispatch|stop|cancel)\b|\bdrones?\s+approve\b"
-                              r"|/drones\s+(?:approve|reject|resume|stop|cancel|retry)\b", re.I)
+                              r"|/drones\s+(?:approve|reject|resume|stop|cancel|retry)\b|\bswarm\s+\$", re.I)
+_S_QUOTES_RE = _lazy_re(r"[\"'\\]")
+
+
+def _s_self_grant(text):
+    """Mission control in a command, also when quoting hides the verb
+    (`brain swarm "recover"`, `re''cover`). Mirrors router.ts selfGrant."""
+    return bool(_S_SELF_GRANT_RE.search(text) or _S_SELF_GRANT_RE.search(_S_QUOTES_RE.sub("", text)))
 
 
 def _s_push(reasons, label):
@@ -4564,7 +4571,7 @@ def sentinel_authorize_command(raw, depth=0):
     if simple and _s_safe_read_only(simple):
         return []
     reasons = list(sentinel_classify_command(s))
-    if _S_SELF_GRANT_RE.search(s):
+    if _s_self_grant(s):
         _s_push(reasons, SENTINEL_SELF_GRANT)
     if depth > 3:
         for rx, label in _S_OPAQUE_FALLBACK:
@@ -4604,7 +4611,7 @@ def sentinel_authorize_eval(code, depth=0):
     """AUTHORITATIVE verdict for eval-style code. Mirrors router.ts authorizeEval."""
     src = str(code or "")
     reasons = list(sentinel_classify_eval(src))
-    if _S_SELF_GRANT_RE.search(src):
+    if _s_self_grant(src):
         _s_push(reasons, SENTINEL_SELF_GRANT)
     if depth <= 3:
         for cmd in sentinel_extract_eval_commands(src):
@@ -4789,23 +4796,37 @@ def _process_identity(pid):
 
 
 def _same_live_process(ident):
-    """True only if `ident` names a process that is still the same one."""
+    """True if `ident` may still name a live process: on hosts with /proc,
+    only the very same process (boot id and start time guard pid reuse);
+    without /proc, any live process with that pid (so a runner is never
+    taken for dead, and a second one started, just because it cannot be
+    verified)."""
     if not isinstance(ident, dict) or not isinstance(ident.get("pid"), int):
         return False
     if ident.get("boot") and _boot_id() and ident["boot"] != _boot_id():
         return False  # the machine restarted since
     start = _proc_start(ident["pid"])
     if start is None:
-        return False
+        if Path("/proc/self/stat").exists():
+            return False  # procfs is there and the process is not
+        return _pid_alive(ident["pid"])
     return ident.get("start") in (None, start)
+
+
+def _verified_same_process(ident):
+    """Strict: the same process, proven by its start time. Only such a
+    process is ever signalled."""
+    return (isinstance(ident, dict) and isinstance(ident.get("pid"), int) and bool(ident.get("start"))
+            and _same_live_process(ident) and _proc_start(ident["pid"]) == ident["start"])
 
 
 def _reap_orphan_drone(t):
     """A drone whose owner died keeps running unsupervised: end it (and its
     process group) before the task goes back to pending, so a resumed
-    mission never has two drones on one task."""
+    mission never has two drones on one task. Only a process proven to be
+    that drone is signalled, never a reused pid."""
     ident = t.get("drone")
-    if not _same_live_process(ident):
+    if not _verified_same_process(ident):
         return
     for sig in (signal.SIGTERM, signal.SIGKILL):
         try:
@@ -4816,20 +4837,29 @@ def _reap_orphan_drone(t):
             except OSError:
                 return
         for _ in range(20):
-            if not _same_live_process(ident):
+            if not _verified_same_process(ident):
                 return
             time.sleep(0.05)
 
 
-def _reset_stale_running(sw):
+def _reset_stale_running(sw, store=None):
+    """Running tasks whose owner is gone go back to pending, except that an
+    operator cancel the dead owner never acted on is kept: the task is held,
+    as a settled cancel would be. With `store`, the lost drone gets a ledger
+    row so the day's dispatch count stays complete (its usage is unknown)."""
     for _w, t in _all_tasks(sw):
         if t.get("status") == "running" and not _is_live_owner(t):
             _reap_orphan_drone(t)
+            if store is not None:
+                _ledger_append(store, sw.get("id"), t, {"executor": "lost"})
             t["status"] = "pending"
             _clear_ownership(t)
             t.pop("startedAt", None)
             t.pop("jobId", None)
             t.pop("drone", None)
+            if t.pop("cancelRequested", None):
+                t["held"] = True
+                t["lastError"] = "cancelled by operator; held until resume"
 
 
 def _live_running_count(sw):
@@ -5016,15 +5046,26 @@ def borg_settings(store=None):
 _LEDGER = "usage-ledger.jsonl"
 
 
+def _ledger_num(v, cast=int):
+    """A usage figure from an untrusted row: finite, non-negative, else 0."""
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return cast(0)
+    if not math.isfinite(x) or x < 0:
+        return cast(0)
+    return cast(x)
+
+
 def _ledger_append(store, sid, task, result):
     u = (result or {}).get("usage")
     entry = {"at": _iso_now(), "swarm": sid, "task": (task or {}).get("id"),
              "executor": (result or {}).get("executor"), "model": (result or {}).get("model"),
              "reported": isinstance(u, dict)}
     if isinstance(u, dict):
-        entry["promptTokens"] = int(u.get("promptTokens") or 0)
-        entry["completionTokens"] = int(u.get("completionTokens") or 0)
-        if isinstance(u.get("costUsd"), (int, float)) and math.isfinite(u["costUsd"]):
+        entry["promptTokens"] = _ledger_num(u.get("promptTokens"))
+        entry["completionTokens"] = _ledger_num(u.get("completionTokens"))
+        if isinstance(u.get("costUsd"), (int, float)) and math.isfinite(u["costUsd"]) and u["costUsd"] >= 0:
             entry["costUsd"] = float(u["costUsd"])
     try:
         with open(Path(store) / _LEDGER, "a", encoding="utf-8") as f:
@@ -5036,6 +5077,8 @@ def _ledger_append(store, sid, task, result):
 def global_usage(store, since=None):
     """Totals over the ledger since `since` (ISO time; default: today UTC)."""
     since = since or datetime.now(timezone.utc).strftime("%Y-%m-%dT00:00:00")
+    # A row from the future (clock skew, a planted line) is still counted:
+    # skipping it could only hide spending.
     out = {"since": since, "dispatches": 0, "reported": 0, "unreported": 0, "promptTokens": 0,
            "completionTokens": 0, "costUsd": 0.0}
     try:
@@ -5048,10 +5091,10 @@ def global_usage(store, since=None):
                 if not isinstance(e, dict) or str(e.get("at") or "") < since:
                     continue
                 out["dispatches"] += 1
-                out["reported" if e.get("reported") else "unreported"] += 1
-                out["promptTokens"] += int(e.get("promptTokens") or 0)
-                out["completionTokens"] += int(e.get("completionTokens") or 0)
-                out["costUsd"] += float(e.get("costUsd") or 0.0)
+                out["reported" if e.get("reported") is True else "unreported"] += 1
+                out["promptTokens"] += _ledger_num(e.get("promptTokens"))
+                out["completionTokens"] += _ledger_num(e.get("completionTokens"))
+                out["costUsd"] += _ledger_num(e.get("costUsd"), float)
     except OSError:
         pass
     out["costUsd"] = round(out["costUsd"], 6)
@@ -5083,7 +5126,41 @@ def _global_refusal(sw, store):
     tokens = g["promptTokens"] + g["completionTokens"]
     if st["globalMaxTokensPerDay"] is not None and tokens >= st["globalMaxTokensPerDay"]:
         return f"Daily token limit reached across all missions ({tokens}/{st['globalMaxTokensPerDay']})."
+    # Drones already in flight have not reported yet: reserve for each the
+    # day's average so far. Before any drone has reported there is nothing to
+    # average, so only one runs at a time until the first one does.
+    running = _running_anywhere(store, sw)
+    if running:
+        if not g["reported"]:
+            return ("A daily limit is set and the drone already running has not reported its usage yet; "
+                    "the next one starts when it does.")
+        avg_tok = tokens / g["reported"]
+        avg_cost = g["costUsd"] / g["reported"]
+        if st["globalMaxTokensPerDay"] is not None and tokens + running * avg_tok >= st["globalMaxTokensPerDay"]:
+            return (f"Daily token limit would be reached by the {running} drone(s) still running "
+                    f"({tokens} used, about {int(avg_tok)} each, limit {st['globalMaxTokensPerDay']}).")
+        if st["globalMaxCostUsdPerDay"] is not None and g["costUsd"] + running * avg_cost >= st["globalMaxCostUsdPerDay"]:
+            return (f"Daily spending limit would be reached by the {running} drone(s) still running "
+                    f"(${g['costUsd']:.4f} used, limit ${st['globalMaxCostUsdPerDay']:.4f}).")
     return None
+
+
+def _running_anywhere(store, sw):
+    """Live running drones across every mission in the store (the one being
+    dispatched from as it is in memory)."""
+    n = 0
+    for p in Path(store).glob("*.json"):
+        if sw is not None and p == _swarm_file(store, sw.get("id")):
+            other = sw
+        else:
+            try:
+                other = json.loads(p.read_text())
+            except (OSError, ValueError):
+                continue
+            if not isinstance(other, dict):
+                continue
+        n += sum(1 for _w, t in _all_tasks(other) if _is_live_owner(t))
+    return n
 
 
 def _usage_totals(sw):
@@ -5718,7 +5795,10 @@ def queen_run(store, sid, timeout=None, run_stop=None, on_event=None, layout=Non
     store = Path(store)
     stop = run_stop or _queen_stop
     dispatched = 0
-    _queen_mark_runner(store, sid, True)
+    other = _queen_mark_runner(store, sid, True)
+    if other:
+        return 3, {"ok": False, "refused": True,
+                   "reason": f"mission {sid} is already driven by a live runner (pid {other.get('pid')})"}
     try:
         return _queen_run_loop(store, sid, timeout, stop, on_event, layout)
     finally:
@@ -5734,6 +5814,9 @@ def _queen_mark_runner(store, sid, running):
             if sw is None:
                 return
             if running:
+                cur = sw.get("runner")
+                if isinstance(cur, dict) and cur.get("pid") != os.getpid() and _same_live_process(cur):
+                    return cur  # someone else is driving it: do not start a second runner
                 sw["runner"] = {**_process_identity(os.getpid()), "at": _iso_now()}
                 sw.pop("parked", None)
             elif isinstance(sw.get("runner"), dict) and sw["runner"].get("pid") == os.getpid():
@@ -5741,6 +5824,7 @@ def _queen_mark_runner(store, sid, running):
             _save_swarm(store, sw)
     except _QueenLockUnavailable:
         pass
+    return None
 
 
 def queen_park(store, sid, reason="interface shut down"):
@@ -5751,6 +5835,9 @@ def queen_park(store, sid, reason="interface shut down"):
         sw = _load_swarm(store, sid)
         if sw is None:
             return 2, {"ok": False, "reason": f"no swarm '{sid}'"}
+        runner = sw.get("runner")
+        if isinstance(runner, dict) and runner.get("pid") != os.getpid() and _same_live_process(runner):
+            return 0, {"ok": True, "id": sid, "skipped": "driven by another live runner"}
         if sw.get("active") and not sw.get("halted") and not sw.get("stopRequested"):
             sw["parked"] = {"at": _iso_now(), "reason": str(reason)[:160]}
             sw["lastCheckpoint"] = f"Parked: {str(reason)[:120]}; continues when an interface starts"
@@ -5779,7 +5866,9 @@ def queen_recover(store):
                 if not sw.get("active") or sw.get("halted") or sw.get("stopRequested"):
                     continue
                 runner = sw.get("runner")
-                dead_runner = isinstance(runner, dict) and not _same_live_process(runner)
+                if isinstance(runner, dict) and _same_live_process(runner):
+                    continue  # still driven by a live process (parked or not)
+                dead_runner = isinstance(runner, dict)
                 if not (sw.get("parked") or dead_runner):
                     continue
                 if dead_runner:
@@ -5789,7 +5878,7 @@ def queen_recover(store):
                         if t.get("status") == "running" and t.get("ownerPid") == runner.get("pid"):
                             t.pop("heartbeatAt", None)
                             t["ownerPid"] = -1
-                _reset_stale_running(sw)
+                _reset_stale_running(sw, store)
                 if any(t.get("status") == "running" for _w, t in _all_tasks(sw)):
                     continue  # a live owner elsewhere still has work in flight
                 sw.pop("runner", None)

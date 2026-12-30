@@ -1614,6 +1614,34 @@
    "text": "find . -name x -exec rm {} \\;",
    "kind": "command",
    "expect": []
+  },
+  {
+   "text": "brain swarm \"recover\" --run",
+   "expect": [
+    "approval self-grant (human only)"
+   ],
+   "kind": "command"
+  },
+  {
+   "text": "brain swarm re''cover",
+   "expect": [
+    "approval self-grant (human only)"
+   ],
+   "kind": "command"
+  },
+  {
+   "text": "brain swarm $VERB x",
+   "expect": [
+    "approval self-grant (human only)"
+   ],
+   "kind": "command"
+  },
+  {
+   "text": "brain swarm recover --run",
+   "expect": [
+    "approval self-grant (human only)"
+   ],
+   "kind": "command"
   }
  ]
 }

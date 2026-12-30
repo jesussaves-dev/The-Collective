@@ -1258,43 +1258,60 @@ def serve(app: WebApp, port: int = 8765):
     return server, token, url
 
 
-def run_web(app: WebApp, port: int = 8765, url_file: Optional[str] = None) -> int:
-    server, _token, url = serve(app, port=port)
-    if url_file:
-        # Service mode: the token is a credential, so it goes to a private
-        # file and never to stdout (which an init system may log).
-        path = Path(url_file).expanduser()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+def _write_private(path: Path, text: str) -> None:
+    """Write `text` to `path` readable by the owner only: a fresh 0600 file
+    renamed into place, so neither a symlink planted at `path` nor an older,
+    more open file ever holds the token."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
         with os.fdopen(fd, "w") as f:
-            f.write(url + "\n")
-        os.chmod(path, 0o600)
-        print(f"Unimatrix web listening on 127.0.0.1:{server.server_address[1]}; open the URL in {path}")
-    else:
-        print(f"Unimatrix web: {url}")
-    try:  # continue missions whose runner ended (crash, shutdown, machine restart)
-        recovered = app.mission_hub().recover()
-        if recovered:
-            print(f"Continuing {len(recovered)} mission(s): {', '.join(recovered)}")
-    except Exception as exc:  # recovery must never keep the UI from starting
-        print(f"Mission recovery skipped: {type(exc).__name__}")
-    print("Loopback only. Ctrl-C to stop; the server exists only while this runs.")
+            f.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
+
+def run_web(app: WebApp, port: int = 8765, url_file: Optional[str] = None) -> int:
     def _graceful(_signum, _frame):  # an init system's stop: park missions like Ctrl-C does
         raise KeyboardInterrupt
 
-    try:
+    try:  # first, so a stop that arrives during start-up still parks missions
         import signal as _signal
         _signal.signal(_signal.SIGTERM, _graceful)
     except (ValueError, OSError):  # not the main thread (tests)
         pass
+    server, _token, url = serve(app, port=port)
     try:
+        if url_file:
+            # Service mode: the token is a credential, so it goes to a private
+            # file and never to stdout (which an init system may log).
+            path = Path(url_file).expanduser()
+            _write_private(path, url + "\n")
+            print(f"Unimatrix web listening on 127.0.0.1:{server.server_address[1]}; open the URL in {path}")
+        else:
+            print(f"Unimatrix web: {url}")
+        try:  # continue missions whose runner ended (crash, shutdown, machine restart)
+            recovered = app.mission_hub().recover()
+            if recovered:
+                print(f"Continuing {len(recovered)} mission(s): {', '.join(recovered)}")
+        except KeyboardInterrupt:
+            raise
+        except Exception as exc:  # recovery must never keep the UI from starting
+            print(f"Mission recovery skipped: {type(exc).__name__}")
+        print("Loopback only. Ctrl-C to stop; the server exists only while this runs.")
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         if app._hub is not None:
             app._hub.shutdown()  # graceful checkpoint of missions run by this UI
-        server.shutdown()
+        # serve_forever ran (and returned) in this thread, so there is no
+        # loop to shut down; only the socket is left to close.
         server.server_close()
     return 0

@@ -71,8 +71,13 @@ def main() -> int:
                           UNIMATRIX_ROOT=str(root), BORG_SWARM_DIR=str(root / "index" / "swarms"),
                           UNIMATRIX_MODEL="synthetic/model-a", UNIMATRIX_API_KEY="sk-" + "synthetic-endurance-0000",
                           BORG_HEARTBEAT_MS="500")
-        for k in ("BORG_DRONE_CMD", "COLLECTIVE_ROOT", "UNIMATRIX_VAULT", "UNIMATRIX_DB"):
-            os.environ.pop(k, None)
+        # Nothing from the operator's own install may leak in: every variable
+        # that can point the Collective at a vault, index, store or provider.
+        for k in list(os.environ):
+            if k.startswith(("COLLECTIVE_", "UNIMATRIX_", "BORG_", "BRAIN_")) and k not in (
+                    "UNIMATRIX_ROOT", "BORG_SWARM_DIR", "UNIMATRIX_MODEL", "UNIMATRIX_API_KEY",
+                    "BORG_HEARTBEAT_MS", "BRAIN_NO_METRICS"):
+                os.environ.pop(k, None)
         sys.path.insert(0, str(REPO))
         sys.path.insert(0, str(REPO / "tests"))
         from fake_provider import FakeProvider

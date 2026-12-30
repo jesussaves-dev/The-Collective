@@ -86,8 +86,30 @@ def test_openrc_script_builds_a_loopback_command_for_one_user(tmp_path):
     assert r.returncode == 0, r.stderr
     command, args, user, retry = r.stdout.split("|")
     assert command == "/home/drone/collective/bin/unimatrix"
-    assert "--url-file /home/drone/.config/unimatrix/web-url" in args and "--port 8765" in args
+    assert '--url-file "/home/drone/.config/unimatrix/web-url"' in args and '--port "8765"' in args
+    # openrc-run evaluates command_args: a path with a space stays one argument.
+    r2 = subprocess.run(["sh", "-c", 'RC_SVCNAME=unimatrix-web UNIMATRIX_USER=drone UNIMATRIX_HOME="/srv/my collective"; '
+                         f'. {REPO}/contrib/openrc/unimatrix-web; eval "set -- $command_args"; printf "%s\n" "$@"'],
+                        capture_output=True, text=True, timeout=10)
+    assert "/srv/my collective" in r2.stdout.splitlines(), r2.stdout
     assert user == "drone" and retry.startswith("TERM/")
     r = subprocess.run(["sh", "-c", f'RC_SVCNAME=x; . {REPO}/contrib/openrc/unimatrix-web'],
                        capture_output=True, text=True, timeout=10)
     assert r.returncode != 0 and "UNIMATRIX_USER" in r.stderr
+
+
+def test_url_file_never_follows_a_planted_symlink_or_keeps_an_open_file(tmp_path):
+    sys.path.insert(0, str(REPO))
+    from harness.web import _write_private
+    target = tmp_path / "victim.txt"
+    target.write_text("keep me\n")
+    link = tmp_path / "web-url"
+    link.symlink_to(target)
+    _write_private(link, "http://127.0.0.1:1/#t=synthetic\n")
+    assert target.read_text() == "keep me\n"  # the link was replaced, its target untouched
+    assert not link.is_symlink() and stat.S_IMODE(link.stat().st_mode) == 0o600
+    old = tmp_path / "old-url"
+    old.write_text("x")
+    old.chmod(0o644)
+    _write_private(old, "y")
+    assert stat.S_IMODE(old.stat().st_mode) == 0o600 and old.read_text() == "y"

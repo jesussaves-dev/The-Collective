@@ -20,7 +20,8 @@ description="Unimatrix web UI for The Collective (loopback only)"
 : "${UNIMATRIX_WORKSPACE:=/home/${UNIMATRIX_USER}}"
 
 command="${UNIMATRIX_HOME}/bin/unimatrix"
-command_args="web --root ${UNIMATRIX_HOME} --port ${UNIMATRIX_PORT} --url-file ${UNIMATRIX_URL_FILE}"
+# openrc-run evaluates command_args, so the quotes keep paths with spaces whole.
+command_args="web --root \"${UNIMATRIX_HOME}\" --port \"${UNIMATRIX_PORT}\" --url-file \"${UNIMATRIX_URL_FILE}\""
 command_user="${UNIMATRIX_USER}"
 command_background="yes"
 pidfile="/run/${RC_SVCNAME}.pid"

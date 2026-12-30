@@ -63,6 +63,12 @@ test('hydrateSwarm keeps standalone-Queen fields so OMP writes never drop them',
   assert.equal(sw.waves[0].tasks[0].held, true);
   assert.equal(sw.bogus, undefined);
   assert.equal(hydrateSwarm({ ...raw, maxCostUsd: -1 }, '/x').maxCostUsd, undefined);
+  // Recovery state: who drives the mission, and a parked checkpoint.
+  const runner = { pid: 4242, boot: 'b-1', start: '99', at: '2026-12-30T00:00:00Z' };
+  const kept = hydrateSwarm({ ...raw, runner, parked: { at: '2026-12-30T00:00:01Z', reason: 'interface shut down' } }, '/x');
+  assert.deepEqual(kept.runner, runner);
+  assert.equal(kept.parked.reason, 'interface shut down');
+  assert.equal(hydrateSwarm({ ...raw, runner: { pid: 'x' } }, '/x').runner, undefined);
 });
 
 test('a stale OMP copy never erases facts other processes recorded', async () => {

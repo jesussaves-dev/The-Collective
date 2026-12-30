@@ -255,11 +255,10 @@ class MissionHub:
         drones are terminated and tasks return to pending) and park the
         missions, so the next interface that starts continues them."""
         with self._lock:
-            runners = list(self._runners.items())
-        for sid, (th, stop) in runners:
-            if th.is_alive():
-                stop.set()
-        for sid, (th, _stop) in runners:
+            runners = [(sid, th, stop) for sid, (th, stop) in self._runners.items() if th.is_alive()]
+        for _sid, _th, stop in runners:
+            stop.set()
+        for sid, th, _stop in runners:  # only missions this process was driving
             th.join(timeout=15)
             self.brain.queen_park(self.store, sid, "interface shut down")
 

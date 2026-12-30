@@ -417,6 +417,25 @@ function sharedExtensionFields(d: Record<string, unknown>): Partial<SwarmState> 
   for (const k of ["origin", "droneExecutor", "createdAt"] as const) {
     if (typeof d[k] === "string") (out as Record<string, unknown>)[k] = String(d[k]).slice(0, 120);
   }
+  // Recovery state written by the Python Queen: who drives the mission and
+  // whether it was parked. An OMP write (an approval spent by a drone) must
+  // not erase it, or a later crash would go unrecovered.
+  const ident = (v: unknown) => {
+    const r = rec(v);
+    if (typeof r.pid !== "number" || !Number.isInteger(r.pid)) return undefined;
+    const o: Record<string, unknown> = { pid: r.pid };
+    for (const k of ["boot", "start", "at"]) if (typeof r[k] === "string") o[k] = String(r[k]).slice(0, 80);
+    return o;
+  };
+  const runner = ident(d.runner);
+  if (runner) (out as Record<string, unknown>).runner = runner;
+  if (d.parked && typeof d.parked === "object") {
+    const pk = rec(d.parked);
+    (out as Record<string, unknown>).parked = {
+      at: typeof pk.at === "string" ? pk.at.slice(0, 40) : new Date().toISOString(),
+      reason: typeof pk.reason === "string" ? pk.reason.slice(0, 160) : "parked",
+    };
+  }
   if (d.usage && typeof d.usage === "object") {
     const u = rec(d.usage);
     out.usage = {

@@ -1284,7 +1284,11 @@ export const SELF_GRANT_LABEL = "approval self-grant (human only)";
 // Approving is a human act; mission control (deploy/run/dispatch/stop/
 // resume/reject/cancel) from inside a session shell would let a drone steer
 // its own mission or start a competing Queen, so it is human-only too.
-const SELF_GRANT_RE = /\bswarm\s+(?:approve|reject|resume|recover|deploy|run|dispatch|stop|cancel)\b|\bdrones?\s+approve\b|\/drones\s+(?:approve|reject|resume|stop|cancel|retry)\b/i;
+const SELF_GRANT_RE = /\bswarm\s+(?:approve|reject|resume|recover|deploy|run|dispatch|stop|cancel)\b|\bdrones?\s+approve\b|\/drones\s+(?:approve|reject|resume|stop|cancel|retry)\b|\bswarm\s+\$/i;
+/** Mission control in a command, also when quoting hides the verb. Mirrors brain.py _s_self_grant. */
+function selfGrant(text: string): boolean {
+  return SELF_GRANT_RE.test(text) || SELF_GRANT_RE.test(text.replace(/["'\\]/g, ""));
+}
 
 const LOADER_ENV = /^(?:LD_[A-Z_]+|DYLD_[A-Z_]+|PYTHONPATH|PYTHONSTARTUP|PYTHONHOME|NODE_OPTIONS|NODE_PATH|PERL5LIB|PERL5OPT|RUBYOPT|RUBYLIB|PATH|BASH_ENV|ENV|GIT_SSH|GIT_SSH_COMMAND|GIT_EXEC_PATH|GIT_EDITOR|GIT_PAGER|EDITOR|VISUAL|PAGER)=/;
 const INTERPRETERS = new Set(["python", "python3", "python2", "node", "deno", "bun", "perl", "ruby", "php", "lua", "osascript"]);
@@ -1399,7 +1403,7 @@ export function authorizeCommand(raw: string, depth = 0): CommandVerdict {
   const push = (r: string) => {
     if (!reasons.includes(r)) reasons.push(r);
   };
-  if (SELF_GRANT_RE.test(s)) push(SELF_GRANT_LABEL);
+  if (selfGrant(s)) push(SELF_GRANT_LABEL);
   if (depth > 3) {
     for (const [re, label] of OPAQUE_FALLBACK_RULES) if (re.test(s)) push(label);
     return { reasons };
@@ -1426,7 +1430,7 @@ export function authorizeEval(code: string, depth = 0): CommandVerdict {
   const push = (r: string) => {
     if (!reasons.includes(r)) reasons.push(r);
   };
-  if (SELF_GRANT_RE.test(src)) push(SELF_GRANT_LABEL);
+  if (selfGrant(src)) push(SELF_GRANT_LABEL);
   if (depth <= 3) for (const cmd of extractEvalCommands(src)) for (const r of authorizeCommand(cmd, depth + 1).reasons) push(r);
   // Exec primitives fed a non-literal command (variable, interpolated
   // template) cannot be classified: fall back to the conservative rules.
