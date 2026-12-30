@@ -5,7 +5,7 @@
     {
       "name": "representative install seeded (notes, index, history, legacy mission)",
       "ok": true,
-      "detail": "['swarm-myaokdij.json']"
+      "detail": "['swarm-myaqnjw3.json']"
     },
     {
       "name": "migration leaves every vault file byte-identical",
@@ -15,7 +15,7 @@
     {
       "name": "vault history is untouched",
       "ok": true,
-      "detail": "ee893ddc45c760cd3ab2bba8c523c10a7dba8bd9"
+      "detail": "cece422cba834581df6e085852884ef37e55c2f9"
     },
     {
       "name": "the same notes are listed",
@@ -35,7 +35,7 @@
     {
       "name": "the legacy mission is visible to the new Queen",
       "ok": true,
-      "detail": "['swarm-myaokdij']"
+      "detail": "['swarm-myaqnjw3']"
     },
     {
       "name": "a new mission runs to completion after migration",

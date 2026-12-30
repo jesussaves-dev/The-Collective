@@ -1,0 +1,45 @@
+[
+  {
+    "tree": "mainwt",
+    "commit": "a2a7e51",
+    "brain_help": {
+      "median_ms": 71.6,
+      "min_ms": 62.7,
+      "rc": 0
+    },
+    "bin_brain_help": {
+      "median_ms": 79.1,
+      "min_ms": 75.1,
+      "rc": 0
+    },
+    "web": null
+  },
+  {
+    "tree": "the-collective",
+    "commit": "e737582",
+    "brain_help": {
+      "median_ms": 124.1,
+      "min_ms": 117.0,
+      "rc": 0
+    },
+    "bin_brain_help": {
+      "median_ms": 61.8,
+      "min_ms": 58.3,
+      "rc": 0
+    },
+    "unimatrix_help": {
+      "median_ms": 24.3,
+      "min_ms": 22.2,
+      "rc": 0
+    },
+    "web": {
+      "ready_ms": 106.2,
+      "rss_ready_mb": 29.3,
+      "idle_cpu_pct": 0.0,
+      "rss_after_requests_mb": 32.1,
+      "api_p50_ms": 1.5,
+      "api_p95_ms": 19.2,
+      "api_errors": 0
+    }
+  }
+]

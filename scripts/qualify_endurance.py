@@ -76,7 +76,7 @@ def main() -> int:
         for k in list(os.environ):
             if k.startswith(("COLLECTIVE_", "UNIMATRIX_", "BORG_", "BRAIN_")) and k not in (
                     "UNIMATRIX_ROOT", "BORG_SWARM_DIR", "UNIMATRIX_MODEL", "UNIMATRIX_API_KEY",
-                    "BORG_HEARTBEAT_MS", "BRAIN_NO_METRICS"):
+                    "BORG_HEARTBEAT_MS", "BRAIN_NO_METRICS", "UNIMATRIX_AUTO_COMPACT_CHARS"):
                 os.environ.pop(k, None)
         sys.path.insert(0, str(REPO))
         sys.path.insert(0, str(REPO / "tests"))

@@ -15,7 +15,31 @@ decision; this branch is never merged by an agent.
   `bubblewrap`. macOS has neither: `unimatrix` drones then get no shell
   unless `droneSandbox` is set to `"off"` (understand the risk first).
 * Optional: `omp` for the OMP extension and the `omp` drone executor.
-* No new runtime dependencies, services, daemons or paid components.
+* No new runtime dependencies, services, daemons or paid components, and no
+  init-system dependency: nothing uses systemd, logind or D-Bus.
+  `sh scripts/qualify_host.sh` checks a host's prerequisites (add `--tests`
+  to run both suites).
+* Run drones on a project checkout, never on the Collective install itself:
+  the sandbox refuses a workspace that overlaps the install, or that is
+  home, `/` or a shared temp directory.
+
+## Artix Linux / OpenRC
+
+Everything runs by hand with no service. To keep the web UI running for one
+user, an optional OpenRC service is in `contrib/openrc/`:
+
+```sh
+doas install -m 755 contrib/openrc/unimatrix-web /etc/init.d/unimatrix-web
+doas install -m 644 contrib/openrc/unimatrix-web.conf /etc/conf.d/unimatrix-web   # set UNIMATRIX_USER
+doas rc-service unimatrix-web start
+doas rc-update add unimatrix-web default    # optional: start at boot
+```
+
+It runs `unimatrix web --url-file ~/.config/unimatrix/web-url` as that
+user, loopback only; the access URL with its token is written to that file
+(mode 0600), never to the log. `rc-service unimatrix-web stop` sends
+SIGTERM, which parks running missions; the next start continues them.
+Not tested under a real `openrc-run` (see REPORT.md).
 
 ## Fresh install (development / evaluation)
 
@@ -68,6 +92,21 @@ Steps:
 
 Existing missions in `index/swarms/` keep working: unknown fields are
 preserved, plan-supplied approval reasons in *new* missions are ignored.
+
+### Rehearse the migration first
+
+`python3 scripts/qualify_migration.py` builds a synthetic install laid out
+like `~/collective` from `main` (vault notes and history written by main's
+own brain, its index, a mission written by the autonomy-repair Queen),
+then follows this section and the rollback below, and checks that vault
+files and history are byte-identical, the same notes and search hits are
+found, the legacy mission survives and a new one runs, and that rollback
+restores the old code's view exactly. It never reads your real install.
+
+New settings after migration (all optional): `globalMaxCostUsdPerDay`,
+`globalMaxTokensPerDay`, `allowUnmeteredDrones`, `autoResumeMissions`
+(see ARCHITECTURE.md). `brain swarm recover [--run]` lists or continues
+missions whose runner ended.
 
 ## Rollback
 

@@ -4,7 +4,7 @@
       {
         "name": "status bar shows live backend data (model, RSS)",
         "ok": true,
-        "detail": "rss=28.4 MB"
+        "detail": "rss=28.5 MB"
       },
       {
         "name": "token accepted (no TOKEN REJECTED)",
@@ -19,7 +19,7 @@
       {
         "name": "Command Center lists the seeded mission from the store",
         "ok": true,
-        "detail": "swarm-myao9rj5225c1 gateSTANDBYsynthetic qualification missionwave 1/1disp 0/12fail 0/4no usage reported"
+        "detail": "swarm-myaqnszi3e061 gateSTANDBYsynthetic qualification missionwave 1/1disp 0/12fail 0/4no usage reported"
       },
       {
         "name": "a deployed-but-idle mission shows STANDBY, not a fake ACTIVE",
@@ -34,7 +34,7 @@
       {
         "name": "Sentinel shows the gated task with the engine reason",
         "ok": true,
-        "detail": "MISSION swarm-myao9rj5225c \u00b7 TASK p1\u2b22 BUILDERgit push origin mainMission goal: synthetic qualification missionGATED BECAUSE (engine's words)remote git push\u2713 APPROVE\u2715 REJECTVIEW MISSION"
+        "detail": "MISSION swarm-myaqnszi3e06 \u00b7 TASK p1\u2b22 BUILDERgit push origin mainMission goal: synthetic qualification missionGATED BECAUSE (engine's words)remote git push\u2713 APPROVE\u2715 REJECTVIEW MISSION"
       },
       {
         "name": "Collective Memory view activates",

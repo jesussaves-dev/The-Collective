@@ -6,7 +6,7 @@
     "ledgerRows": 120,
     "filesWritten": 30,
     "seconds": 12.3,
-    "rssStartMb": 27.7,
+    "rssStartMb": 27.8,
     "rssPeakMb": 36.0,
     "rssEndMb": 36.3,
     "fdsStart": 5,
@@ -16,21 +16,21 @@
   },
   "session": {
     "turns": 400,
-    "p50FirstTenthMs": 8.9,
-    "p50LastTenthMs": 13.6,
+    "p50FirstTenthMs": 7.9,
+    "p50LastTenthMs": 13.5,
     "rssStartMb": 38.2,
-    "rssAfterWarmupMb": 57.8,
-    "rssEndMb": 59.6,
-    "sessionBytes": 132903,
-    "lastRequestMessages": 193,
-    "lastRequestChars": 29279,
+    "rssAfterWarmupMb": 57.7,
+    "rssEndMb": 59.5,
+    "sessionBytes": 149252,
+    "lastRequestMessages": 194,
+    "lastRequestChars": 24446,
     "autoCompactChars": 40000
   },
   "checks": [
     {
       "name": "every mission completed all waves",
       "ok": true,
-      "detail": "{'missions': 30, 'completed': 30, 'dispatches': 120, 'ledgerRows': 120, 'filesWritten': 30, 'seconds': 12.3, 'rssStartMb': 27.7, 'rssPeakMb': 36.0, 'rssEndMb': 36.3, 'fdsStart': 5, 'fdsEnd': 5, 'threads': 2, 'leftoverChildren': 0}"
+      "detail": "{'missions': 30, 'completed': 30, 'dispatches': 120, 'ledgerRows': 120, 'filesWritten': 30, 'seconds': 12.3, 'rssStartMb': 27.8, 'rssPeakMb': 36.0, 'rssEndMb': 36.3, 'fdsStart': 5, 'fdsEnd': 5, 'threads': 2, 'leftoverChildren': 0}"
     },
     {
       "name": "no task left running",
@@ -70,17 +70,17 @@
     {
       "name": "turn latency does not degrade (last tenth p50 <= 3x first tenth p50 + 20 ms)",
       "ok": true,
-      "detail": "(8.9, 13.6)"
+      "detail": "(7.9, 13.5)"
     },
     {
       "name": "session memory stable after warm-up (< 25 MB growth)",
       "ok": true,
-      "detail": "(57.8, 59.6)"
+      "detail": "(57.7, 59.5)"
     },
     {
       "name": "prompt stays bounded by automatic compaction",
       "ok": true,
-      "detail": "(29279, 40000)"
+      "detail": "(24446, 40000)"
     }
   ],
   "maxRssMb": 59.7,

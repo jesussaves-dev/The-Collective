@@ -48,4 +48,17 @@ evidence in a commit.
 - [x] M6b Independent review rounds 1 and 2, all findings fixed with tests (commits e5979ab..56399d2): python 554 passed / 7 skipped, node 49/49, parity 250/250.
 - [x] M7 Benchmarks (`scripts/bench_ascension.py`, `bench-2026-12-30.json`), docs (ARCHITECTURE, INSTALL, REPORT), integration PR for owner review. Screenshots not taken (no browser here; `scripts/screenshot_views.py` provided).
 
+### Final Ascension (same day)
+
+- [x] F1 One contained executor for every drone, OMP included (`e151c8f`).
+- [x] F2 Global usage ledger and daily limits (`2ae0cac`).
+- [x] F3 Cross-interface stop and cancel reach drones inside OMP (`8c7ca03`).
+- [x] F4 Restart recovery and mission continuation (`9da50be`): tests/test_recovery.py.
+- [x] F5 Web UI qualified against a live synthetic backend in jsdom (`a2c4ebb`); screenshot script for desktop, tablet and phone (not run: no browser).
+- [x] F6 Endurance qualification and automatic compaction (`9e42121`).
+- [x] F7 Migration and rollback rehearsal on a synthetic install (`d4ecdcb`): 15/15.
+- [x] F8 Artix/OpenRC: no init-system dependency, optional OpenRC service, host check (`661f628`).
+- [x] F9 Independent review rounds 3 and 4, every confirmed finding fixed with tests (`4985da1`, `1912ad9`, `e737582`): python 596 passed / 8 skipped, node 54/54, parity 260/260.
+- [x] F10 Final benchmark (`bench-final-2026-12-30.json`), docs, PR update.
+
 Open items for a next round are listed in REPORT.md under "Known limitations".

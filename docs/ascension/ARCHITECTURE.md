@@ -51,8 +51,10 @@ prompts) and never instructions.
     `$XDG_CONFIG_HOME/unimatrix/providers.json`, per-role model choice,
     training-enabled models refused), role-scoped tools, the shell
     sandbox below, exit codes 0 done / 1 failed / 2 config / 75 blocked.
-  * `omp` (an isolated OMP subprocess with the Borg profile), gated by the
-    extension's own `tool_call` boundary. No OS sandbox.
+  * `omp` (an isolated OMP subprocess with the Borg profile, `BORG_DRONE=1`,
+    its mission and task in `BORG_SWARM_ID`/`BORG_TASK_ID`), gated by the
+    extension's own `tool_call` boundary, which routes every drone bash
+    call through the same contained executor (below).
 
   `droneExecutor` in `borg-settings.json` (or per mission) picks one; the
   default is `omp` when the `omp` binary is on PATH, else `unimatrix`.
@@ -73,12 +75,56 @@ to defaults, never to "unlimited"):
 | `droneExecutor` | auto | `omp` or `unimatrix` |
 | `droneTimeoutSeconds` | 1800 | 30–14400 |
 | `droneSandbox` | `auto` | `auto` or `off` (operator opt-out; see below) |
+| `globalMaxCostUsdPerDay`, `globalMaxTokensPerDay` | none | daily limits across every mission and interface (UTC day) |
+| `allowUnmeteredDrones` | false | let executors that report no usage run while a limit is set (their usage is not counted) |
+| `autoResumeMissions` | true | continue missions whose runner ended when an interface starts |
+
+### Resource accounting
+
+Every settled dispatch appends one row to `index/swarms/usage-ledger.jsonl`
+(time, mission, task, executor, model, reported tokens and cost; rows are
+parsed defensively). Before a dispatch, the daily limits are checked
+against the ledger plus a reservation for drones already running anywhere
+(the day's average per reported drone; until a drone has reported, one runs
+at a time). Mission limits (`maxCostUsd`, `maxTokens`) use the mission's own
+usage. OMP reads the same ledger and settings and refuses to dispatch when
+a limit is set and it cannot meter its drones.
+
+### Ownership, cancellation and recovery
+
+A mission's runner records `{pid, boot, start}` (boot id and kernel start
+time guard against pid reuse); each running task records its drone's
+identity. Drones run in their own process group: a cancel, stop or timeout
+kills the group, and a killed launcher takes its contained tree with it.
+OMP drones read the store at most once a second at each tool call and are
+refused every further call once their mission is stopped or their task
+cancelled.
+
+On start, the web UI (and `brain swarm recover --run`) continues missions
+that are active, not stopped by a human, and either parked by a graceful
+shutdown or driven by a runner that no longer exists. Orphan drones of a
+dead runner are ended (only a process proven by its start time is
+signalled), their tasks go back to pending (a cancel the dead runner never
+acted on leaves the task held), and a runner starts. A mission whose runner
+is alive is never given a second one; a busy store lock refuses rather than
+guesses. SIGTERM parks missions like Ctrl-C, so an init system's stop is a
+checkpoint.
+
+### Long sessions
+
+When the history since the last compaction passes
+`UNIMATRIX_AUTO_COMPACT_CHARS` (default 160,000), a compaction marker is
+appended whose summary is extractive: a one-line digest of every earlier
+exchange (carried forward from earlier compactions, oldest dropped first
+and counted) and the last few exchanges verbatim. It enters the prompt as
+delimited user-role context, never as a system message; the raw JSONL is
+untouched.
 
 ## Sentinel: authorization at the execution boundary
 
 Two layers, one policy, implemented in TypeScript
 (`omp-extension/borg/router.ts`) and ported to Python (`brain.py`
-`sentinel_*`), kept identical by a 250-case corpus
+`sentinel_*`), kept identical by a 260-case corpus
 (`tests/fixtures/approval-corpus.json`, generated from the TS side by
 `scripts/gen_approval_corpus.mjs`, checked by `tests/test_sentinel_parity.py`
 and `tests/test_approval_corpus.mjs`).
@@ -104,25 +150,50 @@ OMP `/drones approve` command, or `brain swarm approve` on an interactive
 terminal with the id typed back. A drone that is blocked exits 75; its task
 becomes an approval item and the mission continues with other work.
 
-### The drone shell sandbox (`harness/sandbox.py`)
+### The contained executor (`harness/sandbox.py`, `bin/borg-sandbox`)
 
-The classifier states intent; the sandbox is the containment. Every
-`run_command` of a `unimatrix` drone runs in user + mount + PID namespaces
-(bubblewrap if present, else util-linux `unshare`):
+The classifier states intent; the sandbox is the containment. Every shell
+command of every drone runs in user + mount + PID namespaces (bubblewrap if
+present, else util-linux `unshare`): in-process for `unimatrix` drones, and
+through `bin/borg-sandbox -c '<command>'` for drones inside OMP (the
+extension refuses any other form, and authorizes the inner command).
 
 * every inherited mount is read-only; only the workspace is writable;
 * `$HOME`, `/tmp`, `/var/tmp`, `/run/user`, `/dev/shm`, the mission store,
   the vault and the index are empty tmpfs;
-* `.git/config`, `.git/hooks`, `.git/info` in the workspace are read-only
-  (a drone cannot plant code the operator's git runs later);
+* the workspace's `.git` is pinned in place (a mount point cannot be
+  renamed or replaced) and its config, hooks, info, modules, worktrees and
+  commondir are read-only; missing control directories are created empty
+  first so they are protected too. After every command, planted git
+  metadata that host git would run code from (a new repository, a
+  `commondir` redirect, a new or changed gitlinked nested repository, read
+  from the index without running git) is moved aside and reported (exit
+  125); ordinary commits still work;
 * under `unshare` the command runs in a nested user namespace, so those
   mounts are locked and cannot be unmounted;
-* the child environment drops credential-looking variables, `GIT_CONFIG_*`
-  and URLs with embedded credentials;
+* the launcher and its helpers come from fixed system directories, never
+  the caller's PATH; a workspace that overlaps the install, or is home,
+  `/` or a shared temp directory, is refused;
+* the command gets an allowlisted environment (plus names listed in
+  `BORG_SANDBOX_ENV`); credential-looking prefix matches and any URL with
+  userinfo are dropped;
+* timeouts and aborts kill the whole contained tree;
 * with no working backend the shell is refused unless the operator sets
-  `droneSandbox: "off"`.
+  `droneSandbox: "off"` (or `BORG_SANDBOX=off` for `borg-sandbox`).
 
 Network stays available (dependency installs); credentials do not.
+
+### OMP drone tools
+
+Every tool call of an OMP drone is classified by lower-cased name and input
+shape: `bash` (contained form only, in the workspace), `eval` and any other
+tool that carries code or a program to run (refused), writes (every path
+field, nested edits, output keys and `file:` URLs must resolve inside the
+workspace and off git control files and the Collective's data) and the
+rest (paths they name may not be under home outside the workspace, `/proc`,
+`/sys`, `/dev`, runtime and shared temp directories, or the store, index
+and vault). `~`, `@` and URL-scheme paths are refused because the boundary
+cannot see how the host expands them.
 
 ## Interfaces
 
