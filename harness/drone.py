@@ -119,7 +119,7 @@ class DroneContext:
         if real != self.cwd and self.cwd not in real.parents:
             raise PermissionError(f"path escapes the drone workspace: {raw}")
         rel = real.relative_to(self.cwd).as_posix() if real != self.cwd else "."
-        parts = set(rel.split("/"))
+        parts = {x.lower() for x in rel.split("/")}  # case-insensitive filesystems
         if write and parts & set(PROTECTED_DIRS):
             raise PermissionError(f"protected path (use git / brain commands instead): {rel}")
         for root in self.protected_roots:
@@ -161,7 +161,8 @@ class DroneContext:
 
 
 def _child_env() -> dict:
-    env = {k: v for k, v in os.environ.items() if not SECRET_ENV.search(k)}
+    env = {k: v for k, v in os.environ.items() if not SECRET_ENV.search(k)
+           and not k.startswith("GIT_CONFIG_") and k != "GIT_CONFIG_PARAMETERS"}
     for k in ("UNIMATRIX_API_KEY", "OPENCODE_API_KEY"):
         env.pop(k, None)
     env["BORG_DRONE"] = "1"

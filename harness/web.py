@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import math
 import queue
 import secrets
 import threading
@@ -573,15 +574,18 @@ class WebApp:
             v = body.get(key)
             if v is None or v == "":
                 return None
-            if isinstance(v, bool) or not isinstance(v, (int, float)):
-                raise ApiError(400, f"{key} must be a number")
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
+                raise ApiError(400, f"{key} must be a finite, non-negative number")
             return kind(v)
         code, out = self.mission_hub().deploy(
             goal, waves, budget=_num("budget", int), concurrency=_num("concurrency", int),
             max_cost_usd=_num("max_cost_usd", float), origin="unimatrix-web")
         if code != 0:
             raise ApiError(400, out.get("reason") or "deploy refused")
-        if body.get("start", True):
+        start = body.get("start", True)
+        if isinstance(start, str):
+            start = start.strip().lower() not in ("", "0", "false", "no", "off")
+        if start is True or (not isinstance(start, bool) and bool(start)):
             self.mission_hub().start(out["id"])
         return out
 
