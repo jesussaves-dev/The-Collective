@@ -1,0 +1,114 @@
+{
+  "dom": {
+    "checks": [
+      {
+        "name": "status bar shows live backend data (model, RSS)",
+        "ok": true,
+        "detail": "rss=28.4 MB"
+      },
+      {
+        "name": "token accepted (no TOKEN REJECTED)",
+        "ok": true,
+        "detail": "LINKING\u2026"
+      },
+      {
+        "name": "Command Center view activates",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "Command Center lists the seeded mission from the store",
+        "ok": true,
+        "detail": "swarm-myao9rj5225c1 gateSTANDBYsynthetic qualification missionwave 1/1disp 0/12fail 0/4no usage reported"
+      },
+      {
+        "name": "a deployed-but-idle mission shows STANDBY, not a fake ACTIVE",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "Sentinel view activates",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "Sentinel shows the gated task with the engine reason",
+        "ok": true,
+        "detail": "MISSION swarm-myao9rj5225c \u00b7 TASK p1\u2b22 BUILDERgit push origin mainMission goal: synthetic qualification missionGATED BECAUSE (engine's words)remote git push\u2713 APPROVE\u2715 REJECTVIEW MISSION"
+      },
+      {
+        "name": "Collective Memory view activates",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "memory search returns notes from the synthetic vault",
+        "ok": true,
+        "detail": "Dashboardverifiedfactunimatrix2026-12-29Dashboard.mdOperation Unimatrix 01unresolvedobjectiveunimatrix2026-12-29projects/unimatrix/operation-unimatrix-01.mdOver"
+      },
+      {
+        "name": "Unimatrix graph view activates",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "graph view reports a status from the backend",
+        "ok": true,
+        "detail": "unimatrix \u00b7 2/2 notes indexed \u00b7 unenrolled"
+      },
+      {
+        "name": "Assimilation view activates",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "Settings view activates",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "Settings renders provider configuration",
+        "ok": true,
+        "detail": "ProviderEnvironment providerconfiguredmodel synthetic/model-aProvider timeout30 sActive profile(none \u2014 use environment)Saved profilesNo saved profiles. Add one "
+      },
+      {
+        "name": "Queen view activates",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "Queen chat streams a reply from the (synthetic) provider",
+        "ok": true,
+        "detail": "OPERATORHello Queen, report status in `code`.QUEENsteps 1/24 \u00b7 120 in / 30 out tokSUMMARY: nothing to do"
+      },
+      {
+        "name": "chat created a session that the session list shows",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "phone width: the menu opens the sidebar as a drawer with a scrim",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "phone width: choosing a view closes the drawer",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "every button has an accessible name",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "no script errors while driving the UI",
+        "ok": true,
+        "detail": ""
+      }
+    ],
+    "errors": [],
+    "ok": true
+  },
+  "screenshots": null
+}
