@@ -1,0 +1,88 @@
+{
+  "missions": {
+    "missions": 30,
+    "completed": 30,
+    "dispatches": 120,
+    "ledgerRows": 120,
+    "filesWritten": 30,
+    "seconds": 12.3,
+    "rssStartMb": 27.7,
+    "rssPeakMb": 36.0,
+    "rssEndMb": 36.3,
+    "fdsStart": 5,
+    "fdsEnd": 5,
+    "threads": 2,
+    "leftoverChildren": 0
+  },
+  "session": {
+    "turns": 400,
+    "p50FirstTenthMs": 8.9,
+    "p50LastTenthMs": 13.6,
+    "rssStartMb": 38.2,
+    "rssAfterWarmupMb": 57.8,
+    "rssEndMb": 59.6,
+    "sessionBytes": 132903,
+    "lastRequestMessages": 193,
+    "lastRequestChars": 29279,
+    "autoCompactChars": 40000
+  },
+  "checks": [
+    {
+      "name": "every mission completed all waves",
+      "ok": true,
+      "detail": "{'missions': 30, 'completed': 30, 'dispatches': 120, 'ledgerRows': 120, 'filesWritten': 30, 'seconds': 12.3, 'rssStartMb': 27.7, 'rssPeakMb': 36.0, 'rssEndMb': 36.3, 'fdsStart': 5, 'fdsEnd': 5, 'threads': 2, 'leftoverChildren': 0}"
+    },
+    {
+      "name": "no task left running",
+      "ok": true,
+      "detail": "0"
+    },
+    {
+      "name": "one ledger row per dispatch",
+      "ok": true,
+      "detail": "(120, 120)"
+    },
+    {
+      "name": "every builder drone wrote its file (sandboxed workspace)",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "store lock released",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "no leftover child processes",
+      "ok": true,
+      "detail": "0"
+    },
+    {
+      "name": "no file-descriptor leak (<= 8 growth)",
+      "ok": true,
+      "detail": "(5, 5)"
+    },
+    {
+      "name": "hub memory stays under 150 MB",
+      "ok": true,
+      "detail": "36.0"
+    },
+    {
+      "name": "turn latency does not degrade (last tenth p50 <= 3x first tenth p50 + 20 ms)",
+      "ok": true,
+      "detail": "(8.9, 13.6)"
+    },
+    {
+      "name": "session memory stable after warm-up (< 25 MB growth)",
+      "ok": true,
+      "detail": "(57.8, 59.6)"
+    },
+    {
+      "name": "prompt stays bounded by automatic compaction",
+      "ok": true,
+      "detail": "(29279, 40000)"
+    }
+  ],
+  "maxRssMb": 59.7,
+  "ok": true
+}

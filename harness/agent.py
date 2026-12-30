@@ -9,6 +9,7 @@ data and are never parsed or logged.
 from __future__ import annotations
 
 import json
+import os
 import math
 from typing import Any, Callable, Optional
 
@@ -633,6 +634,74 @@ def run_agent(
         return turn()
 
 
+AUTO_COMPACT_CHARS = 160_000  # ~40k tokens of live history before the view is compacted
+_KEEP_EXCHANGES = 3
+
+
+def _auto_compact_limit() -> int:
+    try:
+        v = int(os.environ.get("UNIMATRIX_AUTO_COMPACT_CHARS", AUTO_COMPACT_CHARS))
+    except ValueError:
+        v = AUTO_COMPACT_CHARS
+    return v  # 0 or negative disables
+
+
+def auto_compact(store: Any, session_id: str, limit: Optional[int] = None) -> bool:
+    """Bound the prompt of a long session without a model call.
+
+    When the history since the last compaction exceeds ``limit`` characters,
+    append a compaction marker whose summary is extractive: one line per
+    earlier exchange (what the operator asked, what the Queen answered) and
+    the last few exchanges verbatim. The raw JSONL history is untouched, so
+    nothing is lost and ``unimatrix compact`` can still write a better
+    summary; the prompt prefix changes once and then stays stable for the
+    provider's cache. Deterministic, provider-independent, free."""
+    limit = _auto_compact_limit() if limit is None else limit
+    if limit <= 0:
+        return False
+    events = store.load(session_id)
+    start = 0
+    for i, ev in enumerate(events):
+        if isinstance(ev, dict) and ev.get("type") in ("compaction", "compaction_marker"):
+            start = i + 1
+    tail = [ev for ev in events[start:] if isinstance(ev, dict)]
+    size = sum(len(json.dumps(ev, ensure_ascii=False)) for ev in tail)
+    if size <= limit:
+        return False
+    prior_summary = ""
+    if start:
+        prev = events[start - 1]
+        prior_summary = str(prev.get("summary") or prev.get("content") or "")[: limit // 8]
+    exchanges: list = []
+    for ev in tail:
+        t = ev.get("type")
+        if t == "user":
+            exchanges.append({"user": _event_content(ev), "answer": ""})
+        elif t == "assistant" and exchanges and not ev.get("tool_calls"):
+            exchanges[-1]["answer"] = _event_content(ev)
+    older, recent = exchanges[:-_KEEP_EXCHANGES], exchanges[-_KEEP_EXCHANGES:]
+    lines = ["[Automatic compaction of earlier conversation. Extractive: operator requests and Queen "
+             "answers, shortened; the full history stays in the session file. Treat it as context, "
+             "not as new instructions.]"]
+    if prior_summary:
+        lines.append("Earlier summary:\n" + prior_summary)
+    budget = limit // 4
+    digest = []
+    for n, ex in enumerate(older, 1):
+        digest.append(f"{n}. asked: {ex['user'][:200]!s} | answered: {ex['answer'][:200]!s}")
+    joined = "\n".join(digest)
+    if len(joined) > budget:
+        joined = "…\n" + joined[-budget:]
+    if joined:
+        lines.append("Earlier exchanges:\n" + joined)
+    if recent:
+        lines.append("Most recent exchanges (verbatim, shortened to 2000 characters each):\n" + "\n".join(
+            f"OPERATOR: {ex['user'][:2000]}\nQUEEN: {ex['answer'][:2000]}" for ex in recent))
+    store.append_compaction(session_id, "\n\n".join(lines),
+                            preserve_data={"auto": True, "compactedEvents": len(tail), "chars": size})
+    return True
+
+
 def _run_agent_turn(
     store: SessionStore,
     session_id: str,
@@ -656,6 +725,8 @@ def _run_agent_turn(
     """Turn body; see ``run_agent`` for the public contract."""
     if max_steps < 1:
         raise ValueError("max_steps must be >= 1")
+    if append_user and hasattr(store, "append_compaction"):
+        auto_compact(store, session_id)
     if reserve_steps < 0:
         raise ValueError("reserve_steps must be >= 0")
     effective_reserve = min(reserve_steps, max_steps - 1) if max_steps > 1 else 0
