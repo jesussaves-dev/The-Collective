@@ -564,8 +564,13 @@ def run_agent(
     append_user: bool = True,
     reserve_steps: int = 2,
     on_progress: Optional[Callable[[dict], None]] = None,
+    system_prompt: Optional[str] = None,
 ) -> str:
     """Run one user turn to completion; return the final assistant text.
+
+    ``system_prompt`` (optional) is a fixed operating directive prepended
+    as the first message of every provider call. It is never stored in
+    the session, so it stays a stable, cache-friendly prompt prefix.
 
     Appends a ``user`` event, then loops: build messages from session
     events, call ``provider.complete(messages, tools=registry.specs())``;
@@ -618,6 +623,7 @@ def run_agent(
             cancel_event=cancel_event, context_fn=context_fn,
             verify_context_fn=verify_context_fn, append_user=append_user,
             reserve_steps=reserve_steps, on_progress=on_progress,
+            system_prompt=system_prompt,
         )
 
     lock_fn = getattr(store, "turn_lock", None)
@@ -645,6 +651,7 @@ def _run_agent_turn(
     append_user: bool = True,
     reserve_steps: int = 2,
     on_progress: Optional[Callable[[dict], None]] = None,
+    system_prompt: Optional[str] = None,
 ) -> str:
     """Turn body; see ``run_agent`` for the public contract."""
     if max_steps < 1:
@@ -757,6 +764,8 @@ def _run_agent_turn(
         in_reserve = effective_reserve > 0 and step > max_steps - effective_reserve
         messages = build_messages(store.load(session_id),
                                   serve_owned_recall=recall_fn is not None)
+        if system_prompt:
+            messages = [{"role": "system", "content": system_prompt}] + messages
         if in_reserve and not checkpointed:
             write_checkpoint(step - 1)
         if resume_directive is not None:

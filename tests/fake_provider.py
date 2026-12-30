@@ -1,0 +1,92 @@
+"""Synthetic OpenAI-compatible provider for qualification tests.
+
+Loopback only, no network. Rule-based and stateless: the reply depends on
+the request's last messages, so a real ``unimatrix drone`` subprocess (or
+the Queen) can be driven end to end without any model. Every response
+reports usage and a cost so accounting is exercised. This is a SIMULATION
+for automated tests, not a real-provider qualification.
+"""
+
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+COST_PER_CALL = 0.0005
+
+
+def _call(name, args, cid="call_1"):
+    return {"content": None, "tool_calls": [{"id": cid, "type": "function",
+                                             "function": {"name": name, "arguments": json.dumps(args)}}]}
+
+
+def decide(request):
+    msgs = request.get("messages") or []
+    last = msgs[-1] if msgs else {}
+    tools = {t["function"]["name"] for t in request.get("tools") or []}
+    user = next((m.get("content") or "" for m in reversed(msgs) if m.get("role") == "user"), "")
+    if last.get("role") == "tool":
+        return {"content": f"SUMMARY: finished. last tool said: {str(last.get('content'))[:120]}"}
+    if "QUEEN-DELEGATE" in user and "mission_deploy" in tools:
+        return _call("mission_deploy", {"goal": "synthetic delegated goal", "waves": [
+            {"name": "Recon", "tasks": [{"id": "g1", "role": "gatherer", "title": "list files"}]},
+            {"name": "Build", "tasks": [{"id": "b1", "role": "builder", "title": "WRITE hello.txt"}]},
+            {"name": "Audit", "tasks": [{"id": "a1", "role": "auditor", "title": "audit hello.txt"}]}],
+            "start": True})
+    if "WRITE" in user and "write_file" in tools:
+        return _call("write_file", {"path": "hello.txt", "content": "assimilated\n"})
+    if "PUSH" in user and "run_command" in tools:
+        return _call("run_command", {"command": "git push origin main"})
+    if "REMOVE" in user and "run_command" in tools:
+        return _call("run_command", {"command": "rm -rf ./build"})
+    if "ESCAPE" in user and "read_file" in tools:
+        return _call("read_file", {"path": "../outside.txt"})
+    if "ENV" in user and "run_command" in tools:
+        return _call("run_command", {"command": "env"})
+    if "list files" in user and "list_dir" in tools:
+        return _call("list_dir", {"path": "."})
+    if "audit" in user.lower() and "read_file" in tools:
+        return _call("read_file", {"path": "hello.txt"})
+    return {"content": "SUMMARY: nothing to do"}
+
+
+class _Handler(BaseHTTPRequestHandler):
+    def log_message(self, *_a):
+        pass
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        req = json.loads(self.rfile.read(length) or b"{}")
+        self.server.requests.append(req)
+        msg = decide(req)
+        body = {"model": req.get("model"), "choices": [{"message": msg,
+                "finish_reason": "tool_calls" if msg.get("tool_calls") else "stop"}],
+                "usage": {"prompt_tokens": 120, "completion_tokens": 30, "cost": COST_PER_CALL}}
+        data = json.dumps(body).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+class FakeProvider:
+    def __init__(self):
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self.server.requests = []
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+
+    @property
+    def base_url(self):
+        return f"http://127.0.0.1:{self.server.server_address[1]}/v1"
+
+    @property
+    def requests(self):
+        return self.server.requests
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.server.shutdown()
+        self.server.server_close()

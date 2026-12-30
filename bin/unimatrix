@@ -11,6 +11,8 @@ Subcommands:
   sessions ...  harness session listing (see harness/cli.py)
   gather ...    read-only command-center terminal (see harness/gather.py)
   web ...       local web UI on 127.0.0.1 (see harness/web.py, docs/OP03.md)
+  drone ...     run one Borg drone for a mission task (started by the Queen;
+                see harness/drone.py)
 """
 import sys
 from pathlib import Path
@@ -31,6 +33,9 @@ def main(argv=None):
     if cmd == "brain":
         import brain
         return brain.main(rest)
+    if cmd == "drone":
+        from harness.drone import main as drone_main
+        return drone_main(rest)
     if cmd in ("chat", "sessions", "gather", "compact", "providers", "web"):
         from harness.cli import main as harness_main
         return harness_main([cmd, *rest])
