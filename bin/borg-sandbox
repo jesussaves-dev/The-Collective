@@ -1,4 +1,19 @@
 #!/bin/sh
 # The Collective's contained executor for drone shell commands (harness/sandbox.py).
+# The interpreter comes from fixed system directories (or BORG_PYTHON), never
+# from PATH: a PATH entry inside the drone workspace (an activated virtualenv,
+# node_modules/.bin) would otherwise let a drone plant a fake python3 that
+# runs this launcher uncontained.
 script=$(readlink -f "$0")
-exec python3 "$(dirname "$script")/../harness/sandbox.py" "$@"
+py=${BORG_PYTHON:-}
+if [ -z "$py" ]; then
+  for c in /usr/bin/python3 /usr/local/bin/python3 /bin/python3 /opt/homebrew/bin/python3; do
+    if [ -x "$c" ]; then py=$c; break; fi
+  done
+fi
+if [ -z "$py" ]; then
+  echo "borg-sandbox: no python3 in /usr/bin, /usr/local/bin or /bin (set BORG_PYTHON to an absolute path)" >&2
+  exit 126
+fi
+case "$py" in /*) ;; *) echo "borg-sandbox: BORG_PYTHON must be an absolute path" >&2; exit 126;; esac
+exec "$py" -I "$(dirname "$script")/../harness/sandbox.py" "$@"

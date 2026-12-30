@@ -240,14 +240,17 @@ def register_drone_tools(registry: ToolRegistry, ctx: DroneContext) -> None:
         ctx.authorize(command)
         timeout_seconds = max(5, min(1800, int(timeout_seconds)))
         if mode == "sandbox":
-            argv, env = sandbox.build(backend, command, ctx.cwd, ctx.hidden_paths(), _child_env())
+            try:
+                argv, env = sandbox.build(backend, command, ctx.cwd, ctx.hidden_paths(), _child_env())
+            except sandbox.SandboxRefused as exc:
+                return json.dumps({"exit": None, "error": f"the shell is unavailable: {exc}"})
         else:
             argv, env = ["bash", "-c", command], _child_env()
-        try:
-            proc = subprocess.run(argv, cwd=str(ctx.cwd), env=env,
-                                  stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout_seconds)
-        except subprocess.TimeoutExpired:
+        rc, so, se = sandbox.run_argv(argv, str(ctx.cwd), env, timeout_seconds, capture=True,
+                                      stdin=subprocess.DEVNULL)
+        if rc is None:
             return json.dumps({"exit": None, "error": f"timed out after {timeout_seconds}s"})
+        proc = type("Done", (), {"returncode": rc, "stdout": so or b"", "stderr": se or b""})
         out = (proc.stdout + b"\n" + proc.stderr).decode("utf-8", errors="replace")
         if len(out) > MAX_OUTPUT:
             out = out[: MAX_OUTPUT // 2] + "\n[... truncated ...]\n" + out[-MAX_OUTPUT // 2:]

@@ -12,7 +12,15 @@ namespace sandbox in which:
   (mission store, approvals, brain.db) are replaced by empty tmpfs mounts,
   so credentials, keyrings, SSH/gh/git credential helpers, the drone's
   own result/prompt files and the store are invisible;
-* a new PID namespace hides the Queen and other processes.
+* a new PID namespace hides the Queen and other processes;
+* the workspace's git directory is pinned in place (it cannot be renamed,
+  removed or replaced) and its config, hooks, info, modules and worktree
+  metadata are read-only, so a drone cannot plant config that runs code the
+  next time the operator runs git there. Ordinary commits still work;
+* the launcher and its helpers come from fixed system directories, never
+  from PATH entries a drone could plant files in, and a workspace that
+  contains this install is refused (a drone could rewrite the sandbox);
+* the command gets an allowlisted environment: no credentials.
 
 Backends, in order: ``bwrap`` (bubblewrap; works where unprivileged user
 namespaces are restricted to it, e.g. Ubuntu AppArmor), then util-linux
@@ -47,8 +55,21 @@ def _dedupe(paths: Iterable[Optional[Path]]) -> list[Path]:
     return out
 
 
-GIT_CONTROL = (".git/config", ".git/hooks", ".git/info")
+GIT_CONTROL = (".git/config", ".git/hooks", ".git/info", ".git/modules", ".git/worktrees", ".git/commondir")
 STAGING_CANDIDATES = ("/dev/shm", "/run/user", "/var/tmp", "/tmp")
+# Where the launcher's own helpers come from. Never the caller's PATH: an
+# activated virtualenv or node_modules/.bin inside the workspace would let a
+# drone plant a fake `unshare`, `mount` or `python3` that runs uncontained.
+SAFE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+INSTALL_ROOT = Path(__file__).resolve().parent.parent
+
+
+def system_tool(name: str) -> Optional[str]:
+    return shutil.which(name, path=SAFE_PATH)
+
+
+class SandboxRefused(RuntimeError):
+    """The sandbox will not run this command (a reason the operator can fix)."""
 
 
 def _under(path: Path, root: Path) -> bool:
@@ -71,11 +92,16 @@ def bwrap_argv(command: str, workspace: Path, hide: list[Path]) -> list[str]:
     for h in hide:  # hidden paths inside the workspace (e.g. the Collective's index/)
         if h.is_dir() and workspace in h.parents:
             argv += ["--tmpfs", str(h)]
+    git = workspace / ".git"
+    if git.is_dir() and not git.is_symlink():  # a mount point cannot be renamed or removed
+        argv += ["--bind", str(git), str(git)]
+    elif git.is_file() and not git.is_symlink():  # a gitfile: where git looks for the repo
+        argv += ["--ro-bind", str(git), str(git)]
     for rel in GIT_CONTROL:  # git config/hooks run code on the host later
         g = workspace / rel
         if g.exists() and not g.is_symlink():
             argv += ["--ro-bind", str(g), str(g)]
-    argv += ["--chdir", ws, "--", "bash", "-c", command]
+    argv += ["--chdir", ws, "--", system_tool("bash") or "/bin/bash", "-c", command]
     return argv
 
 
@@ -122,16 +148,25 @@ def unshare_argv(command: str, workspace: Path, hide: list[Path]) -> list[str]:
     lines.append(f"mount --bind {st}/ws {ws}")
     for h in inside:
         lines.append(f"mount -t tmpfs -o mode=0755 borg-hide {q(str(h))}")
+    gd = q(str(workspace / ".git"))
+    # Pin the git directory: as a mount point it cannot be renamed, removed or
+    # swapped for a planted one. A gitfile is made read-only instead.
+    lines.append(f"if [ -d {gd} ] && [ ! -L {gd} ]; then mount --bind {gd} {gd}; "
+                 f"elif [ -f {gd} ] && [ ! -L {gd} ]; then mount --bind {gd} {gd} && mount -o remount,bind,ro {gd}; fi")
     for rel in GIT_CONTROL:
         g = q(str(workspace / rel))
         lines.append(f"if [ -e {g} ] && [ ! -L {g} ]; then mount --bind {g} {g} && "
                      f"mount -o remount,bind,ro {g}; fi")
     lines.append(f"umount {st}/ws && rmdir {st}/ws")
     lines.append(f"cd {ws}")
-    lines.append('exec unshare --user --map-root-user --mount bash -c "$BORG_SANDBOX_CMD"')
+    unshare = system_tool("unshare") or "/usr/bin/unshare"
+    envbin = system_tool("env") or "/usr/bin/env"
+    bash = system_tool("bash") or "/bin/bash"
+    lines.append(f'exec {q(unshare)} --user --map-root-user --mount {q(envbin)} -u BORG_SANDBOX_CMD '
+                 f'-u BORG_INNER_PATH PATH="$BORG_INNER_PATH" {q(bash)} -c "$BORG_SANDBOX_CMD"')
     script = "\n".join(lines)
-    return ["unshare", "--user", "--map-root-user", "--mount", "--pid", "--fork", "--mount-proc",
-            "--propagation", "private", "bash", "-c", script]
+    return [unshare, "--user", "--map-root-user", "--mount", "--pid", "--fork", "--kill-child",
+            "--mount-proc", "--propagation", "private", bash, "-c", script]
 
 
 @lru_cache(maxsize=None)
@@ -140,7 +175,7 @@ def available_backend() -> Optional[str]:
     exercised on a throwaway workspace (never the caller's cwd)."""
     import tempfile
     for name in ("bwrap", "unshare"):
-        if not shutil.which(name):
+        if not system_tool(name):
             continue
         try:
             with tempfile.TemporaryDirectory(prefix="borg-sandbox-probe-") as d:
@@ -154,16 +189,34 @@ def available_backend() -> Optional[str]:
     return None
 
 
+def install_refusal(workspace: Path) -> Optional[str]:
+    """A workspace that contains this install could rewrite the sandbox
+    itself, and the next contained command would then run uncontained."""
+    workspace = Path(os.path.realpath(workspace))
+    if _under(INSTALL_ROOT, workspace):
+        return (f"the drone workspace {workspace} contains the Collective install running the sandbox "
+                f"({INSTALL_ROOT}); a drone could rewrite the sandbox. Run drones on a separate checkout "
+                "(for example `git worktree add ../the-collective-dev`) or run the Collective from another install.")
+    return None
+
+
 def build(backend: str, command: str, workspace: Path, hide: Iterable[Optional[Path]],
           env: Optional[dict] = None) -> tuple[list[str], dict]:
     workspace = Path(os.path.realpath(workspace))
+    why = install_refusal(workspace)
+    if why:
+        raise SandboxRefused(why)
     home = Path(os.path.expanduser("~"))
     hidden = _dedupe([home, *hide])
     env = dict(env if env is not None else os.environ)
     if backend == "bwrap":
-        return bwrap_argv(command, workspace, hidden), env
+        argv = bwrap_argv(command, workspace, hidden)
+        argv[0] = system_tool("bwrap") or argv[0]
+        return argv, env
     if backend == "unshare":
         env["BORG_SANDBOX_CMD"] = command
+        env["BORG_INNER_PATH"] = env.get("PATH", SAFE_PATH)
+        env["PATH"] = SAFE_PATH  # the launcher script's own helpers
         return unshare_argv(command, workspace, hidden), env
     raise ValueError(f"unknown sandbox backend {backend!r}")
 
@@ -182,21 +235,74 @@ def mode_for(setting: Optional[str]) -> tuple[str, Optional[str]]:
 # --- shared helpers ------------------------------------------------------
 import re as _re
 
-SECRET_ENV = _re.compile(r"(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|COOKIE|SESSION|WEBHOOK|DSN|DATABASE_URL"
-                         r"|KUBECONFIG|ASKPASS|JWT|PRIVATE|CERT|SIGNING)", _re.I)
-URL_WITH_USERINFO = _re.compile(r"://[^/\s:@]+:[^/\s@]+@")
+SECRET_ENV = _re.compile(r"(KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD$|_PAT$|PASS$|CREDENTIAL|AUTH|COOKIE|SESSION|WEBHOOK"
+                         r"|DSN|DATABASE_URL|KUBECONFIG|ASKPASS|JWT|PRIVATE|CERT|SIGNING)", _re.I)
+# Any userinfo in a URL: user:pass@, :pass@ and token@ alike.
+URL_WITH_USERINFO = _re.compile(r"://[^/\s@]+@")
+
+# What a contained command may inherit. An allowlist, because credentials
+# hide under names no denylist can predict (MYSQL_PWD, GITHUB_PAT, REDIS_URL).
+ENV_ALLOW = frozenset({
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "COLORTERM", "TZ", "LANG", "LANGUAGE",
+    "NO_COLOR", "FORCE_COLOR", "CI", "TMPDIR", "EDITOR", "PAGER",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "no_proxy", "all_proxy",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS",
+    "CC", "CXX", "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS", "PKG_CONFIG_PATH", "MAKEFLAGS",
+    "JAVA_HOME", "GOFLAGS", "GOOS", "GOARCH", "CARGO_TARGET_DIR", "RUSTFLAGS",
+    "VIRTUAL_ENV", "CONDA_PREFIX", "PYTHONDONTWRITEBYTECODE", "PYTHONUNBUFFERED",
+    "BORG_SWARM_ID", "BORG_TASK_ID",
+})
+ENV_ALLOW_PREFIX = ("LC_",)
 
 
 def scrubbed_env(base: Optional[dict] = None) -> dict:
-    """The environment a contained command gets: no credential-looking
-    variables, no git config injection, no URLs with embedded credentials."""
+    """The environment a contained command gets: an allowlist (plus names
+    the operator lists in BORG_SANDBOX_ENV), never anything that looks like
+    a credential, and no URL carrying userinfo."""
     src = dict(os.environ if base is None else base)
-    env = {k: v for k, v in src.items() if not SECRET_ENV.search(k)
-           and not k.startswith("GIT_CONFIG_") and k != "GIT_CONFIG_PARAMETERS"
-           and not URL_WITH_USERINFO.search(v)}
+    extra = set((src.get("BORG_SANDBOX_ENV") or "").split())
+    env = {}
+    for k, v in src.items():
+        if not (k in ENV_ALLOW or k in extra or k.startswith(ENV_ALLOW_PREFIX)):
+            continue
+        if k not in extra and SECRET_ENV.search(k):
+            continue
+        if URL_WITH_USERINFO.search(v):
+            continue
+        env[k] = v
     env["BORG_DRONE"] = "1"
-    env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    env["GIT_TERMINAL_PROMPT"] = "0"
     return env
+
+
+def run_argv(argv: list, cwd: str, env: dict, timeout: Optional[float] = None, capture: bool = False,
+             stdin=None):
+    """Run a launcher in its own process group, so a timeout kills the whole
+    contained tree, not just the launcher. Returns (returncode or None on
+    timeout, stdout, stderr)."""
+    import signal
+    proc = subprocess.Popen(argv, cwd=cwd, env=env, start_new_session=True, stdin=stdin,
+                            stdout=subprocess.PIPE if capture else None,
+                            stderr=subprocess.PIPE if capture else None)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+        return proc.returncode, out, err
+    except subprocess.TimeoutExpired:
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(proc.pid, sig)
+            except (ProcessLookupError, PermissionError):
+                break
+            try:
+                proc.wait(timeout=3)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        try:
+            out, err = proc.communicate(timeout=3)
+        except subprocess.TimeoutExpired:
+            out, err = b"", b""
+        return None, out, err
 
 
 def collective_hidden_paths(root: Optional[Path] = None) -> list[Path]:
@@ -232,11 +338,13 @@ def run_contained(command: str, workspace: Path, extra_hide: Iterable[Path] = ()
     if mode == "off":
         argv = ["bash", "-c", command]
     else:
-        argv, env = build(backend, command, workspace, [*collective_hidden_paths(), *extra_hide], env)
-    try:
-        return subprocess.run(argv, cwd=str(workspace), env=env, timeout=timeout).returncode
-    except subprocess.TimeoutExpired:
-        return 124
+        try:
+            argv, env = build(backend, command, workspace, [*collective_hidden_paths(), *extra_hide], env)
+        except SandboxRefused as exc:
+            print(f"borg-sandbox: refused: {exc}", file=sys.stderr)
+            return 126
+    rc, _out, _err = run_argv(argv, str(workspace), env, timeout)
+    return 124 if rc is None else rc
 
 
 def main(argv: Optional[list] = None) -> int:

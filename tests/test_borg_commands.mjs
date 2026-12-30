@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { mkdtempSync, mkdirSync, copyFileSync, rmSync, writeFileSync, readFileSync, readdirSync, existsSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import register from '../omp-extension/second-brain.ts';
@@ -1018,6 +1018,92 @@ test('a stop from another interface halts drones already running in OMP', async 
     const halted = await write();
     assert.equal(halted?.block, true);
     assert.match(halted.reason, /operator stopped this mission/);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test('every drone tool is classified: other command runners refused, every path checked, reads kept off home', async () => {
+  const t = setupEnv();
+  try {
+    const ctx = t.makeCtx();
+    await t.commands.drones.handler('deploy tool classification goal', ctx);
+    const sub = t.makeCtx({ agent: { kind: 'subagent', name: 'task' } });
+    const call = (toolName, input) => t.emit('tool_call', { toolCallId: `c-${Math.random()}`, toolName, input }, sub);
+    const blocked = async (toolName, input) => assert.equal((await call(toolName, input))?.block, true, `${toolName} ${JSON.stringify(input)}`);
+    const allowed = async (toolName, input) => assert.equal((await call(toolName, input))?.block, undefined, `${toolName} ${JSON.stringify(input)}`);
+    await blocked('ast_edit', { path: '/etc/passwd', edits: [] });
+    await blocked('notebook', { notebook_path: '/root/x.ipynb' });
+    await blocked('python', { code: 'import os; os.system("id")' });
+    await blocked('ssh', { host: 'h', command: 'id' });
+    await blocked('some_new_runner', { command: 'id' });
+    await blocked('Bash', { command: 'id' });
+    await blocked('Write', { path: '/etc/x', content: 'x' });
+    await blocked('write', { path: '~/.bashrc', content: 'x' });
+    await blocked('write', { path: '@/root/.bashrc', content: 'x' });
+    await blocked('write', { path: 'file:///root/.bashrc', content: 'x' });
+    await blocked('multiedit', { edits: [{ path: 'src/ok.txt' }, { path: '/etc/hosts' }] });
+    await blocked('lsp', { action: 'rename', file: '/etc/hosts' });
+    await blocked('read', { path: join(homedir(), '.config', 'gh', 'hosts.yml') });
+    await blocked('read', { path: '/proc/self/environ' });
+    await blocked('read', { path: join(t.swarmDir, 'x.json') });
+    await allowed('read', { path: 'src/ok.txt' });
+    await allowed('read', { path: '/usr/include/stdio.h' });
+    await allowed('grep', { pattern: 'x' });
+    await allowed('lsp', { action: 'hover', file: 'src/ok.txt' });
+    await allowed('fetch', { url: 'https://example.invalid/docs' });
+    await allowed('ast_edit', { path: 'src/ok.ts', edits: [] });
+    // A workspace under the operator's home: the rest of home stays unreadable.
+    const homeCwd = join(t.root, 'home-ws');
+    mkdirSync(homeCwd, { recursive: true });
+    const prevHome = process.env.HOME;
+    process.env.HOME = t.root;
+    try {
+      const subH = t.makeCtx({ cwd: homeCwd, agent: { kind: 'subagent', name: 'task' } });
+      const c2 = (toolName, input) => t.emit('tool_call', { toolCallId: `h-${Math.random()}`, toolName, input }, subH);
+      assert.equal((await c2('read', { path: join(t.root, '.ssh', 'id_ed25519') }))?.block, true);
+      assert.equal((await c2('read', { path: join(homeCwd, 'notes.md') }))?.block, undefined);
+      assert.equal((await c2('write', { path: join(homeCwd, 'notes.md') }))?.block, undefined);
+    } finally {
+      process.env.HOME = prevHome;
+    }
+  } finally {
+    t.cleanup();
+  }
+});
+
+test('cancelling one OMP drone does not halt a sibling that shares its agent type', async () => {
+  const t = setupEnv();
+  try {
+    const ctx = t.makeCtx();
+    await t.emit('session_start', {}, ctx);
+    await t.commands.drones.handler('deploy --concurrency 4 "halt mapping goal"', ctx);
+    await t.commands.drones.handler('wave add task "Alpha job" --files a.txt', ctx);
+    await t.commands.drones.handler('wave add task "Beta job" --files b.txt', ctx);
+    let seq = 0;
+    const spawn = async text => {
+      const id = `tc-${++seq}`;
+      await t.emit('tool_call', { toolCallId: id, toolName: 'task', input: { tasks: [{ agent: 'task', task: text }] } }, ctx);
+      await t.emit('before_subagent_spawn', { agent: 'task', patterns: ['antigravity-cli/gemini-4-hydrogen:low'], parentToolCallId: id, itemIndex: 0 }, ctx);
+      return id;
+    };
+    const idA = await spawn('Alpha job');
+    const idB = await spawn('Beta job');
+    const file = readdirSync(t.swarmDir).find(f => f.endsWith('.json'));
+    const sw = JSON.parse(readFileSync(join(t.swarmDir, file), 'utf8'));
+    const alpha = sw.waves.flatMap(w => w.tasks).find(x => /Alpha/.test(x.title));
+    assert.equal(alpha.status, 'running');
+    alpha.cancelRequested = true;
+    writeFileSync(join(t.swarmDir, file), JSON.stringify(sw));
+    await new Promise(r => setTimeout(r, 1100));
+    const write = (c, p) => t.emit('tool_call', { toolCallId: `w-${Math.random()}`, toolName: 'write', input: { path: p } }, c);
+    // Only the name is known and two drones share it: nobody is halted by mistake.
+    assert.equal((await write(t.makeCtx({ agent: { kind: 'subagent', name: 'task' } }), 'b.txt'))?.block, undefined);
+    // When the host says which spawn a subagent came from, the cancel reaches exactly that drone.
+    const a = await write(t.makeCtx({ agent: { kind: 'subagent', name: 'task' }, parentToolCallId: idA, itemIndex: 0 }), 'a.txt');
+    assert.equal(a?.block, true);
+    assert.match(a.reason, /cancelled task/);
+    assert.equal((await write(t.makeCtx({ agent: { kind: 'subagent', name: 'task' }, parentToolCallId: idB, itemIndex: 0 }), 'b.txt'))?.block, undefined);
   } finally {
     t.cleanup();
   }

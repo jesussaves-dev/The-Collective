@@ -20,6 +20,10 @@ import {
   containedForm,
   containedInner,
   droneWriteRefusal,
+  classifyDroneTool,
+  dronePathArgs,
+  droneOpaquePath,
+  droneReadRefusal,
   authorizeEval,
   effectivePolicy,
   noteWriterModel,
@@ -198,7 +202,6 @@ function isDroneContext(ctx: unknown): boolean {
   return !isMain(ctx) || process.env.BORG_DRONE === "1";
 }
 
-const FILE_WRITE_TOOLS = new Set(["write", "edit", "multiedit", "multi_edit", "apply_patch", "notebook_edit", "notebookedit"]);
 
 export type BorgSettings = {
   autonomy: boolean;
@@ -1472,10 +1475,46 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
   // further tool call of that drone is refused and it can only report back.
   // The drone process the Queen started (BORG_DRONE=1) is also killed by its
   // owner. The disk copy is re-read at most once a second.
-  let haltCache: { at: number; reason: string | null } = { at: 0, reason: null };
+  const haltCache = new Map<string, { at: number; reason: string | null }>();
+  /** The wave tasks this subagent can be, from what the host tells us about
+   * it: its spawning tool call when given, otherwise its name, used only when
+   * exactly one in-flight drone carries it (a shared agent type like "task"
+   * says nothing about which drone this is). */
+  function droneTaskIds(ctx: unknown, ek: string): Set<string> {
+    const c = rec(ctx);
+    const a = rec(c.agent);
+    const parent = [c.parentToolCallId, a.parentToolCallId, c.toolCallId].find(v => typeof v === "string" && v) as string | undefined;
+    const idxRaw = [c.itemIndex, a.itemIndex].find(v => typeof v === "number");
+    const slots = [...inFlightFor(ek).values()].filter(s => s.waveTaskId);
+    if (parent) {
+      const hit = slots.filter(s => s.parentToolCallId === parent && (idxRaw === undefined || s.itemIndex === idxRaw));
+      if (hit.length === 1) return new Set([hit[0].waveTaskId as string]);
+    }
+    const jobId = [c.jobId, a.jobId, a.id, c.sessionId].find(v => typeof v === "string" && v) as string | undefined;
+    if (jobId) {
+      const hit = slots.filter(s => s.jobId === jobId);
+      if (hit.length === 1) return new Set([hit[0].waveTaskId as string]);
+    }
+    const name = String(a.name ?? "");
+    if (name) {
+      const hit = slots.filter(s => s.requestedName === name || s.agent === name);
+      if (hit.length === 1) return new Set([hit[0].waveTaskId as string]);
+    }
+    return new Set();
+  }
+
+  function droneIdentity(ctx: unknown): string {
+    const c = rec(ctx);
+    const a = rec(c.agent);
+    return [c.parentToolCallId, a.parentToolCallId, c.itemIndex, a.itemIndex, c.jobId, a.jobId, a.id, c.sessionId, a.name]
+      .map(v => (v === undefined || v === null ? "" : String(v))).join("|");
+  }
+
   function droneHaltReason(ctx: unknown): string | null {
     const now = Date.now();
-    if (now - haltCache.at < 1000) return haltCache.reason;
+    const key = process.env.BORG_DRONE === "1" ? `env|${process.env.BORG_SWARM_ID}|${process.env.BORG_TASK_ID}` : droneIdentity(ctx);
+    const cached = haltCache.get(key);
+    if (cached && now - cached.at < 1000) return cached.reason;
     let reason: string | null = null;
     const halted = (sw: SwarmState | null, taskIds: Set<string> | null): string | null => {
       if (!sw) return null;
@@ -1490,19 +1529,16 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
       const task = process.env.BORG_TASK_ID;
       reason = halted(loadDiskSwarmById(own), task ? new Set([task]) : new Set());
     } else {
-      const name = String(rec(rec(ctx).agent).name ?? "");
       for (const ek of enforcedSessions) {
-        const cached = swarms.get(ek);
-        if (!cached) continue;
-        const fresh = loadDiskSwarmById(cached.id) ?? cached;
-        // Map this subagent to its wave task by the name it was spawned with.
-        const ids = new Set<string>();
-        for (const slot of inFlightFor(ek).values()) if (slot.waveTaskId && name && (slot.requestedName === name || slot.agent === name)) ids.add(slot.waveTaskId);
-        reason = halted(fresh, ids.size ? ids : new Set());
+        const known = swarms.get(ek);
+        if (!known) continue;
+        const fresh = loadDiskSwarmById(known.id) ?? known;
+        reason = halted(fresh, droneTaskIds(ctx, ek));
         if (reason) break;
       }
     }
-    haltCache = { at: now, reason };
+    if (haltCache.size > 256) haltCache.clear();
+    haltCache.set(key, { at: now, reason });
     return reason;
   }
 
@@ -1520,29 +1556,47 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     return { inner };
   }
 
-  function droneFileRefusal(toolName: string, input: Record<string, unknown>, ctx: unknown): string | null {
-    if (!FILE_WRITE_TOOLS.has(toolName.toLowerCase())) return null;
-    const raw = [input.path, input.file_path, input.filePath, input.notebook_path].find(v => typeof v === "string") as string | undefined;
-    if (raw === undefined) return `Drone ${toolName} refused: no target path to check`;
+  /** Every path a drone tool call names, checked: writes stay in the
+   * workspace, reads stay out of home, /proc and the Collective's data. */
+  function droneFileRefusal(toolName: string, cls: string, input: Record<string, unknown>, ctx: unknown): string | null {
+    const paths = dronePathArgs(input);
+    if (cls === "write" && paths.length === 0) return `Drone ${toolName} refused: no target path to check`;
     const cwd = realOrSelf(cwdOf(ctx));
-    const target = realOrSelf(raw.startsWith("/") ? raw : join(cwd, raw));
     const store = swarmDirOf();
-    const protectedRoots = [store, dirname(store), join(dirname(dirname(store)), "vault"), homedir()]
-      .map(realOrSelf).filter(p => p !== cwd && !cwd.startsWith(`${p}/`));
-    const why = droneWriteRefusal(target, cwd, protectedRoots);
-    return why ? `Drone ${toolName} refused: ${why}` : null;
+    const collective = [store, dirname(store), join(dirname(dirname(store)), "vault")];
+    const all = [...collective, homedir()].map(realOrSelf);
+    // Writes: roots that contain the workspace would refuse every write, so
+    // they drop out (the write must be inside the workspace anyway). Reads:
+    // every root applies; the workspace itself is always readable.
+    const writeRoots = all.filter(p => p !== cwd && !cwd.startsWith(`${p}/`));
+    for (let raw of paths) {
+      if (raw.startsWith("file://")) {
+        try { raw = fileURLToPath(raw); } catch { return `Drone ${toolName} refused: unreadable file URL (${raw})`; }
+      } else if (cls !== "write" && /^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) {
+        continue; // a web address in a read tool is not a local path
+      }
+      const opaque = droneOpaquePath(raw);
+      if (opaque) return `Drone ${toolName} refused: ${opaque} (${raw})`;
+      const target = realOrSelf(raw.startsWith("/") ? raw : join(cwd, raw));
+      const why = cls === "write" ? droneWriteRefusal(target, cwd, writeRoots) : droneReadRefusal(target, cwd, all);
+      if (why) return `Drone ${toolName} refused: ${why}`;
+    }
+    return null;
   }
 
   // Record real `task` tool payloads (matched in `before_subagent_spawn` via parentToolCallId + itemIndex),
   // block nested drone spawns, and gate destructive bash commands while a Borg swarm is enforced.
   pi.on("tool_call", (event, ctx) => {
     const ev = rec(event);
-    const toolName = String(ev.toolName ?? "");
+    const rawToolName = String(ev.toolName ?? "");
     const input = rec(ev.input);
 
     if (isDroneContext(ctx)) {
       const droneProcess = process.env.BORG_DRONE === "1";
       const guarded = enforcedSessions.size > 0 || droneProcess;
+      // Lower-cased for every drone check: `Bash` is bash.
+      const toolName = rawToolName.toLowerCase();
+      const cls = classifyDroneTool(toolName, input);
       if (guarded && toolName === "task") {
         return { block: true, reason: "Nested subagent spawns are blocked while a Borg swarm is active." };
       }
@@ -1550,8 +1604,11 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
         const halt = droneHaltReason(ctx);
         if (halt) return { block: true, reason: `Drone halted: ${halt}. Stop now and report what you did; do not retry.` };
       }
+      if (guarded && cls === "exec") {
+        return { block: true, reason: `Drone ${rawToolName} refused: drones run commands only through bash, as ${containedForm(sandboxBin)}.` };
+      }
       if (guarded) {
-        const fileWhy = droneFileRefusal(toolName, input, ctx);
+        const fileWhy = droneFileRefusal(rawToolName, cls, input, ctx);
         if (fileWhy) return { block: true, reason: fileWhy };
       }
       if (guarded && toolName === "eval" && droneSandboxMode() !== "off") {
@@ -1608,6 +1665,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
       return undefined;
     }
 
+    const toolName = rawToolName;
     const sw = currentSwarm(ctx);
     if (!sw || (!sw.active && !sw.halted)) return undefined;
 

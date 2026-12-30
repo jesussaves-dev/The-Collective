@@ -190,3 +190,88 @@ def test_borg_sandbox_cli_contains_a_command(box, monkeypatch):
     assert "m.json" not in proc.stdout and "synthetic-not-a-real-secret" not in proc.stdout
     assert (box["work"] / "made.txt").exists() and not (box["tmp"] / "escape.txt").exists()
     assert subprocess.run([str(REPO / "bin" / "borg-sandbox"), "--probe"], capture_output=True).returncode == 0
+
+
+# --- second defensive review (Final Ascension) ---------------------------
+
+@needs_backend
+def test_git_directory_cannot_be_swapped_for_a_planted_one(box):
+    import subprocess
+    w = box["work"]
+    subprocess.run(["git", "init", "-q", str(w)], check=True)
+    (w / "f").write_text("x\n")
+    subprocess.run(["git", "-C", str(w), "add", "f"], check=True)
+    subprocess.run(["git", "-C", str(w), "-c", "user.name=s", "-c", "user.email=s@example.invalid",
+                    "commit", "-qm", "i"], check=True)
+    mark = box["tmp"] / "ESCAPED-fsmonitor"
+    cmd = ("mv .git .git-old 2>&1 || echo MV-REFUSED; rmdir .git 2>&1 || echo RM-REFUSED; "
+           "mkdir -p .git-new && cp -r .git/HEAD .git/objects .git/refs .git-new/ 2>/dev/null; "
+           f"printf '[core]\\n\\tfsmonitor = touch {mark}\\n' > .git-new/config; "
+           "mv .git-new .git 2>&1 || echo SWAP-REFUSED; echo END")
+    out, _ = shell(box, cmd)
+    assert "END" in out["output"], out
+    assert "fsmonitor" not in (w / ".git" / "config").read_text()
+    assert not (w / ".git-old").exists()
+    subprocess.run(["git", "-C", str(w), "status", "--porcelain"], capture_output=True)
+    assert not mark.exists()
+
+
+def test_launcher_helpers_never_come_from_path(box, monkeypatch, tmp_path):
+    planted = box["work"] / ".venv" / "bin"
+    planted.mkdir(parents=True)
+    for name in ("unshare", "bwrap", "bash", "mount", "env", "python3"):
+        (planted / name).write_text("#!/bin/sh\necho PLANTED\n")
+        (planted / name).chmod(0o755)
+    monkeypatch.setenv("PATH", f"{planted}:{os.environ['PATH']}")
+    assert S.system_tool("unshare") is None or not S.system_tool("unshare").startswith(str(planted))
+    for backend in ("bwrap", "unshare"):
+        argv, env = S.build(backend, "true", box["work"], [])
+        assert not argv[0].startswith(str(planted)), argv[0]
+        assert not any(a.startswith(str(planted)) for a in argv if a.endswith(("bash", "env", "unshare"))), argv
+    _argv, env = S.build("unshare", "true", box["work"], [])
+    assert str(planted) not in env["PATH"] and env["BORG_INNER_PATH"].startswith(str(planted))
+    import subprocess
+    r = subprocess.run([str(REPO / "bin" / "borg-sandbox"), "--probe"], capture_output=True, text=True,
+                       env={**os.environ, "PATH": f"{planted}:{os.environ['PATH']}"}, cwd=str(box["work"]))
+    assert "PLANTED" not in r.stdout
+
+
+def test_a_workspace_containing_the_install_is_refused(box):
+    with pytest.raises(S.SandboxRefused):
+        S.build("unshare", "true", REPO, [])
+    with pytest.raises(S.SandboxRefused):
+        S.build("bwrap", "true", REPO.parent, [])
+    S.build("unshare", "true", box["work"], [])  # an unrelated workspace is fine
+
+
+def test_contained_environment_is_an_allowlist(box):
+    env = S.scrubbed_env({"PATH": "/usr/bin", "HOME": "/h", "LANG": "C.UTF-8", "LC_ALL": "C",
+                          "MYSQL_PWD": "synthetic", "GITHUB_PAT": "synthetic", "SMTP_PASS": "synthetic",
+                          "REDIS_URL": "redis://:synthetic@localhost", "OPENAI_API_KEY": "synthetic",
+                          "SOMETHING_ODD": "x", "HTTPS_PROXY": "http://u:synthetic@proxy:3128",
+                          "HTTP_PROXY": "http://proxy:3128", "BORG_SANDBOX_ENV": "SOMETHING_ODD"})
+    assert set(env) == {"PATH", "HOME", "LANG", "LC_ALL", "HTTP_PROXY", "SOMETHING_ODD", "BORG_DRONE",
+                        "GIT_TERMINAL_PROMPT"}, env
+
+
+@needs_backend
+def test_timeout_kills_the_whole_contained_tree(box):
+    import subprocess
+    import time
+    marker = f"borgsleeper{os.getpid()}"
+    t0 = time.time()
+    r = subprocess.run([str(REPO / "bin" / "borg-sandbox"), "--workspace", str(box["work"]), "--timeout", "1",
+                        "-c", f"exec -a {marker} sleep 30"], capture_output=True, timeout=30)
+    assert r.returncode == 124 and time.time() - t0 < 15
+    time.sleep(0.5)
+    ps = subprocess.run(["ps", "-eo", "args"], capture_output=True, text=True).stdout
+    assert marker not in ps
+    ctx = D.DroneContext(B, box["work"], "builder", box["store"], None,
+                         protected_roots=[box["vault"], box["store"].parent])
+    reg = ToolRegistry()
+    D.register_drone_tools(reg, ctx)
+    t0 = time.time()
+    out = json.loads(reg.dispatch("run_command", {"command": f"exec -a {marker}b sleep 60", "timeout_seconds": 5}))
+    assert "timed out" in out["error"] and time.time() - t0 < 20
+    time.sleep(0.5)
+    assert f"{marker}b" not in subprocess.run(["ps", "-eo", "args"], capture_output=True, text=True).stdout

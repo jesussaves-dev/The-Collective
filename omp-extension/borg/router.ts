@@ -1517,6 +1517,87 @@ export function containedInner(command: string, sandboxBin: string): string | nu
 
 export const LABEL_UNCONTAINED = "uncontained execution (drone command outside the sandbox)";
 
+/** How the drone boundary treats an OMP tool call. Names are compared
+ * lower-cased; anything that can run code and is not `bash` is refused,
+ * whatever it is called, so a new or renamed host tool fails closed. */
+export type DroneToolClass = "bash" | "eval" | "exec" | "write" | "other";
+
+const DRONE_WRITE_TOOLS = new Set(["write", "edit", "multiedit", "multi_edit", "apply_patch", "notebook_edit",
+  "notebookedit", "ast_edit", "notebook", "create_file", "str_replace", "str_replace_editor"]);
+const DRONE_EXEC_TOOLS = new Set(["python", "ipython", "ssh", "shell", "sh", "exec", "terminal", "repl", "js",
+  "javascript", "node", "run", "run_command", "jupyter", "kernel"]);
+const EXEC_NAME = /(^|[_-])(exec|execute|shell|bash|python|ssh|eval|repl|terminal|script|cmd|command|spawn|process|run|kernel)([_-]|$)/;
+const WRITE_NAME = /(^|[_-])(write|edit|patch|rename|move|mv|delete|remove|rm|mkdir|create|save|replace|apply|upload)([_-]|$)/;
+const LSP_WRITE_ACTION = /rename|code_?action|format|fix|apply|edit|organize/i;
+const PATH_KEY = /^(path|paths|file|files|file_?path|filepath|filename|notebook_?path|target|target_?path|destination|dest|dir|directory|cwd|uri|old_?path|new_?path|source|src)$/i;
+const CODE_KEY = /^(command|cmd|code|script|source_?code|cell|cells)$/i;
+
+export function classifyDroneTool(toolName: string, input: Record<string, unknown>): DroneToolClass {
+  const n = String(toolName ?? "").toLowerCase();
+  if (n === "bash") return "bash";
+  if (n === "eval") return "eval";
+  if (DRONE_EXEC_TOOLS.has(n) || EXEC_NAME.test(n)) return "exec";
+  if (n === "lsp") {
+    const action = [input.action, input.op, input.operation, input.method].find(v => typeof v === "string") as string | undefined;
+    return action && LSP_WRITE_ACTION.test(action) ? "write" : "other";
+  }
+  if (DRONE_WRITE_TOOLS.has(n) || WRITE_NAME.test(n)) return "write";
+  // A tool we do not know that carries code to run is a command runner.
+  for (const [k, v] of Object.entries(input ?? {})) if (CODE_KEY.test(k) && typeof v === "string" && v.trim()) return "exec";
+  return "other";
+}
+
+/** Every path-like string in a tool's input (nested edits included). */
+export function dronePathArgs(input: unknown, depth = 0): string[] {
+  const out: string[] = [];
+  if (depth > 4 || input === null || typeof input !== "object") return out;
+  for (const [k, v] of Object.entries(input as Record<string, unknown>)) {
+    if (PATH_KEY.test(k)) {
+      if (typeof v === "string") out.push(v);
+      else if (Array.isArray(v)) for (const x of v) if (typeof x === "string") out.push(x);
+    }
+    if (v && typeof v === "object") {
+      if (Array.isArray(v)) for (const x of v) out.push(...dronePathArgs(x, depth + 1));
+      else out.push(...dronePathArgs(v, depth + 1));
+    }
+  }
+  return out;
+}
+
+/** A path the host may expand in ways the boundary cannot see. */
+export function droneOpaquePath(p: string): string | null {
+  if (p.startsWith("~")) return "use a plain path, not ~";
+  if (p.startsWith("@")) return "use a plain path, not @";
+  if (/^[a-z][a-z0-9+.-]*:/i.test(p)) return "use a plain path, not a URL";
+  if (p.includes("\0")) return "path must not contain NUL";
+  return null;
+}
+
+/** Why a drone may not read `path` (null when it may): the operator's home
+ * outside the workspace, process environments, and the Collective's own
+ * store, index and vault are as invisible to the file tools as they are to
+ * the sandboxed shell. */
+export function droneReadRefusal(path: string, cwd: string, hiddenRoots: readonly string[]): string | null {
+  const norm = (p: string) => {
+    const parts: string[] = [];
+    for (const seg of p.split("/")) {
+      if (!seg || seg === ".") continue;
+      if (seg === "..") parts.pop();
+      else parts.push(seg);
+    }
+    return "/" + parts.join("/");
+  };
+  const root = norm(cwd);
+  const abs = norm(path.startsWith("/") ? path : `${root}/${path}`);
+  if (abs === root || abs.startsWith(`${root}/`)) return null;
+  if (abs === "/proc" || abs.startsWith("/proc/")) return "process information is not readable by drones";
+  for (const h of hiddenRoots) {
+    const p = norm(h);
+    if (abs === p || abs.startsWith(`${p}/`)) return `drones cannot read ${p} outside the workspace`;
+  }
+  return null;
+}
+
 /** Why a drone may not write `path` (null when it may). Writes stay inside
  * the drone's workspace and never touch git control files or the
  * Collective's own store, index or vault. */
