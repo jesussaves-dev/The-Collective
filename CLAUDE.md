@@ -42,7 +42,7 @@ claims are downgraded to `hypothesis`. Full detail: `docs/ARCHITECTURE.md`,
 | Branch | Source | Status |
 |---|---|---|
 | `main` | production `ce1404e` (tag `borg-v1.0.0-qualified` at `7756408` in production) | Qualified baseline. Sanitized for publication (see below). |
-| `candidate/borg-autonomy-repair` | production `feat/borg-autonomy-repair` `5f86922` | **Unmerged candidate.** Shared atomic swarm store, global concurrency cap, execution-boundary approval classifier, standalone Queen in `brain swarm`. NOT in production. |
+| `candidate/borg-autonomy-repair` | production `feat/borg-autonomy-repair` `e4b2067` | **Unmerged candidate.** Shared atomic swarm store, global concurrency cap, execution-boundary approval classifier, standalone Queen in `brain swarm`. NOT in production. |
 | `candidate/op02-unified-consciousness` | production `feat/op02-unified-consciousness` `24fd27f` | **Unmerged candidate.** Vault protocol 2.0, claim discovery, cache-preserving auto-context, precision approval classifier, configurable project dirs. NOT in production. |
 
 Both candidates branch from `ce1404e` and overlap (`brain/brain.py`,

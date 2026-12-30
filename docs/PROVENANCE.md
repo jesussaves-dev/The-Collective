@@ -7,7 +7,7 @@ contents, index, backups, metrics, session state, and credentials are absent.
 | Staging ref | Production source | Notes |
 |---|---|---|
 | `main` | `ce1404e` ("Document Borg qualification evidence…"), tag `borg-v1.0.0-qualified` = `7756408` | Tree imported via `git archive`; sanitized (below); fresh commits. |
-| `candidate/borg-autonomy-repair` | `feat/borg-autonomy-repair` `5f86922` (8 commits over `ce1404e`) | Unmerged candidate; includes `docs/BORG-PRODUCTION-MIGRATION.md`. |
+| `candidate/borg-autonomy-repair` | `feat/borg-autonomy-repair` `e4b2067` (9 commits over `ce1404e`) | Unmerged candidate; includes `docs/BORG-PRODUCTION-MIGRATION.md`. |
 | `candidate/op02-unified-consciousness` | `feat/op02-unified-consciousness` `24fd27f` (1 squash commit over `ce1404e`) | Unmerged candidate. |
 
 Candidate commits are reproduced as branch imports against the sanitized
