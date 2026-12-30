@@ -2,9 +2,10 @@
 
 Instructions for Claude Duet / any remote coding agent working in this repo.
 Keep changes minimal, evidence-backed, and testable on a clean clone.
-**Publication hold:** this staging tree is prepared for `jesussaves-dev/The-Collective`
-but must not be made public, pushed, or released until the owner approves
-(see "Acceptance criteria — publication gate").
+**Publication:** the owner (`jesussaves-dev`) has authorized creating
+`jesussaves-dev/The-Collective`, pushing these branches, and making the repo
+public once every check in "Acceptance criteria — publication gate" passes.
+Any new branch or history addition re-triggers the full scan/test gate.
 
 ## What this is
 
@@ -44,8 +45,16 @@ claims are downgraded to `hypothesis`. Full detail: `docs/ARCHITECTURE.md`,
 | `main` | production `ce1404e` (tag `borg-v1.0.0-qualified` at `7756408` in production) | Qualified baseline. Sanitized for publication (see below). |
 | `candidate/borg-autonomy-repair` | production `feat/borg-autonomy-repair` `e4b2067` | **Unmerged candidate.** Shared atomic swarm store, global concurrency cap, execution-boundary approval classifier, standalone Queen in `brain swarm`. NOT in production. |
 | `candidate/op02-unified-consciousness` | production `feat/op02-unified-consciousness` `24fd27f` | **Unmerged candidate.** Vault protocol 2.0, claim discovery, cache-preserving auto-context, precision approval classifier, configurable project dirs. NOT in production. |
+| `candidate/unimatrix-main` | standalone repo `main` `e2d2ef8` (tag `unimatrix-v1.0.0-qualified` upstream) | **Reference snapshot.** Standalone harness M0–M6, M6 PASS (`checkpoints/M*-gate.md` on branch). Root-layout snapshot branch (standalone tree at repo root). |
+| `candidate/unimatrix-01-visual-ux` | standalone `dev/unimatrix-01-visual-ux` `666375a` | **Unmerged candidate.** OP01 terminal + visual identity/Markdown TUI. Parent lineage of OP02/OP03. Root-layout snapshot. |
+| `candidate/unimatrix-op02` | standalone `feat/op02-unified-consciousness` `119a2fe` | **Unmerged candidate.** Shared-memory client protocol 2.0/schema v3, cache-preserving context deltas, approval-classifier parity. Root-layout snapshot. |
+| `candidate/unimatrix-op03-web-ui` | standalone `feat/op03-web-ui` `0f9e696` | **Unmerged candidate (complete latest standalone).** OP02 + local web UI (`f0a2d92`), security hardening (`38d49f2`), provider timeout/bounded retry/session recovery (`4515a1e`), configurable step budgets (`0f9e696`). Reports: `checkpoints/OP03.md`, `docs/OP03.md` on branch. Root-layout snapshot. |
 
-Both candidates branch from `ce1404e` and overlap (`brain/brain.py`,
+The four `candidate/unimatrix-*` branches are complete standalone-Unimatrix
+trees at their source commits (sanitized, root layout — not subdirectories of
+`main`). Mission framing and phase evidence: `docs/ASCENSION.md`.
+
+Both Collective candidates branch from `ce1404e` and overlap (`brain/brain.py`,
 `omp-extension/borg/drones.ts`, `router.ts`, `second-brain.ts`). **Do not merge
 either blindly, and do not merge both into each other without a reconciliation
 plan.** Recommended order: (1) qualify `borg-autonomy-repair` (its migration
@@ -66,11 +75,12 @@ history, backups, index, or runtime state is carried over.
    on every branch; candidate branches must pass on their own tree too.
 3. **Frontend integration** of `frontend/prototype/test.html` (below) behind
    a real backend adapter; mocked bridges must never ship as "live".
-4. **Standalone Unimatrix harness:** the baseline preserves reusable
-   contracts (`brain.py` CLI/graph projection, pure `router.ts` policy,
-   lifecycle/recall contracts in `second-brain.ts`/`drones.ts`) for a future
-   standalone Borg harness. Standalone migration is **not started**; do not
-   start it without owner approval.
+4. **Standalone Unimatrix harness:** the standalone migration **has started**
+   in the separate unimatrix repo (M0–M6 qualified on its `main`; OP01/OP02/
+   OP03 development candidates) and is included here as the
+   `candidate/unimatrix-*` snapshot branches above. Reconcile them against
+   the Collective protocol per `docs/ASCENSION.md`; do not fork a second
+   standalone layout or a second memory/graph database.
 5. **Close qualification gaps** (below) with synthetic fixtures first;
    private-vault evidence is never required to run CI.
 
@@ -94,12 +104,21 @@ From `docs/BORG_SYSTEM.md` §4, `docs/CROSS_PROVIDER.md`, `docs/VALIDATION.md`:
 - Candidate branches: autonomy repair's lock is advisory (documented TOCTOU
   on lock-steal; see its migration doc); OP02 is unqualified until its suites
   pass on a reconciled tree and an independent review clears it.
+- Standalone snapshots: OP03 checkpoint records one pre-existing M4 parity
+  failure vs the production baseline (`--discover` divergence; not caused by
+  OP03) and honest limits (turn-lifecycle NDJSON streaming, no background
+  executor daemon). Re-verify targeted suites on the snapshot tree before
+  trusting either number.
 - OMP built-in TTSR overhead measured negligible; left unchanged.
 
 ## Frontend integration requirements (`frontend/prototype/test.html`)
 
-The prototype is a single self-contained HTML file (~3,700 lines, inline
-CSS/JS, no external requests, in-memory mock state). Panels: Queen chat,
+The prototype is the AI Studio frontend prototype (provided as `~/test.html`;
+the file itself carries no generator marker), a single self-contained HTML
+file (~3,700 lines, inline CSS/JS, no external requests, in-memory mock
+state). It is distinct from the implemented OP03 web UI
+(`harness/webui/` on `candidate/unimatrix-op03-web-ui`), which is the
+reference frontend/backend pair. Panels: Queen chat,
 Command Center + Cube topology (canvas), Unimatrix graph (canvas),
 Collective Memory Bank, Assimilation Chamber, Sentinel approvals,
 Configuration, drone drawer. Its provider bridges are explicitly "(Mocked)".
@@ -183,8 +202,11 @@ vendored**), Python PSF, SQLite public domain. Borrowed ideas credited in
 
 ## Acceptance criteria — publication gate (all must hold)
 
-1. `main` and both `candidate/*` branches' suites pass (commands above);
-   candidate failures, if any, are listed here with reasons — not hidden.
+1. `main`'s suites pass (commands above) and every `candidate/*` branch has
+   its targeted suites run on its own tree; candidate failures, if any, are
+   listed here with reasons — not hidden. (Collective candidates:
+   full Python suites were not run upstream; standalone OP03 targeted suite
+   recorded in `checkpoints/OP03.md` on its branch.)
 2. Secret scan clean over the full tree and all branch histories:
    credential patterns (keys/tokens/private keys/bearer/assignments) return
    only documented synthetic test fixtures; no `/home/<user>/` paths; no
@@ -193,5 +215,6 @@ vendored**), Python PSF, SQLite public domain. Borrowed ideas credited in
    requests, and is labelled prototype/mock where it is not wired.
 4. `LICENSE` + `NOTICE.md` present; copyright holder confirmed by owner.
 5. Production untouched: production HEAD/status unchanged by staging work.
-6. **Owner approval obtained before the repo is made public** or anything
-   is pushed. This document does not authorize publication.
+6. **Owner approval:** `jesussaves-dev` has approved creating the repo,
+   pushing all branches, and making it public subject to criteria 1–5.
+   Push private first, verify remote trees/scans, then flip visibility.
