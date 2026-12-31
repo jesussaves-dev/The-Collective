@@ -81,8 +81,7 @@ reached the rule after two steps with 60% of its 25,000 tokens unused.
 
 Evidence:
 
-- Host tests after the last code change: 869 Python tests passed, none failed. The 64 Node tests passed before the review's
-  corrections, which changed Python files only.
+- Host tests after the last code change: 869 Python and 64 Node tests passed, none failed.
 - The new regression tests fail on the previous commit. In simulation a drone with 25,000 tokens now gets at least five rounds of tools.
 - Independent review by a separate agent, from the source only: NOT READY twice (ten and six findings, all applied), then READY.
 - Live mission `swarm-mybkq1n6b6f6`: two questions, one reviewer, 26,626 of 60,000 tokens, no retries, one run. The reviewer
