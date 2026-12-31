@@ -13,10 +13,12 @@ import os
 import math
 from typing import Any, Callable, Optional
 
+from .provider import never_processed
 from .sessions import SessionStore
 
 __all__ = ["AgentError", "StepBudgetExhausted", "run_agent",
-           "build_messages", "messages_from_events"]
+           "build_messages", "messages_from_events", "turn_state",
+           "turn_actions", "record_turn_error"]
 
 
 class AgentError(Exception):
@@ -39,6 +41,102 @@ class StepBudgetExhausted(AgentError):
 
 class InvalidReport(AgentError):
     """The final message is not a report (``report_check``), twice."""
+
+
+def _call_key(name: str, arguments: Any) -> tuple:
+    return name, json.dumps(arguments, sort_keys=True, default=str)
+
+
+def turn_state(events: list) -> Optional[dict]:
+    """The last turn of a session if it has no final answer yet, else None.
+
+    ``steps_used`` of ``max_steps`` provider calls are spent (``None`` if a
+    session from before step events does not say how many were allowed),
+    ``usage`` is what the provider reported for them, ``completed`` maps
+    (name, arguments) of tool calls that succeeded to their result, and
+    ``unknown`` names the calls that may have run without a stored result.
+    """
+    events = [ev for ev in events or [] if isinstance(ev, dict)]
+    start = max((i for i, ev in enumerate(events) if ev.get("type") == "user"), default=None)
+    if start is None:
+        return None
+    steps = answers = failures = 0
+    limit, checkpointed = None, False
+    answered, reason = False, "interrupted"
+    usage = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "cost": 0.0}
+    calls: list = []   # one block per assistant event: [id, name, arguments, result, state]
+    block: list = []
+    for ev in events[start + 1:]:
+        kind = ev.get("type")
+        if kind == "step":
+            steps, limit = int(ev.get("step") or 0), ev.get("max_steps")
+        elif kind == "assistant":
+            answers += 1
+            block = [[str(c.get("id") or ""), str(c.get("name") or ""), c.get("arguments"), None, "open"]
+                     for c in ev.get("tool_calls") or [] if isinstance(c, dict)]
+            calls.append(block)
+            answered, reason = not block, "interrupted"
+            usage["calls"] += 1
+            for source in (ev.get("usage"), ev.get("telemetry")):
+                if isinstance(source, dict):
+                    for ours, theirs in (("prompt_tokens", "input_tokens"), ("completion_tokens", "output_tokens"),
+                                         ("cost", "cost")):
+                        value = source.get(ours, source.get(theirs))
+                        if isinstance(value, (int, float)) and not isinstance(value, bool):
+                            usage[ours] += value
+                    if "prompt_tokens" in source or "input_tokens" in source:
+                        break
+        elif kind == "tool_result":
+            call = next((c for c in block if c[0] == str(ev.get("tool_call_id") or "") and c[4] == "open"), None)
+            if call:
+                checkpointed = False  # there is more to record than the checkpoint says
+                call[3:] = [_event_content(ev), "done"]
+        elif kind == "tool_error":
+            for call in block:
+                if call[0] == str(ev.get("tool_call_id") or ""):
+                    call[4] = "failed"
+        elif kind == "not_executed":
+            for call in block:
+                if call[4] == "open" and call[0] in (ev.get("tool_call_ids") or []):
+                    call[4] = "skipped"
+        elif kind == "correction":
+            answered = False
+        elif kind == "checkpoint":
+            checkpointed, reason = True, "step_budget"
+        elif kind == "error":
+            failures += 1
+            reason = str(ev.get("kind") or "error")
+    if answered:
+        return None
+    steps = steps or answers + failures
+    return {
+        "text": _event_content(events[start]), "steps_used": steps, "max_steps": limit,
+        "remaining": max(0, limit - steps) if isinstance(limit, int) else None,
+        "usage": usage, "reason": reason, "checkpointed": checkpointed,
+        # Calls run one after the other: only the first open one can have started.
+        "unknown": [c[1] for block in calls for c in [c for c in block if c[4] == "open"][:1]],
+        "completed": {_call_key(c[1], c[2]): c[3] for block in calls for c in block if c[4] == "done"},
+        "completed_calls": sum(c[4] in ("done", "failed") for block in calls for c in block),
+    }
+
+
+def turn_actions(state: Optional[dict]) -> list:
+    """What an operator can do with an open turn. ``retry`` goes on within the
+    steps it has left, ``resume`` grants new steps, ``restart`` sends the
+    request again as a new turn."""
+    if state is None:
+        return []
+    return ["resume" if state["remaining"] == 0 else "retry", "restart"]
+
+
+def record_turn_error(store: Any, session_id: str, kind: str, message: str, provider: Any = None) -> None:
+    """Persist a sanitized error event (no role: never enters prompts)."""
+    try:
+        if provider is not None and provider.contains_key(message):
+            message = "turn failed"
+        store.append(session_id, {"type": "error", "kind": kind, "message": message})
+    except Exception:
+        pass
 
 
 def _event_content(event: dict) -> str:
@@ -108,17 +206,24 @@ def build_messages(events: list, serve_owned_recall: bool = True) -> list:
     messages: list = []
     seen_tool_results: set = set()
     pending_tool_calls: list = []
+    not_executed: set = set()
 
     def flush_pending() -> None:
         # Interrupted turn: synthesize missing results immediately after the
         # assistant tool_calls block, before any non-tool message (providers
         # reject tool messages that do not directly follow their call).
+        # Calls run one after the other, so only the first one can have started.
+        started = True
         while pending_tool_calls:
             tid = pending_tool_calls.pop(0)
+            if tid in not_executed or not started:
+                why = "it was never executed"
+            else:
+                why, started = "outcome unknown: it may have run, so check before repeating it", False
             messages.append({
                 "role": "tool",
                 "content": json.dumps(
-                    {"error": "tool result missing (interrupted turn)", "tool_call_id": tid}
+                    {"error": f"tool result missing (interrupted turn); {why}", "tool_call_id": tid}
                 ),
                 "tool_call_id": tid,
             })
@@ -211,6 +316,8 @@ def build_messages(events: list, serve_owned_recall: bool = True) -> list:
             if event.get("name"):
                 msg["name"] = event["name"]
             messages.append(msg)
+        elif etype == "not_executed":
+            not_executed.update(str(t) for t in event.get("tool_call_ids") or [])
         elif event.get("role"):
             # Generic role/content event.
             flush_pending()
@@ -583,6 +690,7 @@ def run_agent(
     system_prompt: Optional[str] = None,
     wrap_up_fn: Optional[Callable[[], Optional[str]]] = None,
     report_check: Optional[Callable[[str], Optional[str]]] = None,
+    keep_steps: bool = False,
 ) -> str:
     """Run one user turn to completion; return the final assistant text.
 
@@ -622,10 +730,13 @@ def run_agent(
     ``SessionStore.latest_usage``/``latest_telemetry``; neither is ever
     echoed into prompt messages.
 
-    ``append_user=False`` resumes an interrupted turn whose ``user``
-    event is already stored (retry after a provider timeout/cancel):
-    recall/context still apply, but no second ``user`` event is
-    appended, so history keeps exactly one copy of the message.
+    ``append_user=False`` takes up the open turn again: no second ``user``
+    event, and steps, results and checkpoints of the turn stay. By itself
+    this is Resume: ``max_steps`` more provider calls on top of those used.
+    With ``keep_steps=True`` it is Retry: only what is left of the turn's
+    own limit. A call to a tool that ``changes`` something is not repeated:
+    one that succeeded returns its recorded result, and one whose outcome
+    is unknown blocks that tool for the rest of the turn.
 
     ``cancel_event`` (optional, duck-typed ``threading.Event``) is
     checked before the turn, before each provider call and before each
@@ -648,7 +759,7 @@ def run_agent(
             verify_context_fn=verify_context_fn, append_user=append_user,
             reserve_steps=reserve_steps, on_progress=on_progress,
             system_prompt=system_prompt, wrap_up_fn=wrap_up_fn,
-            report_check=report_check,
+            report_check=report_check, keep_steps=keep_steps,
         )
 
     lock_fn = getattr(store, "turn_lock", None)
@@ -760,6 +871,7 @@ def _run_agent_turn(
     system_prompt: Optional[str] = None,
     wrap_up_fn: Optional[Callable[[], Optional[str]]] = None,
     report_check: Optional[Callable[[str], Optional[str]]] = None,
+    keep_steps: bool = False,
 ) -> str:
     """Turn body; see ``run_agent`` for the public contract."""
     if max_steps < 1:
@@ -772,7 +884,20 @@ def _run_agent_turn(
         auto_compact(store, session_id)
     if reserve_steps < 0:
         raise ValueError("reserve_steps must be >= 0")
-    effective_reserve = min(reserve_steps, max_steps - 1) if max_steps > 1 else 0
+    state = None if append_user else turn_state(store.load(session_id))
+    if not append_user and state is None:
+        raise AgentError(f"nothing to take up: the last turn completed (session={session_id})")
+    base = state["steps_used"] if state else 0
+    granted = max_steps
+    if keep_steps and state:
+        max_steps = state["max_steps"] or max(max_steps, base)
+        granted = max_steps
+        if base >= max_steps:
+            raise StepBudgetExhausted(f"all {max_steps} steps of this turn are used; resume it to grant more "
+                                      f"(session={session_id})", steps_used=base, max_steps=max_steps)
+    else:
+        max_steps += base
+    effective_reserve = min(reserve_steps, granted - 1)
     def _safe(text: Any) -> str:
         return "".join("?" if (ord(c) < 32 or ord(c) == 127) else c for c in str(text))[:160]
 
@@ -812,7 +937,7 @@ def _run_agent_turn(
                         names.append(str(c.get("name") or "?"))
         return ids, names
 
-    checkpointed = False
+    checkpointed = bool(state and state["checkpointed"])
 
     def write_checkpoint(at_step: int) -> None:
         nonlocal checkpointed
@@ -869,11 +994,27 @@ def _run_agent_turn(
                 + ". Continue only with genuinely remaining work, "
                   "then give your final report."
             )
-    progress(0, "start")
+    may_change = getattr(registry, "changes", None) or (lambda name: False)
+
+    def replayed(name: str, arguments: Any) -> Optional[str]:
+        """The answer to a call that must not run (again) in this turn."""
+        if state is None or not may_change(name):
+            return None
+        if name in state["unknown"]:
+            return json.dumps({"error": f"not executed: an earlier {name} of this turn was interrupted and may have "
+                                        "taken effect. Check (mission_status, collective_search) and report what you "
+                                        "find; the operator can restart the request if it did not happen",
+                               "tool": name})
+        return state["completed"].get(_call_key(name, arguments))
+
+    def not_executed(calls: list) -> None:
+        store.append(session_id, {"type": "not_executed", "tool_call_ids": [c["id"] for c in calls]})
+
+    progress(base, "start")
     wrap_reason: Optional[str] = None
     corrected = False
 
-    for step in range(1, max_steps + 1):
+    for step in range(base + 1, max_steps + 1):
         if _is_cancelled(cancel_event):
             raise AgentError(
                 f"agent cancelled before provider call step={step} "
@@ -908,7 +1049,14 @@ def _run_agent_turn(
              f"messages={len(messages)}"
              + (" (reserve)" if in_reserve else ""))
         progress(step, "reserve" if in_reserve else "provider")
-        response = provider.complete(messages, tools=specs)
+        # Written first, so that a call that fails or is killed still counts.
+        store.append(session_id, {"type": "step", "step": step, "max_steps": max_steps})
+        try:
+            response = provider.complete(messages, tools=specs)
+        except Exception as exc:
+            if never_processed(exc):
+                store.append(session_id, {"type": "step", "step": step - 1, "max_steps": max_steps})
+            raise
         content, tool_calls, usage, telemetry = _normalize_response(response)
 
         if not tool_calls:
@@ -952,14 +1100,16 @@ def _run_agent_turn(
             tool_event["telemetry"] = telemetry
         store.append(session_id, tool_event)
         if in_reserve:
+            not_executed(tool_calls)
             raise StepBudgetExhausted(
                 f"agent reached step budget {step}/{max_steps} with "
                 f"work checkpointed; continue the turn to finish "
                 f"(session={session_id})",
                 steps_used=step, max_steps=max_steps,
             )
-        for call in tool_calls:
+        for n, call in enumerate(tool_calls):
             if _is_cancelled(cancel_event):
+                not_executed(tool_calls[n:])
                 raise AgentError(
                     f"agent cancelled before tool dispatch step={step} "
                     f"(session={session_id})"
@@ -984,7 +1134,11 @@ def _run_agent_turn(
                 )
                 emit(f"step={step} tool_error name={name} bad arguments")
                 continue
-            if registry is None:
+            held = replayed(name, call["arguments"])
+            if held is not None:
+                emit(f"step={step} not repeated name={name}")
+                result = held
+            elif registry is None:
                 result = json.dumps(
                     {"error": f"unknown tool: {name!r}", "tool": name}
                 )
@@ -992,6 +1146,7 @@ def _run_agent_turn(
                 result = registry.dispatch(name, call["arguments"])
             if not isinstance(result, str):
                 result = str(result)
+            checkpointed = False
             store.append(
                 session_id,
                 {"type": "tool_result", "tool_call_id": call_id,

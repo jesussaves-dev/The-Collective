@@ -580,7 +580,7 @@ def test_cancel_paths_and_resumed_turn(web):
     interrupted turn then resumes without a duplicated user event."""
     from harness.agent import AgentError, run_agent
     from harness.provider import ProviderError, ToolCall
-    from harness.web import _is_dangling_turn
+    from harness.agent import turn_state
 
     store = web["app"].session_store()
 
@@ -623,7 +623,7 @@ def test_cancel_paths_and_resumed_turn(web):
                   cancel_event=mid_cancel, log=lambda line: None)
     raw = store.load(sid)
     assert not any(e["type"] == "tool_result" for e in raw)
-    assert _is_dangling_turn(raw, "do the thing") is True
+    assert turn_state(raw)["text"] == "do the thing"
 
     final = run_agent(store, sid, "do the thing", provider, None,
                       cancel_event=threading.Event(),
@@ -648,7 +648,7 @@ def test_cancel_paths_and_resumed_turn(web):
     with pytest.raises(ProviderError):
         run_agent(store, sid2, "are you there", provider2, None,
                   log=lambda line: None)
-    assert _is_dangling_turn(store.load(sid2), "are you there") is True
+    assert turn_state(store.load(sid2))["text"] == "are you there"
     final = run_agent(store, sid2, "are you there", provider2, None,
                       append_user=False, log=lambda line: None)
     assert "queen console" in final
@@ -710,7 +710,7 @@ def _budget_session(web):
     return json.loads(body)["id"]
 
 
-def test_run_agent_default_max_steps_is_24():
+def test_run_agent_default_max_steps_is_24(monkeypatch, tmp_path):
     import inspect
 
     from harness.agent import run_agent
@@ -718,7 +718,10 @@ def test_run_agent_default_max_steps_is_24():
 
     assert inspect.signature(run_agent).parameters["max_steps"].default == 24
     args = _build_parser().parse_args(["chat", "--prompt", "hi"])
-    assert args.max_steps == 24
+    assert args.max_steps is None
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    from harness.preferences import chat_max_steps
+    assert chat_max_steps() == 24
 
 
 def test_step_budget_reserve_forces_final_report(web):

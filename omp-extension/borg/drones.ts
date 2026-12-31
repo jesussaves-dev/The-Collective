@@ -1028,14 +1028,22 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
   function globalLimits(mission: string): GlobalLimits {
     const out: GlobalLimits = {};
     try {
-      const raw = rec(JSON.parse(readFileSync(join(dirname(swarmDirOf()), "borg-settings.json"), "utf8")));
-      const cost = raw.globalMaxCostUsdPerDay;
-      if (typeof cost === "number" && Number.isFinite(cost) && cost >= 0) out.globalMaxCostUsdPerDay = cost;
-      const tok = raw.globalMaxTokensPerDay;
-      if (typeof tok === "number" && Number.isInteger(tok) && tok > 0) out.globalMaxTokensPerDay = tok;
+      const parsed: unknown = JSON.parse(readFileSync(join(dirname(swarmDirOf()), "borg-settings.json"), "utf8"));
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new Error("not an object");
+      const raw = rec(parsed);
+      const cost = raw.globalMaxCostUsdPerDay ?? undefined;
+      const tok = raw.globalMaxTokensPerDay ?? undefined;
+      const costOk = cost === undefined || (typeof cost === "number" && Number.isFinite(cost) && cost >= 0);
+      const tokOk = tok === undefined || (typeof tok === "number" && Number.isInteger(tok) && tok > 0);
+      // A limit that is there but not a valid number stops the drones instead
+      // of lifting the limit (as brain.py borg_settings).
+      if (!costOk || !tokOk) return { globalMaxCostUsdPerDay: 0, globalMaxTokensPerDay: 1 };
+      if (typeof cost === "number") out.globalMaxCostUsdPerDay = cost;
+      if (typeof tok === "number") out.globalMaxTokensPerDay = tok;
       out.allowUnmeteredDrones = raw.allowUnmeteredDrones === true;
-    } catch {
-      // No settings: no global limits.
+    } catch (e) {
+      // No settings: no global limits. Settings that cannot be read: no drones.
+      if ((e as NodeJS.ErrnoException).code !== "ENOENT") return { globalMaxCostUsdPerDay: 0, globalMaxTokensPerDay: 1 };
     }
     if (out.globalMaxCostUsdPerDay !== undefined || out.globalMaxTokensPerDay !== undefined) {
       const text = (p: string): string => {
@@ -2024,8 +2032,8 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     // Whatever the state of a mission: an agent never grants itself a budget.
     const opens = typeof input.input === "string" ? input.input.split("\n").filter(l => /^(@@:open|\*\*\* |\[)/.test(l)) : [];
     if (classifyDroneTool(toolName.toLowerCase(), input) === "write" &&
-        [...dronePathArgs(input), ...opens].some(p => /budget-grants\.jsonl/i.test(p))) {
-      return { block: true, reason: "Budget extensions are a human act: `brain swarm extend` in a terminal." };
+        [...dronePathArgs(input), ...opens].some(p => /budget-grants\.jsonl|borg-settings\.json/i.test(p))) {
+      return { block: true, reason: "Budgets and mission settings are a human act: `brain swarm extend`, `brain swarm set-limits` or an editor of your own." };
     }
     if (!sw || (!sw.active && !sw.halted)) return undefined;
 

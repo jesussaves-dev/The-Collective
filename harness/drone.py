@@ -541,6 +541,9 @@ def run_drone(prompt_text: str, role: str, cwd: Path, *, store: Optional[Path] =
             pass
         if not ctx.writer:  # read only; and every specification is resent with every call
             registry.drop("collective_capture", "collective_checkpoint")
+    if not ctx.writer and store:  # who changes files does not read pages of strangers
+        from .internet import register_internet_tools
+        register_internet_tools(registry, brain, Path(store), lambda: sess.load(sid), operator=False)
     if provider is None:
         try:
             provider, label = select_provider(role, transport=transport)

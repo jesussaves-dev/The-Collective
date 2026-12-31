@@ -276,7 +276,7 @@ def test_connect_failure_retry_is_bounded(env_keys, no_retry_delay):
 
 def test_timeout_default_env_and_explicit_precedence(env_keys, monkeypatch):
     monkeypatch.delenv("UNIMATRIX_PROVIDER_TIMEOUT", raising=False)
-    assert Provider(transport=FlakyTransport([], payload())).timeout == 30.0
+    assert Provider(transport=FlakyTransport([], payload())).timeout == 300.0
     monkeypatch.setenv("UNIMATRIX_PROVIDER_TIMEOUT", "120")
     assert Provider(transport=FlakyTransport([], payload())).timeout == 120.0
     explicit = Provider(transport=FlakyTransport([], payload()), timeout=7)

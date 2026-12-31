@@ -10,6 +10,7 @@ import {
   isSafeGoModel,
   isTrainingModel,
   isZdrGoModel,
+  SELF_GRANT_LABEL,
   routeDrone,
   validateWave,
 } from '../omp-extension/borg/router.ts';
@@ -572,6 +573,24 @@ test('classifyEval extracts shell strings from execution helpers only', () => {
   assert.deepEqual(classifyEval("spawn('ls', ['-la'])").reasons, []);
   assert.deepEqual(classifyEval('const note = "git push policy"; return note').reasons, []);
   assert.deepEqual(classifyEval('await sh`git log --oneline`').reasons, []);
+});
+
+test('self-grant: writing borg-settings.json or `unimatrix internet on` is human-only', () => {
+  const flagged = [
+    "echo '{\"globalMaxTokensPerDay\": 999999}' > borg-settings.json",
+    'printf x > index/borg-settings.json',
+    'cp /tmp/settings.json borg-settings.json',
+    'echo x >> ../index/borg-settings.json',
+    'unimatrix internet on',
+    'unimatrix internet on --search-url http://x',
+  ];
+  for (const cmd of flagged) {
+    const gate = checkApprovalGate(cmd, { kind: 'command' });
+    assert.ok(gate.reasons.includes(SELF_GRANT_LABEL), `${cmd} -> ${JSON.stringify(gate.reasons)}`);
+  }
+  for (const cmd of ['unimatrix internet', 'unimatrix internet check', 'unimatrix internet off']) {
+    assert.deepEqual(checkApprovalGate(cmd, { kind: 'command' }).reasons, [], cmd);
+  }
 });
 
 // ---------- 10. Concurrency clamp ----------

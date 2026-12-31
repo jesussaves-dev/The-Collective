@@ -7,6 +7,8 @@ Subcommands:
                 subcommand, e.g. `unimatrix brain --root /tmp/x doctor`.
   chat ...      interactive chat (default); --new for a fresh session
   providers     configure providers, models and drone roles
+  timeouts      show or change how long to wait for a provider
+  internet      show, switch or test read-only internet access
   compact ...   append a session summary without rewriting history
   sessions ...  harness session listing (see harness/cli.py)
   gather ...    read-only command-center terminal (see harness/gather.py)
@@ -36,7 +38,7 @@ def main(argv=None):
     if cmd == "drone":
         from harness.drone import main as drone_main
         return drone_main(rest)
-    if cmd in ("chat", "sessions", "gather", "compact", "providers", "web"):
+    if cmd in ("chat", "sessions", "gather", "compact", "providers", "timeouts", "internet", "web"):
         from harness.cli import main as harness_main
         return harness_main([cmd, *rest])
     print("unimatrix: unknown command; see --help", file=sys.stderr)

@@ -20,7 +20,7 @@ import time
 from typing import Any, Optional
 
 from .agent import _normalize_response
-from .provider import DEFAULT_BASE_URL, ProviderError
+from .provider import DEFAULT_BASE_URL, DEFAULT_DEADLINE, ProviderError, never_processed
 
 MAX_COMPLETION = 8192
 REPORT_TOKENS = 1536        # kept free for the final report
@@ -64,10 +64,6 @@ def _figures(response) -> tuple:
     return (p if isinstance(p, int) else None), (c if isinstance(c, int) else None), tel.get("cost"), tel.get("model")
 
 
-def _never_processed(exc: ProviderError) -> bool:
-    return exc.kind == "connect" or (exc.status is not None and 400 <= exc.status < 500)
-
-
 class MeteredProvider(_PromptEstimate):
     """``brain`` may be None for an ad-hoc drone without a mission: then only
     the deadline is enforced."""
@@ -82,6 +78,7 @@ class MeteredProvider(_PromptEstimate):
         self.timeout_seconds = timeout_seconds
         self.left: Optional[int] = None      # tokens this drone may still use
         self.budget: Optional[int] = None
+        self._limits0: Optional[tuple] = None  # the provider's own (timeout, deadline)
         self._slowest = 0.0
         self._written = 0                    # tokens of the last answer, resent from now on
         self._results = 0                    # bytes of tool results since the last call
@@ -150,13 +147,16 @@ class MeteredProvider(_PromptEstimate):
         kwargs = {"max_tokens": grant["completionTokens"]} if grant and grant["limited"] else {}
         left = self.seconds_left()
         if left is not None and hasattr(self.provider, "timeout"):
-            self.provider.timeout = max(1.0, min(self._base_timeout(), left - 2))
+            # The drone's own time ends the call, whether it is silent or active.
+            silence, longest = self._base_limits()
+            self.provider.timeout = max(1.0, min(silence, left - 2))
+            self.provider.deadline = max(1.0, min(longest, left - 2))
         began = time.monotonic()
         try:
             response = self.provider.complete(messages, tools=tools, **kwargs)
         except ProviderError as exc:
             # Certain not to have been processed: give the tokens back.
-            if grant and _never_processed(exc):
+            if grant and never_processed(exc):
                 self.brain.queen_meter_commit(self.store, self.swarm, self.task, grant["id"], released=True)
             raise
         self._slowest = max(self._slowest, time.monotonic() - began)
@@ -180,10 +180,10 @@ class MeteredProvider(_PromptEstimate):
                 self.left = grant["left"] - spent
         return response
 
-    def _base_timeout(self) -> float:
-        if not hasattr(self, "_timeout0"):
-            self._timeout0 = float(self.provider.timeout)
-        return self._timeout0
+    def _base_limits(self) -> tuple:
+        if self._limits0 is None:
+            self._limits0 = (float(self.provider.timeout), float(getattr(self.provider, "deadline", DEFAULT_DEADLINE)))
+        return self._limits0
 
 
 class RecordingProvider(_PromptEstimate):
@@ -210,7 +210,7 @@ class RecordingProvider(_PromptEstimate):
         try:
             response = self.provider.complete(messages, tools=tools, **kwargs)
         except ProviderError as exc:
-            if _never_processed(exc):
+            if never_processed(exc):
                 self.brain.queen_chat_commit(self.store, rid, released=True)
             raise
         p, c, cost, used_model = _figures(response)

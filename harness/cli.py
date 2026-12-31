@@ -160,7 +160,14 @@ def _build_parser() -> argparse.ArgumentParser:
     chat.add_argument("--binding", help=argparse.SUPPRESS)
     chat.add_argument("--prompt", help="one turn (default: interactive console or stdin)")
     chat.add_argument("--reduced-motion", action="store_true", help="disable activity animation")
-    chat.add_argument("--max-steps", type=int, default=24)
+    chat.add_argument("--max-steps", type=int, default=None, help="steps of a turn (default: the saved setting, 24)")
+    again = chat.add_mutually_exclusive_group()
+    again.add_argument("--retry", action="store_const", dest="again", const="retry",
+                       help="take up the interrupted turn with the steps it has left")
+    again.add_argument("--resume", action="store_const", dest="again", const="resume",
+                       help="take up the interrupted turn with a fresh grant of steps")
+    again.add_argument("--restart", action="store_const", dest="again", const="restart",
+                       help="send the interrupted request again as a new turn (completed actions may run again)")
     chat.add_argument("--designation", default=None, help="display name, resolved via designations.json")
     chat.add_argument("--budget", type=int, default=1500, help="recall token budget (default 1500)")
     chat.add_argument("--objective", default=None, help="bound objective note path for recall")
@@ -172,6 +179,18 @@ def _build_parser() -> argparse.ArgumentParser:
     compact.add_argument("--objective", default=None, help="bound objective (preserveData + context)")
     compact.add_argument("--checkpoint", default=None, help="last checkpoint summary (truncated to 200 chars)")
     compact.add_argument("--swarm-line", default=None, help="active swarm line (preserveData + context)")
+
+    limits = sub.add_parser("timeouts", help="show or change how long to wait for a provider (seconds)")
+    limits.add_argument("--default", help="longest silence, before or during an answer (5-600, or off)")
+    limits.add_argument("--connect", help="time to reach the provider (1-60, or off)")
+    limits.add_argument("--deadline", help="longest a request may take while it is still answering (60-3600, or off)")
+    limits.add_argument("--model", action="append", default=[], metavar="PROFILE/MODEL=SECONDS",
+                        help="longest silence for one model (=off removes it); repeatable")
+
+    internet = sub.add_parser("internet", help="show, switch or test read-only internet access of the Queen and drones")
+    internet.add_argument("action", nargs="?", choices=("on", "off", "check"))
+    internet.add_argument("--search-url", help="SearXNG address for general web search, or off")
+    internet.add_argument("--root", default=None, help="root dir (default: UNIMATRIX_ROOT, COLLECTIVE_ROOT or installation)")
 
     sessions = sub.add_parser("sessions", help="list session ids and event counts")
     sessions.add_argument("--root", default=None, help="root dir (default: UNIMATRIX_ROOT, COLLECTIVE_ROOT or installation)")
@@ -240,7 +259,7 @@ def main(argv: Optional[list] = None, transport=None) -> int:
         return 0
 
     from .provider import ProviderConfigError, ProviderError
-    from .preferences import resolve
+    from .preferences import chat_max_steps, resolve
 
     if args.command == "providers":
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
@@ -254,28 +273,90 @@ def main(argv: Optional[list] = None, transport=None) -> int:
             return 2
         return 0
 
-    if args.command == "compact":
-        from .recall import compact_session
+    if args.command == "timeouts":
+        from .preferences import set_timeouts, timeouts
+
+        def seconds(text):
+            if text == "off":
+                return None
+            value = float(text)
+            return int(value) if value.is_integer() else value
         try:
-            provider, _ = resolve(transport)
+            changes = {k: seconds(getattr(args, k)) for k in ("default", "connect", "deadline") if getattr(args, k)}
+            pairs = [m.rpartition("=") for m in args.model]
+            if pairs:
+                changes["models"] = {label: seconds(value) for label, _, value in pairs}
+            now = set_timeouts(changes) if changes else timeouts()
+        except ValueError:
+            print("error: give seconds as a number, or off", file=sys.stderr)
+            return 2
+        except ProviderConfigError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        print(f"silence   {now['default']:g} s\nconnect   {now['connect']:g} s\ndeadline  {now['deadline']:g} s")
+        for label, value in sorted(now["models"].items()):
+            print(f"silence   {value:g} s  {label}")
+        if os.environ.get("UNIMATRIX_PROVIDER_TIMEOUT") is not None:
+            print("note: UNIMATRIX_PROVIDER_TIMEOUT is set and wins over the silence limits")
+        return 0
+
+    if args.command == "internet":
+        from .internet import InternetError, check
+        from .missions import MissionHub
+        hub = MissionHub(root)
+        changes = {} if args.action not in ("on", "off") else {"internetAccess": args.action == "on"}
+        if args.search_url:
+            changes["searxngUrl"] = None if args.search_url == "off" else args.search_url
+        if changes:
+            if os.environ.get("BORG_DRONE") == "1" or not (sys.stdin.isatty() and sys.stdout.isatty()):
+                print("error: changing internet access is a human act: use an interactive terminal or the web settings",
+                      file=sys.stderr)
+                return 3
+            code, out = hub.brain.internet_set(hub.store, changes)
+            if code:
+                print(f"error: {out['reason']}", file=sys.stderr)
+                return code
+        now = hub.settings()
+        print(f"internet access  {'on' if now['internetAccess'] else 'off'} (Queen in terminal and web, read-only drones)")
+        print(f"web search       {now['searxngUrl'] or 'no search service; GitHub, arXiv and Wikipedia only'}")
+        if args.action != "check":
+            return 0
+        try:
+            rows = check(now["searxngUrl"])
+        except InternetError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        for what, worked, detail in rows:
+            print(f"{'ok  ' if worked else 'FAIL'} {what:<18}{detail}")
+        return 0 if all(worked for what, worked, _ in rows if what != "web search" or now["searxngUrl"]) else 1
+
+    if args.command == "compact":
+        from .metering import RecordingProvider
+        from .missions import MissionHub
+        from .recall import compact_session
+        hub = MissionHub(root)
+        try:
+            provider, label = resolve(transport)
             provider.session_header = _conversation_id(root, args.session)
         except ProviderConfigError as exc:
             print(f"error: provider configuration: {exc}", file=sys.stderr)
             return 2
         try:
             marker = compact_session(
-                store, args.session, provider,
+                store, args.session, RecordingProvider(provider, hub.brain, hub.store, label),
                 objective=args.objective, checkpoint=args.checkpoint,
                 swarm_line=args.swarm_line,
             )
-        except ValueError as exc:
+        except (ProviderError, ValueError) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 1
+        finally:
+            hub.shutdown()
         print(json.dumps(marker, ensure_ascii=False))
         return 0
 
     # chat
-    from .agent import AgentError, run_agent
+    from .agent import AgentError, StepBudgetExhausted, record_turn_error, run_agent, turn_actions, turn_state
     from .tools import ToolRegistry
     try:
         if args.session is None:
@@ -285,6 +366,20 @@ def main(argv: Optional[list] = None, transport=None) -> int:
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    again = args.again
+    if again:
+        if args.prompt is not None or args.new:
+            print(f"error: --{again} takes up the last turn; do not combine it with --prompt or --new", file=sys.stderr)
+            return 2
+        try:
+            state = turn_state(store.load(args.session))
+        except (OSError, ValueError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        if state is None:
+            print(f"error: nothing to {again}: the last turn completed", file=sys.stderr)
+            return 1
+        args.prompt = state["text"]
     interactive = args.prompt is None and sys.stdin.isatty() and sys.stdout.isatty()
     try:
         try:
@@ -343,6 +438,8 @@ def main(argv: Optional[list] = None, transport=None) -> int:
     hub = MissionHub(root, vault=vault_path, db=db_path)
     from .metering import RecordingProvider
     register_mission_tools(registry, hub)
+    from .internet import register_internet_tools
+    register_internet_tools(registry, hub.brain, hub.store, lambda: store.load(args.session))
     try:
         final = run_agent(
             store,
@@ -352,7 +449,9 @@ def main(argv: Optional[list] = None, transport=None) -> int:
                               notify=lambda text: print(f"notice: {text}", file=sys.stderr)),
             registry,
             designation=designation,
-            max_steps=args.max_steps,
+            max_steps=args.max_steps or chat_max_steps(),
+            append_user=again not in ("retry", "resume"),
+            keep_steps=again == "retry",
             log=lambda line: print(line, file=sys.stderr),
             recall_fn=recall_fn,
             context_fn=context_fn,
@@ -365,7 +464,13 @@ def main(argv: Optional[list] = None, transport=None) -> int:
         print(f"error: provider configuration: {exc}", file=sys.stderr)
         return 2
     except (ProviderError, AgentError, ValueError) as exc:
+        if not isinstance(exc, (StepBudgetExhausted, ValueError)):
+            record_turn_error(store, args.session, getattr(exc, "kind", "agent"), str(exc), provider)
         print(f"error: {exc}", file=sys.stderr)
+        state = turn_state(store.load(args.session))
+        if state:
+            print(f"steps used: {state['steps_used']} of {state['max_steps'] or '?'} · take it up with: " + " or ".join(
+                f"unimatrix chat --session {args.session} --{a}" for a in turn_actions(state)), file=sys.stderr)
         return 1
     finally:
         hub.shutdown()  # one-shot turn: checkpoint any mission still running here

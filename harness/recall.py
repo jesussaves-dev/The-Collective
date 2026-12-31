@@ -181,7 +181,9 @@ def _compact_locked(store, session_id, provider, objective, checkpoint,
             tools=None,
         )
         summary = _response_text(response)
-    except Exception:
+    except Exception as exc:
+        if getattr(exc, "kind", None) == "budget":  # nothing was asked: leave the session as it is
+            raise
         # Documented failure semantics: degrade, never veto/block compaction.
         summary = "[compaction unavailable]"
     return store.append_compaction(session_id, summary, preserve_data=preserve_data)

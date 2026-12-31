@@ -1285,7 +1285,7 @@ export const SELF_GRANT_LABEL = "approval self-grant (human only)";
 // Approving is a human act; mission control (deploy/run/dispatch/stop/
 // resume/reject/cancel) from inside a session shell would let a drone steer
 // its own mission or start a competing Queen, so it is human-only too.
-const SELF_GRANT_RE = /\bswarm\s+(?:approve|reject|resume|recover|deploy|run|dispatch|stop|cancel|extend|set-limits)\b|\bbudget-grants\b|\bdrones?\s+approve\b|\/drones\s+(?:approve|reject|resume|stop|cancel|retry)\b|\bswarm\s+\$|\bbrain\b[^|;&\n]*\bswarm\s+[^\s|;&]*[`$*?[{]|\bxargs\b[^|;&\n]*\bswarm\b/i;
+const SELF_GRANT_RE = /\bswarm\s+(?:approve|reject|resume|recover|deploy|run|dispatch|stop|cancel|extend|set-limits)\b|\bbudget-grants\b|\bborg-settings\b|\bunimatrix\b[^|;&\n]*\binternet\b[^|;&\n]*(?:\bon\b|--s)|\bdrones?\s+approve\b|\/drones\s+(?:approve|reject|resume|stop|cancel|retry)\b|\bswarm\s+\$|\bbrain\b[^|;&\n]*\bswarm\s+[^\s|;&]*[`$*?[{]|\bxargs\b[^|;&\n]*\bswarm\b/i;
 /** Mission control in a command, also when quoting hides the verb. Mirrors brain.py _s_self_grant. */
 function selfGrant(text: string): boolean {
   return SELF_GRANT_RE.test(text) || SELF_GRANT_RE.test(text.replace(/["'\\]/g, ""));

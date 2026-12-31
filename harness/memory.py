@@ -709,6 +709,7 @@ def register_collective_tools(registry: Any, client: SharedMemoryClient, bound_o
             "required": ["title", "body", "source"],
         },
         _capture,
+        changes=True,
     )
     registry.register(
         "collective_checkpoint",
@@ -723,6 +724,7 @@ def register_collective_tools(registry: Any, client: SharedMemoryClient, bound_o
             "required": ["body"],
         },
         _checkpoint,
+        changes=True,
     )
     registry.register(
         "collective_search",

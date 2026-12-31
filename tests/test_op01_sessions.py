@@ -237,7 +237,7 @@ def test_turns_serialize_but_reads_do_not_block(tmp_path):
         reader.start()
         reader.join(timeout=5)
         assert not reader.is_alive(), "load() blocked behind an in-flight turn"
-        assert [e.get("content") for e in read_done[0]] == ["first"]
+        assert [e.get("content") for e in read_done[0] if e["type"] == "user"] == ["first"]
         time.sleep(0.3)
         with lock:
             assert active["max"] == 1  # second turn has not started its call
@@ -247,7 +247,7 @@ def test_turns_serialize_but_reads_do_not_block(tmp_path):
     second.join(timeout=10)
     assert not first.is_alive() and not second.is_alive()
     assert results == {"a": "done", "b": "done"}
-    types = [(e["type"], e.get("content")) for e in store.load("s1")]
+    types = [(e["type"], e.get("content")) for e in store.load("s1") if e["type"] != "step"]
     assert types == [
         ("user", "first"), ("assistant", "done"),
         ("user", "second"), ("assistant", "done"),
@@ -403,8 +403,8 @@ def test_cancel_between_steps_stops_dispatch_and_recovers(tmp_path):
 
     events = store.load("s1")  # session still readable/recoverable
     assert events[0]["type"] == "user"
-    assert events[1]["type"] == "assistant"
-    assert events[1]["telemetry"]["marker"] == TELEMETRY_SENTINEL
+    answer = next(e for e in events if e["type"] == "assistant")
+    assert answer["telemetry"]["marker"] == TELEMETRY_SENTINEL
     # Recovery: missing tool result synthesized in the prompt view.
     messages = build_messages(events)
     tool_msgs = [m for m in messages if m["role"] == "tool"]

@@ -104,6 +104,8 @@ to defaults, never to "unlimited"):
 | `subscriptionProviders` | `["opencode-go"]` | providers without a per-token charge |
 | `tokenPrices` | none | `{"model": {"input": x, "output": y}}`, USD per million tokens, to estimate a cost the provider does not report |
 | `autoResumeMissions` | true | continue missions whose runner ended when an interface starts |
+| `internetAccess` | false | the Queen and read-only drones may read public web pages (`unimatrix internet on`) |
+| `searxngUrl` | none | a SearXNG server for general web search; `https://`, or `http://` on this machine or at a private network address |
 
 ### Resource accounting
 
@@ -237,6 +239,46 @@ acted on leaves the task held), and a runner starts. A mission whose runner
 is alive is never given a second one; a busy store lock refuses rather than
 guesses. SIGTERM parks missions like Ctrl-C, so an init system's stop is a
 checkpoint.
+
+### Provider timeouts
+
+`~/.config/unimatrix/providers.json` may hold `timeouts` (`unimatrix timeouts`, or the web settings). The three limits are separate:
+
+| Limit | Default | Range | Means |
+|---|---|---|---|
+| `default`, or per `profile/model` | 300 s | 5–600 | longest silence, before the first byte or between two parts of an answer |
+| `connect` | 15 s | 1–60 | time to reach the provider; nothing has been sent yet |
+| `deadline` | 1800 s | 60–3600 | whole request, even while it is still answering |
+
+Answers are streamed, so one that keeps arriving is not cut off by the first limit. Only a failure where nothing was sent
+is tried again by itself, once. After any other failure the request may have been billed: it is not repeated, and
+its reservation keeps counting. A drone is also bound by what is left of `droneTimeoutSeconds`. An OMP session uses OMP's own
+timeouts and retries.
+
+### Retry, Resume, Restart
+
+An unfinished turn can be taken up again from any interface (`/retry`, `/resume`, `/restart`, or the buttons in the web interface):
+
+* **Retry** continues the same turn with the steps it has left.
+* **Resume** continues the same turn with a new allowance of steps, once none are left.
+* **Restart** sends the same request as a new turn. Actions already completed may run again.
+
+Steps, tokens and tool results are kept in the session file; a `step` event is written before each call, so a killed process
+does not lose count. When a turn is taken up again, a changing tool call that already succeeded returns its recorded result, and a changing tool
+whose outcome is unknown stays refused until a restart.
+
+### Internet access
+
+`harness/internet.py` gives `web_fetch` and `web_search` to the Queen and to drones without write access. It is off until the
+owner turns it on. `unimatrix internet check` tests what works.
+
+* Only HTTPS to public addresses, on port 443. The address that was checked is the one connected to. No cookies, credentials or proxies are sent.
+* A page can be fetched if the operator gave its address, if it came from an earlier internet result, or if its host is on the
+  built-in list of documentation and code hosts. This limits what a hostile page can make a model send out.
+* Results name their source and are marked as untrusted text, not instructions. Size and time are limited.
+* Search covers GitHub, arXiv and Wikipedia. General web search needs a SearXNG server. PDFs and pages that need
+  JavaScript cannot be read.
+* A drone's sandboxed shell has network access regardless of this setting (see above). OMP has its own web tools.
 
 ### Long sessions
 

@@ -22,7 +22,9 @@ import tempfile
 from pathlib import Path
 from typing import Optional
 
+from .agent import turn_state
 from .markdown_tui import render_message, render_transmitting_card
+from .preferences import chat_max_steps
 from .recall import last_recall
 from .sessions import SessionStore
 from .theme import (
@@ -127,6 +129,9 @@ _SLASH_COMMANDS = (
     ("/command", "Switch to Unimatrix Command Center (^G)"),
     ("/providers", "Manage providers, models & drone roles (^O)"),
     ("/sessions", "Browse, switch, or start sessions (^S)"),
+    ("/retry", "Go on with an interrupted turn, using the steps it has left"),
+    ("/resume", "Go on with an interrupted turn, with a fresh grant of steps"),
+    ("/restart", "Send the last interrupted request again as a new turn"),
     ("/new", "Mint a fresh interactive chat session"),
     ("/settings", "Inspect console settings & motion"),
     ("/motion", "Toggle activity animation"),
@@ -805,7 +810,7 @@ def _panels(v: dict, width: int, focus: Optional[str], reduced: bool, chat,
                 ("^S", "Session switcher · resume or start new"),
                 ("^P/^N", "Scroll conversation history"),
                 ("^X", "Cancel active Queen transmission"),
-                ("/help", "Slash commands: /command /providers /sessions /new /motion /quit"),
+                ("/help", "Slash commands: /command /providers /sessions /new /retry /resume /restart /quit"),
             ]
             for key, desc in chat_keys:
                 ln = Line(bg=BG_PANEL)
@@ -862,7 +867,7 @@ def _panels(v: dict, width: int, focus: Optional[str], reduced: bool, chat,
                          .add("Switch or create session", S_MINT))
             inner.append(Line(bg=BG_PANEL).add("Recall budget ", S_SLATE)
                          .add(str(chat.budget if not chat.no_recall else "off"), S_TEXT))
-            inner.append(Line(bg=BG_PANEL).add("Step cap      ", S_SLATE).add(str(chat.max_steps), S_TEXT))
+            inner.append(Line(bg=BG_PANEL).add("Step cap      ", S_SLATE).add(str(chat.max_steps or chat_max_steps()), S_TEXT))
         boxed = panel_box(
             "▣  CONSOLE SETTINGS",
             inner,
@@ -1492,6 +1497,15 @@ def run_gather(root, session_id=None, *, once=False, instream=None,
                                     break
                                 elif cmd == "/sessions":
                                     focus, session_cursor, offset, notice, forced = "sessions", 0, 0, "", True
+                                elif cmd in ("/retry", "/resume", "/restart"):
+                                    try:
+                                        if turn_state(SessionStore(root).load(chat.session)) is None:
+                                            notice = f"Nothing to {cmd[1:]}: the last turn completed"
+                                        else:
+                                            turn, notice, offset = Turn(root, chat, "", cmd[1:]), "", 0
+                                    except (OSError, ValueError):
+                                        notice = "Could not start turn · check resources and retry"
+                                    forced = True
                                 elif cmd == "/new":
                                     fresh = SessionStore(root).new_id()
                                     _switch_session(fresh, f"Started fresh session {fresh}")

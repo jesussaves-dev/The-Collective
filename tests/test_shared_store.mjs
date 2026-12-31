@@ -384,3 +384,119 @@ test('budget grants: a mission allowance is its own, a day extension adds to wha
   for (const bad of [{ tokens: -1 }, { tokens: 1.5 }, { tokens: 1e9 }, { tokens: '9' }, { at: 'x' }, { pool: 'queen' }, { mission: 5 },
     { until: '2026-12-31T04:00:00.000000+00:00' }]) assert.deepEqual(eff(grant({ mission: null, ...bad }), 'x'), [60, 230], JSON.stringify(bad));
 });
+
+// Deploy a mission, put `settings` in index/borg-settings.json (or a directory
+// there when `dir`, or a usage ledger), then try to spawn one drone.
+async function spawnAttempt(label, { settings = null, ledger = null, dir = false } = {}) {
+  const t = setupHarness();
+  try {
+    const ctx = t.makeCtx();
+    await t.commands.drones.handler('deploy --concurrency 1 --budget 5 --failures 3 limits goal', ctx);
+    const settingsPath = join(t.root, 'index', 'borg-settings.json');
+    if (dir) mkdirSync(settingsPath);
+    else if (settings !== null) writeFileSync(settingsPath, settings);
+    if (ledger !== null) writeFileSync(join(t.swarmDir, 'usage-ledger.jsonl'), ledger);
+    const sp = await t.spawn(ctx, `lim-${label}`);
+    return { sp, sw: t.disk() };
+  } finally {
+    t.cleanup();
+  }
+}
+
+test('daily drone limits fail closed on unreadable or invalid borg-settings.json, and valid/no-limit values still work', async () => {
+  // Missing settings: the normal defaults (no global limits) — spawn allowed.
+  assert.equal((await spawnAttempt('missing')).sp?.block, undefined);
+  // The documented no-limit value is null (brain.py's None) for both limits.
+  assert.equal((await spawnAttempt('nulls', {
+    settings: JSON.stringify({ globalMaxTokensPerDay: null, globalMaxCostUsdPerDay: null }),
+  })).sp?.block, undefined);
+  // Explicit valid values under today's usage still allow the spawn.
+  assert.equal((await spawnAttempt('valid', {
+    settings: JSON.stringify({ globalMaxTokensPerDay: 60000, globalMaxCostUsdPerDay: 2, allowUnmeteredDrones: true }),
+  })).sp?.block, undefined);
+
+  // Settings that are there but cannot be read, or a limit that is not a
+  // valid number, collapse to the refusing limits ($0/day, 1 token/day)
+  // instead of lifting the limit: the spawn is refused as unmetered and
+  // the mission is not halted (nothing was spent).
+  const broken = [
+    ['torn', '{"globalMaxTokensPerDay": 60000,'],
+    ['array', '[]'],
+    ['negcost', JSON.stringify({ globalMaxCostUsdPerDay: -1 })],
+    ['strcost', JSON.stringify({ globalMaxCostUsdPerDay: '1' })],
+    ['strtok', JSON.stringify({ globalMaxTokensPerDay: '60000' })],
+    ['inf', '{"globalMaxTokensPerDay": 1e999}'], // JSON number overflow: not finite
+    ['nan', '{"globalMaxCostUsdPerDay": NaN}'], // not JSON at all
+    ['frac', JSON.stringify({ globalMaxTokensPerDay: 1.5 })],
+    ['zero', JSON.stringify({ globalMaxTokensPerDay: 0 })],
+    ['bool', JSON.stringify({ globalMaxTokensPerDay: true })],
+    // One bad limit poisons both, even beside a valid limit and the opt-in.
+    ['mixed', JSON.stringify({ globalMaxTokensPerDay: '60000', globalMaxCostUsdPerDay: 5, allowUnmeteredDrones: true })],
+  ];
+  for (const [label, settings] of broken) {
+    const { sp, sw } = await spawnAttempt(label, { settings });
+    assert.equal(sp?.block, true, label);
+    assert.match(sp.reason, /do not report usage/, label);
+    assert.equal(sw.active, true, label);
+    assert.equal(sw.halted ?? false, false, label);
+  }
+  // Unreadable: a directory where the settings file should be.
+  assert.equal((await spawnAttempt('dir', { dir: true })).sp?.block, true);
+
+  // Explicit valid values are honoured exactly, against today's ledger.
+  const today = new Date().toISOString().slice(0, 10);
+  const row = (o) => JSON.stringify({ at: `${today}T01:00:00Z`, swarm: 'other', promptTokens: 0, completionTokens: 0, costUsd: 0, ...o }) + '\n';
+  const overTokens = await spawnAttempt('overtok', {
+    settings: JSON.stringify({ globalMaxTokensPerDay: 60000, allowUnmeteredDrones: true }),
+    ledger: row({ promptTokens: 70000 }),
+  });
+  assert.match(overTokens.sp.reason, /Daily token limit reached across all missions \(70000\/60000\)/);
+  const overCost = await spawnAttempt('overcost', {
+    settings: JSON.stringify({ globalMaxCostUsdPerDay: 2, allowUnmeteredDrones: true }),
+    ledger: row({ costUsd: 3 }),
+  });
+  assert.match(overCost.sp.reason, /Daily spending limit reached across all missions \(\$3\.0000 of \$2\.0000\)/);
+
+  // The refusing values broken settings collapse to: $0/day refuses even at
+  // $0 used; 1 token/day refuses at 1 used and allows 0.
+  const zeroToday = { costUsd: 0, promptTokens: 0, completionTokens: 0 };
+  assert.match(
+    sharedStoreRefusal(base, { allowUnmeteredDrones: true, globalMaxCostUsdPerDay: 0, today: zeroToday }),
+    /Daily spending limit/,
+  );
+  assert.match(
+    sharedStoreRefusal(base, { allowUnmeteredDrones: true, globalMaxCostUsdPerDay: 5, globalMaxTokensPerDay: 1, today: { ...zeroToday, promptTokens: 1 } }),
+    /Daily token limit/,
+  );
+  assert.equal(
+    sharedStoreRefusal(base, { allowUnmeteredDrones: true, globalMaxCostUsdPerDay: 5, globalMaxTokensPerDay: 1, today: zeroToday }),
+    null,
+  );
+});
+
+test('an agent write to index/borg-settings.json is refused however the path is spelled; ordinary project writes pass', async () => {
+  const t = setupHarness();
+  try {
+    const ctx = t.makeCtx();
+    await t.commands.drones.handler('deploy --concurrency 1 --budget 5 --failures 3 settings guard goal', ctx);
+    const write = (path, content = '{}') =>
+      t.emit('tool_call', { toolCallId: `sg-${Math.random()}`, toolName: 'write', input: { path, content } }, ctx);
+    for (const path of [
+      join(t.root, 'index', 'borg-settings.json'), // absolute: the real settings file
+      'index/borg-settings.json', // relative
+      'borg-settings.json',
+      '../index/borg-settings.json', // through ..
+      join(t.cwd, '..', 'index', 'borg-settings.json'),
+    ]) {
+      const r = await write(path);
+      assert.equal(r?.block, true, path);
+      assert.match(r.reason, /mission settings are a human act/, path);
+    }
+    assert.equal((await write(join(t.cwd, 'src', 'notes.md')))?.block, undefined);
+    assert.equal((await write('notes.md'))?.block, undefined);
+    // Content merely mentioning the name is not a path to it.
+    assert.equal((await write('notes.md', 'see borg-settings.json'))?.block, undefined);
+  } finally {
+    t.cleanup();
+  }
+});

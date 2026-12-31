@@ -21,6 +21,26 @@ def test_python_sentinel_matches_router_ts_on_every_case():
     assert not mismatches, mismatches[:10]
 
 
+def test_self_grant_borg_settings_and_internet_on():
+    # Same strings as the SELF_GRANT_RE test in tests/test_borg_router.mjs:
+    # writing borg-settings.json and switching internet on are human-only,
+    # bare/check/off are not.
+    flagged = [
+        "echo '{\"globalMaxTokensPerDay\": 999999}' > borg-settings.json",
+        "printf x > index/borg-settings.json",
+        "cp /tmp/settings.json borg-settings.json",
+        "echo x >> ../index/borg-settings.json",
+        "unimatrix internet on",
+        "unimatrix internet on --search-url http://x",
+    ]
+    for cmd in flagged:
+        assert B._s_self_grant(cmd), cmd
+        assert B.SENTINEL_SELF_GRANT in B.sentinel_check(cmd, "command"), cmd
+    for cmd in ("unimatrix internet", "unimatrix internet check", "unimatrix internet off"):
+        assert not B._s_self_grant(cmd), cmd
+        assert B.sentinel_check(cmd, "command") == [], cmd
+
+
 def test_self_grant_can_never_be_satisfied():
     sw = {"currentWave": 1, "waves": [{"tasks": [{
         "id": "t", "requiresApproval": True, "approved": True,

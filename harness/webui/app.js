@@ -1409,6 +1409,7 @@ async function openSession(id) {
     else if (e.type === "checkpoint") addMessage("system", "CHECKPOINT", e.text || "step budget checkpoint");
     else addMessage("error", "TURN ERROR", e.text || "turn failed");
   }
+  if (data.turn) offerTurn(addMessage("system", "OPEN TURN", "The last request has no final answer yet."), id, data.turn);
 }
 
 async function createSession() {
@@ -1464,7 +1465,7 @@ async function runChatTurn(sessionId, text, opts) {
       method: "POST",
       headers: { "X-Unimatrix-Token": TOKEN, "Content-Type": "application/json" },
       body: JSON.stringify({
-        session_id: sessionId, text, retry: !!o.retry, continue: !!o.continueTurn,
+        session_id: sessionId, text, [o.again || "retry"]: !!o.again,
         max_steps: o.maxSteps || null, model: $("#model-select").value || null,
       }),
       signal: STATE.chatAbort.signal,
@@ -1507,6 +1508,33 @@ async function runChatTurn(sessionId, text, opts) {
   }
 }
 
+/** Retry, Resume and Restart of a turn that has no final answer yet. */
+const TURN_ACTIONS = {
+  retry: ["↻ RETRY", "btn btn-amber btn-tiny", "Retry goes on with the steps left; completed tool calls are not repeated."],
+  resume: ["CONTINUE ▸", "btn btn-cyan btn-tiny", "Continue grants new steps; completed tool calls are not repeated."],
+  restart: ["RESTART", "btn btn-tiny", "Restart sends the request again as a new turn: everything may run again."],
+};
+function offerTurn(msg, sessionId, turn) {
+  if (!turn || !(turn.actions || []).length) return;
+  const u = turn.usage || {};
+  const facts = ["Steps used " + turn.steps_used + (turn.max_steps ? " of " + turn.max_steps : "")];
+  if (turn.completed_calls) facts.push(turn.completed_calls + " tool calls recorded");
+  if (u.prompt_tokens || u.completion_tokens) facts.push(fmtNum(u.prompt_tokens) + " in / " + fmtNum(u.completion_tokens) + " out tok");
+  if ((turn.unknown || []).length) facts.push("outcome unknown: " + turn.unknown.join(", "));
+  if (turn.reason === "timeout") facts.push("the provider may have processed and billed the unanswered request");
+  msg.row.appendChild(el("div", "muted tiny", facts.join(" · ") + ". " + turn.actions.map((a) => TURN_ACTIONS[a][2]).join(" ")));
+  const actions = el("div", "msg-actions");
+  for (const a of turn.actions) {
+    actions.appendChild(button(TURN_ACTIONS[a][0], TURN_ACTIONS[a][1], () => takeUpTurn(sessionId, a, actions)));
+  }
+  msg.row.appendChild(actions);
+}
+async function takeUpTurn(sessionId, action, actions) {
+  if (STATE.chatBusy || STATE.currentSession !== sessionId) return;
+  if (actions) $$("button", actions).forEach((b) => { b.disabled = true; });
+  await runChatTurn(sessionId, "", { again: action === "resume" ? "continue" : action });
+}
+
 function handleChatEvent(ev, ctx) {
   if (ev.type === "started") {
     ctx.note("Channel locked · model " + (ev.model || "default"));
@@ -1515,6 +1543,8 @@ function handleChatEvent(ev, ctx) {
   } else if (ev.type === "notice") {
     toast(ev.text, "amber");
     refreshTelemetry();
+  } else if (ev.type === "waiting") {
+    setChatStatus(ev.received ? "Receiving · " + fmtNum(ev.received) + " characters" : "Still waiting · " + ev.seconds + " s");
   } else if (ev.type === "event" && ev.event) {
     const label = "TOOL · " + (ev.event.name || ev.event.tool || ev.event.type);
     addMessage("tool", label, ev.event.text || "", { summary: label + " (" + String(ev.event.text || "").length + " chars)" });
@@ -1525,11 +1555,8 @@ function handleChatEvent(ev, ctx) {
     ctx.note(label);
   } else if (ev.type === "budget") {
     ctx.status.row.remove();
-    const msg = addMessage("system", "STEP BUDGET", (ev.message || "Step budget exhausted.") + "\nProgress is checkpointed in the session. Continue grants a fresh budget without repeating completed tool calls.");
-    const actions = el("div", "msg-actions");
-    const b = button("CONTINUE ▸", "btn btn-cyan btn-tiny", () => { b.disabled = true; runChatTurn(ctx.sessionId, "", { continueTurn: true }); });
-    actions.appendChild(b);
-    msg.row.appendChild(actions);
+    const msg = addMessage("system", "STEP BUDGET", (ev.message || "Step budget exhausted.") + "\nProgress is checkpointed in the session.");
+    offerTurn(msg, ctx.sessionId, ev.turn);
     setChatStatus("Budget " + ev.steps_used + "/" + ev.max_steps + " · continuable");
   } else if (ev.type === "done") {
     ctx.status.row.remove();
@@ -1547,15 +1574,7 @@ function handleChatEvent(ev, ctx) {
     const msg = addMessage("error", "QUEEN ERROR", ev.message || "turn failed", ev.timeout_seconds ? { meta: "timeout " + ev.timeout_seconds + "s" } : null);
     $("#queen-orb").dataset.state = "error";
     setChatStatus("Turn failed · " + (ev.kind || "error"));
-    if (ev.retryable_manual) {
-      msg.row.appendChild(el("div", "muted tiny", ev.kind === "timeout"
-        ? "No complete response arrived — the provider may still have processed it. Retry resends it once without duplicating it in history."
-        : "Retry resends the interrupted message once without duplicating it in history."));
-      const actions = el("div", "msg-actions");
-      const b = button("↻ RETRY", "btn btn-amber btn-tiny", () => { b.disabled = true; runChatTurn(ctx.sessionId, ctx.text, { retry: true }); });
-      actions.appendChild(b);
-      msg.row.appendChild(actions);
-    }
+    offerTurn(msg, ctx.sessionId, ev.turn);
   }
 }
 
@@ -1596,11 +1615,23 @@ const SLASH = {
   "/assimilate": () => showView("assimilation"),
   "/graph": (arg) => jumpToGraph(arg), "/unimatrix": (arg) => jumpToGraph(arg),
   "/approvals": () => showView("sentinel"), "/sentinel": () => showView("sentinel"),
-  "/resume": () => { showView("memory"); loadResume(); },
+  "/retry": () => slashTurn("retry"), "/restart": () => slashTurn("restart"),
+  "/resume": async () => {
+    if (await openTurn()) { slashTurn("resume"); return; }
+    showView("memory"); loadResume();
+  },
   "/settings": () => showView("settings"), "/providers": () => showView("settings"), "/models": () => showView("settings"),
   "/motion": () => setMotion(!effectiveReduced()),
   "/help": () => showHelp(),
 };
+async function openTurn() {
+  if (STATE.chatBusy || !STATE.currentSession) return null;
+  try { return (await api("/api/sessions/" + encodeURIComponent(STATE.currentSession))).turn; } catch { return null; }
+}
+async function slashTurn(action) {
+  if (await openTurn()) takeUpTurn(STATE.currentSession, action);
+  else toast("Nothing to " + action + ": the last turn completed or is still running.", "amber");
+}
 async function showHelp() {
   let aliases = {};
   try { aliases = (await api("/api/aliases")).aliases || {}; } catch { /* list local commands only */ }
@@ -2207,8 +2238,32 @@ async function refreshSettings() {
   g1.appendChild(el("h3", "sub-title", "Provider"));
   const info = el("div", "kv-grid");
   info.appendChild(kv("Environment provider", s.env_configured ? "configured" : "not configured", s.env_configured ? "" : "dim", s.env_model ? "model " + s.env_model : "UNIMATRIX_* / OPENCODE_* unset"));
-  info.appendChild(kv("Provider timeout", s.provider_timeout_seconds ? s.provider_timeout_seconds + " s" : "unresolved", "cyan"));
+  info.appendChild(kv("Provider timeout", s.provider_timeout_seconds ? s.provider_timeout_seconds + " s" : "unresolved", "cyan",
+    s.timeouts_env ? "from UNIMATRIX_PROVIDER_TIMEOUT, which wins over the setting below" : "longest silence"));
   g1.appendChild(info);
+  if (s.timeouts) {
+    const tGrid = el("div", "role-grid");
+    const known = new Set(Object.keys(s.timeouts.models));
+    for (const [name, p] of Object.entries(s.profiles || {})) for (const m of p.models || []) known.add(name + "/" + m);
+    for (const [key, label, low, high] of [...TIMEOUT_FIELDS, ...Array.from(known, (m) => [m, m + ": silence", 5, 600])]) {
+      const l = el("label", null, label + " (s)");
+      const inp = el("input");
+      const saved = key.includes("/") ? s.timeouts.models[key] : s.timeouts[key];
+      inp.type = "number";
+      inp.name = "timeout-" + key;
+      inp.min = String(low);
+      inp.max = String(high);
+      inp.step = "any";
+      inp.placeholder = "default";
+      inp.value = saved == null ? "" : String(saved);
+      inp.dataset.saved = inp.value;
+      l.appendChild(inp);
+      tGrid.appendChild(l);
+    }
+    g1.appendChild(tGrid);
+    g1.appendChild(el("p", "muted tiny", "Silence is the longest wait before or between parts of an answer; an answer that keeps " +
+      "coming is only ended by the total limit. Unanswered requests are never sent again by themselves. Empty means default."));
+  }
   const activeL = el("label", null, "Active profile");
   const active = el("select");
   active.name = "active";
@@ -2282,6 +2337,27 @@ async function refreshSettings() {
   g4.appendChild(el("p", "muted tiny", "Provider calls per Queen turn. The last two run tool-free to force a final report; an exhausted turn checkpoints and can be continued."));
   body.appendChild(g4);
 
+  const g6 = el("div", "settings-group");
+  g6.appendChild(el("h3", "sub-title", "Internet access (read-only)"));
+  const nL = el("label", null, "Queen and read-only drones");
+  const net = el("select");
+  net.name = "internet-access";
+  net.appendChild(el("option", null, "off")).value = "off";
+  net.appendChild(el("option", null, "on")).value = "on";
+  net.value = s.internet && s.internet.internetAccess ? "on" : "off";
+  nL.appendChild(net);
+  const uL = el("label", null, "Search service (SearXNG address, optional)");
+  const searx = el("input");
+  searx.type = "url";
+  searx.name = "internet-search-url";
+  searx.placeholder = "SearXNG address";
+  searx.value = (s.internet && s.internet.searxngUrl) || "";
+  uL.appendChild(searx);
+  g6.append(nL, uL);
+  g6.appendChild(el("p", "muted tiny", "Pages, GitHub, arXiv and Wikipedia work without a search service. Web content is " +
+    "treated as untrusted; no credential is ever sent."));
+  body.appendChild(g6);
+
   const g5 = el("div", "settings-group");
   g5.appendChild(el("h3", "sub-title", "Daily budgets (UTC day)"));
   g5.appendChild(el("p", "muted tiny", "Empty means off. A notice only informs; a hard limit refuses calls. " +
@@ -2301,6 +2377,20 @@ async function refreshSettings() {
   }
   g5.appendChild(bGrid);
   body.appendChild(g5);
+}
+
+const TIMEOUT_FIELDS = [["default", "Silence", 5, 600], ["connect", "Connection", 1, 60], ["deadline", "Total per request", 60, 3600]];
+function changedTimeouts(f) {
+  const out = {}, models = {};
+  for (const inp of $$("input[name^='timeout-']", f)) {
+    const text = inp.value.trim();
+    if (text === inp.dataset.saved && inp.checkValidity()) continue;
+    const key = inp.name.slice(8);
+    if (!inp.checkValidity()) throw new Error("Timeout " + key + ": " + inp.min + " to " + inp.max + " seconds, or empty for the default");
+    (key.includes("/") ? models : out)[key] = text === "" ? null : Number(text);
+  }
+  if (Object.keys(models).length) out.models = models;
+  return out;
 }
 
 /** Only what the operator changed here, so another interface's change survives. */
@@ -2333,10 +2423,15 @@ $("#settings-form").addEventListener("submit", async (e) => {
   const parsed = parseInt(f.elements["chat-max-steps"] ? f.elements["chat-max-steps"].value : "", 10);
   const out = await guarded(f, async () => {
     const budgets = changedBudgets(f);
+    const timeouts = changedTimeouts(f);
+    const net = s.internet || {}, internet = {};
+    const access = f.elements["internet-access"].value === "on", url = f.elements["internet-search-url"].value.trim() || null;
+    if (access !== !!net.internetAccess) internet.internetAccess = access;
+    if (url !== (net.searxngUrl || null)) internet.searxngUrl = url;
     if (Object.keys(budgets).length) STATE.limits = await post("/api/limits", budgets);
     return post("/api/settings", {
       active: f.elements.active ? (f.elements.active.value || null) : s.active,
-      profiles, roles,
+      profiles, roles, timeouts, internet,
       chat_max_steps: Number.isFinite(parsed) ? parsed : (s.chat_max_steps == null ? 24 : s.chat_max_steps),
     });
   });

@@ -494,7 +494,7 @@ def register_mission_tools(registry: Any, hub: MissionHub) -> None:
                           "sources": {"type": "array", "items": {"type": "string", "enum": ["harness"]},
                                       "description": "give the drones read-only access to the harness source, for "
                                                      "missions about The Collective itself (operator setting required)"}},
-                       "required": ["goal"]}, mission_deploy)
+                       "required": ["goal"]}, mission_deploy, changes=True)
     registry.register("mission_status", "Status of one mission (with drone results) or a list of recent missions.",
                       {"type": "object", "properties": {"mission_id": {"type": "string"}}}, mission_status)
     registry.register("mission_wait", "Wait (up to 300 s) for a running mission, then return its status.",
@@ -504,4 +504,4 @@ def register_mission_tools(registry: Any, hub: MissionHub) -> None:
     registry.register("mission_stop", "Stop a mission (in-flight drones are terminated and checkpointed).",
                       {"type": "object", "properties": {"mission_id": {"type": "string"},
                                                         "reason": {"type": "string"}},
-                       "required": ["mission_id"]}, mission_stop)
+                       "required": ["mission_id"]}, mission_stop, changes=True)

@@ -87,6 +87,36 @@ async function main() {
     return $(`#view-${name}`)?.classList.contains('active');
   };
 
+  // Scripted chat turns / session payloads for the open-turn checks below,
+  // fed through fetch so the app code under test (offerTurn, takeUpTurn, the
+  // slash commands, the settings form) is the real thing; recorded settings
+  // and chat posts are asserted on. Everything not scripted goes to the
+  // live server exactly as before.
+  const realFetch = win.fetch;
+  const chatPosts = [], settingsPosts = [];
+  let scriptedChat = null, scriptedSession = null;
+  win.fetch = (input, init) => {
+    const path = String(input);
+    if (init?.method === 'POST' && (path === '/api/chat' || path === '/api/settings')) {
+      const body = JSON.parse(init.body || '{}');
+      if (path === '/api/settings') settingsPosts.push(body);
+      else {
+        chatPosts.push(body);
+        if (scriptedChat || body.retry || body.continue || body.restart) {
+          const events = scriptedChat || [{ type: 'done', final: 'SUMMARY: taken up again' }];
+          scriptedChat = null;
+          return Promise.resolve(new Response(events.map(e => JSON.stringify(e)).join('\n') + '\n',
+            { status: 200, headers: { 'Content-Type': 'application/x-ndjson' } }));
+        }
+      }
+    }
+    if (init?.method !== 'POST' && scriptedSession && path.startsWith('/api/sessions/')) {
+      return Promise.resolve(new Response(JSON.stringify(scriptedSession),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }));
+    }
+    return realFetch(input, init);
+  };
+
   const linked = await waitFor(() => /synthetic|model/i.test(text('#app-shell')) && text('#tm-rss') && !/^—?$/.test(text('#tm-rss')));
   check('status bar shows live backend data (model, RSS)', linked, `rss=${text('#tm-rss')}`);
   check('token accepted (no TOKEN REJECTED)', !/TOKEN REJECTED/.test(text('#link-pill')), text('#link-pill'));
@@ -116,6 +146,39 @@ async function main() {
   check('Settings renders provider configuration', settings && /provider|model/i.test(settings), String(settings).slice(0, 160));
   const save = () => $('#settings-form').dispatchEvent(new win.Event('submit', { cancelable: true, bubbles: true }));
   const field = (k) => $(`#settings-form input[name="${k}"]`);
+  const formField = k => $(`#settings-form [name="${k}"]`);
+  check('settings shows the loaded timeout and internet values',
+    formField('timeout-default')?.value === '300' && formField('timeout-connect')?.value === '15'
+    && formField('timeout-deadline')?.value === '1800' && formField('internet-access')?.value === 'off'
+    && formField('internet-search-url')?.value === '',
+    `default=${formField('timeout-default')?.value} connect=${formField('timeout-connect')?.value} deadline=${formField('timeout-deadline')?.value} access=${formField('internet-access')?.value} url=${formField('internet-search-url')?.value}`);
+  formField('timeout-default').value = '120';
+  formField('internet-access').value = 'on';
+  formField('internet-search-url').value = 'http://127.0.0.1:8888';
+  let settingsBefore = settingsPosts.length;
+  let savedInput = formField('timeout-default');
+  save();
+  const sentSettings = await waitFor(() => settingsPosts.length > settingsBefore && settingsPosts.at(-1));
+  check('saving settings sends only the changed timeout and internet choice',
+    sentSettings && JSON.stringify(sentSettings.timeouts) === '{"default":120}'
+    && JSON.stringify(sentSettings.internet) === '{"internetAccess":true,"searxngUrl":"http://127.0.0.1:8888"}',
+    JSON.stringify(sentSettings && { timeouts: sentSettings.timeouts, internet: sentSettings.internet }));
+  // The form is rebuilt from the server after a save; a fresh input element
+  // (not just the values we typed) marks that refresh as landed.
+  const savedShown = await waitFor(() => formField('timeout-default') && formField('timeout-default') !== savedInput
+    && formField('timeout-default').value === '120' && formField('internet-access').value === 'on'
+    && formField('internet-search-url').value === 'http://127.0.0.1:8888');
+  check('the saved timeout and internet choice are shown again', savedShown,
+    `default=${formField('timeout-default')?.value} access=${formField('internet-access')?.value} url=${formField('internet-search-url')?.value}`);
+  settingsBefore = settingsPosts.length;
+  savedInput = formField('timeout-default');
+  save();
+  const sentUnchanged = await waitFor(() => settingsPosts.length > settingsBefore && settingsPosts.at(-1));
+  const unchangedShown = await waitFor(() => formField('timeout-default') && formField('timeout-default') !== savedInput);
+  check('saving with nothing changed sends no timeout or internet change',
+    sentUnchanged && unchangedShown && JSON.stringify(sentUnchanged.timeouts) === '{}' && JSON.stringify(sentUnchanged.internet) === '{}',
+    JSON.stringify(sentUnchanged && { timeouts: sentUnchanged.timeouts, internet: sentUnchanged.internet }));
+
   check('daily budgets: the Queen has no hard limit and a notice level',
     field('queenMaxTokensPerDay')?.value === '' && field('queenWarnTokensPerDay')?.value === '500000');
   field('globalMaxTokensPerDay').value = '60000';
@@ -136,6 +199,86 @@ async function main() {
   check('Queen chat streams a reply from the (synthetic) provider', reply, text('#messages').slice(-160));
   const sessions = await waitFor(() => $('#session-select')?.options.length > 0);
   check('chat created a session that the session list shows', sessions);
+
+  // Open turns: a budget/error event offers the turn's actions, unknown calls
+  // are named, reopening a session shows its open turn (or none), and the
+  // /retry, /resume, /restart slash commands act on the open turn.
+  const turnRow = label => [...win.document.querySelectorAll('#messages .msg-row')]
+    .filter(r => (r.querySelector('.msg-meta')?.textContent || '').includes(label)).at(-1);
+  const turnButtons = row => row ? [...row.querySelectorAll('.msg-actions button')].map(b => b.textContent.replace(/\s+/g, ' ').trim()) : [];
+  const sendChat = t => { $('#composer-text').value = t; $('#composer').dispatchEvent(new win.Event('submit', { cancelable: true, bubbles: true })); };
+  const pressTurnButton = (row, label) => [...(row?.querySelectorAll('.msg-actions button') || [])]
+    .find(b => b.textContent.includes(label))?.dispatchEvent(new win.MouseEvent('click', { bubbles: true }));
+  const idle = () => waitFor(() => !$('#chat-send').disabled);
+  const turnView = unknowns => ({ steps_used: 3, max_steps: 5, remaining: 2, usage: { prompt_tokens: 120, completion_tokens: 30 },
+    reason: 'step_budget', completed_calls: 2, unknown: unknowns, actions: ['retry', 'restart'] });
+
+  await idle();
+  const sessionId = $('#session-select').value;
+  scriptedChat = [{ type: 'started', session_id: sessionId, model: 'synthetic/model-a' },
+    { type: 'budget', message: 'Step budget exhausted.', steps_used: 3, max_steps: 5, turn: turnView([]) }];
+  sendChat('budget probe');
+  const budgetRow = await waitFor(() => turnRow('STEP BUDGET'));
+  check('a budget event offers exactly retry and restart, with the steps used',
+    budgetRow && JSON.stringify(turnButtons(budgetRow)) === JSON.stringify(['↻ RETRY', 'RESTART'])
+    && /Steps used 3 of 5/.test(budgetRow.textContent), budgetRow && turnButtons(budgetRow).join('|') + ' ' + budgetRow.textContent.slice(0, 120));
+  let postsBefore = chatPosts.length;
+  pressTurnButton(budgetRow, 'RETRY');
+  const retryPosted = await waitFor(() => chatPosts.length > postsBefore && chatPosts.at(-1));
+  check('pressing RETRY posts only retry:true and no user text',
+    retryPosted && retryPosted.text === '' && retryPosted.retry === true && !('continue' in retryPosted) && !('restart' in retryPosted)
+    && retryPosted.session_id === sessionId, JSON.stringify(retryPosted));
+  await idle();
+
+  scriptedChat = [{ type: 'started', session_id: sessionId, model: 'synthetic/model-a' },
+    { type: 'error', message: 'provider timed out', kind: 'timeout', timeout_seconds: 300,
+      turn: { ...turnView(['write_file', 'read_file']), steps_used: 24, max_steps: 24, remaining: 0, reason: 'timeout', actions: ['resume', 'restart'] } }];
+  sendChat('error probe');
+  const errorRow = await waitFor(() => turnRow('QUEEN ERROR'));
+  check('an error event offers exactly resume and restart, with the steps used',
+    errorRow && JSON.stringify(turnButtons(errorRow)) === JSON.stringify(['CONTINUE ▸', 'RESTART'])
+    && /Steps used 24 of 24/.test(errorRow.textContent), errorRow && turnButtons(errorRow).join('|') + ' ' + errorRow.textContent.slice(0, 120));
+  check('the calls whose outcome is unknown are named to the operator',
+    errorRow && /outcome unknown: write_file, read_file/.test(errorRow.textContent), errorRow?.textContent.slice(0, 180));
+  postsBefore = chatPosts.length;
+  pressTurnButton(errorRow, 'CONTINUE');
+  const resumePosted = await waitFor(() => chatPosts.length > postsBefore && chatPosts.at(-1));
+  check('pressing CONTINUE posts only continue:true and no user text',
+    resumePosted && resumePosted.text === '' && resumePosted.continue === true && !('retry' in resumePosted) && !('restart' in resumePosted)
+    && resumePosted.session_id === sessionId, JSON.stringify(resumePosted));
+  await idle();
+
+  scriptedSession = { id: sessionId, events: [{ type: 'user', text: 'open turn probe' }], turn: turnView(['read_file']) };
+  $('#session-select').dispatchEvent(new win.Event('change', { bubbles: true }));
+  const openRow = await waitFor(() => turnRow('OPEN TURN'));
+  check('opening a session whose turn is open shows the turn with its actions',
+    openRow && JSON.stringify(turnButtons(openRow)) === JSON.stringify(['↻ RETRY', 'RESTART'])
+    && /Steps used 3 of 5/.test(openRow.textContent) && /outcome unknown: read_file/.test(openRow.textContent),
+    openRow?.textContent.slice(0, 180));
+  scriptedSession = { ...scriptedSession, turn: null };
+  $('#session-select').dispatchEvent(new win.Event('change', { bubbles: true }));
+  const closed = await waitFor(() => text('#messages').includes('open turn probe') && !turnRow('OPEN TURN'));
+  check('opening a session whose turn is null shows no turn actions',
+    closed && !win.document.querySelector('#messages .msg-actions button'), text('#messages').slice(0, 160));
+
+  scriptedSession = { id: sessionId, events: [{ type: 'user', text: 'open turn probe' }], turn: turnView([]) };
+  for (const [cmd, flag] of [['/retry', 'retry'], ['/resume', 'continue'], ['/restart', 'restart']]) {
+    postsBefore = chatPosts.length;
+    sendChat(cmd);
+    const posted = await waitFor(() => chatPosts.length > postsBefore && chatPosts.at(-1));
+    check(`typed ${cmd} acts on the open turn: posts only ${flag}:true with no user text`,
+      posted && posted.text === '' && posted[flag] === true
+      && ['retry', 'continue', 'restart'].filter(m => posted[m] === true).length === 1 && posted.session_id === sessionId,
+      JSON.stringify(posted));
+    await idle();
+  }
+  scriptedSession = { ...scriptedSession, turn: null };
+  postsBefore = chatPosts.length;
+  sendChat('/retry');
+  await sleep(600);
+  check('typed /retry with no open turn posts nothing',
+    chatPosts.length === postsBefore && /Nothing to retry/.test(text('#toast-rack')), text('#toast-rack'));
+  scriptedSession = null;
 
   // Responsive behaviour that JavaScript controls (CSS layout needs a browser).
   const phone = await load(390);

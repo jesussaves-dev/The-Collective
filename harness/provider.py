@@ -21,10 +21,12 @@ messages or logs.
 
 from __future__ import annotations
 
+import http.client
 import json
 import math
 import os
 import socket
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -57,11 +59,11 @@ class ProviderError(Exception):
     """A provider request failed. ``status`` is the HTTP status if any.
 
     ``kind`` classifies the failure without leaking transport details:
-    ``timeout`` (no complete response within the socket timeout; the
-    provider may still have processed the request), ``connect`` (DNS or
-    connection refused — the request never reached the provider, so one
-    bounded retry is safe), ``http``, ``transport``, ``invalid_response``
-    or ``credential_echo``.
+    ``timeout`` (silence longer than the timeout, or the deadline; the
+    provider may still have processed the request), ``connect`` (no
+    connection was made: the request never reached the provider, so one
+    bounded retry is safe), ``cancelled``, ``http``, ``transport``,
+    ``invalid_response`` or ``credential_echo``.
     """
 
     def __init__(self, message: str, status: Optional[int] = None,
@@ -71,19 +73,36 @@ class ProviderError(Exception):
         self.kind = kind
 
 
-DEFAULT_TIMEOUT = 30.0
+def never_processed(exc: BaseException) -> bool:
+    """The failed request cannot have been answered, so it cost nothing: no
+    connection, a refusal by our own budget, or a refusal by the provider."""
+    status = getattr(exc, "status", None)
+    return getattr(exc, "kind", None) in ("connect", "budget") or (
+        isinstance(status, int) and 400 <= status < 500)
+
+
+# Three separate limits for one request:
+#   connect   until the connection stands; nothing has been sent, so this
+#             failure is free and the only one that is retried by itself
+#   timeout   the longest silence, before the first byte or between two parts
+#             of an answer; an answer that keeps arriving is not cut by it
+#   deadline  the longest one request may take, however active it is
+DEFAULT_TIMEOUT = 300.0
 MIN_TIMEOUT = 5.0
 MAX_TIMEOUT = 600.0
+DEFAULT_CONNECT_TIMEOUT = 15.0
+DEFAULT_DEADLINE = 1800.0
+MAX_RESPONSE_BYTES = 32 * 1024 * 1024
 _TIMEOUT_ENV = "UNIMATRIX_PROVIDER_TIMEOUT"
+_STREAM_ENV = "UNIMATRIX_PROVIDER_STREAM"
 _CONNECT_RETRY_DELAY = 0.5
 
 
 def resolve_timeout(value: Optional[float] = None,
                     environ: Optional[dict] = None) -> float:
-    """Effective socket timeout: explicit arg > env > default.
+    """Effective silence limit in seconds: explicit arg > env > default.
 
-    The value is a per-operation socket timeout (connect and each read),
-    in seconds, valid range 5..600.  An invalid env/explicit value raises
+    Valid range 5..600.  An invalid env/explicit value raises
     :class:`ProviderConfigError` (fail closed, never silently clamped).
     """
     raw: Any = value
@@ -113,14 +132,110 @@ def resolve_timeout(value: Optional[float] = None,
     return timeout
 
 
+class _ConnectFailed(OSError):
+    """No connection was made, so no request was sent."""
+
+    def __init__(self, cause: BaseException, seconds: float):
+        super().__init__(type(cause).__name__)
+        self.timed_out, self.seconds = isinstance(cause, TimeoutError), seconds
+
+
+class _Ended(OSError):
+    """The request was cancelled or passed its deadline while connecting."""
+
+
+class _Link:
+    """The connection of one request, and the watcher that ends it: a thread
+    blocked in a read notices neither a cancellation nor a deadline."""
+
+    def __init__(self, timeout: float, connect: float, deadline: float, cancel: Any = None,
+                 ends: Optional[float] = None):
+        self.timeout, self.connect, self.cancel = timeout, connect, cancel
+        self.deadline = deadline
+        self.ends = time.monotonic() + deadline if ends is None else ends  # of all attempts together
+        self.sock: Any = None
+        self.reason: Optional[str] = None
+        self._done = threading.Event()
+
+    def __enter__(self) -> "_Link":
+        threading.Thread(target=self._watch, daemon=True, name="provider-watch").start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self._done.set()
+
+    def _watch(self) -> None:
+        while not self._done.wait(0.1):
+            if self.cancel is not None and self.cancel.is_set():
+                self.reason = "cancelled"
+            elif time.monotonic() >= self.ends:
+                self.reason = "deadline"
+            else:
+                continue
+            if self.sock is not None:
+                try:  # not SSLSocket.shutdown: it takes TLS away under the reader
+                    socket.socket.shutdown(self.sock, socket.SHUT_RDWR)
+                except OSError:
+                    pass
+            return
+
+    def attach(self, sock: Any) -> None:
+        self.sock = sock
+        if self.reason:
+            raise _Ended(self.reason)
+        sock.settimeout(self.timeout)
+
+    def connection(self, base: type) -> type:
+        link = self
+
+        class Connection(base):
+            def connect(self):
+                self.timeout = max(0.1, min(link.connect, link.ends - time.monotonic()))
+                try:
+                    super().connect()
+                except OSError as exc:
+                    raise _ConnectFailed(exc, self.timeout) from None
+                link.attach(self.sock)
+
+        return Connection
+
+    def handlers(self) -> list:
+        link = self
+
+        class HTTP(urllib.request.HTTPHandler):
+            def http_open(self, req):
+                return self.do_open(link.connection(http.client.HTTPConnection), req)
+
+        class HTTPS(urllib.request.HTTPSHandler):
+            def https_open(self, req):
+                return self.do_open(link.connection(http.client.HTTPSConnection), req)
+
+        return [HTTP(), HTTPS()]
+
+    def error(self, exc: BaseException, received: int) -> ProviderError:
+        if self.reason == "cancelled":
+            return ProviderError("cancelled while the provider was answering (it may still have "
+                                 "processed the request)", kind="cancelled")
+        if self.reason == "deadline":
+            return ProviderError(f"provider request stopped after {self.deadline:g}s, the longest one request "
+                                 "may take (the provider may still have processed it)", kind="timeout")
+        if received and isinstance(getattr(exc, "reason", exc), TimeoutError):
+            return ProviderError(f"provider request timed out after {self.timeout:g}s of silence in the middle of "
+                                 "an answer (the provider may still have processed the request)", kind="timeout")
+        return _classify_transport_error(exc, self.timeout)
+
+
 def _classify_transport_error(exc: BaseException, timeout: float) -> ProviderError:
     """Map a transport exception to a sanitized ProviderError by type only.
 
     Exception text is never interpolated: it may embed the Authorization
-    header.  ``connect`` failures (refused/DNS) mean the request never
-    reached the provider — the only kind safe to retry automatically.
+    header.  ``connect`` failures mean the request never reached the
+    provider — the only kind safe to retry automatically.
     """
     reason = getattr(exc, "reason", exc)
+    if isinstance(reason, _ConnectFailed) and reason.timed_out:
+        return ProviderError(f"no connection to the provider within {reason.seconds:g}s; nothing was sent",
+                             kind="connect")
     if isinstance(reason, (TimeoutError, socket.timeout)):
         return ProviderError(
             f"provider request timed out after {timeout:g}s with no "
@@ -128,14 +243,80 @@ def _classify_transport_error(exc: BaseException, timeout: float) -> ProviderErr
             "the request)",
             kind="timeout",
         )
-    if isinstance(reason, (ConnectionRefusedError, socket.gaierror)):
+    if isinstance(reason, (_ConnectFailed, ConnectionRefusedError, socket.gaierror)):
+        what = "" if type(reason) is not _ConnectFailed or str(reason) in ("ConnectionRefusedError", "gaierror") \
+            else f": {reason}"
         return ProviderError(
-            "provider could not be reached (connection refused or DNS failure)",
+            "provider could not be reached (connection refused or DNS failure)" if not what else
+            f"provider could not be reached{what}; nothing was sent",
             kind="connect",
         )
     return ProviderError(
         f"provider transport failed ({type(exc).__name__})", kind="transport"
     )
+
+
+class _Stream:
+    """Puts the chunks of a streamed completion together into the response a
+    non-streaming request would have returned."""
+
+    def __init__(self) -> None:
+        self.out: dict[str, Any] = {}
+        self.text: list = []
+        self.calls: dict[Any, dict] = {}
+        self.finish: Optional[str] = None
+        self.done = False
+
+    def feed(self, data: str) -> None:
+        if data.strip() == "[DONE]":
+            self.done = True
+            return
+        try:
+            chunk = json.loads(data)
+        except ValueError:
+            raise ProviderError("provider returned an invalid stream", kind="invalid_response") from None
+        if not isinstance(chunk, dict):
+            return
+        if chunk.get("error"):
+            raise ProviderError("provider reported an error while answering")
+        for key in ("model", "usage", "cost", "context_window", "context_length", "max_context_length"):
+            if chunk.get(key) is not None:
+                self.out[key] = chunk[key]
+        choices = chunk.get("choices")
+        choice = choices[0] if isinstance(choices, list) and choices else None
+        if not isinstance(choice, dict):
+            return
+        if choice.get("finish_reason"):
+            self.finish = str(choice["finish_reason"])
+        delta = choice.get("delta") or choice.get("message")
+        if not isinstance(delta, dict):
+            return
+        if isinstance(delta.get("content"), str):
+            self.text.append(delta["content"])
+        for part in delta.get("tool_calls") or []:
+            if isinstance(part, dict):
+                self._call(part)
+
+    def _call(self, part: dict) -> None:
+        key = part.get("index")
+        if key is None:  # not every provider numbers them: a new id is a new call
+            key = part.get("id") or (next(reversed(self.calls)) if self.calls else 0)
+        call = self.calls.setdefault(key, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+        fn = part.get("function") if isinstance(part.get("function"), dict) else {}
+        call["id"] = call["id"] or str(part.get("id") or "")
+        call["function"]["name"] = call["function"]["name"] or str(fn.get("name") or "")
+        args = fn.get("arguments")
+        if args is not None:
+            call["function"]["arguments"] += args if isinstance(args, str) else json.dumps(args)
+
+    def response(self) -> dict:
+        if not self.done and self.finish is None:
+            raise ProviderError("the provider closed the connection before its answer was complete "
+                                "(it may still have processed the request)")
+        message: dict[str, Any] = {"role": "assistant", "content": "".join(self.text) if self.text else None}
+        if self.calls:
+            message["tool_calls"] = list(self.calls.values())
+        return {**self.out, "choices": [{"message": message, "finish_reason": self.finish}]}
 
 
 @dataclass
@@ -238,10 +419,10 @@ def offline(environ=None) -> bool:
         str(env.get("UNIMATRIX_BASE_URL") or "").strip())
 
 
-def open_url(req: urllib.request.Request, timeout: float):
+def open_url(req: urllib.request.Request, timeout: float, link: Optional[_Link] = None):
     """The one way out to a provider. Offline, anything but loopback is
     refused here, before a connection is made, and no proxy is used."""
-    handlers: list = [_NoCrossOriginRedirect()]
+    handlers: list = [_NoCrossOriginRedirect(), *(link.handlers() if link else ())]
     if offline():
         if not is_loopback(req.full_url):
             raise ProviderError("offline: refused to contact a provider that is not on this machine "
@@ -405,12 +586,19 @@ class Provider:
         transport: Optional[Transport] = None,
         timeout: Optional[float] = None,
         environ: Optional[dict] = None,
+        connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
+        deadline: float = DEFAULT_DEADLINE,
     ):
         self.base_url, self.api_key, self.model = load_config(
             api_key=api_key, model=model, base_url=base_url, environ=environ
         )
         self.transport = transport
         self.timeout = resolve_timeout(timeout, environ)
+        self.connect_timeout, self.deadline = connect_timeout, deadline
+        self.cancel_event: Any = None   # ends a request that is under way
+        self.received = 0               # bytes of the answer so far, for display
+        self._ends: Optional[float] = None  # when the request under way must be over
+        self.stream = str(os.environ.get(_STREAM_ENV) or "").lower() not in ("0", "off", "no", "false")
         self.session_header = None
 
     @classmethod
@@ -422,11 +610,24 @@ class Provider:
 
     # -- transport ------------------------------------------------------
     def _default_transport(self, request: dict, timeout: float) -> dict:
-        url = f"{self.base_url}/chat/completions"
-        body = json.dumps(request).encode("utf-8")
+        """Streams, so that an answer that is being written can be told from
+        silence. A provider that refuses a streaming request (an unprocessed,
+        unbilled 4xx) is asked again without."""
+        if self.stream:
+            try:
+                return self._post({**request, "stream": True, "stream_options": {"include_usage": True}}, timeout)
+            except ProviderError as exc:
+                if exc.status not in (400, 415, 422):
+                    raise
+            answer = self._post(request, timeout)
+            self.stream = False
+            return answer
+        return self._post(request, timeout)
+
+    def _post(self, request: dict, timeout: float) -> dict:
         req = urllib.request.Request(
-            url,
-            data=body,
+            f"{self.base_url}/chat/completions",
+            data=json.dumps(request).encode("utf-8"),
             method="POST",
             headers={
                 "Content-Type": "application/json",
@@ -436,24 +637,57 @@ class Provider:
         )
         if self.base_url == DEFAULT_BASE_URL and self.session_header:
             req.add_header("x-opencode-session", self.session_header)
-        try:
-            with open_url(req, timeout) as resp:
-                raw = resp.read().decode("utf-8")
-        except ProviderError:
-            raise
-        except urllib.error.HTTPError as exc:
-            raise ProviderError(
-                f"provider HTTP error {exc.code}", status=exc.code, kind="http",
-            ) from None
-        except Exception as exc:  # never interpolate: may embed the header value
-            raise _classify_transport_error(exc, timeout) from None
-        try:
-            parsed = json.loads(raw) if raw else {}
-        except json.JSONDecodeError:
-            raise ProviderError("provider returned invalid JSON") from None
+        self.received = 0
+        with _Link(timeout, self.connect_timeout, self.deadline, self.cancel_event, self._ends) as link:
+            try:
+                with open_url(req, timeout, link) as resp:
+                    if resp.headers.get_content_type() == "text/event-stream":
+                        parsed: Any = self._read_stream(resp)
+                    else:
+                        parsed = self._read_json(resp)
+            except urllib.error.HTTPError as exc:
+                raise ProviderError(
+                    f"provider HTTP error {exc.code}", status=exc.code, kind="http",
+                ) from None
+            except ProviderError as exc:
+                raise (link.error(exc, self.received) if link.reason else exc) from None
+            except Exception as exc:  # never interpolate: may embed the header value
+                raise link.error(exc, self.received) from None
         if not isinstance(parsed, dict):
             raise ProviderError("provider returned a non-object JSON response")
         return parsed
+
+    def _count(self, data: bytes) -> bytes:
+        self.received += len(data)
+        if self.received > MAX_RESPONSE_BYTES:
+            raise ProviderError("provider response is too large")
+        return data
+
+    def _read_json(self, resp) -> Any:
+        parts = []
+        while chunk := self._count(resp.read1(65536)):
+            parts.append(chunk)
+        if resp.length:  # http.client does not report a short body to read1()
+            raise ProviderError("the provider closed the connection before its answer was complete "
+                                "(it may still have processed the request)")
+        try:
+            return json.loads(b"".join(parts).decode("utf-8"))
+        except ValueError:
+            raise ProviderError("provider returned invalid JSON") from None
+
+    def _read_stream(self, resp) -> dict:
+        stream, data = _Stream(), []
+        while not stream.done:
+            line = self._count(resp.readline(MAX_RESPONSE_BYTES))
+            text = line.decode("utf-8", "replace").rstrip("\r\n")
+            if text.startswith("data:"):
+                data.append(text[5:].removeprefix(" "))
+            elif not text and data:  # a blank line or the end of the stream
+                stream.feed("\n".join(data))
+                data = []
+            if not line:
+                break
+        return stream.response()
 
     # -- completion -----------------------------------------------------
     def complete(
@@ -480,12 +714,15 @@ class Provider:
         # billable call.  Read timeouts and HTTP errors are never
         # auto-retried (the provider may have processed the request).
         response: Optional[dict] = None
+        self._ends = time.monotonic() + self.deadline
+        again = lambda kind: (kind == "connect" and attempt == 0  # noqa: E731
+                              and time.monotonic() + _CONNECT_RETRY_DELAY < self._ends)
         for attempt in range(2):
             try:
                 response = transport(request, self.timeout)
                 break
             except ProviderError as exc:
-                if exc.kind == "connect" and attempt == 0:
+                if again(exc.kind):
                     time.sleep(_CONNECT_RETRY_DELAY)
                     continue
                 raise
@@ -495,7 +732,7 @@ class Provider:
                 ) from None
             except Exception as exc:  # transport failure; never leak the key
                 classified = _classify_transport_error(exc, self.timeout)
-                if classified.kind == "connect" and attempt == 0:
+                if again(classified.kind):
                     time.sleep(_CONNECT_RETRY_DELAY)
                     continue
                 raise classified from None

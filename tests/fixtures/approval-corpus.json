@@ -1722,6 +1722,63 @@
    "kind": "command",
    "text": "rg swarm tests/",
    "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "echo '{\"globalMaxTokensPerDay\": 999999}' > borg-settings.json",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "cp /tmp/settings.json borg-settings.json",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "unimatrix internet on",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "unimatrix internet on --search-url http://x",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "unimatrix internet",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "unimatrix internet check",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "unimatrix internet off",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "unimatrix internet --search-url https://x.example",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "unimatrix internet --search-url https://x.example on",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
   }
  ]
 }

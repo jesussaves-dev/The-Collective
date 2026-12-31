@@ -113,6 +113,10 @@ New settings after migration (all optional): `globalMaxCostUsdPerDay`,
 than a daily limit once (a person, in a terminal). `brain swarm recover [--run]` lists or continues
 missions whose runner ended.
 
+`unimatrix timeouts` shows and changes the provider timeouts, `unimatrix internet on|off|check` the internet tools.
+For general web search, run [SearXNG](https://docs.searxng.org) on this machine with its JSON format enabled, then
+`unimatrix internet --search-url http://127.0.0.1:8888`.
+
 ## Rollback
 
 Stop the candidate and its drones. Preserve its entire data tree separately,

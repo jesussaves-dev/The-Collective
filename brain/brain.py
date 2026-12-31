@@ -3879,7 +3879,7 @@ _S_SAFE_GIT_READ_SUBCMDS = frozenset({
     "ls-files", "ls-tree", "blame", "cat-file", "merge-base", "shortlog",
     "grep",
 })
-_S_SELF_GRANT_RE = _lazy_re(r"\bswarm\s+(?:approve|reject|resume|recover|deploy|run|dispatch|stop|cancel|extend|set-limits)\b|\bbudget-grants\b|\bdrones?\s+approve\b"
+_S_SELF_GRANT_RE = _lazy_re(r"\bswarm\s+(?:approve|reject|resume|recover|deploy|run|dispatch|stop|cancel|extend|set-limits)\b|\bbudget-grants\b|\bborg-settings\b|\bunimatrix\b[^|;&\n]*\binternet\b[^|;&\n]*(?:\bon\b|--s)|\bdrones?\s+approve\b"
                               r"|/drones\s+(?:approve|reject|resume|stop|cancel|retry)\b|\bswarm\s+\$"
                               # a mission verb the shell builds at run time: substitution, glob, brace, xargs
                               r"|\bbrain\b[^|;&\n]*\bswarm\s+[^\s|;&]*[`$*?\[{]|\bxargs\b[^|;&\n]*\bswarm\b", re.I)
@@ -5051,24 +5051,50 @@ _BORG_DEFAULTS = {"autonomy": True, "maxConcurrency": 3, "maxDispatches": 12, "m
                   "queenMaxCostUsdPerDay": None, "queenMaxTokensPerDay": None,
                   "queenWarnCostUsdPerDay": None, "queenWarnTokensPerDay": 500_000,
                   "allowUnmeteredDrones": False, "allowHarnessSource": False,
+                  "internetAccess": False, "searxngUrl": None,
                   "subscriptionProviders": ["opencode-go"], "tokenPrices": {}}
 _BORG_EXECUTORS = ("omp", "unimatrix")
 _BORG_SANDBOX = ("auto", "off")
+
+
+def _search_url_ok(url):
+    """A SearXNG address: https, or http on this machine or to a private
+    address of the local network, as a number; nothing secret in it."""
+    import ipaddress
+    from urllib.parse import urlsplit
+    local = ("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "::1/128", "fc00::/7")
+    try:
+        parts = urlsplit(url) if isinstance(url, str) and len(url) <= 500 and not re.search(r"\s", url) else None
+        if not (parts and parts.hostname and parts.port != 0 and parts.username is None and not parts.query
+                and not parts.fragment):
+            return False
+        if parts.scheme == "https" or parts.scheme == "http" and parts.hostname == "localhost":
+            return True
+        address = ipaddress.ip_address(parts.hostname)
+        return parts.scheme == "http" and any(address in ipaddress.ip_network(net) for net in local)
+    except ValueError:
+        return False
 
 
 def borg_settings(store=None):
     """Mission defaults + limits. Same file and integer clamps as the OMP
     extension's loadBorgSettings (index/borg-settings.json); this side adds
     spending limits, retries, drone executor and drone timeout. Malformed
-    values fall back to defaults (never to "unlimited")."""
+    values fall back to defaults, except the daily limits: a limit that is
+    not a valid number stops the calls it was for, and a file that cannot be
+    read stops the drones ("limitsProblem" says why). The Queen, who has no
+    limit by default, stays usable then, so that she can help to repair it."""
     store = Path(store) if store is not None else swarm_store_dir()
     out = dict(_BORG_DEFAULTS)
+    broken = {}
     try:
-        raw = json.loads((store.parent / "borg-settings.json").read_text())
-    except (OSError, ValueError):
+        raw = json.loads((store.parent / "borg-settings.json").read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("not an object")
+    except FileNotFoundError:
         raw = {}
-    if not isinstance(raw, dict):
-        raw = {}
+    except (OSError, ValueError, RecursionError):
+        raw, broken["global"] = {}, "borg-settings.json cannot be read"
 
     def num(key, lo, hi):
         v = raw.get(key)
@@ -5096,9 +5122,16 @@ def borg_settings(store=None):
         v = raw.get(f"{pool}MaxCostUsdPerDay")
         if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0:
             out[f"{pool}MaxCostUsdPerDay"] = float(v)
+        elif v is not None:
+            broken[pool] = f"{pool}MaxCostUsdPerDay in borg-settings.json is not a valid limit"
         v = raw.get(f"{pool}MaxTokensPerDay")
-        if isinstance(v, int) and not isinstance(v, bool) and v > 0:
-            out[f"{pool}MaxTokensPerDay"] = v
+        if type(v) in (int, float) and math.isfinite(v) and v > 0 and v == int(v):
+            out[f"{pool}MaxTokensPerDay"] = int(v)
+        elif v is not None:
+            broken[pool] = f"{pool}MaxTokensPerDay in borg-settings.json is not a valid limit"
+        if pool in broken:
+            out.update({f"{pool}MaxCostUsdPerDay": 0.0, f"{pool}MaxTokensPerDay": 1})
+    out["limitsProblem"] = broken
     # Notice levels: they inform and never refuse. null or 0 turns one off.
     for key, kinds in (("queenWarnTokensPerDay", (int,)), ("queenWarnCostUsdPerDay", (int, float))):
         v = raw.get(key, out[key])
@@ -5106,6 +5139,9 @@ def borg_settings(store=None):
             out[key] = v or None
     out["allowUnmeteredDrones"] = raw.get("allowUnmeteredDrones") is True
     out["autoResumeMissions"] = raw.get("autoResumeMissions") is not False
+    # Operator opt-in: read-only web tools (harness/internet.py).
+    out["internetAccess"] = raw.get("internetAccess") is True
+    out["searxngUrl"] = raw["searxngUrl"] if _search_url_ok(raw.get("searxngUrl")) else None
     # Operator opt-in: self-assessment missions may read (never write) the
     # harness source through the drones' file tools (harness/source_access.py).
     out["allowHarnessSource"] = raw.get("allowHarnessSource") is True
@@ -5590,6 +5626,27 @@ def budget_limits_set(store, changes):
         whole = "Tokens" in k
         if v is not None and not (type(v) in ((int,) if whole else (int, float)) and 0 < v <= (10 ** 12 if whole else 10 ** 6)):
             return no(f"{k} must be {'a whole number' if whole else 'a number'} above 0, or off")
+    why = _borg_settings_change(store, changes)
+    return no(why) if why else (0, {"ok": True, "limits": budget_limits(store)})
+
+
+def internet_set(store, changes):
+    """HUMAN-ONLY: `internetAccess` (bool) and `searxngUrl` (None: none).
+    Callers: `unimatrix internet` in a terminal and the web settings."""
+    no = lambda why: (2, {"ok": False, "reason": why})  # noqa: E731
+    if not isinstance(changes, dict) or not changes or set(changes) - {"internetAccess", "searxngUrl"}:
+        return no("give internetAccess or searxngUrl")
+    if type(changes.get("internetAccess", False)) is not bool:
+        return no("internetAccess is on or off")
+    if changes.get("searxngUrl") is not None and not _search_url_ok(changes["searxngUrl"]):
+        return no("the search address must be https://, or http:// with a private network address (such as 192.168.1.5), without a login or query")
+    why = _borg_settings_change(store, changes)
+    st = borg_settings(store)
+    return no(why) if why else (0, {"ok": True, "internetAccess": st["internetAccess"], "searxngUrl": st["searxngUrl"]})
+
+
+def _borg_settings_change(store, changes):
+    """Writes some settings; why it was not possible, or None."""
     store = Path(store)
     path = (store.parent / "borg-settings.json").resolve()
     try:
@@ -5602,18 +5659,18 @@ def budget_limits_set(store, changes):
                 raise ValueError("not an object")
             raw.update(changes)
             # The replacement must stay readable for the others who use it:
-            # settings that cannot be read are settings without limits.
+            # settings that cannot be read stop the drones.
             old = path.stat() if path.exists() else None
             if old and old.st_uid != os.geteuid():
-                return no("borg-settings.json belongs to another user; change it as that user")
+                return ("borg-settings.json belongs to another user; change it as that user")
             atomic_write(path, json.dumps(raw, indent=2) + "\n")
             if old:
                 os.chmod(path, old.st_mode & 0o777)
     except _QueenLockUnavailable as e:
-        return no(f"mission store busy: {e}")
+        return f"mission store busy: {e}"
     except (OSError, ValueError) as e:
-        return no(f"borg-settings.json was not changed: it cannot be read or written ({type(e).__name__})")
-    return 0, {"ok": True, "limits": budget_limits(store)}
+        return f"borg-settings.json was not changed: it cannot be read or written ({type(e).__name__})"
+    return None
 
 
 def queen_chat_reserve(store, prompt_tokens, completion_tokens, provider=None, model=None):
@@ -5636,6 +5693,8 @@ def queen_chat_reserve(store, prompt_tokens, completion_tokens, provider=None, m
         return {"ok": True, "id": rid if written else None, "completionTokens": None}
     try:
         with _SwarmLock(store):
+            if "queen" in st["limitsProblem"]:
+                return no(f"{st['limitsProblem']['queen']}; correct it with `brain swarm set-limits`.")
             day = _day_limits(store, st, pool="queen")
             max_tokens, max_cost, scan = day["tokens"], day["usd"], day["scan"]
             opened = scan["queenOpen"].values()
@@ -5834,6 +5893,9 @@ def _token_budget(sw, task, store):
 
 def _global_refusal(sw, store, role="builder"):
     st = borg_settings(store)
+    if "global" in st["limitsProblem"]:
+        return _refuse("cost", f"{st['limitsProblem']['global']}; drones wait until the operator corrects it "
+                               "(`brain swarm limits`).")
     day_cost = st["globalMaxCostUsdPerDay"]
     limited = any(x is not None for x in (day_cost, st["globalMaxTokensPerDay"],
                                          sw.get("maxCostUsd"), sw.get("maxTokens")))
@@ -7614,12 +7676,8 @@ def _limits_command(a, store):
         if a.json:
             print(json.dumps({"limits": now, "today": u}))
             return 0
-        path = store.parent / "borg-settings.json"
-        try:
-            if path.exists() and not isinstance(json.loads(path.read_text()), dict):
-                raise ValueError
-        except (OSError, ValueError):
-            print(f"WARNING: {path} cannot be read; the values below are the defaults, without limits for drones.")
+        for pool, why in borg_settings(store)["limitsProblem"].items():
+            print(f"WARNING: {why}: calls of {'the Queen' if pool == 'queen' else 'drones'} are refused until it is corrected.")
         print("Daily budgets (UTC day), the same for OMP, terminal and web:")
         for k, label in _BUDGET_KEYS.items():
             print(f"  {label:<30}{show(k, now[k])}")
