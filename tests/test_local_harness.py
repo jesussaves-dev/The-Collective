@@ -122,6 +122,9 @@ class _ExternalBrain:
     def _usage_totals(self, sw):
         return {}
 
+    def ungranted(self, sw):
+        return []
+
     def _is_live_owner(self, t):
         return t.get("status") == "running"
 

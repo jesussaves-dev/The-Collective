@@ -2149,7 +2149,7 @@ def _find_quote(source, quote, hint=None):
         form = source.bare() if bare else source.forms[0]
         for q in forms:
             if bare:
-                q = re.sub(r"^(?:#+|//+|/\*+)\s+(?=[A-Za-z])", "", q)  # not `>` or `*`: operators
+                q = re.sub(r"^(?:#+|//+|/\*+|--|;+)\s+(?=[A-Za-z])", "", q)
             if not q:
                 continue
             whole, cut = [(q, True, True)], _pieces(q)
@@ -2171,8 +2171,9 @@ def _find_quote(source, quote, hint=None):
                     return True, line, ""
     if unsure:
         return None, *unsure
-    if source.differs_in_marks(quote):
-        return None, None, "its spacing or emphasis differs from the source"
+    operator = re.match(r"(?:>+|\*+)\s+(?=\w)", quote)  # or the mark of a quoted line or a comment
+    if source.differs_in_marks(quote) or operator and _places(source.bare()[0], quote[operator.end():], True, True):
+        return None, None, "its spacing, emphasis or first mark differs from the source"
     flat = source.forms[0][0]
     parts = quote.split('"')
     spans = [s.strip() for s in parts[0::2] if any(c.isalnum() for c in s)]
@@ -2341,7 +2342,7 @@ def _read_cited(real):
 
 def _tracked(root):
     names = _source_git(root, "ls-files", "-z") or b""
-    return [n for n in names.decode("utf-8", "surrogateescape").split("\0") if n and not _CREDENTIAL_NAME.search(n)]
+    return [n for n in names.decode("utf-8", "replace").split("\0") if n and not _CREDENTIAL_NAME.search(n)]
 
 
 def _check_file(r, files):
@@ -2389,14 +2390,16 @@ def _check_command(r, commands):
         raise _NotRead(None, "nothing is quoted")
     if not r["command"]:
         raise _NotRead(None, "no command is named")
-    # Run by a shell line that does more: after `cd x &&`, before `2>&1` or a pipe.
-    part = re.compile(r"(?:^|[;&|(])\s*(?:\w+=\S*\s+){0,9}" + re.escape(r["command"]) + r"\s*(?:$|[;&|)]|\d?>)")
+    # Run by a shell line that does more, where nothing else can have printed
+    # the words: after `cd x &&`, before `2>&1` or a pipe that shows less.
+    word = r"[^\s;&|#<>\"'`$()]+"
+    part = re.compile(rf"(?:(?:cd|export) {word}\s*(?:&&|;)\s*)*(?:\w+=(?:{word})?\s+)*(?:time\s+|timeout {word}\s+)?"
+                      + re.escape(r["command"])
+                      + r"(?:\s*2>&1)?(?:\s*\|\s*(?:tail|head|grep)\b[^;&|`$()<>]*)*(?:\s*\|\|\s*true)?")
     ran, longer, others = [], [], []
     for command, code, output in reversed(commands):
         flat = " ".join(command.split())
-        m = part.search(flat)
-        within = m and not any(flat[:m.start()].count(q) % 2 for q in "\"'")
-        (ran if flat == r["command"] else longer if within else others).append((flat, code, output))
+        (ran if flat == r["command"] else longer if part.fullmatch(flat) else others).append((flat, code, output))
     unsure = None
     for flat, code, output in [*ran, *longer, *others]:
         ok, _line, why = _find_quote(_Quotable(output.encode("utf-8", "replace")), r["quote"])
@@ -2405,7 +2408,7 @@ def _check_command(r, commands):
             unsure = unsure or "another command printed these words" + shown
         elif ok:
             r.update(authentic=True, output=sha(output))
-            if isinstance(code, int):
+            if isinstance(code, int) and (flat == r["command"] or "|" not in flat):  # a pipe ends with another's code
                 r["exit"] = code
             if flat != r["command"]:
                 r["why"] = "as part of a longer command" + shown
@@ -2611,9 +2614,9 @@ def _open_to_recheck(root, real):
     if root == home or root in home.parents or not real.is_relative_to(root):
         return False
     hidden = root.is_relative_to(home) and any(p.startswith(".") for p in root.relative_to(home).parts)
-    if hidden and not (root / ".git").exists():  # a worktree or a repository of settings may be hidden
+    if hidden and not (root / ".git").is_file():  # a worktree may lie in a hidden directory
         return False
-    return not _CREDENTIAL_NAME.search(real.relative_to(root).as_posix())
+    return not _CREDENTIAL_NAME.search(f"{root.name}/{real.relative_to(root).as_posix()}")
 
 
 def _still_holds(r):
@@ -7049,7 +7052,8 @@ def _queen_unreviewed(waves):
 
 
 _UNSUPPORTED = _lazy_re(r"[\s*_#`-]{0,12}UNSUPPORTED\s{0,4}:[\s*_`]{0,8}(?=[\w.-]{1,120}#\d)", re.I)
-_RECEIPT_REF = _lazy_re(r"([\w.-]{0,120})#(\d{1,4})\b[^\w#]{0,8}(?:(?:and|or)[^\w#]{1,4}(?=[\w.-]{0,120}#\d))?")
+_RECEIPT_REF = _lazy_re(r"(?:([\w.-]{0,120})#|(?=\d{1,4}\s?(?:[,:;)]|$)))(\d{1,4})\b(?:\s?[-\u2013]\s?#?(\d{1,4})\b)?"
+                        r"[^\w#]{0,8}(?:(?:and|or)[^\w#]{1,4}(?=[\w.-]{0,120}#\d|\d{1,4}\s?(?:[,:;)]|$)))?")
 
 
 def _review_verdict(task):
@@ -7074,9 +7078,9 @@ def _unsupported(sw, task):
         line = line.strip()
         m = _UNSUPPORTED.match(line)
         named, last, at = [], "", m.end() if m else 0
-        while m and (ref := _RECEIPT_REF.match(line, at)):  # `T1#1, #2 and T2#1 why`
-            last, at = ref[1] or last, ref.end()
-            named.append((last, int(ref[2])))
+        while m and (ref := _RECEIPT_REF.match(line, at)):  # `T1#1, #2 and T2#1-3: why`
+            last, at, first = ref[1] or last, ref.end(), int(ref[2])
+            named.extend((last, n) for n in range(first, min(int(ref[3] or first), first + _RECEIPTS_MAX) + 1))
         out.update({key: line[at:].strip()[:200] for key in named if key[0] in ids})
     return out
 

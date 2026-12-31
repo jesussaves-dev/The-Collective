@@ -57,7 +57,8 @@ spellings of the same value can trigger false alarms.
 ## Evidence receipts
 
 `brain remember|capture|update --evidence 'path:line "exact words"'` compares the
-words with the file and refuses the note if they are not there. The note then
+words with the file and refuses the note if they are not there now; words that are
+only in the committed version are refused too. The note then
 ends with a section `## Evidence`: one readable line per quotation and a
 ```` ```json receipts ```` block, one JSON object per line. Only the check writes
 that block; one that comes with a note's text is removed. Fields (`v: 1`):

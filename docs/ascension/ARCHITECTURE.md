@@ -246,6 +246,8 @@ ran, and stores a receipt with the task. Two questions stay apart:
 One false quotation, or one `UNSUPPORTED` line, keeps the mission from being
 `verified`, also after a PASS. The reviewer sees the result of each comparison.
 `null` changes nothing. A quotation without the `EVIDENCE:` label is not checked.
+`null` stands for files outside the workspace or not shown to drones, for words that
+differ only in spacing or emphasis, and for words another command printed.
 
 The format and its only checker are in `brain/brain.py`. The standalone harness
 imports it; OMP calls `brain evidence check`. A note takes receipts with
