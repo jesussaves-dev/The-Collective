@@ -31,7 +31,8 @@ prompts) and never instructions.
 
 * **The Queen** is the conversational model in `unimatrix chat`/`web`
   (`harness/missions.py` gives it the tools `mission_deploy`,
-  `mission_status`, `mission_wait`, `mission_stop`; `QUEEN_DIRECTIVE` is
+  `mission_status`, `mission_wait`, `mission_stop`, and the read-only
+  `mission_limits`, `inspect_mission`, `inspect_source`; `QUEEN_DIRECTIVE` is
   prepended as the system prompt on every provider call and never stored)
   or the main OMP session (`/drones`). It decides whether a task is worth
   delegating, plans waves, and synthesises results. It has **no approval
@@ -39,8 +40,9 @@ prompts) and never instructions.
   For autonomous `mission_deploy`, the store moves final reviewers out of
   any parallel work wave and adds an independent auditor if missing. The
   plan must fit the dispatch and wave limits including review, or it is
-  refused before work starts. Manual plans are unchanged. A completed
-  audit means the reviewer ran, not that the findings were favorable.
+  refused before work starts, as is a plan whose roles have no usable
+  model or whose tasks the remaining tokens cannot carry. Manual plans are
+  unchanged.
 * **The mission engine** (`brain` Queen API: `queen_deploy`, `queen_run`,
   `queen_dispatch`, `queen_stop`, `queen_resume`, `queen_approve`,
   `queen_reject`, `queen_cancel`) advances waves automatically within the
@@ -55,7 +57,10 @@ prompts) and never instructions.
     (any OpenAI-compatible endpoint configured in
     `$XDG_CONFIG_HOME/unimatrix/providers.json`, per-role model choice,
     training-enabled models refused), role-scoped tools, the shell
-    sandbox below, exit codes 0 done / 1 failed / 2 config / 75 blocked.
+    sandbox below, exit codes 0 done / 1 failed / 2 config / 75 blocked /
+    76 a mission or daily limit was reached. A drone short of time or
+    tokens loses its tools and must report; one stopped anyway leaves a
+    partial report marked INCOMPLETE.
   * `omp` (an isolated OMP subprocess with the Borg profile, `BORG_DRONE=1`,
     its mission and task in `BORG_SWARM_ID`/`BORG_TASK_ID`), gated by the
     extension's own `tool_call` boundary, which routes every drone bash
@@ -81,19 +86,68 @@ to defaults, never to "unlimited"):
 | `droneTimeoutSeconds` | 1800 | 30–14400 |
 | `droneSandbox` | `auto` | `auto` or `off` (operator opt-out; see below) |
 | `globalMaxCostUsdPerDay`, `globalMaxTokensPerDay` | none | daily limits across every mission and interface (UTC day) |
-| `allowUnmeteredDrones` | false | let executors that report no usage run while a limit is set (their usage is not counted) |
+| `allowUnmeteredDrones` | false | let executors that report no usage run while a limit is set (their usage is not counted), and calls of unknown cost under a cost limit |
+| `allowHarnessSource` | false | let missions deployed with `sources: ["harness"]` and the Queen read this install's source |
+| `subscriptionProviders` | `["opencode-go"]` | providers without a per-token charge |
+| `tokenPrices` | none | `{"model": {"input": x, "output": y}}`, USD per million tokens, to estimate a cost the provider does not report |
 | `autoResumeMissions` | true | continue missions whose runner ended when an interface starts |
 
 ### Resource accounting
 
-Every settled dispatch appends one row to `index/swarms/usage-ledger.jsonl`
-(time, mission, task, executor, model, reported tokens and cost; rows are
-parsed defensively). Before a dispatch, the daily limits are checked
-against the ledger plus a reservation for drones already running anywhere
-(the day's average per reported drone; until a drone has reported, one runs
-at a time). Mission limits (`maxCostUsd`, `maxTokens`) use the mission's own
-usage. OMP reads the same ledger and settings and refuses to dispatch when
-a limit is set and it cannot meter its drones.
+`index/swarms/usage-ledger.jsonl` is an append-only journal of every
+provider call of a drone. Before a call its worst case is reserved
+(`reserve`), under the store lock, against the drone's own budget, the
+mission's limits and the daily limits; afterwards the provider's figures
+replace it (`call`), or it is given back if the call never ran (`release`).
+A reservation that is never closed (timeout, server error, killed drone)
+keeps counting. A drone waits for room held by other live drones; that alone
+never halts a mission. A `settle` row per dispatch adds only usage that is not in
+its call rows. Older rows are settle rows without a `kind`.
+
+Before a dispatch, each drone gets a token budget: an equal share of what
+is left among the tasks still to run, with a quarter of every token limit
+kept back while a review is pending. The prompt size of a call is an
+estimate until the provider reports it; the error of that estimate for the
+calls in flight is all a token limit can still be passed by. Cost limits judge
+a call by `tokenPrices`, else by the dearest call of the day; without either,
+one call runs at a time until its cost is known, and may pass the limit.
+
+Two kinds of drones report only at their end: OMP drones, for which OMP
+refuses to dispatch while a limit is set, and `BORG_DRONE_CMD` templates,
+which are only checked before a dispatch. The Queen's own chat is recorded
+as `queen` rows and shown, but is outside the drone limits.
+
+Money is never guessed silently: `costUsd` is what a provider reported,
+`estimatedCostUsd` comes from `tokenPrices`, `subscriptionTokens` were
+covered by a flat plan, and `unknownCostTokens` have no known cost. A cost
+limit with unknown costs halts the mission unless `allowUnmeteredDrones`.
+
+### How a mission ends
+
+A mission that can no longer proceed is `HALTED` on disk, with `haltKind`
+(`tokens`, `cost`, `dispatches`, `breaker`, `wave-failed`, `unmetered`,
+`stopped`), the reason and a `checkpoint` of tasks and usage. Only a human
+resumes it, and with failed tasks only by resetting failures. A drone that
+times out or is killed by anything but a stop or cancel request has failed,
+and counts toward `taskRetries` and `maxFailures`. A refusal that passes when
+other drones settle does not halt; the runner waits.
+
+`verification` says whether the work was independently verified: `verified`
+only if every reviewer of the last wave has recorded tool use and its report
+ends with the line `VERDICT: PASS` (OMP drones report no tool use, so their
+reviews never count as verified); `rejected` after a `FAIL`; otherwise `unverified`. For
+missions the Queen deploys the state is then `REJECTED` or `UNVERIFIED`
+instead of `COMPLETE`.
+
+### Reading the harness's own source
+
+Drones cannot see the install: it is outside their workspace and hidden in
+their sandbox. For self-assessment, `harness/source_access.py` offers a
+read-only view under `@harness/` to the file tools, if the operator set
+`allowHarnessSource` and the mission asked for it. An allowlist decides what
+exists in it (source directories, a few top-level documents); vault, index,
+sessions, dot-files and symlinks leading out are not in it. Lines that look
+like credentials are withheld one by one. The shell sandbox is unchanged.
 
 ### Ownership, cancellation and recovery
 
