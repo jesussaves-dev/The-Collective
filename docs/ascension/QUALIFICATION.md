@@ -1,25 +1,25 @@
-# Production qualification report, 2026-12-30
+# Production qualification report, 2026-12-31
 
 Branch `integrate/final-ascension`. Not merged, not deployed: the cutover needs the owner's approval.
 
 ## Verdict
 
-**Qualified for supervised use. Not qualified to verify its own work without a person.** Limits, containment and
-honest reporting held in the last two live missions. The independent review passed in neither of them, and three
-defects below are behind that. Recommendation: fix D1 and D2, show one live mission whose review completes, then cut
-over.
+**Qualified for supervised use.** Limits, containment and honest reporting held in the last three live missions. In the
+fourth, small one the independent review completed and passed for the first time, after the three orchestration defects
+of Wave 3 were fixed. One small mission does not show how larger plans behave. Recommendation: cut over, keep a person
+reading the results, and keep plans to narrow questions with few reports per reviewer.
 
 ## Live missions
 
-| | Mission I | Mission II | Wave 3 |
-|---|---|---|---|
-| Id | `swarm-myatj8yc4d04` | `swarm-myayeiasf7b8` | `swarm-myazma6qdfd1` |
-| Limit held | no, about 10.7 times the daily limit | yes, 72% used | yes, 97% used |
-| Drone tokens | at least 628,317 | 43,461 of 60,000 | 194,887 of 200,000 |
-| Drones finished | 1 of 5 attempts | 3 of 3 | 8 of 8 (one without a report) |
-| Tokens left for review | none | yes | 48,822 used of 50,000 kept |
-| Independent review | never ran | ran: FAIL | ran: INCONCLUSIVE, twice |
-| Recorded result | unverified | rejected | unverified |
+| | Mission I | Mission II | Wave 3 | Adaptation III |
+|---|---|---|---|---|
+| Id | `swarm-myatj8yc4d04` | `swarm-myayeiasf7b8` | `swarm-myazma6qdfd1` | `swarm-mybkq1n6b6f6` |
+| Limit held | no, about 10.7 times the daily limit | yes, 72% used | yes, 97% used | yes, 44% used |
+| Drone tokens | at least 628,317 | 43,461 of 60,000 | 194,887 of 200,000 | 26,626 of 60,000 |
+| Drones finished | 1 of 5 attempts | 3 of 3 | 8 of 8 (one without a report) | 3 of 3 |
+| Tokens left for review | none | yes | 48,822 used of 50,000 kept | 7,371 used of 20,000 kept |
+| Independent review | never ran | ran: FAIL | ran: INCONCLUSIVE, twice | ran: PASS |
+| Recorded result | unverified | rejected | unverified | verified |
 
 The missions had different tasks; the table shows control, not efficiency. All cost was covered by a subscription. Mission II
 was started before its recheck had finished (disclosed at the time). Its FAIL verdict stands and its evidence is
@@ -60,8 +60,34 @@ review, which did not complete.
 | D2 | Reviewers get earlier reports without the tasks' titles or questions. | Both reviewers searched for the titles; no file or note holds them | `audit-b` spent all its tool calls on that and opened no cited line. The brief also wrongly told them to look at the titles |
 | D3 | Every step pays for the whole conversation again, and the rule keeps two such prompts plus the report. | Tools withdrawn after 2 steps (`g1`), 4 (`audit-a`) and 5 (`audit-b`) with 25,000 tokens each | Three reports per reviewer do not fit in 25,000 tokens. The same rule stopped Mission II's drone |
 
-D1 and D2 are small changes in `harness/agent.py` and `brain/brain.py`. For D3, plan one report per reviewer or about
-twice the share. None is fixed here: 5,113 tokens of the allowance remain, too few to show a fix live.
+Wave 3 stays recorded as unverified. The fixes came afterwards.
+
+## Operation Adaptation III: the three fixes
+
+**Why tools ended early.** The rule that withdraws them (keep one more round and the report) is sound. What led to it was
+not: one round of results could take nearly all the remaining room, several calls of one round each got that room, search
+and memory tools had no cap, and tool descriptions a read-only drone does not need were resent on every call. `g1-miniflip`
+reached the rule after two steps with 60% of its 25,000 tokens unused.
+
+- **D1:** a final text that is an unexecuted tool call gets one correction, then the task fails. The Queen checks every
+  executor she launches. Work that is done without a valid report cannot be verified. Run over the 12 reports recorded
+  in earlier missions, the check refuses exactly one, the Mini Flip text.
+- **D2:** a reviewer's brief holds, per task, the question, acceptance criteria, report and cited evidence, or says that
+  there is no valid report. Plans may give tasks `acceptance` and reviewers a `reviews` list; a plan whose final reviewers
+  miss a task is refused. The approval gate reads the criteria too.
+- **D3:** results are sized for the calls still to come and shared by the calls of a round, all tools are capped, a cut
+  read names the offset to continue at, and read-only drones no longer carry the memory-writing tools. No budget was raised.
+  Reviewers keep at least a quarter of the tokens, or their share by number of tasks if larger, at most half.
+
+Evidence:
+
+- Host tests after the last code change: 869 Python tests passed, none failed. The 64 Node tests passed before the review's
+  corrections, which changed Python files only.
+- The new regression tests fail on the previous commit. In simulation a drone with 25,000 tokens now gets at least five rounds of tools.
+- Independent review by a separate agent, from the source only: NOT READY twice (ten and six findings, all applied), then READY.
+- Live mission `swarm-mybkq1n6b6f6`: two questions, one reviewer, 26,626 of 60,000 tokens, no retries, one run. The reviewer
+  opened the cited lines of both reports. The assistant compared the citations with the source as well: they match.
+  No drone came near its limit and none wrote a call as text, so D1 and D3 are shown by tests, not by this mission.
 
 ## Known limits
 
@@ -72,7 +98,10 @@ twice the share. None is fixed here: 5,113 tokens of the allowance remain, too f
 - A parallel shell command can race the extension's path check. The sandbox does not have this gap for shell commands.
 - A drone's shell has network access, in rehearsals too. `BORG_DRONE_CMD` is the operator's own program and is not checked.
 - Calls in flight can pass a token limit slightly, by the error of their estimate.
-- The budget grants for Mission II and Wave 3 were entered by the assistant from the owner's chat messages; the grant
+- OMP's own `task` drones report a status, not a text, so the check for unexecuted calls does not see them.
+- A drone that writes the exact mark of a shortened report and one unpaired code fence could hide a call from the check.
+- The questions of a review brief are cut, with a mark, when they need more than half the reviewer's budget in characters.
+- The budget grants for Mission II, Wave 3 and Adaptation III were entered by the assistant from the owner's chat messages; the grant
   records say so.
 
 ## Cutover, when approved
