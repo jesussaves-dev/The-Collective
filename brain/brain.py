@@ -1999,6 +1999,7 @@ _CREDENTIAL_NAME = _lazy_re(
     r"(credentials|secrets?)(\.(ya?ml|json|toml|ini))?|providers\.json|auth\.json|"
     r"\.aws|\.ssh|\.gnupg|\.docker|\.kube)(/|$)", re.I)
 _BLOCK_OPEN = "```json receipts"
+_COMMITTED = "in the committed version"
 
 
 def _source_git(root, *args, data=None):
@@ -2027,6 +2028,7 @@ class _Quotable:
         self.blob = _blob_id(data)
         self.text = data.decode("utf-8", "replace").translate(_STRAIGHT)
         self.forms = [self._flat(self.text)]
+        self.tight = None
 
     @staticmethod
     def _flat(text, bare=False):
@@ -2039,6 +2041,25 @@ class _Quotable:
                 starts.append(at); numbers.append(n); parts.append(line)
                 at += len(line) + 1
         return " ".join(parts), starts, numbers
+
+    def differs_in_marks(self, quote):
+        """Are the words there, but with other spacing or emphasis?"""
+        flat, drop = self.forms[0][0], r"[\s*`]+"
+        if self.tight is None:
+            self.tight = re.sub(drop, "", flat)
+        quote = re.sub(drop, "", quote)
+        at = self.tight.find(quote) if sum(c.isalnum() for c in quote) >= 6 else -1
+        if at < 0:
+            return False
+        kept = [i for i, c in enumerate(flat) if not c.isspace() and c not in "*`"]
+        for _ in range(1000):
+            start, end = kept[at], kept[at + len(quote) - 1] + 1
+            if not re.match(r"\w|\.\d", flat[end:end + 2]) and not re.match(r"\w", flat[start - 1:start]):
+                return True
+            at = self.tight.find(quote, at + 1)
+            if at < 0:
+                break
+        return False
 
     def bare(self):
         if len(self.forms) == 1:
@@ -2128,7 +2149,7 @@ def _find_quote(source, quote, hint=None):
         form = source.bare() if bare else source.forms[0]
         for q in forms:
             if bare:
-                q = _COMMENT_MARK.sub("", q)
+                q = re.sub(r"^(?:#+|//+|/\*+)\s+(?=[A-Za-z])", "", q)  # not `>` or `*`: operators
             if not q:
                 continue
             whole, cut = [(q, True, True)], _pieces(q)
@@ -2150,11 +2171,9 @@ def _find_quote(source, quote, hint=None):
                     return True, line, ""
     if unsure:
         return None, *unsure
-    flat = source.forms[0][0]
-    tight = re.sub(r"[\s*`]+", "", quote)
-    if sum(c.isalnum() for c in tight) >= 6 and re.search(
-            r"(?<!\w)" + r"[\s*`]*".join(map(re.escape, tight)) + r"(?!\w|\.\d)", flat):
+    if source.differs_in_marks(quote):
         return None, None, "its spacing or emphasis differs from the source"
+    flat = source.forms[0][0]
     parts = quote.split('"')
     spans = [s.strip() for s in parts[0::2] if any(c.isalnum() for c in s)]
     if len(spans) > 1 and all(re.fullmatch(r"\W*(and|or|then|with|plus)?\W*", s) for s in parts[1::2]) \
@@ -2351,13 +2370,13 @@ def _check_file(r, files):
         raise _NotRead(None, "nothing is quoted")
     ok, line, why = _find_quote(text, quote, hint)
     if ok and deleted:
-        why = "in the committed version; the file was deleted since"
+        why = f"{_COMMITTED}; the file was deleted since"
     elif ok is False and commit:
         before = files.committed(rel)
         if before and before.blob != text.blob:
             old = _find_quote(before, quote, hint)
             if old[0]:
-                text, (ok, line, _), why = before, old, "in the committed version; the file was edited since"
+                text, (ok, line, _), why = before, old, f"{_COMMITTED}; the file was edited since"
     r.update(authentic=ok, why=why, blob=text.blob)
     if line:
         r["line"] = line
@@ -2368,11 +2387,16 @@ def _check_command(r, commands):
         raise _NotRead(None, "the commands of this drone are not on record")
     if not r["quote"]:
         raise _NotRead(None, "nothing is quoted")
-    part = re.compile(r"(?<![\w./\"'-])" + re.escape(r["command"]) + r"(?![\w./-])")
+    if not r["command"]:
+        raise _NotRead(None, "no command is named")
+    # Run by a shell line that does more: after `cd x &&`, before `2>&1` or a pipe.
+    part = re.compile(r"(?:^|[;&|(])\s*(?:\w+=\S*\s+){0,9}" + re.escape(r["command"]) + r"\s*(?:$|[;&|)]|\d?>)")
     ran, longer, others = [], [], []
     for command, code, output in reversed(commands):
         flat = " ".join(command.split())
-        (ran if flat == r["command"] else longer if part.search(flat) else others).append((flat, code, output))
+        m = part.search(flat)
+        within = m and not any(flat[:m.start()].count(q) % 2 for q in "\"'")
+        (ran if flat == r["command"] else longer if within else others).append((flat, code, output))
     unsure = None
     for flat, code, output in [*ran, *longer, *others]:
         ok, _line, why = _find_quote(_Quotable(output.encode("utf-8", "replace")), r["quote"])
@@ -2450,12 +2474,12 @@ def clean_receipts(raw):
                 c[k] = r[k]
         for k, limit in _RECEIPT_TEXT.items():
             if isinstance(r.get(k), str) and r[k]:
-                text = " ".join(r[k].split())
+                text = " ".join(r[k].encode("utf-8", "replace").decode().split())  # JSON can carry half a character
                 c[k] = text if len(text) <= limit else text[:limit - 1].rstrip() + "\u2026"
         c["authentic"] = r.get("authentic")
         s = r.get("support")
         if isinstance(s, dict) and s.get("verdict") in ("supported", "unsupported"):
-            c["support"] = {k: str(s[k])[:200] for k in ("verdict", "by", "at", "why") if s.get(k)}
+            c["support"] = {k: str(s[k]).encode("utf-8", "replace").decode()[:200] for k in ("verdict", "by", "at", "why") if s.get(k)}
         out.append(c)
         if len(out) >= _RECEIPTS_MAX:
             break
@@ -2505,7 +2529,7 @@ def _without_blocks(text, section=False):
 def _unclaimed(text):
     """Only a check writes receipts: in a text that comes in, a block, or a
     part of one, is not read as such."""
-    return _without_blocks(text).replace(_BLOCK_OPEN, "```json")
+    return re.sub(r"```json(?: receipts)+", "```json", _without_blocks(text))
 
 
 def note_receipts(body):
@@ -2547,9 +2571,7 @@ def _proven(lines, repo, title):
     out = []
     for text in lines:
         got = check_evidence("EVIDENCE: " + " ".join(text.split()), repo or os.getcwd(), within="repository")
-        # Words of an earlier version would need a re-check at once.
-        gone = got and got[0]["authentic"] is True and _recheck_receipt(got[0])[0] in ("changed", "missing")
-        if not got or got[0]["authentic"] is not True or gone:
+        if not got or got[0]["authentic"] is not True or not _still_holds(got[0]):
             why = _receipt_state(got[0]) if got else "expected path:line \"exact words of that line\""
             print(f"REFUSED: evidence {text[:160]!r}: {why}", file=sys.stderr)
             return None
@@ -2566,7 +2588,7 @@ def _task_receipts(spec):
         print(f"REFUSED: no such mission task: {spec}", file=sys.stderr)
         return None
     good = [r for r in clean_receipts(task.get("receipts"))
-            if r["authentic"] is True and _recheck_receipt(r)[0] not in ("changed", "missing")]
+            if r["authentic"] is True and _still_holds(r)]
     if not good:
         print(f"REFUSED: {spec} has no evidence that is in its source now", file=sys.stderr)
         return None
@@ -2589,7 +2611,15 @@ def _open_to_recheck(root, real):
     if root == home or root in home.parents or not real.is_relative_to(root):
         return False
     hidden = root.is_relative_to(home) and any(p.startswith(".") for p in root.relative_to(home).parts)
-    return not hidden and not _CREDENTIAL_NAME.search(real.as_posix())
+    if hidden and not (root / ".git").exists():  # a worktree or a repository of settings may be hidden
+        return False
+    return not _CREDENTIAL_NAME.search(real.relative_to(root).as_posix())
+
+
+def _still_holds(r):
+    """Not for words that were only in the committed version: the note would
+    need a re-check at once."""
+    return not str(r.get("why") or "").startswith(_COMMITTED) and _recheck_receipt(r)[0] not in ("changed", "missing")
 
 
 def _recheck_receipt(r):
@@ -2689,7 +2719,11 @@ def _set_recheck(p, seen, reason):
     with WriteLock():
         skipped = record_history("external edits", quiet=True)
         parts = _split_front(seen)
-        if skipped is None or rel in skipped or parts is None or not parts[1] or p.read_bytes() != seen.encode("utf-8"):
+        try:
+            same = p.read_bytes() == seen.encode("utf-8")
+        except OSError:
+            same = False
+        if skipped is None or rel in skipped or parts is None or not parts[1] or not same:
             print(f"flag not changed: {rel}: the note was just edited, its current version could not be saved, "
                   "or its properties cannot be edited", file=sys.stderr)
             return False
@@ -2700,12 +2734,14 @@ def _set_recheck(p, seen, reason):
 
 
 def _split_front(text):
-    """(newline, frontmatter, rest), or None when the frontmatter is not closed."""
+    """(newline, frontmatter, rest), or None when the frontmatter is not closed
+    with a plain `---` line where `parse_note` sees its end."""
     nl = "\r\n" if text.startswith("---\r\n") else "\n"
     if not text.startswith("---" + nl):
         return nl, "", text
     front, sep, rest = text[3 + len(nl):].partition(nl + "---" + nl)
-    return (nl, front, rest) if sep else None
+    closed = any(line.strip() in ("---", "...") for line in front.split("\n"))
+    return (nl, front, rest) if sep and not closed else None
 
 
 def _join_front(nl, front, rest, updates, drop=()):
@@ -7012,7 +7048,8 @@ def _queen_unreviewed(waves):
             if t.get("role") not in _QUEEN_REVIEW_ROLES and t.get("id") not in given]
 
 
-_UNSUPPORTED = _lazy_re(r"[\s*_#`-]{0,12}UNSUPPORTED\s{0,4}:[\s*_`]{0,8}([\w.-]{1,120})#(\d{1,4})\b\W{0,8}(.*)", re.I)
+_UNSUPPORTED = _lazy_re(r"[\s*_#`-]{0,12}UNSUPPORTED\s{0,4}:[\s*_`]{0,8}(?=[\w.-]{1,120}#\d)", re.I)
+_RECEIPT_REF = _lazy_re(r"([\w.-]{0,120})#(\d{1,4})\b[^\w#]{0,8}(?:(?:and|or)[^\w#]{1,4}(?=[\w.-]{0,120}#\d))?")
 
 
 def _review_verdict(task):
@@ -7034,9 +7071,13 @@ def _unsupported(sw, task):
     if task.get("status") != "done":
         return out
     for line in _FENCE.sub("\n", str(task.get("result") or "")).splitlines():
-        m = _UNSUPPORTED.match(line.strip())
-        if m and m[1] in ids:
-            out[m[1], int(m[2])] = m[3].strip()[:200]
+        line = line.strip()
+        m = _UNSUPPORTED.match(line)
+        named, last, at = [], "", m.end() if m else 0
+        while m and (ref := _RECEIPT_REF.match(line, at)):  # `T1#1, #2 and T2#1 why`
+            last, at = ref[1] or last, ref.end()
+            named.append((last, int(ref[2])))
+        out.update({key: line[at:].strip()[:200] for key in named if key[0] in ids})
     return out
 
 

@@ -1,6 +1,7 @@
 """Evidence receipts: quotations compared with their source, in reports, reviews and vault notes."""
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -170,6 +171,10 @@ def test_command_output(brain, work):
     # Words of another command do not show what the named one printed.
     other = one(brain, 'EVIDENCE: $ make check => "3 passed in 0.1s"', work, commands=ran)
     assert other["authentic"] is None and "make test" in other["why"] and "exit" not in other
+    for line in ('EVIDENCE: $ test => "3 passed in 0.1s"', 'EVIDENCE: $ => "3 passed in 0.1s"'):
+        assert one(brain, line, work, commands=ran)["authentic"] is None
+    quoted = [('echo "then; make lint; done"', 0, "then; make lint; done\n")]
+    assert one(brain, 'EVIDENCE: $ make lint => "make lint; done"', work, commands=quoted)["authentic"] is None
     longer = [("cd src && make test 2>&1", 1, "2 failed\n"), ("node -e 'x => 1'", 0, "it is one\n")]
     part = one(brain, 'EVIDENCE: $ make test => "2 failed"', work, commands=longer)
     assert part["authentic"] is True and part["exit"] == 1 and "longer command" in part["why"]
@@ -291,6 +296,7 @@ def test_a_receipt_block_in_the_text_is_not_believed(vault):
     "words\n\n```json receipts\n{\"kind\": \"file\"}\n",
     "words\n\n```json receipts\r\r\n{\"kind\": \"file\"}\n```\n",
     "words\n\n```json receipts\n```json receipts\n```\n```json receipts\n```\n",
+    "words\n\n```json receipts receipts receipts\n{\"kind\": \"file\"}\n```\n",
 ])
 def test_no_form_of_a_block_survives_in_a_text_that_comes_in(brain, text):
     got = brain._unclaimed(text)
@@ -314,6 +320,47 @@ def test_a_receipt_from_elsewhere_opens_nothing_private(brain, work, tmp_path, m
     for root, file in ((str(home), ".config/app/notes.txt"), (str(home / ".config/app"), "notes.txt"),
                        ("/", str(home / ".config/app/notes.txt")[1:]), (str(work), "a\0b"), (str(work), "../home/x")):
         assert brain._recheck_receipt({**r, "root": root, "file": file})[0] == "unchecked"
+    # A repository may lie in a hidden directory, as worktrees do.
+    git(home / ".config/app", "init", "-q")
+    assert brain._recheck_receipt({**r, "root": str(home / ".config/app"), "file": "notes.txt", "line": 1})[0] == "ok"
+
+
+def test_half_a_character_in_a_receipt_does_not_stop_the_run(vault, brain):
+    vault.save(*PROOF)
+    note = vault.note()
+    text = note.read_text()
+    assert '"file":"src/limits.py"' in text.replace('": "', '":"')
+    note.write_text(re.sub(r'("file": ?")src/limits.py', r'\1x\\udcff', text))
+    assert vault.recheck("--flag")["evidence"][0]["state"] == "missing"
+
+
+def test_words_only_in_the_committed_version_do_not_enter_a_note(vault):
+    (vault.work / "src/limits.py").write_text(LIMITS.replace("= 3\n", "= 9\n"))
+    assert "committed version" in vault.save(*PROOF, code=2).stderr
+
+
+def test_a_reversed_comparison_is_not_taken_for_a_quotation_mark(brain, work):
+    (work / "a.txt").write_text("raise when n < 100 retries were made\n")
+    assert one(brain, 'EVIDENCE: a.txt:1 "> 100 retries were made"', work)["authentic"] is False
+
+
+def test_a_long_repetitive_file_is_compared_quickly(brain, work):
+    (work / "table.c").write_text("0, " * 600000)
+    began = time.monotonic()
+    r = one(brain, "EVIDENCE: table.c:1 \"" + "0, " * 500 + "1\"", work)
+    assert r["authentic"] is not True and time.monotonic() - began < 3
+
+
+def test_properties_closed_in_another_way_are_not_edited(brain):
+    assert brain._split_front("---\na: b\n--- \nwords\n---\nmore\n") is None
+    assert brain._split_front("---\na: b\n---\nwords\n---\nmore\n") == ("\n", "a: b", "words\n---\nmore\n")
+
+
+def test_every_evidence_number_a_reviewer_names_counts(brain):
+    sw = {"waves": [{"tasks": [{"id": "T1"}, {"id": "T2"}]}]}
+    review = {"status": "done", "result": "UNSUPPORTED: T1#1, #2 and T2#1: they show the limit, not its use\nUNSUPPORTED: T1#3 weak"}
+    got = brain._unsupported(sw, review)
+    assert set(got) == {("T1", 1), ("T1", 2), ("T2", 1), ("T1", 3)} and got["T1", 3] == "weak"
 
 
 def test_an_edit_during_the_check_is_not_answered_with_a_flag(vault):
