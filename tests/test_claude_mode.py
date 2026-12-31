@@ -294,6 +294,12 @@ def test_the_switch_needs_a_person(env, monkeypatch, capsys):
     assert env.hub.settings()["claudeMode"] is False
 
 
+@pytest.mark.parametrize("command", ["claude", "usage"])
+def test_the_program_knows_the_command(env, command):
+    done = subprocess.run([sys.executable, str(REPO / "bin" / "unimatrix"), command], capture_output=True, text=True)
+    assert done.returncode == 0 and ("Claude mode  off" if command == "claude" else "today") in done.stdout, done.stderr
+
+
 def test_web_settings_switch_it_and_refuse_nonsense(env):
     from harness.web import ApiError, WebApp
     app = WebApp(env.root)
