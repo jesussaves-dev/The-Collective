@@ -1169,6 +1169,9 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
       return target;
     }
     target.status = "running";
+    // A report of an earlier attempt must not pass for this one's.
+    delete target.result;
+    delete target.reportChecked;
     target.agentName = agent;
     target.model = model;
     target.startedAt = nowIso;

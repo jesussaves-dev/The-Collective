@@ -896,6 +896,7 @@ export type WaveTask = {
   cancelRequested?: boolean;
   attempts?: number;
   result?: string;
+  reportChecked?: boolean;
   usage?: Record<string, number>;
 };
 

@@ -329,6 +329,24 @@ test('unmetered refusal at spawn only blocks the spawn; it never halts the missi
   }
 });
 
+test('a retried task does not keep the report of the attempt before', async () => {
+  const t = setupHarness();
+  try {
+    const ctx = t.makeCtx();
+    await t.commands.drones.handler('deploy --concurrency 1 --budget 5 --failures 3 retry goal', ctx);
+    const sw = t.disk();
+    Object.assign(sw.waves[0].tasks[0], { status: 'pending', result: 'refused report', reportChecked: true });
+    t.writeDisk(sw);
+    assert.equal((await t.spawn(ctx, 'rt-tc-1'))?.block, undefined);
+    const task = t.disk().waves[0].tasks[0];
+    assert.equal(task.status, 'running');
+    assert.equal(task.result, undefined);
+    assert.equal(task.reportChecked, undefined);
+  } finally {
+    t.cleanup();
+  }
+});
+
 test('an OMP write keeps the newer metering of a Python drone, and estimates count as spending', async () => {
   const { mergeMonotonicFacts, ledgerToday } = await import('../omp-extension/borg/drones.ts');
   const sw = (task) => ({ waves: [{ index: 1, name: 'w', tasks: [{ id: 'a', role: 'builder', title: 't', status: 'running', ...task }] }] });

@@ -611,6 +611,7 @@ def run_drone(prompt_text: str, role: str, cwd: Path, *, store: Optional[Path] =
     info = usage_from_events(sess.load(sid))
     usage = {**info["usage"], "toolCalls": ctx.tool_calls}
     write_result(result_path, {"summary": brain._clip(ctx.scrub(final.strip(), "report"), MAX_SUMMARY),
+                               "checked": status == 0 and not killed,  # by report_check, before it was cut
                                "model": info["model"] or label,
                                "provider": billing_name(provider, label), "executor": "unimatrix",
                                "usage": usage, "blocked": ctx.blocked, "haltKind": halt,

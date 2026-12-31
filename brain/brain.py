@@ -5946,10 +5946,7 @@ _CALL_TAG = re.compile(
 _CALL_BODY = re.compile(
     r"<function=[\w.-]+>\s*(?:<parameter|\{|</function>)|<(?:\w{1,20}:)?invoke\s+name=[^<>\n]{1,120}>\s*(?:<(?:\w{1,20}:)?parameter|\{|</(?:\w{1,20}:)?invoke>)"
     r"|\[TOOL_CALLS\]\s*(?:\[\s*\{|\{|[\w.-]+\s*(?:\[ARGS\]|\{))", re.I)
-# A fence is closed by a line like its opening, or by the mark of _clip, which
-# may have cut the closing line away.
-_FENCE = re.compile(r"^[ \t]*(`{3,}|~{3,})[^\n]*\n(.*?)^(?:[ \t]*\1[`~]*[ \t]*|\[\.\.\. \d+ characters cut \.\.\.\])$", re.S | re.M)
-_CUT_MARK = re.compile(r"^\[\.\.\. \d+ characters cut \.\.\.\]$", re.M)
+_FENCE = re.compile(r"^[ \t]*(`{3,}(?!`)|~{3,}(?!~))[^\n]*\n(.*?)^[ \t]*\1[`~]*[ \t]*$", re.S | re.M)
 _CALL_JSON_AT = re.compile(r"^[ \t]*(?=\[?\s*\{)|(?=[\[{]\s*(?:\{\s*)?\"(?:name|tool_calls|function|arguments|parameters|type|id)\")", re.M)
 _CODE_SPAN = re.compile(r"(`{1,2})(?!`)[^`\n]+\1")
 
@@ -5971,14 +5968,12 @@ def _is_call_json(text, at=0):
 def unresolved_tool_call(text):
     """Why a drone's final message is no report: it contains a tool call the
     model wrote as text, which nobody executed. None if it is a report. Markup
-    quoted in backticks or mentioned in a sentence is not a call."""
+    quoted in backticks or mentioned in a sentence is not a call. Judge what the
+    model wrote, not what _clip left of it: that can cut a quotation in two."""
     text = str(text or "")
+    if len(text) > _RESULT_MAX:  # judging takes longer the longer it is
+        return f"it is longer than {_RESULT_MAX} characters"
     why = "it contains a tool call written as text"
-    cut = _CUT_MARK.search(text)
-    if cut:  # _clip took the opening line of a fence that closes after the mark
-        fences = re.findall(r"^[ \t]*(`{3,}|~{3,})", text[cut.end():], re.M)
-        if len(fences) % 2:
-            text = f"{text[:cut.end()]}\n{fences[0]}{text[cut.end():]}"
     prose = _CODE_SPAN.sub(" ` ", _FENCE.sub("\n", text))
     if _CALL_BODY.search(prose):
         return why
@@ -5997,6 +5992,12 @@ def unresolved_tool_call(text):
     if any(_is_call_json(prose, m.end()) for m in _CALL_JSON_AT.finditer(prose)):
         return why
     return None
+
+
+def _report_problem(task):
+    """The same for a stored report. One that was judged whole when it arrived
+    (`reportChecked`) is not judged again."""
+    return None if task.get("reportChecked") is True else unresolved_tool_call(task.get("result"))
 
 
 _VERDICT = re.compile(r"^[\s*_#`-]*VERDICT\s*:[\s*_`]*(PASS|FAIL|INCONCLUSIVE)\b", re.I | re.M)
@@ -6025,7 +6026,7 @@ def _queen_verification(sw):
     pending = [str(t.get("id")) for _w, t in _all_tasks(sw) if t.get("status") != "done"]
     unassigned = _queen_unreviewed(waves)
     silent = [str(t.get("id")) for _w, t in _all_tasks(sw) if t.get("role") not in _QUEEN_REVIEW_ROLES
-              and (not str(t.get("result") or "").strip() or unresolved_tool_call(t["result"]))]
+              and (not str(t.get("result") or "").strip() or _report_problem(t))]
     verdicts = {}
     for t in reviews:
         report = str(t.get("result") or "").strip() if t.get("status") == "done" else ""
@@ -6149,7 +6150,7 @@ def _clip(text, limit):
 
 def _queen_bind_task(sw, task, prompt_text, store=None):
     # A report or usage of an earlier attempt must not pass for this one's.
-    for k in ("tokenBudget", "meter", "result", "usage"):
+    for k in ("tokenBudget", "meter", "result", "reportChecked", "usage"):
         task.pop(k, None)
     budget = _token_budget(sw, task, store) if store is not None else None
     if budget is not None:
@@ -6169,9 +6170,9 @@ def _queen_bind_task(sw, task, prompt_text, store=None):
 _RESULT_MAX = 64 * 1024
 
 
-def _read_drone_result(path):
+def _read_drone_result(path, native=False):
     """Executor-written result file (JSON, size-capped). Content is untrusted
-    data; only typed fields are kept."""
+    data; only typed fields are kept. `native`: `unimatrix drone` wrote it."""
     try:
         if not path or os.path.getsize(path) > _RESULT_MAX:
             return {}
@@ -6182,6 +6183,10 @@ def _read_drone_result(path):
         return {}
     out = {}
     if isinstance(data.get("summary"), str):
+        # Judged whole. `unimatrix drone` did so before it shortened the report;
+        # no other executor's word is taken for that.
+        cut = native and data.get("checked") is True and len(data["summary"]) == _SUMMARY_MAX
+        out["wrong"] = None if cut else unresolved_tool_call(data["summary"])
         out["summary"] = _clip(data["summary"], _SUMMARY_MAX)
     for k in ("model", "provider", "executor"):
         if isinstance(data.get(k), str):
@@ -6331,7 +6336,7 @@ def _review_packet(sw, task):
         question = str(t.get("prompt") or t.get("title") or "(none recorded)")
         criteria = "\n".join(f"- {a}" for a in t.get("acceptance") or [])
         report = str(t.get("result") or "").strip() if t.get("status") == "done" else ""
-        wrong = unresolved_tool_call(report) if report else None
+        wrong = _report_problem(t) if report else None
         fits = len(question) + len(criteria) + 900 <= each  # then only the report is cut
         part = [f"=== TASK {t.get('id')} [{t.get('role')}] {_clip(t.get('title') or '', each // 8)}",
                 "QUESTION ASKED:\n" + _clip(question, each if fits else each // 3),
@@ -6509,6 +6514,7 @@ class _OmpReport:
                             "toolCalls": self.inspected if whole else 0}
         if (self.text or "").strip():
             hits = find_secrets(self.text)
+            out["wrong"] = unresolved_tool_call(self.text)
             out["summary"] = (f"[report withheld: the Collective secret scanner flagged {', '.join(sorted(set(hits)))}]"
                               if hits else _clip(self.text.strip(), _SUMMARY_MAX))
         return out
@@ -6545,8 +6551,10 @@ def _queen_run_subprocess(sw, task, prompt_path, result_path=None, store=None, l
                 argv += [f"--{flag}", str(layout[flag])]
         if result_path:
             argv += ["--result", result_path]
-        return subprocess.Popen(argv, cwd=cwd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        proc = subprocess.Popen(argv, cwd=cwd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                 start_new_session=True)
+        proc.native = True
+        return proc
     ext = Path(__file__).resolve().parents[1] / "omp-extension" / "second-brain.ts"
     # --untrusted-project, started outside it: nothing in the workspace, which
     # an earlier drone may have written, configures OMP or is run by it (MCP
@@ -6671,7 +6679,7 @@ def _queen_execute(store, sid, task_id, prompt_text, timeout_s=None, run_stop=No
         stop_evt.set()
         refresher.join(timeout=2)
         report = getattr(proc, "omp_report", None)
-        result = report.result(rc) if report else _read_drone_result(result_path)
+        result = report.result(rc) if report else _read_drone_result(result_path, getattr(proc, "native", False))
     finally:
         with _queen_children_lock:
             _queen_children.discard(proc)
@@ -6695,7 +6703,7 @@ def _queen_execute(store, sid, task_id, prompt_text, timeout_s=None, run_stop=No
         if result.get("summary"):
             reason += f": {result['summary'][:120]}"
     # Whatever executor ran it: an unexecuted tool call is not a report.
-    wrong = unresolved_tool_call(result.get("summary")) if outcome == "done" else None
+    wrong = result.get("wrong") if outcome == "done" else None
     if wrong:
         outcome, reason = "failed", f"no valid report: {wrong}"
     with _SwarmLock(store):
@@ -6708,6 +6716,8 @@ def _queen_execute(store, sid, task_id, prompt_text, timeout_s=None, run_stop=No
         if sw2:
             _w0, t0 = _find_task(sw2, task_id)
             _ledger_append(store, sid, t0, result)
+            if t0 is not None and t0.get("status") == "running" and outcome == "done" and "summary" in result:
+                t0["reportChecked"] = True
             _queen_settle(sw2, task_id, outcome, reason, result, borg_settings(store))
             if rc == 76 and result.get("haltKind") and sw2.get("active"):
                 _queen_halt(sw2, result["haltKind"], reason)

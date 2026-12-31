@@ -65,18 +65,110 @@ def test_a_tool_call_written_as_text_is_recognised(text):
     "Models may emit <tool_call> markup when no tools are offered; agent.py:903 returned it as the report.",
     'The entry is {"name": "bank", "tag_prefix": "bank-v"} (store/catalog.json:504).',
     "Found:\n````md\n```\n" + RECORDED + "\n```\n````\nin docs/a.md:3.", "Found:\n~~~\n" + RECORDED + "\n~~~\nin a.md:3.",
-    brain._clip("Quoted:\n```\n" + RECORDED + "\n" + "x\n" * 9000 + "```\nEnd of the report.", 12000),
-    brain._clip("a\n" * 4500 + "```\n" + "x\n" * 800 + RECORDED + "\n```\n" + "b\n" * 1500, 12000),
     '{"name": "bank", "releases": 0}', "`x`", "Array<tool> and a < b > c; [1, 2]",
 ])
 def test_a_report_that_quotes_or_mentions_calls_is_a_report(text):
     assert brain.unresolved_tool_call(text) is None
 
 
+CALL = '<function=read_file>{"path":"a"}</function>'
+
+
+MARK = "[... 5 characters cut ...]\n"
+IN_PLACE = "a" * 7982 + "\n" + MARK + ("Then " + CALL + "\n```\n").ljust(3990, "z")
+
+
+@pytest.mark.parametrize("text", [
+    MARK + "Then " + CALL + "\n```\n",
+    "Yes.\n" + MARK + "Then " + CALL + "\n```\nVERDICT: PASS",
+    "```\n" + CALL + "\n" + MARK + "VERDICT: PASS",
+    MARK + CALL + "\n~~~\n" + MARK,
+    IN_PLACE,
+])
+def test_a_shortening_mark_the_drone_wrote_itself_hides_no_call(text):
+    assert brain.unresolved_tool_call(text)
+
+
+def report_through_an_executor(lab, monkeypatch, tmp_path, text, native=False, **more):
+    fake, data = tmp_path / "fake.py", tmp_path / "data.json"
+    data.write_text(json.dumps({"summary": text, **more}))
+    fake.write_text(f"import shutil, sys\nshutil.copyfile({str(data)!r}, sys.argv[1])\n")
+    monkeypatch.setenv("BORG_DRONE_CMD", f"{sys.executable} {fake} {{result}}")
+    start = lab.brain._queen_run_subprocess
+
+    def as_native(*a, **kw):
+        proc = start(*a, **kw)
+        proc.native = native
+        return proc
+
+    monkeypatch.setattr(lab.brain, "_queen_run_subprocess", as_native)
+    lab.settings(taskRetries=0)
+    _c, m = lab.deploy(WORK, AUDIT)
+    lab.run(m["id"])
+    return lab.task(m["id"], "g"), lab.record(m["id"])
+
+
+@pytest.mark.parametrize("text", [
+    IN_PLACE,
+    "a\n" * 5000 + CALL + "\nb" * 5000,  # shortening would remove it
+    "a\n" * 5000 + "\n" + MARK + "Then " + CALL + "\n```\n",
+])
+def test_no_executor_gets_a_call_past_the_queen_with_a_long_report(lab, monkeypatch, tmp_path, text):
+    task, _sw = report_through_an_executor(lab, monkeypatch, tmp_path, text)
+    assert task["status"] == "failed" and "no valid report" in task["note"] and "reportChecked" not in task
+
+
+@pytest.mark.parametrize("text", [
+    "Quoted:\n```\n" + RECORDED + "\n" + "x\n" * 9000 + "```\nEnd of the report.\n",
+    "a\n" * 4500 + "```\n" + "x\n" * 800 + RECORDED + "\n```\n" + "b\n" * 1500,
+    "a\n```\n" + (CALL + "\n") * 600 + "```\nEnd.",
+    "````md\n```\n" + CALL + "\n```\n" + "x\n" * 5000 + "````\n" + "b\n" * 5000,
+])
+@pytest.mark.parametrize("native", [False, True])
+def test_a_long_report_that_quotes_a_call_stays_a_report_when_shortened(lab, monkeypatch, tmp_path, text, native):
+    given = brain._clip(text, 12000) if native else text
+    task, sw = report_through_an_executor(lab, monkeypatch, tmp_path, given, native=native, checked=native)
+    assert task["status"] == "done" and "characters cut" in task["result"]
+    assert "NO VALID REPORT" not in brain._review_packet(sw, sw["waves"][-1]["tasks"][0])
+    assert brain._report_problem(sw["waves"][0]["tasks"][0]) is None
+
+
+def test_a_real_drone_may_quote_a_call_in_a_report_that_gets_shortened(lab):
+    long = "a\n" * 4500 + "```\n" + "x\n" * 800 + RECORDED + "\n```\n" + "b\n" * 1500 + "End."
+    lab.provider(lambda req, _n: (200, "ok\nVERDICT: PASS" if role_of(req) == "auditor" else long, 20, 0))
+    _c, m = lab.deploy(WORK, AUDIT)
+    lab.run(m["id"])
+    task = lab.task(m["id"], "g")
+    assert len(task["result"]) == 12000 and brain.unresolved_tool_call(task["result"]), "nothing was cut in two"
+    assert task["status"] == "done" and task["reportChecked"] is True and task["attempts"] == 1
+
+
+def test_a_native_report_of_full_length_without_the_check_is_judged(tmp_path):
+    path = tmp_path / "r.json"
+    path.write_text(json.dumps({"summary": IN_PLACE}))
+    assert brain._read_drone_result(path, native=True)["wrong"]
+
+
+def test_a_report_too_long_to_judge_is_refused_at_once():
+    start = time.monotonic()
+    assert "longer than" in brain.unresolved_tool_call(" " * 4_000_000)
+    assert time.monotonic() - start < 1
+
+
+@pytest.mark.parametrize("native, text", [
+    (True, RECORDED),  # not shortened: judged here as well
+    (False, IN_PLACE),  # another executor's word
+])
+def test_a_claim_to_have_been_checked_is_not_simply_believed(lab, monkeypatch, tmp_path, native, text):
+    task, _sw = report_through_an_executor(lab, monkeypatch, tmp_path, text, native=native, checked=True)
+    assert task["status"] == "failed"
+
+
 @pytest.mark.parametrize("unit", ["<tool_call ", "{", "[\n", '{"name":', "```\n", "`", "<function=", "~~~\n`", " \t\n", '[{"id": '])
 def test_hostile_text_is_judged_quickly(unit):
     start = time.monotonic()
     brain.unresolved_tool_call(unit * (32000 // len(unit)))
+    brain.unresolved_tool_call("`" * 32000 + "\n" + "x\n" * 16000)
     assert time.monotonic() - start < 10  # under 2 s here; a blow-up takes minutes
 
 
