@@ -147,6 +147,27 @@ def test_stale_task_reset_by_dispatch_is_ledgered(env):
     assert g["dispatches"] == 2 and g["unreported"] == 1 and g["reported"] == 1
 
 
+@pytest.mark.parametrize("drive", ["dispatch", "run"])
+def test_repeat_approval_gate_counts_lost_drone_once(env, drive):
+    sid = deploy(env)
+
+    def crash(sw):
+        stale_running(sw)
+        task_of(sw).update(requiresApproval=True, approved=False)
+
+    edit(env, sid, crash)
+    for _ in range(2):
+        if drive == "dispatch":
+            rc, out = B.queen_dispatch(env["store"], sid, "scout", "retry")
+            assert rc == 3 and "approval" in out["reason"]
+        else:
+            B.queen_run(env["store"], sid)
+        task = task_of(load(env, sid))
+        assert task["status"] == "pending" and "ownerPid" not in task
+        usage = B.global_usage(env["store"])
+        assert usage["dispatches"] == usage["unreported"] == 1
+
+
 # --- restart / recovery --------------------------------------------------------
 
 def test_recover_with_a_live_task_persists_the_stale_reset(env):

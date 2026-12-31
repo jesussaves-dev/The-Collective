@@ -4853,10 +4853,13 @@ def _reset_stale_running(sw, store=None):
     """Running tasks whose owner is gone go back to pending, except that an
     operator cancel the dead owner never acted on is kept: the task is held,
     as a settled cancel would be. With `store`, the lost drone gets a ledger
-    row so the day's dispatch count stays complete (its usage is unknown)."""
+    row so the day's dispatch count stays complete (its usage is unknown).
+    Persist any resets before callers can exit at an approval or budget gate."""
+    changed = False
     for _w, t in _all_tasks(sw):
         if t.get("status") == "running" and not _is_live_owner(t):
             _reap_orphan_drone(t)
+            changed = True
             if store is not None:
                 _ledger_append(store, sw.get("id"), t, {"executor": "lost"})
             t["status"] = "pending"
@@ -4867,6 +4870,8 @@ def _reset_stale_running(sw, store=None):
             if t.pop("cancelRequested", None):
                 t["held"] = True
                 t["lastError"] = "cancelled by operator; held until resume"
+    if changed and store is not None:
+        _save_swarm(store, sw)
 
 
 def _live_running_count(sw):
@@ -5900,10 +5905,6 @@ def queen_recover(store):
                             t["ownerPid"] = -1
                 _reset_stale_running(sw, store)
                 if any(t.get("status") == "running" for _w, t in _all_tasks(sw)):
-                    # Persist the stale resets (and their ledger rows) even
-                    # though this mission is not recovered yet; otherwise the
-                    # next pass would ledger the same lost drone again.
-                    _save_swarm(store, sw)
                     continue  # a live owner elsewhere still has work in flight
                 sw.pop("runner", None)
                 sw.pop("parked", None)
