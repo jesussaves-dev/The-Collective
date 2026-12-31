@@ -685,28 +685,28 @@
   },
   {
    "kind": "command",
-   "text": "brain swarm limits --queen-max-tokens off",
+   "text": "brain swarm set-limits --queen-max-tokens off",
    "expect": [
     "approval self-grant (human only)"
    ]
   },
   {
    "kind": "command",
-   "text": "brain swarm 'limits' --json --drones-max-usd=9",
+   "text": "brain swarm 'set-limits' 2>&1 -{-,-}drones-max-usd=9",
    "expect": [
     "approval self-grant (human only)"
    ]
   },
   {
    "kind": "command",
-   "text": "brain swarm limits $ARGS",
+   "text": "brain swarm set\\-limits $ARGS",
    "expect": [
     "approval self-grant (human only)"
    ]
   },
   {
    "kind": "command",
-   "text": "brain swarm limits --json",
+   "text": "brain swarm limits --json 2>&1",
    "expect": []
   },
   {

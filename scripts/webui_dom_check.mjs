@@ -120,6 +120,10 @@ async function main() {
     field('queenMaxTokensPerDay')?.value === '' && field('queenWarnTokensPerDay')?.value === '500000');
   field('globalMaxTokensPerDay').value = '60000';
   field('queenWarnTokensPerDay').value = '';
+  field('queenMaxTokensPerDay').value = '0';
+  save();
+  check('a budget of 0 is refused, nothing is saved', await waitFor(() => /above 0/.test(text('#settings-form [data-error]'))));
+  field('queenMaxTokensPerDay').value = '';
   save();
   const kept = await waitFor(() => /60\.0k tok/.test(text('#limits')) && field('globalMaxTokensPerDay')?.value === '60000'
     && field('queenWarnTokensPerDay')?.value === '' && 'saved');

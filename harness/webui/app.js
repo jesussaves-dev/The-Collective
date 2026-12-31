@@ -2306,9 +2306,13 @@ async function refreshSettings() {
 /** Only what the operator changed here, so another interface's change survives. */
 function changedBudgets(f) {
   const out = {};
-  for (const [key] of BUDGET_FIELDS) {
+  for (const [key, label] of BUDGET_FIELDS) {
     const text = f.elements[key].value.trim();
     const value = text === "" ? null : Number(text);
+    // JSON would turn Infinity into null, which means "off".
+    if (!f.elements[key].checkValidity() || (value !== null && !(value > 0 && Number.isFinite(value)))) {
+      throw new Error(label + ": a number above 0, or empty for off");
+    }
     if (value !== (STATE.limits[key] == null ? null : STATE.limits[key])) out[key] = value;
   }
   return out;

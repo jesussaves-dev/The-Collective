@@ -3879,10 +3879,8 @@ _S_SAFE_GIT_READ_SUBCMDS = frozenset({
     "ls-files", "ls-tree", "blame", "cat-file", "merge-base", "shortlog",
     "grep",
 })
-_S_SELF_GRANT_RE = _lazy_re(r"\bswarm\s+(?:approve|reject|resume|recover|deploy|run|dispatch|stop|cancel|extend)\b|\bbudget-grants\b|\bdrones?\s+approve\b"
+_S_SELF_GRANT_RE = _lazy_re(r"\bswarm\s+(?:approve|reject|resume|recover|deploy|run|dispatch|stop|cancel|extend|set-limits)\b|\bbudget-grants\b|\bdrones?\s+approve\b"
                               r"|/drones\s+(?:approve|reject|resume|stop|cancel|retry)\b|\bswarm\s+\$"
-                              # showing the budget settings is fine, changing them is not
-                              r"|\bswarm\s+limits\b[^|;&]*?(?:--(?!json\b)|[$`])"
                               # a mission verb the shell builds at run time: substitution, glob, brace, xargs
                               r"|\bbrain\b[^|;&\n]*\bswarm\s+[^\s|;&]*[`$*?\[{]|\bxargs\b[^|;&\n]*\bswarm\b", re.I)
 _S_QUOTES_RE = _lazy_re(r"[\"'\\]")
@@ -5582,7 +5580,7 @@ def budget_limits(store):
 
 def budget_limits_set(store, changes):
     """HUMAN-ONLY: change daily budget settings; None turns one off. Callers:
-    `brain swarm limits` (typed confirmation in a terminal) and the web UI
+    `brain swarm set-limits` (typed confirmation in a terminal) and the web UI
     (operator token). Never a tool. Everything else in borg-settings.json
     stays as it is; every interface reads the file again at each use."""
     no = lambda why: (2, {"ok": False, "reason": why})  # noqa: E731
@@ -5603,7 +5601,14 @@ def budget_limits_set(store, changes):
             if not isinstance(raw, dict):
                 raise ValueError("not an object")
             raw.update(changes)
+            # The replacement must stay readable for the others who use it:
+            # settings that cannot be read are settings without limits.
+            old = path.stat() if path.exists() else None
+            if old and old.st_uid != os.geteuid():
+                return no("borg-settings.json belongs to another user; change it as that user")
             atomic_write(path, json.dumps(raw, indent=2) + "\n")
+            if old:
+                os.chmod(path, old.st_mode & 0o777)
     except _QueenLockUnavailable as e:
         return no(f"mission store busy: {e}")
     except (OSError, ValueError) as e:
@@ -5640,7 +5645,7 @@ def queen_chat_reserve(store, prompt_tokens, completion_tokens, provider=None, m
                     return no(f"the Queen's daily token limit is reached ({used}/{max_tokens} used, the next call needs "
                               f"about {prompt + _MIN_COMPLETION}). Drones have their own limit and are not affected. The "
                               "operator can allow more today with `brain swarm extend --pool queen --tokens 60000 --reason \"...\"`, "
-                              "or turn queenMaxTokensPerDay off with `brain swarm limits --queen-max-tokens off`. It renews at 00:00 UTC.")
+                              "or turn queenMaxTokensPerDay off with `brain swarm set-limits --queen-max-tokens off`. It renews at 00:00 UTC.")
                 grant = min(grant, max_tokens - used - prompt)
             basis, _actual, est = _cost_basis(st, provider, model, prompt, grant, None)
             worst = est if basis in ("subscription", "estimated") else scan["queenMaxCallCostUsd"] or None
@@ -5653,7 +5658,7 @@ def queen_chat_reserve(store, prompt_tokens, completion_tokens, provider=None, m
                 if spent >= max_cost or spent + (worst or 0) > max_cost:
                     return no(f"the Queen's daily spending limit is reached (${spent:.4f} of ${max_cost:.4f}; the next "
                               f"call may cost ${worst or 0:.4f}). Drones have their own limit and are not affected. The operator can "
-                              "turn it off with `brain swarm limits --queen-max-usd off`.")
+                              "turn it off with `brain swarm set-limits --queen-max-usd off`.")
                 if worst is None and not st["allowUnmeteredDrones"] and any(r["usd"] is None for r in opened):
                     return no("queenMaxCostUsdPerDay is set and an earlier call of unknown cost was never accounted for. "
                               "Set tokenPrices or subscriptionProviders.")
@@ -7578,7 +7583,7 @@ def _extend_command(a, store):
     if amount is None or not a.reason.strip():
         print("brain swarm extend: say how much and why, for example\n"
               f"  brain swarm extend --pool {a.pool} --tokens 60000 --reason \"finish today's review\"\n"
-              "(--usd N for a spending limit). To change or turn off a daily limit: brain swarm limits --help", file=sys.stderr)
+              "(--usd N for a spending limit). To change or turn off a daily limit: brain swarm set-limits --help", file=sys.stderr)
         return 2
     u = global_usage(store)
     used = u["queenPromptTokens"] + u["queenCompletionTokens"] + u["queenReservedTokens"] if pool == "queen" \
@@ -7599,16 +7604,22 @@ def _extend_command(a, store):
 
 
 def _limits_command(a, store):
-    """`brain swarm limits`: show the daily budgets; changing one is a human act."""
-    changes = {k: getattr(a, k) for k in _BUDGET_KEYS if getattr(a, k) is not None}
-    changes = {k: None if v == "off" else v for k, v in changes.items()}
+    """`brain swarm limits` shows the daily budgets. `brain swarm set-limits`
+    changes them, a human act: a verb of its own, so that the self-grant rule
+    does not have to understand arguments."""
     now = budget_limits(store)
     show = lambda k, v: "off" if v is None else f"${v:g}" if "Usd" in k else f"{v:,}"  # noqa: E731
-    if not changes:
+    if a.sw_cmd == "limits":
         u = global_usage(store)
         if a.json:
             print(json.dumps({"limits": now, "today": u}))
             return 0
+        path = store.parent / "borg-settings.json"
+        try:
+            if path.exists() and not isinstance(json.loads(path.read_text()), dict):
+                raise ValueError
+        except (OSError, ValueError):
+            print(f"WARNING: {path} cannot be read; the values below are the defaults, without limits for drones.")
         print("Daily budgets (UTC day), the same for OMP, terminal and web:")
         for k, label in _BUDGET_KEYS.items():
             print(f"  {label:<30}{show(k, now[k])}")
@@ -7616,11 +7627,16 @@ def _limits_command(a, store):
               f"{u['promptTokens'] + u['completionTokens'] + u['reservedTokens']:,} tokens")
         for text in u["queenWarnings"]:
             print("Notice: " + text)
-        print("Change: brain swarm limits --drones-max-tokens 60000 --queen-max-tokens off  (see --help), or in the web settings")
+        print("Change: brain swarm set-limits --drones-max-tokens 60000 --queen-max-tokens off, or in the web settings")
         return 0
+    changes = {k: getattr(a, k) for k in _BUDGET_KEYS if getattr(a, k) is not None}
+    changes = {k: None if v == "off" else v for k, v in changes.items()}
+    if not changes:
+        print("brain swarm set-limits: name at least one budget, see --help", file=sys.stderr)
+        return 2
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         print(json.dumps({"ok": False, "refused": True, "reason": "changing a budget is a human act: run `brain swarm "
-                          "limits` in an interactive terminal, or use the web settings"}))
+                          "set-limits` in an interactive terminal, or use the web settings"}))
         return 3
     for k, v in changes.items():
         print(f"{_BUDGET_KEYS[k]}: {show(k, now[k])} -> {show(k, v)}", file=sys.stderr)
@@ -7668,7 +7684,7 @@ def _queen_command(a, store):
         rc = 0
     elif a.sw_cmd == "extend":
         return _extend_command(a, store)
-    elif a.sw_cmd == "limits":
+    elif a.sw_cmd in ("limits", "set-limits"):
         return _limits_command(a, store)
     elif a.sw_cmd == "approve":
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
@@ -7697,13 +7713,13 @@ def _queen_command(a, store):
 def _swarm_command(a):
     """Shared Borg swarm state: same JSON store the OMP extension writes."""
     store = swarm_store_dir()
-    if a.sw_cmd in ("deploy", "dispatch", "run", "cancel", "stop", "resume", "approve", "reject", "recover", "extend", "limits") \
+    if a.sw_cmd in ("deploy", "dispatch", "run", "cancel", "stop", "resume", "approve", "reject", "recover", "extend", "set-limits") \
             and os.environ.get("BORG_DRONE") == "1":
         # Defence in depth behind the sandbox and the SELF_GRANT verdict: a
         # drone never steers missions (its own or another's).
         print("brain swarm: mission control is refused inside a drone (BORG_DRONE=1)", file=sys.stderr)
         return 2
-    if a.sw_cmd in ("deploy", "dispatch", "run", "cancel", "stop", "resume", "approve", "recover", "extend", "limits"):
+    if a.sw_cmd in ("deploy", "dispatch", "run", "cancel", "stop", "resume", "approve", "recover", "extend", "limits", "set-limits"):
         return _queen_command(a, store)
     settings_path = store.parent / "borg-settings.json"
     settings = None
@@ -7925,7 +7941,9 @@ def main(argv=None):
     p.add_argument("id"); p.add_argument("--reset-failures", action="store_true", help="clear a tripped circuit breaker")
     p = sw_sub.add_parser("approve", help="approve one gated task (interactive terminal only; human act)")
     p.add_argument("id"); p.add_argument("task_id")
-    p = sw_sub.add_parser("limits", help="show the daily budgets of the Queen and the drones, or change them (interactive terminal)")
+    p = sw_sub.add_parser("limits", help="show the daily budgets of the Queen and the drones")
+    p.add_argument("--json", action="store_true")
+    p = sw_sub.add_parser("set-limits", help="change or turn off daily budgets (interactive terminal only; human act)")
     amount = {"tokens": lambda s: "off" if s.lower() == "off" else int(s.replace(",", "").replace("_", "")),
               "usd": lambda s: "off" if s.lower() == "off" else float(s)}
     amount["tokens"].__name__, amount["usd"].__name__ = "whole number or off", "number or off"
@@ -7936,7 +7954,6 @@ def main(argv=None):
                             ("drones-max-tokens", "globalMaxTokensPerDay", "hard limit of all drones together"),
                             ("drones-max-usd", "globalMaxCostUsdPerDay", "the same in USD")):
         p.add_argument("--" + opt, dest=key, metavar="N|off", type=amount[opt.rsplit("-", 1)[1]], help=about + ", per UTC day")
-    p.add_argument("--json", action="store_true")
     p = sw_sub.add_parser("extend", help="allow more than a daily limit, once (interactive terminal only; human act)")
     p.add_argument("--tokens", type=int); p.add_argument("--usd", type=float)
     p.add_argument("--reason", default="", help="kept with the grant")

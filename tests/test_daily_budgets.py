@@ -102,13 +102,15 @@ def test_notice_level_setting(lab, raw, level):
 
 def test_each_budget_is_changed_alone_and_the_rest_of_the_file_is_kept(lab):
     lab.settings(globalMaxTokensPerDay=60000, queenMaxTokensPerDay=60000, maxTokens=60000, mine={"a": 1})
+    settings_file(lab).chmod(0o640)
     before = json.loads(settings_file(lab).read_text())
-    rc, out = cli(lab.root, "limits", "--queen-max-tokens", "off", "--queen-warn-usd", "2.5", typed="yes")
+    rc, out = cli(lab.root, "set-limits", "--queen-max-tokens", "off", "--queen-warn-usd", "2.5", typed="yes")
     assert rc == 0 and "60,000 -> off" in out
     after = json.loads(settings_file(lab).read_text())
+    assert settings_file(lab).stat().st_mode & 0o777 == 0o640
     assert after == {**before, "queenMaxTokensPerDay": None, "queenWarnCostUsdPerDay": 2.5}
-    assert cli(lab.root, "limits", "--drones-max-tokens", "90,000", typed="yes")[0] == 0
-    assert cli(lab.root, "limits", "--drones-max-usd", "off", "--queen-max-tokens", "70000", typed="yes")[0] == 0
+    assert cli(lab.root, "set-limits", "--drones-max-tokens", "90,000", typed="yes")[0] == 0
+    assert cli(lab.root, "set-limits", "--drones-max-usd", "off", "--queen-max-tokens", "70000", typed="yes")[0] == 0
     rc, out = cli(lab.root, "limits", "--json")
     got = json.loads(out)["limits"]
     assert rc == 0 and set(got) == KEYS and got["globalMaxTokensPerDay"] == 90000 and got["queenMaxTokensPerDay"] == 70000
@@ -118,18 +120,20 @@ def test_each_budget_is_changed_alone_and_the_rest_of_the_file_is_kept(lab):
 def test_only_a_person_changes_a_budget(lab):
     lab.settings(globalMaxTokensPerDay=60000)
     before = settings_file(lab).read_bytes()
-    change = ("limits", "--drones-max-tokens", "off")
+    change = ("set-limits", "--drones-max-tokens", "off")
     assert cli(lab.root, *change)[0] == 3
     assert cli(lab.root, *change, typed="no")[0] == 3
     assert cli(lab.root, *change, typed="yes", env={"BORG_DRONE": "1"})[0] == 2
     for bad in ("0", "-5", "1.5", "None", "nan"):
-        assert cli(lab.root, "limits", f"--drones-max-tokens={bad}", typed="yes")[0] == 2
+        assert cli(lab.root, "set-limits", f"--drones-max-tokens={bad}", typed="yes")[0] == 2
     for bad in ("0", "nan", "inf", "-1"):
-        assert cli(lab.root, "limits", f"--drones-max-usd={bad}", typed="yes")[0] == 2
+        assert cli(lab.root, "set-limits", f"--drones-max-usd={bad}", typed="yes")[0] == 2
     assert settings_file(lab).read_bytes() == before
+    assert cli(lab.root, "set-limits", typed="yes")[0] == 2
     settings_file(lab).write_text('{"globalMaxTokensPerDay": 60000,')
     assert cli(lab.root, *change, typed="yes")[0] == 2
     assert settings_file(lab).read_text() == '{"globalMaxTokensPerDay": 60000,'
+    assert "WARNING" in cli(lab.root, "limits")[1]
 
 
 @pytest.mark.parametrize("args", [("--pool", "queen"), ("--reason", "x"), ("--tokens", "5")])
@@ -147,7 +151,7 @@ def test_web_and_terminal_share_the_budgets(web):
     assert status == 200 and json.loads(body)["globalMaxTokensPerDay"] == 60000
     rc, out = cli(web["root"], "limits", "--json")
     assert json.loads(out)["limits"] == json.loads(body)
-    assert cli(web["root"], "limits", "--queen-warn-tokens", "9000", typed="yes")[0] == 0
+    assert cli(web["root"], "set-limits", "--queen-warn-tokens", "9000", typed="yes")[0] == 0
     assert json.loads(req()[1])["queenWarnTokensPerDay"] == 9000  # the running server, no restart
     before = (web["root"] / "index" / "borg-settings.json").read_bytes()
     for bad in ({}, {"autonomy": True}, {"globalMaxTokensPerDay": 0}, {"globalMaxTokensPerDay": "off"},

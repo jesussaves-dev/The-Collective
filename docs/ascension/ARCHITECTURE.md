@@ -141,9 +141,9 @@ drones' allowance nor they hers. `global_usage` shows
 both pools and their sum (`totalTokens`). An OMP session acting as the Queen, and
 OMP's own `task` agents, are accounted for by OMP and not in this ledger.
 
-**Changing the daily budgets.** `brain swarm limits` shows them; with options
+**Changing the daily budgets.** `brain swarm limits` shows them; `brain swarm set-limits`
 (`--queen-max-tokens`, `--queen-max-usd`, `--queen-warn-tokens`, `--queen-warn-usd`,
-`--drones-max-tokens`, `--drones-max-usd`, each a number or `off`) it changes
+`--drones-max-tokens`, `--drones-max-usd`, each a number or `off`) changes
 them after a typed confirmation in an interactive terminal. The web settings
 have the same six fields, `/collective limits` shows them in OMP. All write
 or read `index/borg-settings.json`, read again at every use, so a change

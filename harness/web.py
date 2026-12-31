@@ -679,7 +679,7 @@ class WebApp:
                 # Every interface's settled drones, today (UTC), from the shared ledger.
                 "global_usage": self.mission_hub().global_usage(),
                 "global_limits": {**self.budget_limits(),
-                                  "allowUnmeteredDrones": self.mission_hub().settings()["allowUnmeteredDrones"]}}
+                                  "allowUnmeteredDrones": self.mission_hub().settings().get("allowUnmeteredDrones")}}
 
     def budget_limits(self) -> dict:
         hub = self.mission_hub()
