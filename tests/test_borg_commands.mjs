@@ -1172,6 +1172,14 @@ test('every drone tool is classified: other command runners refused, every path 
     assert.equal(await inRoot('ast_edit', { paths: ['src'], ops: [] }), undefined);
     assert.equal(await inRoot('grep', { pattern: 'x', path: 'src' }), undefined);
     assert.equal(await inRoot('read', { path: 'src/a.txt' }), undefined);
+    // A workspace that holds the budget files is not usable.
+    for (const ws of [t.indexDir, t.swarmDir]) {
+      const subI = t.makeCtx({ cwd: ws, agent: { kind: 'subagent', name: 'task' } });
+      for (const [toolName, input] of [['write', { path: 'budget-grants.jsonl', content: '{}' }], ['write', { path: 'x.md', content: 'x' }], ['bash', { command: 'true' }]]) {
+        const r = await t.emit('tool_call', { toolCallId: `i-${Math.random()}`, toolName, input }, subI);
+        assert.match(String(r?.reason), /mission store/);
+      }
+    }
     // The host may open another file than the one named: checked afterwards.
     const result = details => t.emit('tool_result', { toolCallId: 'q', toolName: 'read', details, content: [{ type: 'text', text: 'KEY' }] }, sub);
     symlinkSync(join(home, '.ssh'), join(cwd, 'qq7'));

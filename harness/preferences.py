@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 
 from . import router
 from .discovery import valid_model
-from .provider import DEFAULT_BASE_URL, Provider, ProviderConfigError, _validate_base_url
+from .provider import DEFAULT_BASE_URL, Provider, ProviderConfigError, _validate_base_url, is_loopback, offline
 
 ENDPOINTS = {'opencode-go': DEFAULT_BASE_URL, 'openai': 'https://api.openai.com/v1',
              'openrouter': 'https://openrouter.ai/api/v1', 'deepseek': 'https://api.deepseek.com/v1',
@@ -171,6 +171,8 @@ def forget(item):
 
 
 def credential(name, item):
+    if offline():
+        raise ProviderConfigError('Offline: saved provider keys are not used.')
     ident = item['auth']
     if isinstance(ident, str):
         return _keyring('lookup', item['url'], ident)
@@ -189,6 +191,13 @@ def credential(name, item):
 
 
 def resolve(transport=None, binding=None):
+    # A rehearsal: saved providers (all live) and role bindings do not apply,
+    # and their keys are not read.
+    if offline():
+        provider = Provider(transport=transport)
+        if transport is None and not is_loopback(provider.base_url):
+            raise ProviderConfigError('Offline: set UNIMATRIX_BASE_URL to a provider on this machine.')
+        return provider, 'env'
     # Environment and saved configurations are separate units. Never combine
     # a saved credential with a shell-supplied destination (or vice versa).
     if binding == 'env' or (binding is None and any(os.getenv(k) for k in

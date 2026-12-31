@@ -83,6 +83,8 @@ for a fresh conversation or `chat --root DIR --session NAME` for explicit
 selection. For scripts, `UNIMATRIX_MODEL` and `UNIMATRIX_API_KEY` (or
 `OPENCODE_API_KEY`), optionally `UNIMATRIX_BASE_URL`, override saved
 settings as a unit. Incomplete overrides never borrow saved credentials.
+A base URL on this machine, or `UNIMATRIX_OFFLINE=1`, also overrides the models
+saved per drone role and refuses requests to any other host.
 
 `Ctrl-G` toggles
 the command center without losing your draft; `Ctrl-P/N` scroll, `Ctrl-U`

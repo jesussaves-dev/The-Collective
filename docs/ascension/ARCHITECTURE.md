@@ -154,6 +154,20 @@ usage at that moment; the settings and the usage ledger do not change.
 
 `--revoke ID` ends one. Rows that do not parse grant nothing.
 
+These files lie beside the mission store (`BORG_SWARM_DIR`, default
+`index/swarms`). A mission whose workspace is that directory or the store, or
+whose store is reached through a symbolic link inside the workspace, is refused:
+the files could not be hidden from its drones.
+
+**Rehearsals.** `brain swarm deploy --rehearsal`, or any deployment while
+`UNIMATRIX_BASE_URL` points to this machine, marks the mission for good:
+its drones run with `UNIMATRIX_OFFLINE=1`, whoever resumes it. With that set
+(or with a loopback `UNIMATRIX_BASE_URL`) saved providers, role models and
+their keys are not used, and a request to any host but this one is refused
+before a connection is made. OMP drones are refused, as OMP calls its own
+providers. A `BORG_DRONE_CMD` template is the operator's own program and is only
+handed the variable; the shell of a drone keeps its network access.
+
 Money is never guessed silently: `costUsd` is what a provider reported,
 `estimatedCostUsd` comes from `tokenPrices`, `subscriptionTokens` were
 covered by a flat plan, and `unknownCostTokens` have no known cost. A cost
@@ -262,7 +276,8 @@ extension refuses any other form, and authorizes the inner command).
 
 * every inherited mount is read-only; only the workspace is writable;
 * `$HOME`, `/tmp`, `/var/tmp`, `/run/user`, `/dev/shm`, the mission store,
-  the vault and the index are empty tmpfs;
+  the vault and the index are empty tmpfs; inside the workspace, the
+  directories above a hidden one are pinned so it cannot be moved away;
 * the workspace's `.git` is pinned in place (a mount point cannot be
   renamed or replaced) and its config, hooks, info, modules, worktrees and
   commondir are read-only; missing control directories are created empty

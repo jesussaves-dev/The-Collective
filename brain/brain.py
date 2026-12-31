@@ -3721,6 +3721,33 @@ def _graph_command(a):
         finally:
             db.close()
 
+def _offline():
+    """Rehearsal: no provider beyond this machine (harness/provider.offline)."""
+    from urllib.parse import urlsplit
+    try:
+        host = urlsplit(os.environ.get("UNIMATRIX_BASE_URL", "").strip()).hostname or ""
+    except ValueError:
+        host = ""
+    return bool(os.environ.get("UNIMATRIX_OFFLINE", "").strip()) or host.lower() in ("localhost", "127.0.0.1", "::1")
+
+
+def _store_exposed(store, cwd):
+    """Settings and budget grants lie beside the store: directly in the
+    workspace, drones could write them (harness/sandbox.store_refusal)."""
+    if not cwd:
+        return None
+    ws, real = os.path.realpath(cwd), os.path.realpath(store)
+    path = Path(os.path.abspath(store))
+    if any(p.is_symlink() and Path(ws) in Path(os.path.realpath(p.parent), p.name).parents
+           for p in (path, *path.parents)):
+        return (f"the path of the mission store {store} goes through a symbolic link inside the drone workspace "
+                f"{cwd}, which a drone could point elsewhere; use the real path")
+    if ws not in (real, os.path.dirname(real), os.path.realpath(Path(store).parent)):
+        return None
+    return (f"the mission store {store} lies directly in the drone workspace {cwd}, so drones could write the budget "
+            "files beside it; use another BORG_SWARM_DIR or another workspace")
+
+
 def swarm_store_dir():
     return Path(os.environ.get("BORG_SWARM_DIR") or DB.parent / "swarms")
 
@@ -3748,7 +3775,7 @@ def _swarm_summary(s):
         "autonomy": s.get("autonomy", True), "reserveReview": s.get("reserveReview", 1),
         "updatedAt": s.get("updatedAt"), "lastCheckpoint": s.get("lastCheckpoint"),
         "haltReason": s.get("haltReason"), "haltKind": s.get("haltKind"),
-        "haltedAt": s.get("haltedAt"), "verification": ver,
+        "haltedAt": s.get("haltedAt"), "verification": ver, "rehearsal": s.get("rehearsal") is True,
     }
 
 # --- Sentinel: deterministic authorization ----------------------------------
@@ -5983,6 +6010,13 @@ def _queen_refusal(sw, role, store=None):
     """Budget/reserve/breaker/spending checks mirroring routeDrone. Returns a
     _Refusal or None. Caller must already have reset stale running tasks."""
     if store is not None:
+        why = _store_exposed(store, sw.get("cwd"))
+        if why:
+            return _refuse("stopped", why)
+        if (sw.get("rehearsal") or _offline()) and not os.environ.get("BORG_DRONE_CMD") \
+                and _queen_executor(sw, store) != "unimatrix":
+            return _refuse("stopped", "A rehearsal cannot use OMP drones: OMP calls its own providers. "
+                                      "Use the unimatrix executor.")
         why = _global_refusal(sw, store, role)
         if why:
             return why
@@ -6308,6 +6342,8 @@ def _queen_run_subprocess(sw, task, prompt_path, result_path=None, store=None, l
     import shlex
     template = os.environ.get("BORG_DRONE_CMD", "")
     cwd = os.path.abspath(sw["cwd"]) if sw.get("cwd") else None
+    # A rehearsal stays one wherever it is resumed from.
+    env = dict(os.environ, UNIMATRIX_OFFLINE="1") if sw.get("rehearsal") else None
     if template:
         subs = {"{prompt}": prompt_path, "{cwd}": str(sw.get("cwd") or ""), "{result}": result_path or "",
                 "{role}": str(task.get("role") or ""), "{swarm}": str(sw.get("id") or ""),
@@ -6315,7 +6351,7 @@ def _queen_run_subprocess(sw, task, prompt_path, result_path=None, store=None, l
         cmd = template
         for k, v in subs.items():
             cmd = cmd.replace(k, shlex.quote(v))
-        return subprocess.Popen(cmd, shell=True, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        return subprocess.Popen(cmd, shell=True, cwd=cwd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                 start_new_session=True)
     if _queen_executor(sw, store) == "unimatrix":
         argv = [sys.executable, str(Path(__file__).resolve().parent.parent / "bin" / "unimatrix"), "drone",
@@ -6329,7 +6365,7 @@ def _queen_run_subprocess(sw, task, prompt_path, result_path=None, store=None, l
                 argv += [f"--{flag}", str(layout[flag])]
         if result_path:
             argv += ["--result", result_path]
-        return subprocess.Popen(argv, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        return subprocess.Popen(argv, cwd=cwd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                 start_new_session=True)
     ext = Path(__file__).resolve().parents[1] / "omp-extension" / "second-brain.ts"
     # --untrusted-project, started outside it: nothing in the workspace, which
@@ -6651,12 +6687,16 @@ def _queen_require_audit(waves, goal, budget):
 
 def queen_deploy(store, goal, cwd=None, plan=None, new=False, budget=None, concurrency=None,
                  failures=None, reserve=None, retries=None, max_cost_usd=None, max_tokens=None,
-                 origin="brain-cli", executor=None, sources=None):
+                 origin="brain-cli", executor=None, sources=None, rehearsal=False):
     """Create (or resume) a mission. Returns (exit_code, payload). Limits not
     given come from borg-settings.json, never from the caller's absence."""
     store = Path(store)
     st = borg_settings(store)
     cwd = str(cwd or os.getcwd())
+    rehearsal = bool(rehearsal) or _offline()
+    why = _store_exposed(store, cwd)
+    if why:
+        return 2, {"ok": False, "reason": why}
     try:
         Path(cwd).mkdir(parents=True, exist_ok=True)
     except OSError:
@@ -6715,6 +6755,10 @@ def queen_deploy(store, goal, cwd=None, plan=None, new=False, budget=None, concu
                 except (OSError, ValueError):
                     continue
                 if isinstance(old, dict) and old.get("cwd") == cwd and old.get("active") and old.get("id"):
+                    if rehearsal != bool(old.get("rehearsal")):
+                        return 2, {"ok": False, "reason": f"mission {old['id']} is active in this workspace and is "
+                                                          f"{'not ' if rehearsal else ''}a rehearsal; finish or stop it, "
+                                                          "or deploy a new one"}
                     if sources and sources != old.get("sources"):
                         return 2, {"ok": False, "reason": f"mission {old['id']} is active in this workspace without the "
                                                           "requested source access; finish or stop it, or deploy a new one"}
@@ -6731,6 +6775,8 @@ def queen_deploy(store, goal, cwd=None, plan=None, new=False, budget=None, concu
             sw["droneExecutor"] = executor
         if sources:
             sw["sources"] = sources
+        if rehearsal:
+            sw["rehearsal"] = True
         if origin == "queen":
             # Too small a limit is a planning error: say so before spending.
             limits = [s["limit"] - s["used"] - s["held"] for s in _token_scopes(sw, store, st)]
@@ -7253,7 +7299,7 @@ def _queen_command(a, store):
         rc, out = queen_deploy(store, a.goal, cwd=a.cwd, plan=plan, new=a.new, budget=a.budget,
                                concurrency=a.concurrency, failures=a.failures, reserve=a.reserve,
                                retries=a.retries, max_cost_usd=a.max_cost, max_tokens=a.max_tokens,
-                               executor=a.executor, sources=a.sources)
+                               executor=a.executor, sources=a.sources, rehearsal=a.rehearsal)
     elif a.sw_cmd == "dispatch":
         _queen_install_signal_handler()
         rc, out = queen_dispatch(store, a.id, a.agent, a.task or "", a.timeout, layout=_cli_layout())
@@ -7511,6 +7557,8 @@ def main(argv=None):
     p.add_argument("--executor", choices=_BORG_EXECUTORS, help="drone executor (default: settings, then omp if installed)")
     p.add_argument("--source", action="append", choices=("harness",), dest="sources",
                    help="let the drones read the harness source (also needs allowHarnessSource in borg-settings.json)")
+    p.add_argument("--rehearsal", action="store_true",
+                   help="its drones may only use a provider on this machine (UNIMATRIX_BASE_URL), for good")
     p = sw_sub.add_parser("dispatch", help="dispatch ONE drone now (bind, run subprocess, settle)")
     p.add_argument("id")
     p.add_argument("--agent", default="task", help="drone agent kind (scout/analyst/reviewer/task/...)")

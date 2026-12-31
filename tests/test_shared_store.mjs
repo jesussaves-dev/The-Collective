@@ -19,6 +19,7 @@ test('OMP honours stop requests and spending limits from the shared store', () =
   const allow = { allowUnmeteredDrones: true };
   assert.equal(sharedStoreRefusal(base), null);
   assert.match(sharedStoreRefusal({ ...base, stopRequested: true }), /stop requested/);
+  assert.match(sharedStoreRefusal({ ...base, rehearsal: true }, allow), /rehearsal/);
   assert.match(
     sharedStoreRefusal({ ...base, maxCostUsd: 0.5, usage: { promptTokens: 1, completionTokens: 1, costUsd: 0.5 } }, allow),
     /spending limit/,
@@ -53,9 +54,23 @@ test('limits OMP cannot meter are refused, and daily limits hold across missions
   assert.equal(sharedStoreRefusal(base, { ...allow, globalMaxCostUsdPerDay: 2, globalMaxTokensPerDay: 101 }), null);
 });
 
+test('an offline session starts no OMP drones', async () => {
+  const { offline } = await import('../omp-extension/borg/drones.ts');
+  assert.equal(offline({}), false);
+  assert.equal(offline({ UNIMATRIX_BASE_URL: 'https://live.example/v1' }), false);
+  assert.equal(offline({ UNIMATRIX_BASE_URL: 'http://127.0.0.1.live.example/v1' }), false);
+  for (const url of ['http://localhost:1/v1', 'http://127.0.0.1:1', 'http://[::1]:1/v1']) assert.equal(offline({ UNIMATRIX_BASE_URL: url }), true);
+  process.env.UNIMATRIX_OFFLINE = '1';
+  try {
+    assert.match(sharedStoreRefusal(base, { allowUnmeteredDrones: true }), /rehearsal/);
+  } finally {
+    delete process.env.UNIMATRIX_OFFLINE;
+  }
+});
+
 test('hydrateSwarm keeps standalone-Queen fields so OMP writes never drop them', async () => {
   const { hydrateSwarm } = await import('../omp-extension/borg/drones.ts');
-  const raw = { ...base, stopRequested: true, maxCostUsd: 2, maxTokens: 9000, taskRetries: 1, origin: 'unimatrix-web',
+  const raw = { ...base, stopRequested: true, rehearsal: true, maxCostUsd: 2, maxTokens: 9000, taskRetries: 1, origin: 'unimatrix-web',
     usage: { promptTokens: 10, completionTokens: 5, costUsd: 0.01, reported: 1 }, bogus: 'dropped',
     waves: [{ index: 1, name: 'W1', tasks: [{ id: 't', role: 'builder', title: 'x', status: 'pending', held: true, result: 'r' }] }] };
   const sw = hydrateSwarm(JSON.parse(JSON.stringify(raw)), '/x');

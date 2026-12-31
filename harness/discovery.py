@@ -34,8 +34,8 @@ from .provider import (
     ProviderConfigError,
     ProviderError,
     USER_AGENT,
-    _NoCrossOriginRedirect,
     _validate_base_url,
+    open_url,
 )
 
 __all__ = [
@@ -211,8 +211,7 @@ def discover(
         },
     )
     try:
-        opener = urllib.request.build_opener(_NoCrossOriginRedirect())
-        with opener.open(req, timeout=resolved_timeout) as resp:
+        with open_url(req, resolved_timeout) as resp:
             status = getattr(resp, "status", None) or resp.getcode()
             if status is not None and not 200 <= int(status) < 300:
                 raise _http_error(int(status))

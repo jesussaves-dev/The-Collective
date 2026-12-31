@@ -480,6 +480,10 @@ def run_drone(prompt_text: str, role: str, cwd: Path, *, store: Optional[Path] =
     db = Path(ex_db) if ex_db else Path(mem_root) / "index" / "brain.db"
     sandbox_setting = None
     settings, record = {}, {}
+    why = sandbox.store_refusal(Path(cwd), store)
+    if why:
+        write_result(result_path, {"summary": f"drone refused: {why}", "executor": "unimatrix"})
+        return EXIT_CONFIG
     if store:
         try:
             settings = brain.borg_settings(Path(store))
@@ -489,9 +493,9 @@ def run_drone(prompt_text: str, role: str, cwd: Path, *, store: Optional[Path] =
         record = (brain._load_swarm(Path(store), swarm) if swarm else None) or {}
     protected = [vault, db.parent]
     if store:  # settings and budget grants lie beside the store
-        beside, ws = Path(store).resolve().parent, Path(cwd).resolve()
+        beside = Path(store).resolve().parent
         protected += [beside / "borg-settings.json", beside / "budget-grants.jsonl"] \
-            if beside == ws or beside in ws.parents else [beside]
+            if beside in Path(cwd).resolve().parents else [beside]
     ctx = DroneContext(brain, Path(cwd), role, Path(store) if store else None, swarm,
                        protected_roots=protected, task=task, sandbox_setting=sandbox_setting)
     # Both must agree, checked again now: the operator may have withdrawn it.

@@ -223,6 +223,33 @@ def _matches_key(value, key):
 _LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 
+def is_loopback(url: str) -> bool:
+    try:
+        return (urllib.parse.urlparse(url).hostname or "").lower() in _LOOPBACK_HOSTS
+    except ValueError:
+        return False
+
+
+def offline(environ=None) -> bool:
+    """Rehearsal: no request may leave this machine. Asked for by
+    UNIMATRIX_OFFLINE, or by an UNIMATRIX_BASE_URL that is loopback."""
+    env = os.environ if environ is None else environ
+    return bool(str(env.get("UNIMATRIX_OFFLINE") or "").strip()) or is_loopback(
+        str(env.get("UNIMATRIX_BASE_URL") or "").strip())
+
+
+def open_url(req: urllib.request.Request, timeout: float):
+    """The one way out to a provider. Offline, anything but loopback is
+    refused here, before a connection is made, and no proxy is used."""
+    handlers: list = [_NoCrossOriginRedirect()]
+    if offline():
+        if not is_loopback(req.full_url):
+            raise ProviderError("offline: refused to contact a provider that is not on this machine "
+                                "(UNIMATRIX_OFFLINE or a loopback UNIMATRIX_BASE_URL is set)", kind="connect")
+        handlers.append(urllib.request.ProxyHandler({}))
+    return urllib.request.build_opener(*handlers).open(req, timeout=timeout)
+
+
 def _validate_base_url(base: str) -> str:
     """HTTPS required (loopback HTTP allowed for local dev); no userinfo."""
     if any(ord(c) < 32 or ord(c) == 127 or c.isspace() for c in base):
@@ -410,9 +437,10 @@ class Provider:
         if self.base_url == DEFAULT_BASE_URL and self.session_header:
             req.add_header("x-opencode-session", self.session_header)
         try:
-            opener = urllib.request.build_opener(_NoCrossOriginRedirect())
-            with opener.open(req, timeout=timeout) as resp:
+            with open_url(req, timeout) as resp:
                 raw = resp.read().decode("utf-8")
+        except ProviderError:
+            raise
         except urllib.error.HTTPError as exc:
             raise ProviderError(
                 f"provider HTTP error {exc.code}", status=exc.code, kind="http",

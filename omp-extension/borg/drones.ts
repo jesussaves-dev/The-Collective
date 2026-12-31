@@ -57,8 +57,8 @@ import {
 import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
-import { readlinkSync } from "node:fs";
+import { dirname, join, resolve as resolvePath } from "node:path";
+import { lstatSync, readlinkSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 const USAGE_MAX_AGE_MS = 2 * 60_000;
@@ -153,6 +153,8 @@ export type SwarmState = {
   reviewRequired?: boolean;
   verification?: Verification;
   sources?: string[];
+  /** Deployed to use only a provider on this machine: never run by OMP. */
+  rehearsal?: boolean;
   policy: SwarmPolicy;
   maxConcurrency: number;
   maxDispatches: number;
@@ -308,8 +310,19 @@ export function withGrants(limits: GlobalLimits, grants: BudgetGrant[], ledger: 
   return out;
 }
 
+/** Rehearsal (harness/provider.py `offline`): nothing may call a provider beyond this machine. */
+export function offline(env: Record<string, string | undefined> = process.env): boolean {
+  if ((env.UNIMATRIX_OFFLINE ?? "").trim()) return true;
+  try {
+    return ["localhost", "127.0.0.1", "[::1]"].includes(new URL((env.UNIMATRIX_BASE_URL ?? "").trim()).hostname);
+  } catch {
+    return false;
+  }
+}
+
 export function sharedStoreRefusal(sw: SwarmState, limits: GlobalLimits = {}): string | null {
   if (sw.stopRequested) return "Swarm stop requested by operator. Resume it from Unimatrix or start a new swarm.";
+  if (sw.rehearsal || offline()) return "This is a rehearsal: OMP drones would call live providers. Run it with `brain swarm run`.";
   // OMP in-process drones report no provider usage, so a cost or token
   // limit cannot be enforced for them: refuse rather than overspend.
   const limited = typeof sw.maxCostUsd === "number" || typeof sw.maxTokens === "number" ||
@@ -483,6 +496,7 @@ export function mergeMonotonicFacts(ours: SwarmState, disk: SwarmState): void {
   const o = ours as unknown as Record<string, unknown>;
   const d = disk as unknown as Record<string, unknown>;
   if (d.stopRequested === true) o.stopRequested = true;
+  if (d.rehearsal === true) o.rehearsal = true;
   const maxUsage = (a: unknown, b: unknown): Record<string, number> | undefined => {
     const ra = (a && typeof a === "object" ? a : {}) as Record<string, unknown>;
     const rb = (b && typeof b === "object" ? b : {}) as Record<string, unknown>;
@@ -623,6 +637,7 @@ function sharedExtensionFields(d: Record<string, unknown>): Partial<SwarmState> 
       .slice(0, 50);
   }
   if (d.stopRequested === true) out.stopRequested = true;
+  if (d.rehearsal === true) out.rehearsal = true;
   if (num(d.maxCostUsd)) out.maxCostUsd = d.maxCostUsd as number;
   if (num(d.maxTokens)) out.maxTokens = Math.floor(d.maxTokens as number);
   if (num(d.taskRetries)) out.taskRetries = Math.min(3, Math.floor(d.taskRetries as number));
@@ -1444,6 +1459,12 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
   let usageInFlight: Promise<void> | undefined;
 
   async function readGoUsage(): Promise<void> {
+    if (offline()) {
+      usageReadAt = Date.now();
+      goUsed = undefined;
+      goResets = "";
+      return;
+    }
     const r = await pi.exec("omp", ["usage", "--json", "-p", "opencode-go"], { timeout: 6000 });
     usageReadAt = Date.now();
     goUsed = undefined;
@@ -1823,6 +1844,18 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     return [index, ...own, ...vaults, homedir()].map(realOrSelf);
   }
 
+  /** The rule of harness/sandbox.py `store_refusal`, for a resolved workspace. */
+  function storeExposed(ws: string): boolean {
+    const store = resolvePath(swarmDirOf());
+    const real = realOrSelf(store);
+    if ([real, dirname(real), realOrSelf(dirname(store))].includes(ws)) return true;
+    for (let p = store; p !== dirname(p); p = dirname(p)) {
+      const parent = realOrSelf(dirname(p));
+      if ((parent === ws || parent.startsWith(ws + "/")) && lstatSync(p, { throwIfNoEntry: false })?.isSymbolicLink()) return true;
+    }
+    return false;
+  }
+
   /** Every path a drone tool call names, checked: writes stay in the
    * workspace, reads stay out of home, /proc and the Collective's data. */
   function droneFileRefusal(toolName: string, cls: string, input: Record<string, unknown>, ctx: unknown): string | null {
@@ -1836,6 +1869,9 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     const writes = new Set(droneWritePathArgs(input));
     if (cls === "write" && paths.length === 0) return `Drone ${toolName} refused: no target path to check`;
     const cwd = realOrSelf(cwdOf(ctx));
+    if ((cls === "write" || name === "bash") && storeExposed(cwd)) {
+      return `Drone ${toolName} refused: the mission store ${swarmDirOf()} lies directly in the workspace or is reached through a link in it, so drones could write the budget files beside it`;
+    }
     const all = droneHiddenRoots();
     if (search && paths.length === 0) paths.push("."); // the host's default
     // Writes: roots that contain the workspace would refuse every write, so
