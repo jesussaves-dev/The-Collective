@@ -2390,12 +2390,10 @@ def _check_command(r, commands):
         raise _NotRead(None, "nothing is quoted")
     if not r["command"]:
         raise _NotRead(None, "no command is named")
-    # Run by a shell line that does more, where nothing else can have printed
-    # the words: after `cd x &&`, before `2>&1` or a pipe that shows less.
-    word = r"[^\s;&|#<>\"'`$()]+"
-    less = rf"(?:(?:tail|head)(?: -n)?(?: -?\d+)?|grep(?: -[inEFvwc]+)*(?: {word}| '[^']*'| \"[^\"`$]*\"))"
-    part = re.compile(rf"(?:(?:cd|export) {word}\s*(?:&&|;)\s*)*(?:\w+=(?:{word})?\s+)*(?:time\s+|timeout \d+\w?\s+)?"
-                      + re.escape(r["command"]) + rf"(?:\s*2>&1)?(?:\s*\|\s*{less})*(?:\s*\|\|\s*true)?")
+    # Of the shell lines that do more, only these few forms count, in which
+    # nothing else prints. For any other the drone names the whole line.
+    part = re.compile(r"(?:cd [\w./~][\w./~-]* && )?" + re.escape(r["command"])
+                      + r"(?: 2>&1)?(?: ?\| ?(?:tail|head)(?: -n ?\d+| -\d+)?)?")
     ran, longer, others = [], [], []
     for command, code, output in reversed(commands):
         flat = " ".join(command.split())
@@ -2409,7 +2407,7 @@ def _check_command(r, commands):
             unsure = unsure or "another command printed these words" + shown
         elif ok:
             r.update(authentic=True, output=sha(output))
-            if isinstance(code, int) and (flat == r["command"] or "|" not in flat):  # a pipe ends with another's code
+            if isinstance(code, int) and (flat == r["command"] or "|" not in flat):  # a pipe has the last one's code
                 r["exit"] = code
             if flat != r["command"]:
                 r["why"] = "as part of a longer command" + shown

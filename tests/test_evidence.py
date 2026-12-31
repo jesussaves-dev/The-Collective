@@ -176,11 +176,13 @@ def test_command_output(brain, work):
     for line in ('echo "2 warnings; make lint"', 'echo "2 warnings" # ; make lint', 'echo "2 warnings" || make lint',
                  "echo 2 warnings; make lint", 'make lint; echo "2 warnings"', "cd `echo 2 warnings` && make lint",
                  'make lint | tail -5\necho "2 warnings"', "make lint | tail -n 9 notes.txt", 'make lint | grep "" old.log',
-                 "make lint | head.sh", "timeout --help make lint"):
+                 "make lint | head.sh", "timeout --help make lint", "make lint | tail 5", "make lint | grep -re.",
+                 "make lint | grep {.,notes.txt}", 'make lint | grep "\\" | grep " -e x notes.txt # "',
+                 "cd - && make lint", "export -p; make lint"):
         r = one(brain, 'EVIDENCE: $ make lint => "2 warnings"', work, commands=[(line, 0, "2 warnings\n")])
         assert r["authentic"] is None, line
     longer = [("cd src && make test 2>&1", 1, "2 failed\n"), ("node -e 'x => 1'", 0, "it is one\n")]
-    for line in ("make test 2>&1 | tail -20", "CI=1 timeout 60 make test | grep -i 'failed'"):
+    for line in ("make test 2>&1 | tail -20", "cd ~/a-b/src && make test | head -n 5"):
         r = one(brain, 'EVIDENCE: $ make test => "2 failed"', work, commands=[(line, 0, "2 failed\n")])
         assert r["authentic"] is True and "exit" not in r, line
     part = one(brain, 'EVIDENCE: $ make test => "2 failed"', work, commands=longer)
