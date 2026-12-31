@@ -2309,11 +2309,12 @@ function changedBudgets(f) {
   for (const [key, label] of BUDGET_FIELDS) {
     const text = f.elements[key].value.trim();
     const value = text === "" ? null : Number(text);
+    if (value === (STATE.limits[key] == null ? null : STATE.limits[key]) && f.elements[key].checkValidity()) continue;
     // JSON would turn Infinity into null, which means "off".
     if (!f.elements[key].checkValidity() || (value !== null && !(value > 0 && Number.isFinite(value)))) {
       throw new Error(label + ": a number above 0, or empty for off");
     }
-    if (value !== (STATE.limits[key] == null ? null : STATE.limits[key])) out[key] = value;
+    out[key] = value;
   }
   return out;
 }

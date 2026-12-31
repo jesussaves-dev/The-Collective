@@ -126,7 +126,7 @@ async function main() {
   field('queenMaxTokensPerDay').value = '';
   save();
   const kept = await waitFor(() => /60\.0k tok/.test(text('#limits')) && field('globalMaxTokensPerDay')?.value === '60000'
-    && field('queenWarnTokensPerDay')?.value === '' && 'saved');
+    && field('queenWarnTokensPerDay')?.value === '' && field('globalMaxCostUsdPerDay')?.value === '0' && 'saved');
   check('daily budgets are saved and shown again', kept, text('#settings-form [data-error]') + text('#limits').slice(-200));
 
   check('Queen view activates', await view('queen'));

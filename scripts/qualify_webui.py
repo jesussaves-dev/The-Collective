@@ -41,6 +41,8 @@ def main() -> int:
         root = tmp / "root"
         shutil.copytree(REPO / "fixtures" / "vault-synthetic", root / "vault")
         (root / "index").mkdir()
+        # a hand-set limit of 0 is valid and must not get in the way of saving other settings
+        (root / "index" / "borg-settings.json").write_text('{"globalMaxCostUsdPerDay": 0}\n')
         (tmp / "home").mkdir()
         env = {k: v for k, v in os.environ.items() if k in ("PATH", "LANG", "LC_ALL", "TERM")}
         env.update(HOME=str(tmp / "home"), XDG_CONFIG_HOME=str(tmp / "cfg"), PYTHONUNBUFFERED="1",

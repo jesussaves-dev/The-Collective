@@ -118,6 +118,7 @@ Production runs the local branch `production/final-ascension`; the old code stay
   Missions, verdicts, usage ledger, grants and drone sessions are imported unchanged.
 - **Settings:** autonomy off, two drones, daily limits, protected reviewer share, sandbox `auto`, no unmetered drones, no
   automatic resume. A daily limit is raised only by a person in a terminal.
+  Since then the Queen has no daily limit by default, only notices; see "Daily budgets" in `ARCHITECTURE.md`.
 - **Rehearsed on a restored copy of production:** the same note was found through OMP, the web interface and `brain`, and the same
   missions were listed in the terminal; a mission was refused at the daily limit, and one with its own grant ran to `verified`
   against a stand-in provider; the extension of the old code passed the current extension tests with the new engine.
