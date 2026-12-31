@@ -60,7 +60,7 @@ def extract(rev: str, dest: Path) -> list[str]:
 def run(argv, env, cwd, check=True):
     r = subprocess.run(argv, env=env, cwd=str(cwd), capture_output=True, text=True, timeout=180)
     if check and r.returncode != 0:
-        raise RuntimeError(f"{' '.join(map(str, argv))} -> {r.returncode}: {r.stderr[-600:]}")
+        raise RuntimeError(f"{' '.join(map(str, argv))} -> {r.returncode}: {(r.stderr or r.stdout)[-600:]}")
     return r
 
 
@@ -184,6 +184,10 @@ def main() -> int:
         ids = set(f1["missions"])
         check("the legacy mission is visible to the new Queen",
               {json.loads(b)["id"] for b in legacy_bytes.values()} <= ids, sorted(ids))
+        check("the operator's settings file is untouched",
+              (settings.read_bytes() if settings.exists() else None) == settings_bytes)
+        if settings_bytes is not None:  # today's budget of the copied install may be used up
+            settings.write_text("{}")
         fake = tmp / "drone.py"
         fake.write_text(FAKE_DRONE)
         env_run = dict(env, BORG_DRONE_CMD=f"{sys.executable} {fake} {{prompt}} {{result}}")
@@ -193,8 +197,8 @@ def main() -> int:
                               "--cwd", str(tmp / "ws-new"), "--new"], env_run, install).stdout)
         run([*brain, "swarm", "run", dep["id"]], env_run, install)
         new_sw = json.loads((install / "index" / "swarms" / f"{dep['id']}.json").read_text())
-        check("the operator's settings file is untouched",
-              (settings.read_bytes() if settings.exists() else None) == settings_bytes)
+        if settings_bytes is not None:
+            settings.write_bytes(settings_bytes)
         check("a new mission runs to completion after migration, unverified as nobody reviewed it",
               new_sw.get("lastCheckpoint") == "All waves complete; unverified: no independent review was planned",
               new_sw.get("lastCheckpoint"))

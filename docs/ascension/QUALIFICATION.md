@@ -88,6 +88,19 @@ Evidence:
   opened the cited lines of both reports. The assistant compared the citations with the source as well: they match.
   No drone came near its limit and none wrote a call as text, so D1 and D3 are shown by tests, not by this mission.
 
+## Reliability and internet reading (branch `feat/reliability`, December 31)
+
+Evidence, all from host tests and simulations; no real provider was asked:
+
+- Full suites: 1010 Python tests passed, 1 skipped (it cannot fail as root or needs jsdom), 68 Node tests passed. The last
+  corrections came after that run; the five test files they touch passed again (212 tests). The jsdom check of the web UI passed.
+- Rehearsal on a copy of the production data, `qualify_migration.py --data`: 18 of 18 checks. Every vault file is byte-identical,
+  47 searches find the same notes, 11 missions keep their state and verdict, and all of it holds again after the rollback.
+- Independent reviews (security by a stronger model, connection code by an inexpensive one): NOT READY twice; all findings
+  applied, each with a regression test where the behavior can be tested.
+- Not tested: streaming against the real OpenCode Go endpoint; pages that need a browser and PDF files cannot be read; the
+  request to the search service has a limit per read, not in total.
+
 ## Known limits
 
 - Token use reported by OMP is a lower bound. Under limits OMP drones are refused unless `allowUnmeteredDrones` is set; they can
