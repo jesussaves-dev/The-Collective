@@ -211,6 +211,18 @@ test("cache-preserving auto-context retrieval, dedupe, chatter skip, and upgrade
 	}, undefined, undefined, ctx);
 	assert.equal(cap2.details.isError, false, JSON.stringify(cap2));
 
+	// Quoted evidence is compared with its source: kept as a receipt, or the note is refused.
+	writeFileSync(join(workDir, "quoted.txt"), "the lattice holds nine nodes\n");
+	const quoted = (id, words) => tools.collective_capture.execute(id, {
+		type: "discovery", project: "lattice", title: "Lattice size", body: "Decided: the lattice keeps nine nodes in this build, because the tenth node broke the shield emitter calibration in quoted.txt and nobody uses it.",
+		evidence: `quoted.txt:1 "${words}"`,
+	}, undefined, undefined, ctx);
+	const falseQuote = await quoted("e1", "the lattice holds ten nodes");
+	assert.equal(falseQuote.details.isError, true);
+	assert.match(JSON.stringify(falseQuote), /REFUSED/);
+	const trueQuote = await quoted("e2", "the lattice holds nine nodes");
+	assert.equal(trueQuote.details.isError, false, JSON.stringify(trueQuote));
+
 	// Turn 1: fresh session -> emits base recall (stable anchor, never mutates systemPrompt)
 	const r1 = await runTurn("Investigate warp coil telemetry drift and mutex lock in warp/coil.py");
 	assert.ok(r1, "expected base recall on turn 1");

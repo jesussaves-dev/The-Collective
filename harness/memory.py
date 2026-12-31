@@ -447,6 +447,8 @@ class SharedMemoryClient:
         causes: Any = "",
         relates: Any = "",
         project: Optional[str] = None,
+        evidence: str = "",
+        repo: Any = "",
     ) -> tuple[int, str, str]:
         def _csv(val: Any) -> str:
             if isinstance(val, (list, tuple, set)):
@@ -470,6 +472,8 @@ class SharedMemoryClient:
             ("--resolves", _csv(resolves)),
             ("--causes", _csv(causes)),
             ("--relates", _csv(relates)),
+            ("--evidence", evidence),
+            ("--repo", str(repo) if evidence and repo else ""),
         ):
             if val:
                 args.extend([flag, val])
@@ -556,8 +560,10 @@ class SharedMemoryClient:
         return {}
 
 
-def register_collective_tools(registry: Any, client: SharedMemoryClient, bound_objective: Optional[str] = None) -> None:
-    """Register the shared Collective & Unimatrix tools on a ToolRegistry."""
+def register_collective_tools(registry: Any, client: SharedMemoryClient, bound_objective: Optional[str] = None,
+                              repo: Any = "") -> None:
+    """Register the shared Collective & Unimatrix tools on a ToolRegistry.
+    Evidence paths are relative to `repo`, or to the current directory."""
     if registry is None:
         return
 
@@ -577,6 +583,7 @@ def register_collective_tools(registry: Any, client: SharedMemoryClient, bound_o
         resolves: str = "",
         causes: str = "",
         relates: str = "",
+        evidence: str = "",
     ) -> str:
         rc, out, err = client.capture(
             title,
@@ -594,6 +601,8 @@ def register_collective_tools(registry: Any, client: SharedMemoryClient, bound_o
             resolves=resolves,
             causes=causes,
             relates=relates,
+            evidence=evidence,
+            repo=repo,
         )
         msg = (out + err).strip()
         if rc != 0:
@@ -705,6 +714,7 @@ def register_collective_tools(registry: Any, client: SharedMemoryClient, bound_o
                 "resolves": {"type": "string", "description": "Optional comma-separated note paths"},
                 "causes": {"type": "string", "description": "Optional comma-separated note paths"},
                 "relates": {"type": "string", "description": "Optional comma-separated note paths"},
+                "evidence": {"type": "string", "description": "Optional quotation that proves the note: path:line \"exact words of that line\"; refused when the words are not there"},
             },
             "required": ["title", "body", "source"],
         },

@@ -279,6 +279,26 @@ test('a wave finishing with failures halts the mission; status shows it and reco
   }
 });
 
+test('quoted evidence of an OMP drone is compared with its source, and a false quotation stays on record', async () => {
+  const t = setupHarness();
+  try {
+    writeFileSync(join(t.cwd, 'a.txt'), 'first line here\nsecond line here\n');
+    const ctx = t.makeCtx();
+    await t.commands.drones.handler('deploy --concurrency 1 --budget 5 --failures 3 evidence goal', ctx);
+    await t.spawn(ctx, 'ev-tc-1');
+    const output = 'Two lines.\nEVIDENCE: a.txt:2 "second line here"\nEVIDENCE: a.txt:1 "a line nobody wrote"\nOUTCOME: ANSWERED';
+    await t.emit('tool_execution_end', { toolCallId: 'ev-tc-1', toolName: 'task', isError: false, result: { details: { results: [{ index: 0, status: 'completed', output }] } } }, ctx);
+    await new Promise(r => setTimeout(r, 60));
+    const task = t.disk().waves[0].tasks[0];
+    assert.equal(task.status, 'done');
+    assert.deepEqual(task.receipts.map(r => [r.v, r.kind, r.file, r.line, r.authentic]),
+      [[1, 'file', 'a.txt', 2, true], [1, 'file', 'a.txt', undefined, false]]);
+    assert.ok(!JSON.stringify(t.disk()).includes('OUTCOME: ANSWERED'));
+  } finally {
+    t.cleanup();
+  }
+});
+
 test('spending refusal at spawn halts only when no drone of the mission is running', async () => {
   const t = setupHarness();
   try {

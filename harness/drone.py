@@ -137,6 +137,7 @@ class DroneContext:
         self.approvals_spent: list = []
         self.blocked_command: Optional[str] = None
         self.sources: list = []      # ReadOnlyTree, each granted by a person
+        self.commands: list = []     # (command, exit, output as shown), to compare quotations with
         self.meter: Optional[MeteredProvider] = None
 
     def output_limit(self, default: int) -> int:
@@ -377,6 +378,7 @@ def register_drone_tools(registry: ToolRegistry, ctx: DroneContext) -> None:
         out = ctx.scrub(out, "command output")  # before the cut, which could split a credential
         if len(out) > cap:
             out = out[: cap // 2] + "\n[... truncated ...]\n" + out[-(cap // 2):]
+        ctx.commands = [*ctx.commands[-99:], (command, proc.returncode, out)]
         return json.dumps({"exit": proc.returncode, "output": out}, ensure_ascii=False)
 
     tool("list_dir", "List a directory inside the workspace.",
@@ -579,7 +581,7 @@ def run_drone(prompt_text: str, role: str, cwd: Path, *, store: Optional[Path] =
     register_drone_tools(registry, ctx)
     if vault.is_dir():
         try:
-            register_collective_tools(registry, SharedMemoryClient(root=mem_root, vault=ex_vault, db=ex_db))
+            register_collective_tools(registry, SharedMemoryClient(root=mem_root, vault=ex_vault, db=ex_db), repo=ctx.cwd)
         except Exception:  # memory is optional for a drone; file tools still work
             pass
         if not ctx.writer:  # read only; and every specification is resent with every call
@@ -662,7 +664,10 @@ def run_drone(prompt_text: str, role: str, cwd: Path, *, store: Optional[Path] =
         status, halt = EXIT_BLOCKED, None
     info = usage_from_events(sess.load(sid))
     usage = {**info["usage"], "toolCalls": ctx.tool_calls}
-    write_result(result_path, {"summary": brain._clip(ctx.scrub(final.strip(), "report"), MAX_SUMMARY),
+    report = ctx.scrub(final.strip(), "report")
+    receipts = brain.check_evidence(report, ctx.cwd, sources=ctx.sources, refuse=ctx.resolve,
+                                    commands=ctx.commands) if status == EXIT_DONE and not killed else []
+    write_result(result_path, {"summary": brain._clip(report, MAX_SUMMARY), "receipts": receipts,
                                "checked": status == 0 and not killed,  # by report_check, before it was cut
                                "model": info["model"] or label,
                                "provider": billing_name(provider, label), "executor": "unimatrix",

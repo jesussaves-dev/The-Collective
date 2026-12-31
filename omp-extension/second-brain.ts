@@ -380,6 +380,7 @@ export default function (pi: ExtensionAPI) {
   const drones = registerDrones(pi, {
     stateFor,
     checkpointViaCli,
+    brainBin: BRAIN,
     // Shared with standalone `brain swarm`: <collective>/index/swarms (env-overridable for isolated dev/tests).
     swarmDir: process.env.BORG_SWARM_DIR || join(db ? dirname(db) : join(dataRoot, "index"), "swarms"),
   });
@@ -541,6 +542,7 @@ export default function (pi: ExtensionAPI) {
           resolves: z.string().optional(),
           causes: z.string().optional(),
           relates: z.string().optional(),
+          evidence: z.string().optional(),
         });
       }
     } catch {
@@ -564,6 +566,7 @@ export default function (pi: ExtensionAPI) {
         resolves: { type: "string", description: "Optional comma-separated note path(s) this resolves" },
         causes: { type: "string", description: "Optional comma-separated note path(s) this causes" },
         relates: { type: "string", description: "Optional comma-separated related note path(s)" },
+        evidence: { type: "string", description: "Optional quotation that proves the note: path:line \"exact words of that line\"; refused when the words are not there" },
       },
       required: ["title", "body", "source"],
     };
@@ -601,7 +604,7 @@ export default function (pi: ExtensionAPI) {
     async execute(_id: string, params: unknown, signal: unknown, _onUpdate: unknown, ctx: unknown) {
       if (rec(signal).aborted) throw new Error("Capture cancelled");
       const args = ["capture", "--title", strField(params, "title"), "--body", strField(params, "body")];
-      for (const k of ["type", "objective", "source", "outcome", "claim", "value", "basis", "revision", "artifacts", "fixes", "resolves", "causes", "relates"]) {
+      for (const k of ["type", "objective", "source", "outcome", "claim", "value", "basis", "revision", "artifacts", "fixes", "resolves", "causes", "relates", "evidence"]) {
         const v = strField(params, k);
         if (v) args.push(`--${k}`, v);
       }

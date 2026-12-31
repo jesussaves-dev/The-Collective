@@ -882,6 +882,8 @@ export type WaveTask = {
   /** "blocked": the drone ended and said it could not answer. */
   status: "pending" | "running" | "done" | "failed" | "blocked" | "blocked-approval";
   outcome?: "answered" | "blocked" | "failed" | "cancelled" | "unstated";
+  /** Evidence quoted in the report, as `brain evidence check` found it. */
+  receipts?: unknown[];
   note?: string;
   agentName?: string;
   model?: string;

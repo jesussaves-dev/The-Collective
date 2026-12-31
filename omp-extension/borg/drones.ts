@@ -359,6 +359,8 @@ export type DronesDeps = {
   checkpointViaCli: (ctx: unknown, objective: string, summary: string, source?: string) => Promise<{ ok: boolean; detail: string }>;
   /** Shared on-disk swarm store (OMP extension and standalone `brain swarm` read the same files). */
   swarmDir?: string;
+  /** The `brain` command, which compares quoted evidence with its source. */
+  brainBin?: string;
   /** The contained executor (bin/borg-sandbox); tests may point elsewhere. */
   sandboxBin?: string;
   /** Override the sandbox probe ("sandbox" | "disabled" | "off"); tests only. */
@@ -1202,6 +1204,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     delete target.result;
     delete target.reportChecked;
     delete target.outcome;
+    delete target.receipts;
     target.agentName = agent;
     target.model = model;
     target.startedAt = nowIso;
@@ -1224,10 +1227,23 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     map.delete(slotId);
     const cached = swarms.get(key);
     if (!cached) return true;
+    // Before the lock: it reads the files the report quotes.
+    let receipts: unknown[] = [];
+    if (outcome === "done" && deps.brainBin && typeof report === "string" && /\bEVIDENCE\b/i.test(report)) {
+      const r = spawnSync(deps.brainBin, ["evidence", "check", "--json", "--cwd", cached.cwd],
+        { input: report, encoding: "utf8", timeout: 5_000 });
+      try {
+        const got = JSON.parse(r.stdout).receipts;
+        if (Array.isArray(got)) receipts = got;
+      } catch {
+        // No answer from the checker: the evidence stays unchecked.
+      }
+    }
     withStoreLock(() => {
     const sw = reloadSwarmFromDisk(key, cached);
     const task = findWaveTask(sw, slot.waveTaskId);
     if (task && task.status === "running") {
+      if (receipts.length) task.receipts = receipts;
       if (outcome === "cancelled") {
         // Operator/host cancellation frees the slot without failing the task:
         // return it to pending so a retry dispatch can rebind and the wave can advance.

@@ -163,7 +163,7 @@ class MissionHub:
                 for t in w.get("tasks") or []:
                     tasks.append({k: t.get(k) for k in (
                         "id", "role", "title", "status", "outcome", "attempts", "note", "model", "executor",
-                        "usage", "result", "acceptance", "reviews", "requiresApproval", "approvalReasons", "approved",
+                        "usage", "result", "receipts", "acceptance", "reviews", "requiresApproval", "approvalReasons", "approved",
                         "approvedConsumed", "approvedBy", "rejected", "held", "startedAt", "finishedAt",
                         "ownerSession") if t.get(k) is not None})
                 waves.append({"index": w.get("index"), "name": w.get("name"), "tasks": tasks})

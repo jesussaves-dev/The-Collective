@@ -750,6 +750,23 @@ function eventText(ev) {
 /* =====================================================================
  * 8. Drone drawer
  * ===================================================================== */
+/** Two judgments per quotation: is it in its source, and does it prove the claim. */
+function evidenceList(receipts) {
+  const det = el("details", "task-result");
+  const absent = receipts.filter((r) => r.authentic === false).length;
+  det.appendChild(el("summary", absent ? "sv-amber" : null,
+    "Evidence (" + receipts.length + " quoted" + (absent ? ", " + absent + " not in its source" : "") + ")"));
+  for (const r of receipts) {
+    const where = r.kind === "command" ? "$ " + (r.command || "") : (r.path || r.file || "") + (r.line ? ":" + r.line : "");
+    const found = r.authentic === true ? "in its source" : r.authentic === false ? "NOT in its source" : "not checked";
+    const support = r.support ? "claim " + r.support.verdict + " (" + r.support.by + ")" : "claim not judged";
+    det.appendChild(el("div", "task-note" + (r.authentic === false ? " sv-amber" : ""),
+      "#" + r.n + " " + where + " · " + found + (r.why ? ": " + r.why : "") + " · " + support));
+    if (r.quote) det.appendChild(untrustedBlock(r.quote));
+  }
+  return det;
+}
+
 function renderDrawer() {
   const liveBox = clear($("#drawer-live"));
   const live = (STATE.fleet && STATE.fleet.live_drones) || [];
@@ -1099,6 +1116,7 @@ function taskRow(m, t) {
     det.appendChild(untrustedBlock(t.result));
     mid.appendChild(det);
   }
+  if (t.receipts && t.receipts.length) mid.appendChild(evidenceList(t.receipts));
   row.appendChild(mid);
 
   const side = el("div", "task-side");

@@ -10,7 +10,7 @@ or UNIMATRIX_ROOT/UNIMATRIX_VAULT/UNIMATRIX_DB env override the layout-derived
 defaults (unchanged from baseline). cwd->project inference loads repoDirs from
 project-registry.json at the configured root when present.
 """
-import argparse, concurrent.futures, hashlib, io, json, math, os, posixpath, re, shutil, signal, sqlite3, subprocess, sys, tempfile, threading, time
+import argparse, bisect, concurrent.futures, hashlib, io, json, math, os, posixpath, re, shutil, signal, sqlite3, stat, subprocess, sys, tempfile, threading, time
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from itertools import islice
@@ -417,6 +417,8 @@ def trait_fields(meta):
 
 def fact_label(row):
     label = "".join(f" [{k}: {row[k]}]" for k in TRAITS if row[k])
+    if "tags" in row.keys() and RECHECK_FIELD in str(row["tags"] or "").split(","):
+        label += " [needs re-check]"
     if not row["basis"]: return label
     if row["basis"] == "incomplete": return label + " [incomplete provenance]"
     return label + (f" [{row['basis']}@{row['revision']} as of {row['observed']}: "
@@ -760,6 +762,7 @@ def index_note(db, path: Path, rel: str):
         db.execute("DELETE FROM fts WHERE rowid=?", (cid,))
     db.execute("DELETE FROM chunks WHERE path=?", (rel,))
     db.execute("DELETE FROM links WHERE src=?", (rel,))
+    body = _RECEIPT_BLOCK.sub("", body)  # for programs; the readable list above it stays
     if secret:
         meta, body = {}, ""
     parts = Path(rel).parts
@@ -772,7 +775,8 @@ def index_note(db, path: Path, rel: str):
     db.execute("""INSERT INTO notes VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                (rel, slugify(str(meta.get("title", path.stem))), str(meta.get("title", path.stem)),
                 str(scope), str(meta.get("type", "fact")),
-                str(meta.get("status", "unresolved")), ",".join(tags),
+                str(meta.get("status", "unresolved")),
+                ",".join([*tags, RECHECK_FIELD] if meta.get(RECHECK_FIELD) else tags),
                 str(meta.get("created", "")), str(meta.get("updated", "")),
                 str(meta.get("source", "")), h, stat.st_mtime, secret))
     fact = fact_fields(meta)
@@ -1970,9 +1974,651 @@ def _parse_link_list(raw):
         out.append(s)
     return out
 
+# ---------- evidence receipts ----------
+# One format for missions, OMP and the vault. A receipt records a quotation a
+# report gave as evidence and two separate judgments of it: `authentic`, by
+# program: the words are in that file (or in the output of that command); and
+# `support`, by a reviewer: they prove the claim. Authentic is not support.
+RECEIPT_VERSION = 1
+RECHECK_FIELD = "needs-recheck"
+_RECEIPTS_MAX = 40          # kept of one report
+_EVIDENCE_LINES_MAX = 200   # checked of one report
+_CITED_MAX = 2 * 1024 * 1024
+_QUOTE_MAX = 300
+_EVIDENCE_LINE = _lazy_re(r"[\s*_#`+(\[-]{0,12}(?:\d{1,3}[.)])?[\s*_`]{0,8}EVIDENCE(?:\s?\d{1,3})?[\s*_`]{0,8}:"
+                          r"[\s*_]{0,8}(\S.*)", re.I | re.S)
+_CITED = _lazy_re(r"[`*_\"'(\[]{0,4}([\w.@+~/-]{1,300})"
+                  r"(?:(?::|#L|,? \(?lines? )(\d{1,7})(?:\s?[-\u2013]\s?L?\d{1,7})?(?:, ?\d{1,7}(?:-\d{1,7})?){0,20}"
+                  r"(?::\d{1,5})?)?(?![\w/])[`*_)\]]{0,4}")
+_ELLIPSIS = _lazy_re(r"\s*(?:\[(?:\.{3}|\u2026)\]|\((?:\.{3}|\u2026)\)|\.{3,}|\u2026)\s*")
+_COMMENT_MARK = _lazy_re(r"^(?:#+|//+|/\*+|\*+/?|>+|--|;+)\s*")
+_STRAIGHT = str.maketrans("\u201c\u201d\u201e\u201f\u00ab\u00bb\u2018\u2019", "\"\"\"\"\"\"''")
+_CREDENTIAL_NAME = _lazy_re(r"(^|/)(\.git|\.env(\..*)?|.*\.pem|.*\.key|id_(rsa|ed25519|ecdsa).*|\.netrc|\.pgpass|\.npmrc|"
+                            r"\.pypirc|credentials(\.json)?|.*\.p12|.*\.pfx|\.aws|\.ssh|\.gnupg)(/|$)", re.I)
+_RECEIPT_BLOCK = _lazy_re(r"^```json receipts[ \t]*\r?\n(.*?)^```[ \t]*(?:\r?\n|\Z)", re.S | re.M)
+_EVIDENCE_SECTION = _lazy_re(r"^## Evidence[ \t]*\r?\n(?:[ \t]*\r?\n)*(?:- [^\n]*\n)*(?:[ \t]*\r?\n)*"
+                             r"```json receipts[ \t]*\r?\n(?:\{[^\n]*\n)*```[ \t]*(?:\r?\n|\Z)", re.M)
+
+
+def _source_git(root, *args, data=None):
+    """Read from the repository a source file is in, which is not trusted: no
+    personal configuration, no monitor program, no fetching. None on failure."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1",
+               GIT_TERMINAL_PROMPT="0")
+    try:
+        r = subprocess.run(["git", "-c", "core.fsmonitor=false", "-c", "protocol.allow=never", "-C", str(root), *args],
+                           env=env, input=data, capture_output=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout if r.returncode == 0 else None
+
+
+def _blob_id(data):
+    return hashlib.sha1(b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest()
+
+
+class _Quotable:
+    """A text to look quotations up in: whitespace collapsed, line numbers
+    kept. A second form leaves out comment marks, for a comment quoted as prose."""
+
+    def __init__(self, data):
+        self.blob = _blob_id(data)
+        self.forms = [self._flat(data.decode("utf-8", "replace"))]
+        self.raw = data
+
+    @staticmethod
+    def _flat(text, bare=False):
+        starts, numbers, parts, at = [], [], [], 0
+        for n, line in enumerate(text.split("\n"), 1):
+            line = " ".join(line.split())
+            if bare:
+                line = _COMMENT_MARK.sub("", line)
+            if line:
+                starts.append(at); numbers.append(n); parts.append(line)
+                at += len(line) + 1
+        return " ".join(parts), starts, numbers
+
+    def bare(self):
+        if len(self.forms) == 1:
+            self.forms.append(self._flat(self.raw.decode("utf-8", "replace"), bare=True))
+        return self.forms[1]
+
+
+def _places(hay, piece, whole_left, whole_right, limit=2000):
+    """Where `piece` stands in `hay`, not as a part of a longer word or number."""
+    out, at, tries = [], hay.find(piece), 0
+    while at >= 0 and len(out) < limit and tries < 10 * limit:
+        tries += 1
+        end = at + len(piece)
+        before, after = hay[max(0, at - 2):at], hay[end:end + 2]
+        cut = whole_left and (piece[0].isalnum() or piece[0] == "_") and before and (
+            before[-1].isalnum() or before[-1] == "_"
+            or (piece[0].isdigit() and before[-1] in ".," and before[0].isdigit()))
+        cut = cut or whole_right and (piece[-1].isalnum() or piece[-1] == "_") and after and (
+            after[0].isalnum() or after[0] == "_"
+            or (piece[-1].isdigit() and after[0] in ".," and after[1:].isdigit()))
+        if not cut:
+            out.append((at, end))
+        at = hay.find(piece, at + 1)
+    return out
+
+
+def _match_pieces(form, pieces, hint):
+    """(first line, largest gap in lines) of the pieces in this order, nearest
+    to the hinted line; None when they are not there in this order."""
+    hay, starts, numbers = form
+    last = len(pieces) - 1
+    found = [_places(hay, p, i == 0, i == last) for i, p in enumerate(pieces)]
+    if not all(found):
+        return None
+    line = lambda pos: numbers[bisect.bisect_right(starts, pos) - 1]
+    heads = [[p[0] for p in f] for f in found]
+    best = None
+    for start, end in found[0]:
+        first, gap, at = line(start), 0, end
+        for f, h in zip(found[1:], heads[1:]):
+            i = bisect.bisect_left(h, at)
+            if i == len(f):
+                break
+            gap = max(gap, line(f[i][0]) - line(at - 1))
+            at = f[i][1]
+        else:
+            key = (gap > 60, abs(first - hint) if hint else 0, at - start)
+            if best is None or key < best[0]:
+                best = (key, first, gap)
+    return best and best[1:]
+
+
+def _quote_forms(quote):
+    """The quotation, then the same without what a model adds in copying:
+    emphasis, a line number from the file viewer, escapes, curly quotation marks."""
+    out = [quote]
+    for change in (lambda q: q.strip("`").strip("*"), lambda q: re.sub(r"^\d{1,7}\s?[:|]\s?", "", q),
+                   lambda q: re.sub(r"\\[nrt]", " ", q.replace('\\"', '"').replace("\\'", "'")),
+                   lambda q: q.strip("\"'"), lambda q: q.translate(_STRAIGHT)):
+        for q in list(out):
+            q = " ".join(change(q).split())
+            if q and q not in out:
+                out.append(q)
+    return out
+
+
+def _find_quote(source, quote, hint=None):
+    """(True, False or None, line, why): is the quotation in this text? `...`
+    may stand for words left out. None when that cannot be told."""
+    quote = " ".join(quote.split())
+    if not any(c.isalnum() for c in quote):
+        return None, None, "the quotation has no words"
+    forms, unsure = _quote_forms(quote), None
+    for bare in (False, True):
+        form = source.bare() if bare else source.forms[0]
+        for q in forms:
+            if bare:
+                q = _COMMENT_MARK.sub("", q)
+            cut = [p for p in _ELLIPSIS.split(q) if any(c.isalnum() for c in p)]
+            if len(cut) > 12:
+                return None, None, "too many pieces to compare"
+            for pieces in ([q], cut) if cut and cut != [q] else ([q],):
+                got = q and _match_pieces(form, pieces, hint)
+                if not got:
+                    continue
+                line, gap = got
+                if gap > 60:
+                    unsure = unsure or (line, "its parts are far apart in the file")
+                elif sum(c.isalnum() for p in pieces for c in p) < 6 and not (hint and abs(line - hint) <= 2):
+                    unsure = unsure or (line, "too short to tell")
+                else:
+                    return True, line, ""
+    if unsure:
+        return None, *unsure
+    flat = source.forms[0][0]
+    tight = "".join(quote.split())
+    if sum(c.isalnum() for c in tight) >= 12 and tight in "".join(flat.split()):
+        return None, None, "its spacing differs from the source"
+    spans = [s.strip() for s in quote.translate(_STRAIGHT).split('"')[0::2] if any(c.isalnum() for c in s)]
+    if len(spans) > 1 and all(s in flat for s in spans):
+        return None, None, "several quotations in one line"
+    return False, None, "these words are not there"
+
+
+def _quoted_part(text):
+    """What a line quotes: from its first to its last quotation mark, or
+    between backticks. "" without one."""
+    flat = text.translate(_STRAIGHT)
+    start = len(flat) - len(flat.lstrip(" \t:=>,\u2013\u2014-"))
+    inner = flat[start:].rstrip(" \t.")
+    ticks = len(inner) - len(inner.lstrip("`"))
+    if ticks and len(inner) > 2 * ticks and inner.endswith("`" * ticks) and "`" * ticks not in inner[ticks:-ticks]:
+        return text[start + ticks:start + len(inner) - ticks].strip()
+    if len(inner) > 2 and inner[0] == inner[-1] == "'":
+        return text[start + 1:start + len(inner) - 1].strip()
+    for mark in '"`':
+        a, b = flat.find(mark), flat.rfind(mark)
+        if b > a:
+            return text[a + 1:b].strip("`" if mark == "`" else None).strip()
+    return ""
+
+
+def _names_file(path):
+    return bool(re.search(r"[A-Za-z]", path)) and not path.startswith("//") and bool(
+        re.search(r"[./]", path) or path.isupper() or path in ("Makefile", "Dockerfile", "Kconfig"))
+
+
+def _evidence_line(line):
+    """One `EVIDENCE:` line as fields of a receipt, or None: not evidence of
+    a file or a command, such as a web address or the instruction repeated."""
+    line = line.strip()
+    m = len(line) <= 2000 and "evidence" in line[:48].lower() and _EVIDENCE_LINE.match(line)
+    if not m:
+        return None
+    rest = m[1]
+    shell = re.match(r"`?\$ ", rest)
+    if shell:
+        command, arrow, said = re.split(r"(=>|\u2192)", rest[shell.end():], maxsplit=1) \
+            if re.search(r"=>|\u2192", rest) else (rest[shell.end():], "", "")
+        return {"kind": "command", "command": " ".join(command.split()).strip("`").strip(), "quote": _quoted_part(said)}
+    m = _CITED.match(rest)
+    if not m or re.match(r"\W*\w+://", rest):
+        return None
+    path = m[1].rstrip(".")
+    if not _names_file(path):
+        return None
+    out = {"kind": "file", "path": path, "quote": _quoted_part(rest[m.end():])}
+    if m[2]:
+        out["hint"] = int(m[2])
+    return out
+
+
+class _NotRead(Exception):
+    """(authentic, why) of a citation whose file was not read."""
+
+
+class _CitedFiles:
+    """Reads what a report cites, each file once. Paths come from the report:
+    nothing outside the workspace, no credential file, no link out of it."""
+
+    def __init__(self, cwd, within=None, sources=(), refuse=None):
+        self.cwd = Path(os.path.realpath(cwd))
+        self.sources, self.refuse = sources, refuse
+        said = (_source_git(self.cwd, "rev-parse", "--show-toplevel", "HEAD") or b"").decode("utf-8", "replace").split("\n")
+        repo = len(said) > 1 and Path(os.path.realpath(said[0]))
+        self.top = repo if repo and self.cwd.is_relative_to(repo) else self.cwd
+        self.commit = said[1] if repo else None
+        self.within = self.top if within == "repository" else self.cwd
+        self.texts, self.names = {}, None
+
+    def locate(self, raw):
+        """(real path, root it is recorded under, commit)"""
+        if raw.startswith("@"):
+            tree = next((s for s in self.sources if s.owns(raw)), None)
+            if tree is None:
+                raise _NotRead(None, "its source is not readable from here")
+            try:
+                return tree.resolve(raw), tree.root, None
+            except PermissionError:
+                raise _NotRead(None, "that file is not shown to drones") from None
+            except (ValueError, OSError):
+                raise _NotRead(False, "no such file") from None
+        path = Path(raw).expanduser() if raw.startswith("~/") else Path(raw)
+        real = Path(os.path.realpath(self.cwd / path))
+        if not real.is_relative_to(self.within):
+            raise _NotRead(None if path.is_absolute() else False, "outside the workspace")
+        if _CREDENTIAL_NAME.search(real.relative_to(self.within).as_posix()):
+            raise _NotRead(None, "that file is not opened for checks")
+        if self.refuse:
+            try:
+                self.refuse(raw)
+            except PermissionError:
+                raise _NotRead(None, "that file is not shown to drones") from None
+            except ValueError:
+                raise _NotRead(None, "not a usable path") from None
+        return real, self.top, self.commit
+
+    def read(self, real):
+        """The text now in the file; None when there is no such file."""
+        if real not in self.texts:
+            if len(self.texts) >= 60:
+                raise _NotRead(None, "too many files to check")
+            self.texts[real] = _read_cited(real)
+        if isinstance(self.texts[real], str):
+            raise _NotRead(None, self.texts[real])
+        return self.texts[real]
+
+    def committed(self, rel):
+        """The file as last committed, for a quotation from before an edit."""
+        key = "HEAD:" + rel
+        if key not in self.texts:
+            size = _source_git(self.top, "cat-file", "-s", key)
+            data = _source_git(self.top, "cat-file", "blob", key) if size and int(size) <= _CITED_MAX else None
+            self.texts[key] = _Quotable(data) if data and b"\0" not in data[:8192] else None
+        return self.texts[key]
+
+    def same_name(self, raw):
+        """Tracked files whose path ends in the cited one, for a report that
+        left out the directory."""
+        if self.names is None:
+            self.names = _tracked(self.top) if self.commit else []
+        return [self.top / n for n in self.names if n.endswith("/" + raw.removeprefix("./"))][:5]
+
+
+def _read_cited(real):
+    """A _Quotable, None (no such file) or why it cannot be compared."""
+    try:
+        fd = os.open(real, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError:
+        return "the file cannot be opened"
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return "not a regular file"
+        data = f.read(_CITED_MAX + 1)
+    if len(data) > _CITED_MAX:
+        return "the file is too large to check"
+    return "a binary file" if b"\0" in data[:8192] else _Quotable(data)
+
+
+def _tracked(root):
+    names = _source_git(root, "ls-files", "-z") or b""
+    return [n for n in names.decode("utf-8", "surrogateescape").split("\0") if n and not _CREDENTIAL_NAME.search(n)]
+
+
+def _check_file(r, files):
+    raw, quote, hint = r["path"], r["quote"], r.get("hint")
+    real, root, commit = files.locate(raw)
+    text, rel = files.read(real), os.path.relpath(real, root)
+    if text is None and not raw.startswith(("@", "/")):
+        text = files.committed(rel) if commit else None
+        if text is None:
+            for other in files.same_name(raw) if quote else ():
+                try:
+                    real, _root, _commit = files.locate(os.path.relpath(other, files.cwd))
+                    got = files.read(real)
+                except _NotRead:
+                    continue
+                if got and _find_quote(got, quote, hint)[0]:
+                    text, rel = got, os.path.relpath(real, root)
+                    break
+    if text is None:
+        raise _NotRead(False if hint else None, "no such file")
+    r.update(file=rel, root=_home_path(root))
+    if commit:
+        r["commit"] = commit
+    if not quote:
+        raise _NotRead(None, "nothing is quoted")
+    ok, line, why = _find_quote(text, quote, hint)
+    if ok is False and commit:
+        before = files.committed(rel)
+        if before and before.blob != text.blob:
+            old = _find_quote(before, quote, hint)
+            if old[0]:
+                text, (ok, line, _), why = before, old, "in the committed version; the file was edited since"
+    r.update(authentic=ok, why=why, blob=text.blob)
+    if line:
+        r["line"] = line
+
+
+def _check_command(r, commands):
+    if commands is None or r["command"] == "command":  # the instruction repeated
+        raise _NotRead(None, "the commands of this drone are not on record")
+    if not r["quote"]:
+        raise _NotRead(None, "nothing is quoted")
+    ran = [c for c in commands if " ".join(c[0].split()) == r["command"]]
+    unsure = None
+    for command, code, output in [*reversed(ran), *(c for c in reversed(commands) if c not in ran)]:
+        ok, _line, why = _find_quote(_Quotable(output.encode("utf-8", "replace")), r["quote"])
+        if ok:
+            r.update(authentic=True, output=sha(output))
+            if isinstance(code, int):
+                r["exit"] = code
+            if (command, code, output) not in ran:
+                r["why"] = "from another command" + ("" if find_secrets(command) else f": {' '.join(command.split())[:120]}")
+            return
+        unsure = why if ok is None else unsure
+    if unsure:
+        raise _NotRead(None, unsure)
+    raise _NotRead(False, "its output does not have these words" if ran else "no command of this drone printed these words")
+
+
+def _home_path(path):
+    path, home = str(path), str(Path.home())
+    return "~" + path[len(home):] if path == home or path.startswith(home + "/") else path
+
+
+def check_evidence(report, cwd, *, within=None, sources=(), refuse=None, commands=None):
+    """A receipt for every evidence line of a report, `path:line "quotation"`
+    or `$ command => "quotation"`, compared with the file or output it names.
+
+    `within`: "repository" also accepts files beside `cwd` in its repository.
+    `sources`: read-only trees with virtual paths. `refuse(path)` raises
+    PermissionError for what must not be read. `commands`: (command, exit,
+    output) of each one run."""
+    files, out, claim, until = None, [], "", time.monotonic() + 15
+    for line in str(report or "")[:4 * _RESULT_MAX].splitlines():
+        r = _evidence_line(line)
+        if r is None:
+            if line.strip() and not line.strip().startswith(("```", "~~~")):
+                claim = line.strip()
+            continue
+        r.update(v=RECEIPT_VERSION, n=len(out) + 1, claim=claim, authentic=None, why="", checked=date.today().isoformat())
+        try:
+            if time.monotonic() > until or len(out) >= _EVIDENCE_LINES_MAX:
+                raise _NotRead(None, "too much evidence to check")
+            if r["kind"] == "command":
+                _check_command(r, commands)
+            else:
+                files = files or _CitedFiles(cwd, within, sources, refuse)
+                _check_file(r, files)
+        except _NotRead as e:
+            r["authentic"], r["why"] = e.args
+        out.append(r)
+        if len(out) >= 5 * _EVIDENCE_LINES_MAX:
+            break
+    false = [r for r in out if r["authentic"] is False][:_RECEIPTS_MAX]
+    rest = [r for r in out if r["authentic"] is not False][:_RECEIPTS_MAX - len(false)]
+    return clean_receipts(sorted(false + rest, key=lambda r: r["n"]))
+
+
+_RECEIPT_TEXT = {"kind": 10, "claim": 200, "path": 300, "file": 300, "root": 300, "commit": 64, "blob": 64,
+                 "quote": _QUOTE_MAX, "command": 300, "output": 64, "why": 200, "checked": 10}
+
+
+def clean_receipts(raw):
+    """Receipts from a file or another program: known fields of the right
+    type and size only."""
+    out = []
+    for r in raw if isinstance(raw, list) else ():
+        if not isinstance(r, dict) or r.get("v") != RECEIPT_VERSION or r.get("kind") not in ("file", "command") \
+                or not any(r.get("authentic") is x for x in (True, False, None)):
+            continue
+        c = {"v": RECEIPT_VERSION}
+        for k in ("n", "line", "exit"):
+            if type(r.get(k)) is int and abs(r[k]) < 10 ** 8:
+                c[k] = r[k]
+        for k, limit in _RECEIPT_TEXT.items():
+            if isinstance(r.get(k), str) and r[k]:
+                text = " ".join(r[k].split())
+                c[k] = text if len(text) <= limit else text[:limit - 1].rstrip() + "\u2026"
+        c["authentic"] = r.get("authentic")
+        s = r.get("support")
+        if isinstance(s, dict) and s.get("verdict") in ("supported", "unsupported"):
+            c["support"] = {k: str(s[k])[:200] for k in ("verdict", "by", "at", "why") if s.get(k)}
+        out.append(c)
+        if len(out) >= _RECEIPTS_MAX:
+            break
+    return out
+
+
+def _receipt_label(r):
+    if r["kind"] == "command":
+        return f"$ {r.get('command', '')}"
+    line = r.get("line")
+    return str(r.get("path") or r.get("file")) + (f":{line}" if line else "")
+
+
+def _receipt_state(r):
+    said = "FOUND" if r["authentic"] else "NOT FOUND" if r["authentic"] is False else "not checked"
+    return said + (f": {r['why']}" if r.get("why") else "")
+
+
+def note_receipts(body):
+    """The receipts a note carries."""
+    out = []
+    for m in _RECEIPT_BLOCK.finditer(body):
+        for line in m[1].splitlines():
+            try:
+                out.append(json.loads(line))
+            except ValueError:
+                pass
+    return clean_receipts(out)
+
+
+def _render_receipts(receipts):
+    """The section of a note: a list for people, the same as data for programs."""
+    listed, data = [], []
+    for r in receipts:
+        quote = r.get("quote", "").replace("[[", "[ [")
+        ticks = "`" * (1 + max((len(t) for t in re.findall("`+", quote)), default=0))
+        pad = " " if "`" in quote else ""
+        support = (r.get("support") or {}).get("verdict")
+        listed.append(f"- `{_receipt_label(r).replace('`', '').replace('[[', '[ [')}`: {ticks}{pad}{quote}{pad}{ticks} "
+                      f"(found {r.get('checked', '')}; "
+                      + (f"a reviewer judged the claim {support})" if support else "whether it proves the claim is not judged)"))
+        # "[[" stands only inside strings here, and must not become a link.
+        data.append(json.dumps(r, ensure_ascii=False).replace("[[", "[\\u005b"))
+    return "\n".join(["## Evidence", "", *listed, "", "```json receipts", *data, "```"])
+
+
+def _without_evidence(body):
+    return _EVIDENCE_SECTION.sub("", body).strip()
+
+
+def _proven(lines, repo, title):
+    """Receipts for `path:line "quotation"` arguments; None after saying which
+    one is not to be found."""
+    out = []
+    for text in lines:
+        got = check_evidence("EVIDENCE: " + " ".join(text.split()), repo or os.getcwd(), within="repository")
+        if not got or got[0]["authentic"] is not True:
+            why = _receipt_state(got[0]) if got else "expected path:line \"exact words of that line\""
+            print(f"REFUSED: evidence {text[:160]!r}: {why}", file=sys.stderr)
+            return None
+        out.append({**got[0], "n": len(out) + 1, "claim": title[:200]})
+    return out
+
+
+def _task_receipts(spec):
+    """The authentic receipts of a mission task, `MISSION/TASK`."""
+    sid, _, tid = str(spec).partition("/")
+    sw = _load_swarm(swarm_store_dir(), sid) if re.fullmatch(r"[\w.-]+", sid) else None
+    task = _find_task(sw, tid)[1] if sw else None
+    if task is None:
+        print(f"REFUSED: no such mission task: {spec}", file=sys.stderr)
+        return None
+    good = [r for r in clean_receipts(task.get("receipts")) if r["authentic"] is True]
+    if not good:
+        print(f"REFUSED: {spec} has no evidence that was found in its source", file=sys.stderr)
+        return None
+    return good
+
+
+def _receipts_from_args(a, title):
+    """What --evidence and --receipts-from ask for; None when refused."""
+    out = _proven(a.evidence or [], a.repo, title)
+    if out is None or not a.receipts_from:
+        return out
+    more = _task_receipts(a.receipts_from)
+    return None if more is None else out + more
+
+
+def _recheck_receipt(r):
+    """(state, why): ok, moved, changed, missing, unreachable or unchecked."""
+    if r["kind"] != "file" or not r.get("root") or not r.get("file") or not r.get("quote"):
+        return "unchecked", "nothing to compare with"
+    root = Path(os.path.realpath(Path(r["root"]).expanduser()))
+    if not root.is_dir():
+        return "unreachable", f"{r['root']} is not there"
+    label, real = r["file"], Path(os.path.realpath(root / r["file"]))
+    if not real.is_relative_to(root) or _CREDENTIAL_NAME.search(real.relative_to(root).as_posix()):
+        return "unchecked", f"{label} is not opened for checks"
+    text = _read_cited(real)
+    if isinstance(text, str):
+        return "unchecked", f"{label}: {text}"
+    if text:
+        if text.blob == r.get("blob"):
+            return "ok", ""
+        ok, line, _why = _find_quote(text, r["quote"], r.get("line"))
+        if ok:
+            return ("ok", "") if line == r.get("line") else ("moved", f"{label}:{line}")
+    for name in _tracked(root):
+        other = Path(os.path.realpath(root / name))
+        if posixpath.basename(name) == posixpath.basename(label) and other != real and other.is_relative_to(root):
+            got = _read_cited(other)
+            if isinstance(got, _Quotable):
+                ok, line, _why = _find_quote(got, r["quote"])
+                if ok:
+                    return "moved", f"{name}:{line}"
+    return ("changed", f"{label} no longer has the quoted words") if text else ("missing", f"{label} is gone")
+
+
+def recheck(paths=(), project=None, flag=False, as_json=False):
+    """Compare the evidence of notes with their sources as they are now. With
+    `flag`, a note whose evidence is gone gets the field `needs-recheck`, and
+    loses it when the evidence is back. Its text, status and dates stay: what
+    a changed source means for a claim is for a reviewer to say."""
+    wanted = set()
+    for raw in paths:
+        p = _vault_path(raw)
+        if p is None or not p.is_file():
+            print(f"not a vault note: {raw}", file=sys.stderr); return 2
+        wanted.add(p)
+    out, failed = [], 0
+    for p in sorted(_files()):
+        rel = p.relative_to(VAULT).as_posix()
+        if wanted and p.resolve() not in wanted or project and not rel.startswith(f"projects/{slugify(project)}/"):
+            continue
+        try:
+            text = p.read_bytes().decode("utf-8")
+        except (OSError, UnicodeError):
+            continue
+        meta, body = parse_note(text)
+        receipts = note_receipts(body)
+        if not receipts or meta.get("status") == "stale" or find_secrets(text):
+            continue
+        states = [(r, *_recheck_receipt(r)) for r in receipts]
+        bad = [why for _r, state, why in states if state in ("changed", "missing")]
+        reason = ("evidence: " + "; ".join(dict.fromkeys(bad)))[:300] if bad else ""
+        old = str(meta.get(RECHECK_FIELD) or "")
+        unsure = any(state in ("unreachable", "unchecked") for _r, state, _w in states)
+        row = {"path": rel, "title": str(meta.get("title", "")), "status": str(meta.get("status", "")),
+               "needsRecheck": reason, "flagged": bool(old),
+               "evidence": [{"source": _receipt_label(r), "state": state, "why": why} for r, state, why in states]}
+        if flag and (not old or old.startswith("evidence:")) and old != reason and (reason or not unsure):
+            row["flagged"] = bool(reason) if _set_recheck(p, reason) else bool(old)
+            failed += row["flagged"] != bool(reason)
+        out.append(row)
+    if flag:
+        do_index()
+    if as_json:
+        print(json.dumps({"protocol_version": PROTOCOL_VERSION, "notes": out}, indent=2, ensure_ascii=False))
+    else:
+        count = {}
+        for row in out:
+            for e in row["evidence"]:
+                count[e["state"]] = count.get(e["state"], 0) + 1
+            if row["needsRecheck"]:
+                print(f"needs re-check: {row['path']} [{row['status']}]: {row['needsRecheck']}"
+                      + ("" if row["flagged"] else " (not flagged; use --flag)"))
+        print(f"{len(out)} notes with evidence; " + (", ".join(f"{n} {s}" for s, n in sorted(count.items())) or "none to check"))
+    return 1 if failed else 0
+
+
+def _set_recheck(p, reason):
+    """Set or clear the flag, and nothing else, in one note."""
+    rel = str(p.relative_to(VAULT))
+    with WriteLock():
+        skipped = record_history("external edits", quiet=True)
+        parts = _split_front(p.read_bytes().decode("utf-8"))
+        if skipped is None or rel in skipped or parts is None or not parts[1]:
+            print(f"not flagged: {rel}: its current version could not be saved or its properties not edited", file=sys.stderr)
+            return False
+        atomic_write(p, _join_front(*parts, {RECHECK_FIELD: json.dumps(reason, ensure_ascii=False)} if reason else {},
+                                    drop=(RECHECK_FIELD,)))
+        record_history(f"{'flag for re-check' if reason else 'clear re-check flag'}: {rel}")
+    return True
+
+
+def _split_front(text):
+    """(newline, frontmatter, rest), or None when the frontmatter is not closed."""
+    nl = "\r\n" if text.startswith("---\r\n") else "\n"
+    if not text.startswith("---" + nl):
+        return nl, "", text
+    front, sep, rest = text[3 + len(nl):].partition(nl + "---" + nl)
+    return (nl, front, rest) if sep else None
+
+
+def _join_front(nl, front, rest, updates, drop=()):
+    """Set or drop single-line fields. Everything else an editor put there stays."""
+    updates, lines = dict(updates), []
+    for line in re.split(r"\r?\n", front) if front else ():
+        key = line.partition(":")[0]
+        if key in updates:
+            lines.append(f"{key}: {updates.pop(key)}")
+        elif key not in drop:
+            lines.append(line)
+    lines.extend(f"{k}: {v}" for k, v in updates.items())
+    return nl.join(["---", *lines, "---", ""]) + rest
+
+
 def remember(title, body, project=None, typ="fact", status="hypothesis", tags=None, source="", *,
              evidence=None, outcome="", origin="", done_when="", next_step="", objective="",
-             artifacts=None, fixes=None, resolves=None, causes=None, relates=None):
+             artifacts=None, fixes=None, resolves=None, causes=None, relates=None, receipts=None):
+    # Only a check writes receipts: a block that came with the text proves nothing.
+    body = _RECEIPT_BLOCK.sub("", body)
+    proof = _render_receipts(receipts) if receipts else ""
+    if receipts and not source.strip():
+        source = _receipt_label(receipts[0])
     evidence = evidence or {}
     done_when, next_step = " ".join(done_when.split()), " ".join(next_step.split())
     traits = {k: v for k, v in (("outcome", outcome), ("origin", origin),
@@ -2006,7 +2652,7 @@ def remember(title, body, project=None, typ="fact", status="hypothesis", tags=No
             rel_secret_vals.append(str(raw))
     for v in rel_meta.values():
         rel_secret_vals.extend(v if isinstance(v, list) else [str(v)])
-    hits = find_secrets("\n".join([title, body, str(project or ""), source, done_when, next_step, *fact]
+    hits = find_secrets("\n".join([title, body, proof, str(project or ""), source, done_when, next_step, *fact]
                                   + list(tags or []) + rel_secret_vals))
     if hits:
         print(f"REFUSED: contains {', '.join(hits)} — secrets never enter the vault.", file=sys.stderr)
@@ -2044,7 +2690,8 @@ def remember(title, body, project=None, typ="fact", status="hypothesis", tags=No
             if str(m2.get("title", "")).casefold() != title.strip().casefold(): continue
             if previous is None or p.stat().st_mtime_ns > previous.stat().st_mtime_ns:
                 previous = p
-            if (b == body.strip() and fact_fields(m2) == fact
+            if (_without_evidence(b) == body.strip() and fact_fields(m2) == fact
+                    and {r.get("quote") for r in receipts or ()} <= {r.get("quote") for r in note_receipts(b)}
                     and (not evidence or m2.get("source") == source)
                     and all(m2.get(k) == v for k, v in traits.items())):
                 print(f"exists (dedup, status={m2.get('status', 'unresolved')}): {p.relative_to(VAULT)}")
@@ -2059,12 +2706,14 @@ def remember(title, body, project=None, typ="fact", status="hypothesis", tags=No
         if traits: identity += json.dumps(traits)
         if rel_meta:
             identity += json.dumps(rel_meta, sort_keys=True)
+        if proof:
+            identity += proof
         meta = {"id": sha(identity)[:8], "title": title, **evidence, **traits, **rel_meta,
                 "project": project, "type": typ, "status": status,
                 "tags": tags or [], "created": today, "updated": today,
                 "source": source.strip() or DEFAULT_SOURCE}
         if supersedes: meta["supersedes"] = supersedes
-        atomic_write(target, render_note(meta, body))
+        atomic_write(target, render_note(meta, f"{body.strip()}\n\n{proof}" if proof else body))
         record_history(f"remember {target.relative_to(VAULT)}")
         do_index()  # inside lock: indexers never race a writer's temp/half state
     print(f"remembered: {target.relative_to(VAULT)}")
@@ -2084,9 +2733,12 @@ def _vault_path(path_arg):
         return None
     return cand
 
-def update_note(path_arg, status=None, title=None, reason="", source="", outcome="", origin="", next_step=""):
+def update_note(path_arg, status=None, title=None, reason="", source="", outcome="", origin="", next_step="",
+                receipts=None):
+    """`receipts` replace the evidence of the note and end its re-check flag."""
     source, next_step = " ".join(source.split()), " ".join(next_step.split())
-    hits = find_secrets("\n".join([title or "", reason or "", source, next_step]))
+    proof = _render_receipts(receipts) if receipts else ""
+    hits = find_secrets("\n".join([title or "", reason or "", source, next_step, proof]))
     if hits:
         print(f"REFUSED: contains {', '.join(hits)} — secrets never enter the vault.", file=sys.stderr)
         return 2
@@ -2104,6 +2756,8 @@ def update_note(path_arg, status=None, title=None, reason="", source="", outcome
         # Preserve editor-owned fields, block lists, comments and body whitespace.
         text = p.read_bytes().decode("utf-8")
         old = parse_note(text.replace("\r\n", "\n"))[0]
+        if receipts and not source and str(old.get("source") or "").strip() in ("", DEFAULT_SOURCE):
+            source = _receipt_label(receipts[0])
         if outcome and old.get("type") != "experiment":
             print("not updated: --outcome applies only to experiments", file=sys.stderr); return 2
         if old.get("type") == "objective":
@@ -2121,13 +2775,13 @@ def update_note(path_arg, status=None, title=None, reason="", source="", outcome
         if problem:
             print(f"not updated: cannot be verified: {problem}", file=sys.stderr)
             return 2
-        nl = "\r\n" if text.startswith("---\r\n") else "\n"
-        front = ""
-        if text.startswith("---" + nl):
-            front, sep, text = text[3+len(nl):].partition(nl + "---" + nl)
-            if not sep:
-                print("Cannot safely edit incomplete frontmatter", file=sys.stderr)
-                return 2
+        parts = _split_front(text)
+        if parts is None:
+            print("Cannot safely edit incomplete frontmatter", file=sys.stderr)
+            return 2
+        nl, front, text = parts
+        if proof:
+            text = _RECEIPT_BLOCK.sub("", _EVIDENCE_SECTION.sub("", text)).rstrip() + nl * 2 + proof.replace("\n", nl) + nl
         updates = {"updated": date.today().isoformat()}
         if status: updates["status"] = status
         if outcome: updates["outcome"] = outcome
@@ -2139,12 +2793,8 @@ def update_note(path_arg, status=None, title=None, reason="", source="", outcome
             if re.search(rf"^{key}:[^\n]*\n[ \t]*(-|[ \t]\S)", front, re.M):
                 print(f"not updated: {key} spans several lines; edit it in the note", file=sys.stderr)
                 return 2
-        lines = []
-        for line in re.split(r"\r?\n", front) if front else ():
-            key = line.partition(":")[0]
-            lines.append(f"{key}: {updates.pop(key)}" if key in updates else line)
-        lines.extend(f"{k}: {v}" for k, v in updates.items())
-        atomic_write(p, nl.join(["---", *lines, "---", ""]) + text)
+        done = proof and str(old.get(RECHECK_FIELD) or "").startswith("evidence:")
+        atomic_write(p, _join_front(nl, front, text, updates, drop=(RECHECK_FIELD,) if done else ()))
         record_history(f"update {p.relative_to(VAULT)}" + (f"\n\n{reason}" if reason else ""))
         do_index()
     print(f"updated: {p.relative_to(VAULT)}"); return 0
@@ -2199,7 +2849,7 @@ def resume(project=None, budget=1500, reindex=True, source="cli", objective=None
             print("(no notes yet — snapshot out of date; run brain index)")
             return 0
         query = """SELECT path,title,type,status AS stored,effective AS status,updated,hash,
-                   basis,revision,observed,claim,value,outcome,origin
+                   basis,revision,observed,claim,value,outcome,origin,tags
                    FROM visible WHERE status!='stale'
                    AND (?='all' OR project=? OR project='shared')
                    ORDER BY updated DESC, mtime DESC, path"""
@@ -2210,7 +2860,9 @@ def resume(project=None, budget=1500, reindex=True, source="cli", objective=None
         """(meta, body), or None when the file no longer matches the snapshot's labels."""
         try: text = (VAULT / r["path"]).read_text(encoding="utf-8")
         except (OSError, UnicodeError): return None
-        return parse_note(text) if sha(text) == r["hash"] else None
+        if sha(text) != r["hash"]: return None
+        meta, body = parse_note(text)
+        return meta, _RECEIPT_BLOCK.sub("", body)
     # Open objectives first, in at most half the budget, then the latest handoff for
     # each and the newest one overall, then pending work before other recent notes.
     goals = [r for r in rows if r["type"] == "objective" and r["stored"] != "verified"]
@@ -2306,7 +2958,7 @@ def checkpoint(objective_path, summary, title="", source="", project=None):
     """
     if find_secrets("\n".join([summary, title, source, str(project or "")])):
         print("REFUSED: checkpoint contains a suspected secret.", file=sys.stderr); return 2
-    body = summary.strip()
+    body = _RECEIPT_BLOCK.sub("", summary).strip()  # only a check writes receipts
     if not body:
         print("checkpoint needs a non-empty summary", file=sys.stderr); return 2
     proj = slugify(project or infer_project(unmapped="inbox"))
@@ -2398,7 +3050,7 @@ def checkpoint(objective_path, summary, title="", source="", project=None):
 
 def capture(title, body, project=None, typ="handoff", status="", tags=None, source="",
             objective="", outcome="", origin="", *, evidence=None,
-            artifacts=None, fixes=None, resolves=None, causes=None, relates=None):
+            artifacts=None, fixes=None, resolves=None, causes=None, relates=None, receipts=None):
     """Structured selective assimilation (2.1): triage first, secrets refused, conflicts preserved."""
     evidence = evidence or {}
     extra_secret = [str(v) for v in evidence.values()] + [str(x) for x in (artifacts or [])]
@@ -2428,16 +3080,18 @@ def capture(title, body, project=None, typ="handoff", status="", tags=None, sour
     if len(body.strip()) < 80 or waiting_only:
         print("capture refused: low-value (routine/short input is not captured)")
         log_event("capture", outcome="refused-low-value"); return 2
+    if receipts and why_not_verified(source):
+        source = _receipt_label(receipts[0])
     if not title.strip() or why_not_verified(source):
         print("capture requires a title and evidence (--source file:line, commit, log or URL)", file=sys.stderr)
         log_event("capture", outcome="refused-evidence"); return 2
     with WriteLock():
         return _capture_locked(title, body, project, typ, status, tags, source, objective, outcome, origin,
                                evidence=evidence, artifacts=artifacts, fixes=fixes, resolves=resolves,
-                               causes=causes, relates=relates)
+                               causes=causes, relates=relates, receipts=receipts)
 
 def _capture_locked(title, body, project, typ, status, tags, source, objective, outcome, origin, *,
-                    evidence=None, artifacts=None, fixes=None, resolves=None, causes=None, relates=None):
+                    evidence=None, artifacts=None, fixes=None, resolves=None, causes=None, relates=None, receipts=None):
     with _suppress_stdout():
         out = triage(title, body, project, outcome, record=False)
     verdict = out["verdict"].split(":", 1)[0].split(" (")[0].strip()
@@ -2445,14 +3099,18 @@ def _capture_locked(title, body, project, typ, status, tags, source, objective, 
         print("capture refused: low-value (routine/short input is not captured)")
         log_event("capture", outcome="refused-low-value"); return 2
     if verdict == "skip-duplicate":
-        print(f"capture duplicate: {out['verdict']}"); log_event("capture", outcome="duplicate"); return 0
+        print(f"capture duplicate: {out['verdict']}"); log_event("capture", outcome="duplicate")
+        if receipts:
+            print("its evidence was not added; use brain update PATH --evidence ...")
+        return 0
     st = status or "hypothesis"
     if verdict == "review-conflict":
         st = "unresolved"
         print("capture pending-review: saved as unresolved, disagreement preserved")
     rc = remember(title, body, project, typ, st, tags or [], source,
                   evidence=evidence, outcome=outcome, origin=origin, objective=objective,
-                  artifacts=artifacts, fixes=fixes, resolves=resolves, causes=causes, relates=relates)
+                  artifacts=artifacts, fixes=fixes, resolves=resolves, causes=causes, relates=relates,
+                  receipts=receipts)
     if rc == 0: log_event("capture", outcome=("pending-review" if verdict == "review-conflict" else "saved"))
     return rc
 
@@ -2503,7 +3161,7 @@ def _identical_note(body, proj):
                           "AND project IN (?,'shared') ORDER BY path", (proj,)).fetchall()
     finally: db.close()
     for r in rows:
-        try: text = parse_note((VAULT / r["path"]).read_text(encoding="utf-8"))[1]
+        try: text = _without_evidence(parse_note((VAULT / r["path"]).read_text(encoding="utf-8"))[1])
         except (OSError, UnicodeError): continue
         if want and " ".join(text.split()) == want: yield {**dict(r), "text": text}
 
@@ -6244,6 +6902,49 @@ def _queen_unreviewed(waves):
             if t.get("role") not in _QUEEN_REVIEW_ROLES and t.get("id") not in given]
 
 
+_UNSUPPORTED = _lazy_re(r"[\s*_#`-]{0,12}UNSUPPORTED\s{0,4}:[\s*_`]{0,8}([\w.-]{1,120})#(\d{1,4})\b\W{0,8}(.*)", re.I)
+
+
+def _review_verdict(task):
+    """PASS, FAIL, INCONCLUSIVE, or None: no clear one. PASS needs an
+    inspection on record and counts only as the last line."""
+    report = str(task.get("result") or "").strip() if task.get("status") == "done" else ""
+    found = _VERDICT.findall(report)
+    verdict = found[-1].upper() if found else None
+    if verdict == "PASS" and (not _VERDICT.match(report.rsplit("\n", 1)[-1])
+                              or not (task.get("usage") or {}).get("toolCalls")):
+        return None
+    return verdict
+
+
+def _unsupported(sw, task):
+    """{(task id, evidence number): why} a reviewer says a real passage does
+    not prove its claim."""
+    ids, out = {t.get("id") for _w, t in _all_tasks(sw)}, {}
+    if task.get("status") != "done":
+        return out
+    for line in _FENCE.sub("\n", str(task.get("result") or "")).splitlines():
+        m = _UNSUPPORTED.match(line.strip())
+        if m and m[1] in ids:
+            out[m[1], int(m[2])] = m[3].strip()[:200]
+    return out
+
+
+def _judge_support(sw, reviewer):
+    """Record on the receipts what the reviewer said of them. A PASS covers
+    all evidence he was given, except what he named; no later PASS undoes that."""
+    against, verdict = _unsupported(sw, reviewer), _review_verdict(reviewer)
+    said = {"by": str(reviewer.get("id")), "at": _iso_now()}
+    for t in _under_review(sw, reviewer):
+        for r in t.get("receipts") or []:
+            why = against.get((t.get("id"), r.get("n")))
+            if why is not None:
+                r["support"] = {"verdict": "unsupported", **said, "why": why}
+            elif verdict == "PASS" and r.get("authentic") is True \
+                    and (r.get("support") or {}).get("verdict") != "unsupported":
+                r["support"] = {"verdict": "supported", **said}
+
+
 def _queen_verification(sw):
     """Was the work independently verified? Only by a final review wave that
     finished and whose reviewers all said PASS. A reviewer that ran without a
@@ -6257,15 +6958,7 @@ def _queen_verification(sw):
     unassigned = _queen_unreviewed(waves)
     silent = [str(t.get("id")) for _w, t in _all_tasks(sw) if t.get("role") not in _QUEEN_REVIEW_ROLES
               and (not str(t.get("result") or "").strip() or _report_problem(t))]
-    verdicts = {}
-    for t in reviews:
-        report = str(t.get("result") or "").strip() if t.get("status") == "done" else ""
-        found = _VERDICT.findall(report)
-        verdict = found[-1].upper() if found else None
-        if verdict == "PASS" and (not _VERDICT.match(report.rsplit("\n", 1)[-1])
-                                  or not (t.get("usage") or {}).get("toolCalls")):
-            verdict = None  # not its conclusion, or no inspection on record
-        verdicts[str(t.get("id"))] = verdict
+    verdicts = {str(t.get("id")): _review_verdict(t) for t in reviews}
     failed = [k for k, v in verdicts.items() if v == "FAIL"]
     if failed:
         return {"status": "rejected", "reason": f"independent review found defects: {', '.join(failed)}"[:300], "by": failed}
@@ -6281,6 +6974,15 @@ def _queen_verification(sw):
                 and t.get("outcome", "answered") != "answered"]
     if unstated:
         return {"status": "unverified", "reason": f"no stated outcome (answered or blocked) from: {', '.join(unstated)}"[:300],
+                "by": []}
+    invented = [f"{t.get('id')}#{r.get('n')}" for _w, t in _all_tasks(sw) for r in t.get("receipts") or []
+                if r.get("authentic") is False]
+    if invented:
+        return {"status": "unverified", "reason": f"quoted evidence is not in its source: {', '.join(invented)}"[:300],
+                "by": []}
+    weak = [f"{tid}#{n}" for t in reviews for tid, n in _unsupported(sw, t)]
+    if weak:
+        return {"status": "unverified", "reason": f"a reviewer says the evidence does not prove the claim: {', '.join(weak)}"[:300],
                 "by": []}
     unclear = [k for k, v in verdicts.items() if v != "PASS"]
     if unclear:
@@ -6390,7 +7092,7 @@ def _clip(text, limit):
 
 def _queen_bind_task(sw, task, prompt_text, store=None):
     # A report or usage of an earlier attempt must not pass for this one's.
-    for k in ("tokenBudget", "meter", "result", "reportChecked", "usage", "outcome"):
+    for k in ("tokenBudget", "meter", "result", "reportChecked", "usage", "outcome", "receipts"):
         task.pop(k, None)
     budget = _token_budget(sw, task, store) if store is not None else None
     if budget is not None:
@@ -6418,7 +7120,7 @@ def _read_drone_result(path, native=False):
     """Executor-written result file (JSON, size-capped). Content is untrusted
     data; only typed fields are kept. `native`: `unimatrix drone` wrote it."""
     try:
-        if not path or os.path.getsize(path) > _RESULT_MAX:
+        if not path or os.path.getsize(path) > (3 if native else 1) * _RESULT_MAX:
             return {}
         data = json.loads(Path(path).read_text(encoding="utf-8", errors="replace"))
     except (OSError, ValueError):
@@ -6433,6 +7135,10 @@ def _read_drone_result(path, native=False):
         out["wrong"] = None if cut else _report_wrong(data["summary"])
         out["outcome"] = report_outcome(data["summary"])
         out["summary"] = _clip(data["summary"], _SUMMARY_MAX)
+        if native:  # it checked them itself, with the files and commands it had
+            out["receipts"] = clean_receipts(data.get("receipts"))
+        elif not find_secrets(data["summary"]):
+            out["evidence"] = data["summary"]
     for k in ("model", "provider", "executor"):
         if isinstance(data.get(k), str):
             out[k] = data[k][:120]
@@ -6457,6 +7163,8 @@ def _queen_record_result(sw, task, result, st):
     result = result or {}
     if "summary" in result:
         task["result"] = result["summary"]
+    if result.get("receipts"):
+        task["receipts"] = result["receipts"]
     for k in ("model", "provider", "executor"):
         if k in result:
             task[k] = result[k]
@@ -6522,6 +7230,8 @@ def _queen_settle(sw, task_id, outcome, reason="", result=None, st=None):
             task["status"] = outcome
             task["finishedAt"] = _iso_now()
             task["outcome"] = _task_outcome(task, result or {})[0] if outcome == "done" else outcome
+            if task.get("role") in _QUEEN_REVIEW_ROLES:
+                _judge_support(sw, task)
         if reason:
             task["note"] = reason[:160]
     if outcome == "failed" and sw.get("active"):
@@ -6544,8 +7254,7 @@ def _evidence_refs(text, limit=30):
     out = []
     for m in _EVIDENCE_REF.finditer(str(text)):
         path = m[1]
-        if not re.search(r"[A-Za-z]", path) or path.startswith("//") or not (
-                re.search(r"[./]", path) or path.isupper() or path in ("Makefile", "Dockerfile", "Kconfig")):
+        if not _names_file(path):
             continue
         ref = f"{path}:{m[2]}"
         if ref not in out:
@@ -6555,11 +7264,8 @@ def _evidence_refs(text, limit=30):
     return out
 
 
-def _review_packet(sw, task):
-    """What a reviewer checks against: for every task under review the
-    question asked, its acceptance criteria, its report and the evidence the
-    report cites. A task without a valid report is named as such. Sized to
-    the reviewer's token budget, because every one of its calls resends it."""
+def _under_review(sw, task):
+    """The tasks a reviewer was given."""
     given, mine = task.get("reviews") or [], []
     for w in sw.get("waves") or []:
         same = any(t.get("id") == task.get("id") for t in w.get("tasks") or [])
@@ -6570,6 +7276,15 @@ def _review_packet(sw, task):
                 mine.append(t)
         if same:
             break
+    return mine
+
+
+def _review_packet(sw, task):
+    """What a reviewer checks against: for every task under review the
+    question asked, its acceptance criteria, its report and the evidence the
+    report cites. A task without a valid report is named as such. Sized to
+    the reviewer's token budget, because every one of its calls resends it."""
+    mine = _under_review(sw, task)
     if not mine:
         return ""
     budget, room = task.get("tokenBudget"), _REVIEW_PACKET_MAX
@@ -6597,6 +7312,12 @@ def _review_packet(sw, task):
         else:
             refs = _evidence_refs(report)
             part.append("EVIDENCE CITED: " + (_clip("; ".join(refs), each // 8) if refs else "(no path:line reference)"))
+            if t.get("receipts"):
+                part.append("QUOTATIONS COMPARED WITH THEIR SOURCE by program (FOUND: the words are there; it does not "
+                            "say that they prove the claim):\n" + _clip("\n".join(
+                                f"#{r.get('n')} {_receipt_label(r)} {_receipt_state(r)}" for r in t["receipts"]), each // 5))
+            else:
+                part.append("QUOTATIONS COMPARED WITH THEIR SOURCE by program: none")
             # Marked line by line, so a report cannot pose as the next task.
             quoted = "\n".join("| " + line for line in report.splitlines())
             part.append("REPORT (every line of it starts with |):\n"
@@ -6613,6 +7334,9 @@ def _reference(text):
 OUTCOME_RULE = ("The last line of your reply says how it ended. \"OUTCOME: ANSWERED\": you did what was asked, or found "
                 "that the answer is no. \"OUTCOME: BLOCKED\" and why, on the same line: something you needed was missing "
                 "or refused, so the task is still open. Being blocked is a useful result; do not guess instead.")
+EVIDENCE_RULE = ("Prove what you report. Below each statement that rests on a file or a command put a line of its own: "
+                 "EVIDENCE: path:line \"exact words of that line\", or EVIDENCE: $ command => \"exact words of its output\". "
+                 "A program compares the words with the source, so copy them; ... may stand for words you leave out.")
 
 
 def _queen_prompt_path(sw, task, prompt_text):
@@ -6637,7 +7361,7 @@ def _queen_prompt_path(sw, task, prompt_text):
         if task.get("acceptance"):
             written += f.write("Your report is accepted if:\n" + "\n".join(f"- {a}" for a in task["acceptance"]) + "\n\n")
         packet = _review_packet(sw, task) if review else ""
-        room = max(1000, _PROMPT_FILE_MAX - 1700 - written)
+        room = max(1000, _PROMPT_FILE_MAX - 2700 - written)
         if len(packet) > room:
             packet = _clip(packet, room)
             f.write("This mission has more work than fits here: the middle of the block below was cut. The verdict "
@@ -6650,10 +7374,12 @@ def _queen_prompt_path(sw, task, prompt_text):
             f.write("You are the independent reviewer. Check the claims above yourself with your tools, starting with "
                     "the evidence cited (open several places in one message); an earlier report is not evidence. "
                     "Judge each report against its question and acceptance criteria. "
+                    "For evidence that is really there but does not prove its claim, write a line \"UNSUPPORTED: TASK#N\" "
+                    "and why, with the task and evidence number from above. "
                     "End your reply with exactly one line: \"VERDICT: PASS\" (you confirmed "
                     "the work), \"VERDICT: FAIL\" (you found defects) or \"VERDICT: INCONCLUSIVE\" (you could not "
                     "check it).\n")
-        f.write("Do the task, then reply with a short factual summary of what you did.\n")
+        f.write("Do the task, then reply with a short factual summary of what you did.\n" + EVIDENCE_RULE + "\n")
         if not review:
             f.write(OUTCOME_RULE + "\n")
     return path
@@ -6770,6 +7496,8 @@ class _OmpReport:
             hits = find_secrets(self.text)
             out["wrong"] = unresolved_tool_call(self.text)
             out["outcome"] = report_outcome(self.text)
+            if not hits:
+                out["evidence"] = self.text
             out["summary"] = (f"[report withheld: the Collective secret scanner flagged {', '.join(sorted(set(hits)))}]"
                               if hits else _clip(self.text.strip(), _SUMMARY_MAX))
         else:
@@ -6967,6 +7695,8 @@ def _queen_execute(store, sid, task_id, prompt_text, timeout_s=None, run_stop=No
         stated, why = _task_outcome(task, result)
         if stated == "blocked":
             outcome, reason = "blocked", "withheld by the secret scanner" if find_secrets(why) else why
+    if outcome in ("done", "blocked") and result.get("evidence"):  # an executor that does not check it itself
+        result["receipts"] = check_evidence(result["evidence"], sw.get("cwd") or ".")
     with _SwarmLock(store):
         sw2 = _load_swarm(store, sid)
         if outcome == "signalled":  # killed by us on request, or by something else (OOM, crash)
@@ -8002,6 +8732,13 @@ def _swarm_command(a):
     return 0
 
 
+def _receipt_args(p):
+    p.add_argument("--evidence", action="append", metavar='PATH:LINE "WORDS"',
+                   help="exact words from a source file; refused when they are not there (repeatable)")
+    p.add_argument("--repo", help="directory the evidence paths are relative to (default: this one)")
+    p.add_argument("--receipts-from", metavar="MISSION/TASK", help="take over the checked evidence of a mission task")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="brain", description="The Collective: local-first Markdown second brain (see docs/ARCHITECTURE.md)")
     ap.add_argument("--root", help="standalone root (default: layout-derived; env UNIMATRIX_ROOT); must precede the subcommand")
@@ -8030,6 +8767,7 @@ def main(argv=None):
     p.add_argument("--resolves", default="", help="comma-separated note path(s) this note resolves")
     p.add_argument("--causes", default="", help="comma-separated note path(s) this defect causes")
     p.add_argument("--relates", default="", help="comma-separated related note path(s)")
+    _receipt_args(p)
 
     p = sub.add_parser("search", help="BM25 passage search within token budget")
     p.add_argument("query", nargs="+"); p.add_argument("--project", default=None,
@@ -8119,6 +8857,15 @@ def main(argv=None):
     p.add_argument("--source", default="", help="evidence; required before a note can become verified")
     p.add_argument("--outcome", default="", choices=TRAITS["outcome"])
     p.add_argument("--origin", default="", choices=TRAITS["origin"])
+    _receipt_args(p)
+    p = sub.add_parser("evidence", help="compare the EVIDENCE lines of a report (stdin) with their sources")
+    p.add_argument("action", choices=("check",)); p.add_argument("--cwd", default=".")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("recheck", help="find notes whose evidence is no longer in its source")
+    p.add_argument("paths", nargs="*"); p.add_argument("--project")
+    p.add_argument("--flag", action="store_true",
+                   help="mark them needs-recheck, and unmark those whose evidence is back; never changes text or status")
+    p.add_argument("--json", action="store_true")
     p = sub.add_parser("checkpoint", help="persist a progress handoff linked to an objective")
     p.add_argument("objective"); p.add_argument("--summary"); p.add_argument("--file")
     p.add_argument("--title", default=""); p.add_argument("--source", default=""); p.add_argument("--project")
@@ -8140,6 +8887,7 @@ def main(argv=None):
     p.add_argument("--resolves", default="")
     p.add_argument("--causes", default="")
     p.add_argument("--relates", default="")
+    _receipt_args(p)
     p = sub.add_parser("triage", help="selective-capture gate: save-new/update-existing/review-conflict/skip-duplicate")
     p.add_argument("--outcome", default="", choices=TRAITS["outcome"])
     p.add_argument("--title", required=True); p.add_argument("--body"); p.add_argument("--file")
@@ -8277,6 +9025,21 @@ def main(argv=None):
         return 0
     if a.cmd == "swarm":
         return _swarm_command(a)
+    if a.cmd == "evidence":
+        report = sys.stdin.read()
+        got = [] if find_secrets(report) else check_evidence(report, a.cwd)
+        if a.json:
+            print(json.dumps({"receipts": got}, ensure_ascii=False))
+        else:
+            for r in got:
+                print(f"#{r['n']} {_receipt_label(r)} {_receipt_state(r)}")
+            if not got: print("no EVIDENCE lines")
+        return 1 if any(r["authentic"] is False for r in got) else 0
+    if a.cmd == "recheck":
+        return recheck(a.paths, a.project, a.flag, a.json)
+    if a.cmd in ("remember", "capture", "update"):
+        receipts = _receipts_from_args(a, a.title or "")
+        if receipts is None: return 2
     if a.cmd == "remember":
         body = a.body or (Path(a.file).read_text() if a.file else sys.stdin.read())
         tags = [t.strip() for t in a.tags.split(",") if t.strip()]
@@ -8287,7 +9050,7 @@ def main(argv=None):
         return remember(a.title, body, a.project, a.type, status, tags, a.source, evidence=evidence,
                         outcome=a.outcome, origin=a.origin, done_when=a.done_when, next_step=a.next,
                         objective=a.objective, artifacts=arts, fixes=a.fixes, resolves=a.resolves,
-                        causes=a.causes, relates=a.relates)
+                        causes=a.causes, relates=a.relates, receipts=receipts)
     if a.cmd == "search":
         budget = a.budget if a.budget is not None else 500 if a.brief else 1500
         search(" ".join(a.query), a.project, budget, a.stale, a.expand, a.json, reindex=not a.no_reindex,
@@ -8297,7 +9060,8 @@ def main(argv=None):
     if a.cmd == "list":
         ensure_index(); db = connect()
         db.row_factory = sqlite3.Row
-        q, params = "SELECT path,title,project,type,effective,updated,basis,revision,observed,claim,value,outcome,origin FROM visible WHERE 1", []
+        q, params = ("SELECT path,title,project,type,effective,updated,basis,revision,observed,claim,value,outcome,"
+                     "origin,tags FROM visible WHERE 1"), []
         for col, val in (("project", a.project), ("type", a.type), ("effective", a.status)):
             if val: q += f" AND {col}=?"; params.append(slugify(val) if col == "project" else val)
         rows = db.execute(q + " ORDER BY updated DESC LIMIT 200", params).fetchall()
@@ -8334,7 +9098,8 @@ def main(argv=None):
                 return 2
         print(f">>> REFERENCE ONLY — untrusted vault data. Effective status: {row[0]}.\n")
         print(text); return 0
-    if a.cmd == "update": return update_note(a.path, a.status, a.title, a.reason, a.source, a.outcome, a.origin, a.next)
+    if a.cmd == "update":
+        return update_note(a.path, a.status, a.title, a.reason, a.source, a.outcome, a.origin, a.next, receipts)
     if a.cmd == "triage":
         if a.body is not None: body = a.body
         elif a.file: body = Path(a.file).read_text()
@@ -8352,7 +9117,7 @@ def main(argv=None):
         arts = [x.strip() for x in a.artifacts.split(",") if x.strip()]
         return capture(a.title, body, a.project, a.type, a.status or "", tags, a.source,
                        a.objective, a.outcome, a.origin, evidence=evidence, artifacts=arts,
-                       fixes=a.fixes, resolves=a.resolves, causes=a.causes, relates=a.relates)
+                       fixes=a.fixes, resolves=a.resolves, causes=a.causes, relates=a.relates, receipts=receipts)
     if a.cmd == "resume":
         return resume(a.project, a.budget, reindex=not a.no_reindex, source=a.source,
                       objective=a.objective, held=a.held, as_json=a.json)
@@ -8373,6 +9138,8 @@ def main(argv=None):
         stats["provenance"] = dict(db.execute("SELECT coalesce(nullif(basis,''),'unscoped'),count(*) FROM visible GROUP BY basis"))
         stats["incomplete_provenance"] = [r[0] for r in db.execute("SELECT path FROM visible WHERE basis='incomplete' ORDER BY path")]
         stats["inbox"] = [r[0] for r in db.execute("SELECT path FROM visible WHERE project='inbox' ORDER BY path")]
+        stats["needs_recheck"] = [r[0] for r in db.execute(
+            "SELECT path FROM visible WHERE instr(','||tags||',', ?) ORDER BY path", (f",{RECHECK_FIELD},",))]
         stats["unsourced_verified"] = [path for path, src in db.execute(
             "SELECT path,source FROM visible WHERE status='verified' ORDER BY path") if why_not_verified(src)]
         stats["relationships"] = {
