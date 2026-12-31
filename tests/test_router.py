@@ -281,8 +281,9 @@ def test_clamp_concurrency_bounds():
     assert clamp_concurrency(1) == 1
     assert clamp_concurrency(2) == 2
     assert clamp_concurrency(4) == 4
-    assert clamp_concurrency(5) == 4
-    assert clamp_concurrency(100) == 4
+    assert clamp_concurrency(16) == 16
+    assert clamp_concurrency(17) == 16
+    assert clamp_concurrency(100) == 16
     assert clamp_concurrency(2.9) == 2
 
 

@@ -5050,9 +5050,14 @@ _BORG_DEFAULTS = {"autonomy": True, "maxConcurrency": 3, "maxDispatches": 12, "m
                   "droneSandbox": "auto", "globalMaxCostUsdPerDay": None, "globalMaxTokensPerDay": None,
                   "queenMaxCostUsdPerDay": None, "queenMaxTokensPerDay": None,
                   "queenWarnCostUsdPerDay": None, "queenWarnTokensPerDay": 500_000,
-                  "allowUnmeteredDrones": False, "allowHarnessSource": False,
+                  "allowUnmeteredDrones": False, "allowHarnessSource": False, "allowRepositories": False,
                   "internetAccess": False, "searxngUrl": None,
                   "subscriptionProviders": ["opencode-go"], "tokenPrices": {}}
+# What each whole-number setting may be, in the settings and for one mission.
+# Same table as BORG_RANGES in omp-extension/borg/router.ts.
+_BORG_RANGES = {"maxConcurrency": (1, 16), "maxDispatches": (1, 500), "maxFailures": (1, 100), "maxWaves": (4, 50),
+                "reserveReview": (0, 20), "taskRetries": (0, 10), "droneTimeoutSeconds": (30, 86400)}
+_WAVE_TASKS = 16
 _BORG_EXECUTORS = ("omp", "unimatrix")
 _BORG_SANDBOX = ("auto", "off")
 
@@ -5076,13 +5081,18 @@ def _search_url_ok(url):
         return False
 
 
+def _in_range(key, value):
+    lo, hi = _BORG_RANGES[key]
+    return int(min(hi, max(lo, math.floor(value))))
+
+
 def borg_settings(store=None):
     """Mission defaults + limits. Same file and integer clamps as the OMP
     extension's loadBorgSettings (index/borg-settings.json); this side adds
     spending limits, retries, drone executor and drone timeout. Malformed
-    values fall back to defaults, except the daily limits: a limit that is
-    not a valid number stops the calls it was for, and a file that cannot be
-    read stops the drones ("limitsProblem" says why). The Queen, who has no
+    values fall back to defaults, except token and cost limits: a limit that
+    is not a valid number stops the calls it was for, and a file that cannot
+    be read stops the drones ("limitsProblem" says why). The Queen, who has no
     limit by default, stays usable then, so that she can help to repair it."""
     store = Path(store) if store is not None else swarm_store_dir()
     out = dict(_BORG_DEFAULTS)
@@ -5096,21 +5106,21 @@ def borg_settings(store=None):
     except (OSError, ValueError, RecursionError):
         raw, broken["global"] = {}, "borg-settings.json cannot be read"
 
-    def num(key, lo, hi):
-        v = raw.get(key)
-        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
-            out[key] = int(min(hi, max(lo, math.floor(v))))
-
     out["autonomy"] = raw.get("autonomy") is not False
-    num("maxConcurrency", 1, 4); num("maxDispatches", 1, 40); num("maxFailures", 1, 40)
-    num("maxWaves", 4, 12); num("reserveReview", 0, 5); num("taskRetries", 0, 3)
-    num("droneTimeoutSeconds", 30, 4 * 3600)
+    for key in _BORG_RANGES:
+        v = raw.get(key)
+        if type(v) in (int, float) and math.isfinite(v):
+            out[key] = _in_range(key, v)
     v = raw.get("maxCostUsd")
-    if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0:
+    if type(v) in (int, float) and math.isfinite(v) and v >= 0:
         out["maxCostUsd"] = float(v)
+    elif v is not None:
+        broken["global"] = "maxCostUsd in borg-settings.json is not a valid limit"
     v = raw.get("maxTokens")
-    if isinstance(v, int) and not isinstance(v, bool) and v > 0:
-        out["maxTokens"] = v
+    if type(v) in (int, float) and math.isfinite(v) and v > 0 and v == int(v):
+        out["maxTokens"] = int(v)
+    elif v is not None:
+        broken["global"] = "maxTokens in borg-settings.json is not a valid limit"
     if raw.get("droneExecutor") in _BORG_EXECUTORS:
         out["droneExecutor"] = raw["droneExecutor"]
     # "off" is an explicit operator opt-out of the drone shell sandbox; any
@@ -5145,6 +5155,9 @@ def borg_settings(store=None):
     # Operator opt-in: self-assessment missions may read (never write) the
     # harness source through the drones' file tools (harness/source_access.py).
     out["allowHarnessSource"] = raw.get("allowHarnessSource") is True
+    # Operator opt-in: missions may ask to read another repository; each one
+    # still waits for a person to grant it.
+    out["allowRepositories"] = raw.get("allowRepositories") is True
     v = raw.get("subscriptionProviders")
     out["subscriptionProviders"] = ([x[:80] for x in v if isinstance(x, str)][:50] if isinstance(v, list)
                                     else list(_BORG_DEFAULTS["subscriptionProviders"]))
@@ -5602,27 +5615,37 @@ def _queen_notices(st, tokens, usd, spent_tokens=None, spent_usd=None):
     return out
 
 
-# The operator's daily budget settings, one key each: the Queen's and the
-# drones' are changed apart.
+# The operator's limits, one key each, all changed apart. Tokens and USD are
+# off unless set; the others are always finite, and "off" is their default.
 _BUDGET_KEYS = {"queenMaxTokensPerDay": "Queen, hard limit in tokens", "queenMaxCostUsdPerDay": "Queen, hard limit in USD",
                 "queenWarnTokensPerDay": "Queen, notice at tokens", "queenWarnCostUsdPerDay": "Queen, notice at USD",
-                "globalMaxTokensPerDay": "Drones, hard limit in tokens", "globalMaxCostUsdPerDay": "Drones, hard limit in USD"}
+                "globalMaxTokensPerDay": "Drones, hard limit in tokens", "globalMaxCostUsdPerDay": "Drones, hard limit in USD",
+                "maxTokens": "Each mission, limit in tokens", "maxCostUsd": "Each mission, limit in USD"}
+_RUN_KEYS = {"maxConcurrency": "Drones at the same time", "maxDispatches": "Drones started per mission",
+             "maxFailures": "Failures that stop a mission", "maxWaves": "Waves per mission",
+             "reserveReview": "Starts kept for reviewers", "taskRetries": "Retries of a failed task",
+             "droneTimeoutSeconds": "Seconds one drone may run"}
 
 
 def budget_limits(store):
     st = borg_settings(store)
-    return {k: st[k] for k in _BUDGET_KEYS}
+    return {k: st[k] for k in (*_BUDGET_KEYS, *_RUN_KEYS)}
 
 
 def budget_limits_set(store, changes):
-    """HUMAN-ONLY: change daily budget settings; None turns one off. Callers:
+    """HUMAN-ONLY: change limits; None turns one off (a finite one: back to its default). Callers:
     `brain swarm set-limits` (typed confirmation in a terminal) and the web UI
     (operator token). Never a tool. Everything else in borg-settings.json
     stays as it is; every interface reads the file again at each use."""
     no = lambda why: (2, {"ok": False, "reason": why})  # noqa: E731
-    if not isinstance(changes, dict) or not changes or set(changes) - set(_BUDGET_KEYS):
-        return no("give one or more of: " + ", ".join(_BUDGET_KEYS))
+    if not isinstance(changes, dict) or not changes or set(changes) - set(_BUDGET_KEYS) - set(_RUN_KEYS):
+        return no("give one or more of: " + ", ".join((*_BUDGET_KEYS, *_RUN_KEYS)))
     for k, v in changes.items():
+        if k in _RUN_KEYS:
+            lo, hi = _BORG_RANGES[k]
+            if v is not None and not (type(v) is int and lo <= v <= hi):
+                return no(f"{k} must be a whole number from {lo} to {hi}, or off for its default ({_BORG_DEFAULTS[k]})")
+            continue
         whole = "Tokens" in k
         if v is not None and not (type(v) in ((int,) if whole else (int, float)) and 0 < v <= (10 ** 12 if whole else 10 ** 6)):
             return no(f"{k} must be {'a whole number' if whole else 'a number'} above 0, or off")
@@ -5771,7 +5794,7 @@ def _spent_usd(u):
 
 
 def _review_pending(sw):
-    return any(t.get("role") in _QUEEN_REVIEW_ROLES and t.get("status") not in ("done", "failed")
+    return any(t.get("role") in _QUEEN_REVIEW_ROLES and t.get("status") not in _ENDED
                for _w, t in _all_tasks(sw))
 
 
@@ -6150,6 +6173,54 @@ def unresolved_tool_call(text):
     return None
 
 
+_OUTCOME = re.compile(r"[\s*_#`-]*OUTCOME\s*:[\s*_`]*(ANSWERED|BLOCKED)\b(.*)", re.I)
+_BLOCKED_END = r"(?=\s*(?:$|[:;,.(\u2013\u2014-]))"
+_BLOCKED_SIGN = re.compile(r"(?:^|[:\u2013\u2014-]\s*)BLOCKED\b" + _BLOCKED_END)
+_BLOCKED_WORD = re.compile(r"(?:result|status|outcome|task)\b[\w ]{0,20}[:\u2013\u2014-]\s*blocked\b" + _BLOCKED_END, re.I)
+# A task that will not run again by itself.
+_ENDED = ("done", "failed", "blocked")
+
+
+def report_outcome(text):
+    """(outcome, why) as a report states it: "answered", "blocked" or
+    "unstated". Lines in code blocks, quotations and tables are somebody
+    else's words. The agreed line is `OUTCOME: ANSWERED` at the end, or
+    `OUTCOME: BLOCKED why`; without it, a headline that says blocked counts.
+    Nothing here can make a report better than it says."""
+    lines = [x.strip() for x in _FENCE.sub("\n", str(text or "")[:_RESULT_MAX]).splitlines()]
+    lines = [x for x in lines if x and x[0] not in ">|"]
+    last = None
+    for i, line in enumerate(lines):
+        m = _OUTCOME.match(line)
+        # Both words on the line: the instruction repeated, not an outcome.
+        if m and not re.search(r"\b(ANSWERED|BLOCKED)\b", m[2]):
+            last = (i, m)
+    if last:
+        i, m = last
+        if m[1].upper() == "BLOCKED":
+            why = m[2].strip(" *_`:.\u2013\u2014-") or " ".join(lines[i + 1:i + 2]) or "it does not say why"
+            return "blocked", why[:300]
+        if i >= len(lines) - 3:
+            return "answered", ""
+    for i, line in enumerate(lines[:5]):
+        bare = re.sub(r"[*_#`]+", "", line).strip()
+        title = line[0] == "#" or (line.startswith("**") and line.rstrip(".").endswith("**"))
+        sign = _BLOCKED_SIGN.search(bare) if title else _BLOCKED_SIGN.match(bare) if i == 0 else None
+        if sign or _BLOCKED_WORD.match(bare):
+            return "blocked", bare[:300]
+    return "unstated", ""
+
+
+def _task_outcome(task, result):
+    """The outcome of a drone that ended normally. A reviewer states his with
+    the verdict; one that is INCONCLUSIVE is an answer too."""
+    outcome, why = result.get("outcome") or ("unstated", "")
+    if outcome == "unstated" and task.get("role") in _QUEEN_REVIEW_ROLES \
+            and _VERDICT.match(str(result.get("summary") or "").strip().rsplit("\n", 1)[-1]):
+        outcome = "answered"
+    return outcome, why
+
+
 def _report_problem(task):
     """The same for a stored report. One that was judged whole when it arrived
     (`reportChecked`) is not judged again."""
@@ -6202,6 +6273,12 @@ def _queen_verification(sw):
         return {"status": "unverified", "reason": f"no final reviewer was given: {', '.join(unassigned)}"[:300], "by": []}
     if silent:
         return {"status": "unverified", "reason": f"no valid report to review from: {', '.join(silent)}"[:300], "by": []}
+    # Missions from before outcomes were recorded have no such key.
+    unstated = [str(t.get("id")) for _w, t in _all_tasks(sw) if t.get("role") not in _QUEEN_REVIEW_ROLES
+                and t.get("outcome", "answered") != "answered"]
+    if unstated:
+        return {"status": "unverified", "reason": f"no stated outcome (answered or blocked) from: {', '.join(unstated)}"[:300],
+                "by": []}
     unclear = [k for k, v in verdicts.items() if v != "PASS"]
     if unclear:
         return {"status": "unverified", "reason": f"no clear verdict backed by recorded tool use from: {', '.join(unclear)}"[:300], "by": []}
@@ -6233,11 +6310,15 @@ def _queen_auto_advance(sw):
         return
     wave = waves[cur - 1]
     tasks = wave.get("tasks") or []
-    if not tasks or not all(t.get("status") in ("done", "failed") for t in tasks):
+    if not tasks or not all(t.get("status") in _ENDED for t in tasks):
         return
     if any(t.get("status") == "failed" for t in tasks):
         failed = ", ".join(str(t.get("id")) for t in tasks if t.get("status") == "failed")
         _queen_halt(sw, "wave-failed", f"Wave {wave.get('index')} finished with failed tasks; not advancing ({failed})")
+        return
+    stuck = [f"{t.get('id')}: {t.get('note') or 'no reason given'}" for t in tasks if t.get("status") == "blocked"]
+    if stuck:
+        _queen_halt(sw, "blocked", "Blocked, not answered: " + "; ".join(stuck) + ". Remove the cause and resume")
         return
     if cur >= len(waves):
         sw["active"] = False
@@ -6306,7 +6387,7 @@ def _clip(text, limit):
 
 def _queen_bind_task(sw, task, prompt_text, store=None):
     # A report or usage of an earlier attempt must not pass for this one's.
-    for k in ("tokenBudget", "meter", "result", "reportChecked", "usage"):
+    for k in ("tokenBudget", "meter", "result", "reportChecked", "usage", "outcome"):
         task.pop(k, None)
     budget = _token_budget(sw, task, store) if store is not None else None
     if budget is not None:
@@ -6326,6 +6407,10 @@ def _queen_bind_task(sw, task, prompt_text, store=None):
 _RESULT_MAX = 64 * 1024
 
 
+def _report_wrong(text):
+    return unresolved_tool_call(text) if text.strip() else "it is empty"
+
+
 def _read_drone_result(path, native=False):
     """Executor-written result file (JSON, size-capped). Content is untrusted
     data; only typed fields are kept. `native`: `unimatrix drone` wrote it."""
@@ -6342,7 +6427,8 @@ def _read_drone_result(path, native=False):
         # Judged whole. `unimatrix drone` did so before it shortened the report;
         # no other executor's word is taken for that.
         cut = native and data.get("checked") is True and len(data["summary"]) == _SUMMARY_MAX
-        out["wrong"] = None if cut else unresolved_tool_call(data["summary"])
+        out["wrong"] = None if cut else _report_wrong(data["summary"])
+        out["outcome"] = report_outcome(data["summary"])
         out["summary"] = _clip(data["summary"], _SUMMARY_MAX)
     for k in ("model", "provider", "executor"):
         if isinstance(data.get(k), str):
@@ -6420,6 +6506,7 @@ def _queen_settle(sw, task_id, outcome, reason="", result=None, st=None):
             task.pop("jobId", None)
             if task.pop("cancelRequested", None):
                 task["held"] = True  # operator cancel: not re-dispatched until resume
+                task["outcome"] = "cancelled"
                 reason = "cancelled by operator; held until resume"
         elif outcome == "failed" and int(task.get("attempts") or 1) <= retries and sw.get("active") \
                 and not sw.get("stopRequested"):
@@ -6431,6 +6518,7 @@ def _queen_settle(sw, task_id, outcome, reason="", result=None, st=None):
         else:
             task["status"] = outcome
             task["finishedAt"] = _iso_now()
+            task["outcome"] = _task_outcome(task, result or {})[0] if outcome == "done" else outcome
         if reason:
             task["note"] = reason[:160]
     if outcome == "failed" and sw.get("active"):
@@ -6519,6 +6607,11 @@ def _reference(text):
     return re.sub(r"<{3,}(?=REFERENCE)|(?<=REFERENCE)>{3,}", "", text)
 
 
+OUTCOME_RULE = ("The last line of your reply says how it ended. \"OUTCOME: ANSWERED\": you did what was asked, or found "
+                "that the answer is no. \"OUTCOME: BLOCKED\" and why, on the same line: something you needed was missing "
+                "or refused, so the task is still open. Being blocked is a useful result; do not guess instead.")
+
+
 def _queen_prompt_path(sw, task, prompt_text):
     fd, path = tempfile.mkstemp(prefix="borg-drone-", suffix=".txt")
     prior = []
@@ -6558,6 +6651,8 @@ def _queen_prompt_path(sw, task, prompt_text):
                     "the work), \"VERDICT: FAIL\" (you found defects) or \"VERDICT: INCONCLUSIVE\" (you could not "
                     "check it).\n")
         f.write("Do the task, then reply with a short factual summary of what you did.\n")
+        if not review:
+            f.write(OUTCOME_RULE + "\n")
     return path
 
 
@@ -6671,8 +6766,11 @@ class _OmpReport:
         if (self.text or "").strip():
             hits = find_secrets(self.text)
             out["wrong"] = unresolved_tool_call(self.text)
+            out["outcome"] = report_outcome(self.text)
             out["summary"] = (f"[report withheld: the Collective secret scanner flagged {', '.join(sorted(set(hits)))}]"
                               if hits else _clip(self.text.strip(), _SUMMARY_MAX))
+        else:
+            out["wrong"] = "it is empty"
         return out
 
 
@@ -6862,6 +6960,10 @@ def _queen_execute(store, sid, task_id, prompt_text, timeout_s=None, run_stop=No
     wrong = result.get("wrong") if outcome == "done" else None
     if wrong:
         outcome, reason = "failed", f"no valid report: {wrong}"
+    elif outcome == "done":
+        stated, why = _task_outcome(task, result)
+        if stated == "blocked":
+            outcome, reason = "blocked", "withheld by the secret scanner" if find_secrets(why) else why
     with _SwarmLock(store):
         sw2 = _load_swarm(store, sid)
         if outcome == "signalled":  # killed by us on request, or by something else (OOM, crash)
@@ -6872,7 +6974,7 @@ def _queen_execute(store, sid, task_id, prompt_text, timeout_s=None, run_stop=No
         if sw2:
             _w0, t0 = _find_task(sw2, task_id)
             _ledger_append(store, sid, t0, result)
-            if t0 is not None and t0.get("status") == "running" and outcome == "done" and "summary" in result:
+            if t0 is not None and t0.get("status") == "running" and outcome in ("done", "blocked") and "summary" in result:
                 t0["reportChecked"] = True
             _queen_settle(sw2, task_id, outcome, reason, result, borg_settings(store))
             if rc == 76 and result.get("haltKind") and sw2.get("active"):
@@ -7017,8 +7119,8 @@ def _queen_plan_waves(plan, goal):
             if t.get("requiresApproval") is True:
                 task["requiresApproval"] = True
             tasks.append(_queen_gate_task(task, goal))
-        if len(tasks) > 4:
-            raise ValueError(f"plan wave {wi} has {len(tasks)} tasks; max 4 parallel tasks per wave")
+        if len(tasks) > _WAVE_TASKS:
+            raise ValueError(f"plan wave {wi} has {len(tasks)} tasks; max {_WAVE_TASKS} per wave")
         waves.append({"index": wi, "name": str(w.get("name") or f"Wave {wi}")[:120], "tasks": tasks})
     if not waves:
         raise ValueError("plan has no waves")
@@ -7037,7 +7139,7 @@ def _queen_require_audit(waves, goal, budget):
     else:
         reviews = last["tasks"]
     if not any(t["role"] == "auditor" for t in reviews):
-        if len(reviews) == 4:
+        if len(reviews) == _WAVE_TASKS:
             reviews = []
             waves.append({"index": len(waves) + 1, "name": "Independent review", "tasks": reviews})
         ids = {t["id"] for w in waves for t in w["tasks"]}
@@ -7055,9 +7157,43 @@ def _queen_require_audit(waves, goal, budget):
 
 # ---- Python API (shared by the brain CLI, the standalone harness and its web UI)
 
+def _repositories(paths):
+    """The other repositories a mission asks to read, not granted yet. The
+    name is what its drones call one: @repo/NAME."""
+    out = []
+    for raw in paths or []:
+        path = os.path.realpath(os.path.expanduser(raw)) if isinstance(raw, str) and "\0" not in raw else ""
+        if not path or not os.path.isabs(os.path.expanduser(raw)) or not os.path.isdir(path):
+            raise ValueError(f"no such directory: {str(raw)[:200]!r} (give an absolute path)")
+        if not os.path.exists(os.path.join(path, ".git")):
+            raise ValueError(f"{path} is not the top directory of a git repository")
+        if os.path.commonpath([path, os.path.realpath(Path.home())]) == path:
+            raise ValueError(f"{path} contains your home directory; name one repository in it")
+        if path in [r["path"] for r in out]:
+            continue
+        base = re.sub(r"[^A-Za-z0-9_-]", "-", os.path.basename(path))[:40] or "repository"
+        name, n = base, 2
+        while name in [r["name"] for r in out]:
+            name, n = f"{base}-{n}", n + 1
+        out.append({"name": name, "path": path, "granted": False})
+    if len(out) > 8:
+        raise ValueError("at most 8 repositories per mission")
+    return out
+
+
+def ungranted(sw):
+    """Repositories a mission asked to read and no person has decided on."""
+    return [r for r in sw.get("repositories") or [] if isinstance(r, dict) and r.get("granted") is not True]
+
+
+def _grant_wait(sw):
+    names = ", ".join(str(r.get("path")) for r in ungranted(sw))
+    return f"the mission waits until a person grants or declines read access to {names}" if names else None
+
+
 def queen_deploy(store, goal, cwd=None, plan=None, new=False, budget=None, concurrency=None,
                  failures=None, reserve=None, retries=None, max_cost_usd=None, max_tokens=None,
-                 origin="brain-cli", executor=None, sources=None, rehearsal=False):
+                 origin="brain-cli", executor=None, sources=None, rehearsal=False, repositories=None):
     """Create (or resume) a mission. Returns (exit_code, payload). Limits not
     given come from borg-settings.json, never from the caller's absence."""
     store = Path(store)
@@ -7072,11 +7208,11 @@ def queen_deploy(store, goal, cwd=None, plan=None, new=False, budget=None, concu
     except OSError:
         pass
     goal = str(goal or "Borg swarm mission")[:2000]
-    cap = max(1, min(4, int(concurrency or st["maxConcurrency"])))
-    budget = max(1, min(40, int(budget or st["maxDispatches"])))
-    failures = max(1, min(40, int(failures or st["maxFailures"])))
-    reserve = max(0, min(5, int(reserve if reserve is not None else st["reserveReview"])))
-    retries = max(0, min(3, int(retries if retries is not None else st["taskRetries"])))
+    cap = _in_range("maxConcurrency", concurrency or st["maxConcurrency"])
+    budget = _in_range("maxDispatches", budget or st["maxDispatches"])
+    failures = _in_range("maxFailures", failures or st["maxFailures"])
+    reserve = _in_range("reserveReview", reserve if reserve is not None else st["reserveReview"])
+    retries = _in_range("taskRetries", retries if retries is not None else st["taskRetries"])
     try:
         waves = _queen_plan_waves(plan, goal) if plan is not None else _queen_default_waves(goal, cap)
         if origin == "queen":
@@ -7092,6 +7228,17 @@ def queen_deploy(store, goal, cwd=None, plan=None, new=False, budget=None, concu
     if sources and not st["allowHarnessSource"]:
         return 2, {"ok": False, "reason": "read access to the harness source is off; the operator can set "
                                           "allowHarnessSource true in borg-settings.json"}
+    if repositories:
+        if not st["allowRepositories"]:
+            return 2, {"ok": False, "reason": "missions may not read other repositories; the operator can set "
+                                              "allowRepositories true in borg-settings.json"}
+        if (executor or st["droneExecutor"] or _queen_executor({}, store)) != "unimatrix" \
+                and not os.environ.get("BORG_DRONE_CMD"):
+            return 2, {"ok": False, "reason": "only drones of the unimatrix executor can read another repository"}
+        try:
+            repositories = _repositories(repositories)
+        except (ValueError, TypeError, OSError) as e:
+            return 2, {"ok": False, "reason": str(e)}
     if len(waves) > st["maxWaves"]:
         return 2, {"ok": False, "reason": f"plan has {len(waves)} waves; max {st['maxWaves']}"}
     if max_cost_usd is None:
@@ -7135,6 +7282,10 @@ def queen_deploy(store, goal, cwd=None, plan=None, new=False, budget=None, concu
                     if sources and sources != old.get("sources"):
                         return 2, {"ok": False, "reason": f"mission {old['id']} is active in this workspace without the "
                                                           "requested source access; finish or stop it, or deploy a new one"}
+                    if repositories and {r["path"] for r in repositories} - {
+                            r.get("path") for r in old.get("repositories") or []}:
+                        return 2, {"ok": False, "reason": f"mission {old['id']} is active in this workspace and did not ask "
+                                                          "for these repositories; finish or stop it, or deploy a new one"}
                     return 0, {"ok": True, "resumed": True, "id": old["id"], "state": _swarm_summary(old)}
         sw = {"id": _queen_id(), "goal": goal, "cwd": cwd, "active": True, "halted": False,
               "haltReason": None, "policy": "go-first", "maxConcurrency": cap,
@@ -7148,6 +7299,9 @@ def queen_deploy(store, goal, cwd=None, plan=None, new=False, budget=None, concu
             sw["droneExecutor"] = executor
         if sources:
             sw["sources"] = sources
+        if repositories:
+            sw["repositories"] = repositories
+            sw["lastCheckpoint"] = _grant_wait(sw)
         if rehearsal:
             sw["rehearsal"] = True
         if origin == "queen":
@@ -7184,6 +7338,8 @@ def queen_dispatch(store, sid, agent="task", task_text="", timeout=None, run_sto
             if sw.get("halted") or not sw.get("active"):
                 return 3, {"ok": False, "reason": sw.get("haltReason") or "swarm not active"}
             _reset_stale_running(sw, store)
+            if ungranted(sw):
+                return 3, {"ok": False, "refused": True, "reason": _grant_wait(sw)}
             refusal = _queen_refusal(sw, role, store)
             if refusal:
                 if refusal.kind in ("tokens", "cost", "dispatches", "breaker") and not refusal.transient \
@@ -7341,6 +7497,10 @@ def _queen_run_loop(store, sid, timeout, stop, on_event, layout):
                 cur = int(sw.get("currentWave") or 1)
                 if not (1 <= cur <= len(waves)):
                     break
+                if ungranted(sw):
+                    sw["lastCheckpoint"] = _grant_wait(sw)
+                    _save_swarm(store, sw)
+                    break
                 wave = waves[cur - 1]
                 pending = [t for t in wave.get("tasks") or [] if t.get("status") == "pending" and not t.get("held")]
                 if not pending and any(t.get("held") for t in wave.get("tasks") or []):
@@ -7351,7 +7511,7 @@ def _queen_run_loop(store, sid, timeout, stop, on_event, layout):
                     _queen_auto_advance(sw)
                     _save_swarm(store, sw)
                     cur2 = int(sw.get("currentWave") or 1)
-                    stuck = all(t.get("status") in ("done", "failed")
+                    stuck = all(t.get("status") in _ENDED
                                 for t in (waves[cur2 - 1].get("tasks") or [])) if 1 <= cur2 <= len(waves) else True
                     if stuck or not sw.get("active"):
                         break
@@ -7432,7 +7592,7 @@ def queen_cancel(store, sid, task_id):
                            "reason": f"task {task_id} is owned by a live process "
                                      f"(pid {task.get('ownerPid')}); not resetting active work "
                                      "(cancellation requested from its owner)"}
-            if task.get("status") in ("done", "failed"):
+            if task.get("status") in _ENDED:
                 return 3, {"ok": False, "refused": True,
                            "reason": f"task {task_id} already terminal ({task.get('status')})"}
             if task.get("status") == "running":
@@ -7507,7 +7667,7 @@ def queen_resume(store, sid, reset_failures=False):
             for _w, t in _all_tasks(sw):
                 t.pop("cancelRequested", None)
                 t.pop("held", None)
-                if t.get("status") == "failed" and reset_failures and not t.get("rejected"):
+                if t.get("status") == "blocked" or (t.get("status") == "failed" and reset_failures and not t.get("rejected")):
                     t["status"] = "pending"
             sw["lastCheckpoint"] = "Resumed by operator"
             _save_swarm(store, sw)
@@ -7516,12 +7676,32 @@ def queen_resume(store, sid, reset_failures=False):
         return 3, {"ok": False, "refused": True, "reason": str(e)}
 
 
+def _queen_decide_repository(store, sid, name, grant, actor):
+    with _SwarmLock(store):
+        sw = _load_swarm(store, sid)
+        if sw is None:
+            return 2, {"ok": False, "reason": f"no swarm '{sid}'"}
+        repo = next((r for r in ungranted(sw) if r.get("name") == name), None)
+        if repo is None:
+            return 2, {"ok": False, "reason": f"mission {sid} has no open request for a repository {name!r}"}
+        if grant:
+            repo.update(granted=True, grantedBy=str(actor)[:40], grantedAt=_iso_now())
+        else:
+            sw["repositories"] = [r for r in sw["repositories"] if r is not repo]
+        sw["lastCheckpoint"] = f"Read access to {repo['path']} {'granted' if grant else 'declined'} by {str(actor)[:40]}"
+        _save_swarm(store, sw)
+        return 0, {"ok": True, "taskId": f"repo:{name}", "path": repo["path"], "granted": grant}
+
+
 def queen_approve(store, sid, task_id, actor="operator"):
-    """HUMAN-ONLY approval of one gated task (single use at the boundary).
+    """HUMAN-ONLY approval of one gated task (single use at the boundary), or,
+    as `repo:NAME`, of a mission's request to read another repository.
     Callers: interactive `brain swarm approve` (TTY confirmation), the
     token-protected web UI, OMP's /drones approve. Never exposed as a tool."""
     store = Path(store)
     try:
+        if str(task_id).startswith("repo:"):
+            return _queen_decide_repository(store, sid, task_id[5:], True, actor)
         with _SwarmLock(store):
             sw = _load_swarm(store, sid)
             if sw is None:
@@ -7553,9 +7733,12 @@ def queen_approve(store, sid, task_id, actor="operator"):
 def queen_reject(store, sid, task_id, reason="", actor="operator"):
     """HUMAN-ONLY decline of a gated task: it will not run (status failed,
     rejected=True) and the mission does not advance past its wave until the
-    plan changes. Not a drone failure: the circuit breaker is untouched."""
+    plan changes. Not a drone failure: the circuit breaker is untouched. A
+    declined repository (`repo:NAME`) is dropped; the mission goes on without it."""
     store = Path(store)
     try:
+        if str(task_id).startswith("repo:"):
+            return _queen_decide_repository(store, sid, task_id[5:], False, actor)
         with _SwarmLock(store):
             sw = _load_swarm(store, sid)
             if sw is None:
@@ -7563,7 +7746,7 @@ def queen_reject(store, sid, task_id, reason="", actor="operator"):
             _w, task = _find_task(sw, task_id)
             if task is None:
                 return 2, {"ok": False, "reason": f"no task '{task_id}'"}
-            if not task.get("requiresApproval") or task.get("status") in ("running", "done"):
+            if not task.get("requiresApproval") or task.get("status") in ("running", "done", "blocked"):
                 return 3, {"ok": False, "refused": True, "reason": f"task {task_id} is not awaiting approval"}
             task["status"] = "failed"
             task["rejected"] = True
@@ -7678,8 +7861,8 @@ def _limits_command(a, store):
             return 0
         for pool, why in borg_settings(store)["limitsProblem"].items():
             print(f"WARNING: {why}: calls of {'the Queen' if pool == 'queen' else 'drones'} are refused until it is corrected.")
-        print("Daily budgets (UTC day), the same for OMP, terminal and web:")
-        for k, label in _BUDGET_KEYS.items():
+        print("Limits, the same for OMP, terminal and web (Queen and Drones: per UTC day):")
+        for k, label in {**_BUDGET_KEYS, **_RUN_KEYS}.items():
             print(f"  {label:<30}{show(k, now[k])}")
         print(f"Used today: Queen {u['queenTokens']:,} tokens, drones "
               f"{u['promptTokens'] + u['completionTokens'] + u['reservedTokens']:,} tokens")
@@ -7687,7 +7870,8 @@ def _limits_command(a, store):
             print("Notice: " + text)
         print("Change: brain swarm set-limits --drones-max-tokens 60000 --queen-max-tokens off, or in the web settings")
         return 0
-    changes = {k: getattr(a, k) for k in _BUDGET_KEYS if getattr(a, k) is not None}
+    labels = {**_BUDGET_KEYS, **_RUN_KEYS}
+    changes = {k: getattr(a, k) for k in labels if getattr(a, k) is not None}
     changes = {k: None if v == "off" else v for k, v in changes.items()}
     if not changes:
         print("brain swarm set-limits: name at least one budget, see --help", file=sys.stderr)
@@ -7697,10 +7881,11 @@ def _limits_command(a, store):
                           "set-limits` in an interactive terminal, or use the web settings"}))
         return 3
     for k, v in changes.items():
-        print(f"{_BUDGET_KEYS[k]}: {show(k, now[k])} -> {show(k, v)}", file=sys.stderr)
+        to = f"{_BORG_DEFAULTS[k]} (default)" if k in _RUN_KEYS and v is None else show(k, v)
+        print(f"{labels[k]}: {show(k, now[k])} -> {to}", file=sys.stderr)
     after = {**now, **changes}
     if after["globalMaxTokensPerDay"] is None and after["globalMaxCostUsdPerDay"] is None:
-        print("Drones will have no daily limit. The limits of each mission still apply.", file=sys.stderr)
+        print("Drones will have no daily token or cost limit.", file=sys.stderr)
     if input("Type yes to save: ").strip().lower() != "yes":
         print(json.dumps({"ok": False, "refused": True, "reason": "not confirmed; nothing changed"}))
         return 3
@@ -7721,7 +7906,11 @@ def _queen_command(a, store):
         rc, out = queen_deploy(store, a.goal, cwd=a.cwd, plan=plan, new=a.new, budget=a.budget,
                                concurrency=a.concurrency, failures=a.failures, reserve=a.reserve,
                                retries=a.retries, max_cost_usd=a.max_cost, max_tokens=a.max_tokens,
-                               executor=a.executor, sources=a.sources, rehearsal=a.rehearsal)
+                               executor=a.executor, sources=a.sources, rehearsal=a.rehearsal,
+                               repositories=a.repositories)
+        if rc == 0 and out["state"].get("lastCheckpoint") and a.repositories:
+            print("\n".join(f"Grant it with: brain swarm approve {out['id']} repo:{r['name']}"
+                            for r in ungranted(_load_swarm(store, out["id"]))), file=sys.stderr)
     elif a.sw_cmd == "dispatch":
         _queen_install_signal_handler()
         rc, out = queen_dispatch(store, a.id, a.agent, a.task or "", a.timeout, layout=_cli_layout())
@@ -7752,11 +7941,16 @@ def _queen_command(a, store):
             return 3
         sw = _load_swarm(store, a.id)
         _w, task = _find_task(sw, a.task_id) if sw else (None, None)
-        if task is None:
+        repo = next((r for r in ungranted(sw or {}) if a.task_id == f"repo:{r.get('name')}"), None)
+        if task is None and repo is None:
             print(json.dumps({"ok": False, "reason": "no such swarm/task"}))
             return 2
-        print(f"Approve task {a.task_id} ({task.get('role')}): {task.get('title')}", file=sys.stderr)
-        print(f"Gated for: {', '.join(task.get('approvalReasons') or ['(no reasons recorded)'])}", file=sys.stderr)
+        if repo:
+            print(f"Let the drones of this mission read {repo['path']} (read only, without hidden files, credential files "
+                  "and the Collective's own data)", file=sys.stderr)
+        else:
+            print(f"Approve task {a.task_id} ({task.get('role')}): {task.get('title')}", file=sys.stderr)
+            print(f"Gated for: {', '.join(task.get('approvalReasons') or ['(no reasons recorded)'])}", file=sys.stderr)
         typed = input(f"Type the task id ({a.task_id}) to approve: ").strip()
         if typed != a.task_id:
             print(json.dumps({"ok": False, "refused": True, "reason": "confirmation did not match"}))
@@ -7970,7 +8164,7 @@ def main(argv=None):
     p.add_argument("goal", nargs="?", default="")
     p.add_argument("--new", action="store_true", help="replace any active swarm for this cwd instead of resuming it")
     p.add_argument("--budget", type=int, help="max dispatches (default 12)")
-    p.add_argument("--concurrency", type=int, help="max concurrent drones 1-4 (default 3)")
+    p.add_argument("--concurrency", type=int, help="max concurrent drones 1-16 (default 3)")
     p.add_argument("--failures", type=int, help="failure circuit-breaker limit (default 4)")
     p.add_argument("--reserve", type=int, help="final slots protected for auditor/sentinel (default 1)")
     p.add_argument("--cwd", help="working directory recorded on the swarm (default: process cwd)")
@@ -7981,6 +8175,9 @@ def main(argv=None):
     p.add_argument("--executor", choices=_BORG_EXECUTORS, help="drone executor (default: settings, then omp if installed)")
     p.add_argument("--source", action="append", choices=("harness",), dest="sources",
                    help="let the drones read the harness source (also needs allowHarnessSource in borg-settings.json)")
+    p.add_argument("--repository", action="append", metavar="PATH", dest="repositories",
+                   help="ask to read another repository (needs allowRepositories in borg-settings.json; the mission waits "
+                        "until you grant it with `brain swarm approve`)")
     p.add_argument("--rehearsal", action="store_true",
                    help="its drones may only use a provider on this machine (UNIMATRIX_BASE_URL), for good")
     p = sw_sub.add_parser("dispatch", help="dispatch ONE drone now (bind, run subprocess, settle)")
@@ -8001,7 +8198,7 @@ def main(argv=None):
     p.add_argument("id"); p.add_argument("task_id")
     p = sw_sub.add_parser("limits", help="show the daily budgets of the Queen and the drones")
     p.add_argument("--json", action="store_true")
-    p = sw_sub.add_parser("set-limits", help="change or turn off daily budgets (interactive terminal only; human act)")
+    p = sw_sub.add_parser("set-limits", help="change or turn off limits (interactive terminal only; human act)")
     amount = {"tokens": lambda s: "off" if s.lower() == "off" else int(s.replace(",", "").replace("_", "")),
               "usd": lambda s: "off" if s.lower() == "off" else float(s)}
     amount["tokens"].__name__, amount["usd"].__name__ = "whole number or off", "number or off"
@@ -8012,6 +8209,13 @@ def main(argv=None):
                             ("drones-max-tokens", "globalMaxTokensPerDay", "hard limit of all drones together"),
                             ("drones-max-usd", "globalMaxCostUsdPerDay", "the same in USD")):
         p.add_argument("--" + opt, dest=key, metavar="N|off", type=amount[opt.rsplit("-", 1)[1]], help=about + ", per UTC day")
+    for opt, key in (("mission-max-tokens", "maxTokens"), ("mission-max-usd", "maxCostUsd")):
+        p.add_argument("--" + opt, dest=key, metavar="N|off", type=amount[opt.rsplit("-", 1)[1]], help=_BUDGET_KEYS[key])
+    for key, about in _RUN_KEYS.items():
+        lo, hi = _BORG_RANGES[key]
+        p.add_argument("--" + {"droneTimeoutSeconds": "timeout"}.get(key, re.sub("([A-Z])", r"-\1", key).lower().removeprefix("max-")),
+                       dest=key, metavar="N|off", type=amount["tokens"],
+                       help=f"{about}, {lo} to {hi} (off: {_BORG_DEFAULTS[key]})")
     p = sw_sub.add_parser("extend", help="allow more than a daily limit, once (interactive terminal only; human act)")
     p.add_argument("--tokens", type=int); p.add_argument("--usd", type=float)
     p.add_argument("--reason", default="", help="kept with the grant")

@@ -772,7 +772,7 @@ function renderDrawer() {
   for (const [mid, det] of STATE.details) {
     for (const w of det.waves || []) {
       for (const t of w.tasks || []) {
-        if (t.status === "done" || t.status === "failed" || t.result) results.push({ mid, t });
+        if (t.status === "done" || t.status === "failed" || t.status === "blocked" || t.result) results.push({ mid, t });
       }
     }
   }
@@ -819,8 +819,10 @@ function stateTag(state, m) {
     : state === "HALTED" || state === "REJECTED" ? "crimson"
     : state === "UNVERIFIED" ? "amber" : "");
 }
+/* "blocked" is the colour of a task that waits for approval. One that ended
+   blocked was not answered, and counts with the failed ones. */
 function taskTone(t) {
-  if (t.rejected || t.status === "cancelled") return "failed";
+  if (t.rejected || t.status === "cancelled" || t.status === "blocked") return "failed";
   if (t.requiresApproval && !t.approved && t.status !== "done" && t.status !== "failed") return "blocked";
   if (t.status === "blocked-approval") return "blocked";
   if (t.status === "running" || t.status === "done" || t.status === "failed") return t.status;
@@ -1284,7 +1286,8 @@ function renderSentinel() {
   for (const a of items) {
     const card = el("article", "approval-card");
     const head = el("div", "approval-head");
-    head.appendChild(el("span", null, "MISSION " + a.mission + " · TASK " + a.taskId));
+    const repository = a.taskId.startsWith("repo:");  // a read-only grant for the whole mission
+    head.appendChild(el("span", null, "MISSION " + a.mission + (repository ? " · READ " : " · TASK ") + a.taskId));
     head.appendChild(el("span", null, (ROLE_GLYPH[a.role] || "•") + " " + String(a.role || "").toUpperCase()));
     card.appendChild(head);
     card.appendChild(el("div", "approval-title", a.title || a.taskId));
@@ -1306,8 +1309,9 @@ function renderSentinel() {
     reason.placeholder = "rejection reason";
     reason.setAttribute("aria-label", "Rejection reason for " + a.taskId);
     const base = "/api/missions/" + encodeURIComponent(a.mission) + "/tasks/" + encodeURIComponent(a.taskId);
-    actions.appendChild(armed(button("✓ APPROVE", "btn"), "CONFIRM · SINGLE USE", async () => {
-      await guarded(null, async () => { await post(base + "/approve"); toast("Approved " + a.taskId + " (single use)"); });
+    const scope = repository ? "this mission, read-only" : "single use";
+    actions.appendChild(armed(button("✓ APPROVE", "btn"), "CONFIRM · " + scope.toUpperCase(), async () => {
+      await guarded(null, async () => { await post(base + "/approve"); toast("Approved " + a.taskId + " (" + scope + ")"); });
       refreshFleet();
     }));
     actions.appendChild(reason);
@@ -2219,6 +2223,18 @@ const BUDGET_FIELDS = [
   ["queenWarnCostUsdPerDay", "Queen: notice at, USD"],
   ["globalMaxTokensPerDay", "Drones: hard limit, tokens"],
   ["globalMaxCostUsdPerDay", "Drones: hard limit, USD"],
+  ["maxTokens", "Each mission: limit, tokens"],
+  ["maxCostUsd", "Each mission: limit, USD"],
+];
+/* Whole numbers that always have a value; empty goes back to the default. */
+const RUN_FIELDS = [
+  ["maxConcurrency", "Drones at the same time", 1],
+  ["maxDispatches", "Drones started per mission", 1],
+  ["maxFailures", "Failures that stop a mission", 1],
+  ["maxWaves", "Waves per mission", 4],
+  ["reserveReview", "Starts kept for reviewers", 0],
+  ["taskRetries", "Retries of a failed task", 0],
+  ["droneTimeoutSeconds", "Seconds one drone may run", 30],
 ];
 
 async function refreshSettings() {
@@ -2359,18 +2375,19 @@ async function refreshSettings() {
   body.appendChild(g6);
 
   const g5 = el("div", "settings-group");
-  g5.appendChild(el("h3", "sub-title", "Daily budgets (UTC day)"));
-  g5.appendChild(el("p", "muted tiny", "Empty means off. A notice only informs; a hard limit refuses calls. " +
-    "Shared with OMP and the terminal, in force from the next call. Limits of single missions are separate."));
+  g5.appendChild(el("h3", "sub-title", "Limits"));
+  g5.appendChild(el("p", "muted tiny", "Spending: empty means off. A notice only informs; a hard limit refuses calls. " +
+    "Days are UTC days. Work: empty means the default. Use is counted either way. Shared with OMP and the terminal; " +
+    "spending per day is in force from the next call, the limits of a mission from the next mission."));
   const bGrid = el("div", "role-grid");
-  for (const [key, label] of BUDGET_FIELDS) {
+  for (const [key, label, min] of [...BUDGET_FIELDS, ...RUN_FIELDS]) {
     const l = el("label", null, label);
     const inp = el("input");
     inp.type = "number";
     inp.name = key;
-    inp.min = "0";
-    inp.step = key.includes("Tokens") ? "1" : "any";
-    inp.placeholder = "off";
+    inp.min = String(min ?? 0);
+    inp.step = min !== undefined || key.includes("Tokens") ? "1" : "any";
+    inp.placeholder = min === undefined ? "off" : "default";
     inp.value = limits[key] == null ? "" : String(limits[key]);
     l.appendChild(inp);
     bGrid.appendChild(l);
@@ -2396,13 +2413,14 @@ function changedTimeouts(f) {
 /** Only what the operator changed here, so another interface's change survives. */
 function changedBudgets(f) {
   const out = {};
-  for (const [key, label] of BUDGET_FIELDS) {
+  for (const [key, label, min] of [...BUDGET_FIELDS, ...RUN_FIELDS]) {
     const text = f.elements[key].value.trim();
     const value = text === "" ? null : Number(text);
     if (value === (STATE.limits[key] == null ? null : STATE.limits[key]) && f.elements[key].checkValidity()) continue;
     // JSON would turn Infinity into null, which means "off".
-    if (!f.elements[key].checkValidity() || (value !== null && !(value > 0 && Number.isFinite(value)))) {
-      throw new Error(label + ": a number above 0, or empty for off");
+    if (!f.elements[key].checkValidity() || (value !== null && !(Number.isFinite(value) && (min === undefined ? value > 0 : value >= min)))) {
+      throw new Error(label + (min === undefined ? ": a number above 0, or empty for off"
+        : ": a whole number from " + min + ", or empty for the default"));
     }
     out[key] = value;
   }

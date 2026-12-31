@@ -105,7 +105,7 @@ LANE_OF_ROLE = {"gatherer": "gather", "analyst": "gather",
                 "auditor": "verify", "sentinel": "verify"}
 LANE_GLYPH = {"gather": "◎", "build": "⬣", "verify": "◉"}
 STATUS_GLYPH = {"pending": "○", "running": "▶", "done": "✓",
-                "failed": "✕", "blocked-approval": "⚠"}
+                "failed": "✕", "blocked": "⊘", "blocked-approval": "⚠"}
 
 ROLE_COLOR = {
     "queen": S_EMERALD,
@@ -289,14 +289,14 @@ def build_view(root, session_id: Optional[str] = None,
         # Protected review capacity (reserveReview) replaces the retired
         # per-kind pools: shown as review dispatches used / slots reserved.
         reviews = sum(1 for t in tasks if t.get("role") in ("auditor", "sentinel")
-                      and t.get("status") in ("running", "done", "failed"))
+                      and t.get("status") in ("running", "done", "failed", "blocked"))
         view["pools"] = {"verification": reviews}
         view["allocation"] = {"verification": int(state.get("reserveReview") or 0)}
         view["decisions_tail"] = [
             {"seq": i, "type": t.get("status"), "task_id": t.get("id"), "role": t.get("role"),
              "wave": None, "agent": t.get("executor"), "model": t.get("model"), "pool": None,
              "reason": t.get("note")}
-            for i, t in enumerate(tasks) if t.get("status") in ("done", "failed", "running")][-100:]
+            for i, t in enumerate(tasks) if t.get("status") in ("done", "failed", "blocked", "running")][-100:]
         for task in tasks:
             entry = {"title": str(task.get("title") or task.get("id") or "?"),
                      "role": task.get("role") or "builder",
@@ -304,7 +304,7 @@ def build_view(root, session_id: Optional[str] = None,
                      "status": task.get("status") or "pending"}
             if (task.get("requiresApproval") and not task.get("approved")
                     and not task.get("rejected")
-                    and task.get("status") not in ("done", "failed", "cancelled")):
+                    and task.get("status") not in ("done", "failed", "blocked", "cancelled")):
                 entry["status"] = "blocked-approval"
             lane = LANE_OF_ROLE.get(entry["role"])
             if lane is None:
@@ -414,6 +414,7 @@ def _status_tone(status: str) -> str:
         "done": S_SLATE,
         "running": S_EMERALD,
         "failed": S_ROSE,
+        "blocked": S_ROSE,
         "blocked-approval": S_AMBER_BOLD,
     }.get(status, S_CYAN)
 

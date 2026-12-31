@@ -82,7 +82,7 @@ def reviewer(verdict):
     def script(req, _n):
         if not used_tool(req) and req.get("tools"):
             return 200, ("read_file", {"path": "a.txt", "limit": 5}), 20, 0
-        return 200, (verdict if role_of(req) == "auditor" else "SUMMARY: done"), 20, 0
+        return 200, (verdict if role_of(req) == "auditor" else "SUMMARY: done\nOUTCOME: ANSWERED"), 20, 0
     return script
 
 
@@ -154,7 +154,7 @@ def test_concurrent_drones_cannot_pass_the_daily_token_limit(lab):
     def greedy(req, _n):  # never reports by itself, rereads the largest range
         if req.get("tools"):
             return 200, ("read_file", {"path": "a.txt", "limit": 2000}), 400, 0.02
-        return 200, PASS, 400, 0.02
+        return 200, PASS if role_of(req) == "auditor" else "x\nOUTCOME: ANSWERED", 400, 0.02
     p = lab.provider(greedy)
     code, out = lab.deploy([("g1", "gatherer", "read"), ("g2", "gatherer", "read")], AUDIT)
     assert code == 0, out

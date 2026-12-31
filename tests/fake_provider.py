@@ -27,7 +27,7 @@ def decide(request):
     if last.get("role") == "tool":
         if "VERDICT: PASS" in user:  # the reviewer's instructions name the verdict line
             return {"content": f"SUMMARY: checked. last tool said: {str(last.get('content'))[:120]}\nVERDICT: PASS"}
-        return {"content": f"SUMMARY: finished. last tool said: {str(last.get('content'))[:120]}"}
+        return {"content": f"SUMMARY: finished. last tool said: {str(last.get('content'))[:120]}\nOUTCOME: ANSWERED"}
     if "QUEEN-DELEGATE" in user and "mission_deploy" in tools:
         # No review wave on purpose: the Queen omitted the auditor, so the
         # deployment must append an independent final auditor that actually runs.
@@ -51,7 +51,7 @@ def decide(request):
         return _call("list_dir", {"path": "."})
     if "audit" in user.lower() and "read_file" in tools:
         return _call("read_file", {"path": "hello.txt"})
-    return {"content": "SUMMARY: nothing to do"}
+    return {"content": "SUMMARY: nothing to do\nOUTCOME: ANSWERED"}
 
 
 class _Handler(BaseHTTPRequestHandler):

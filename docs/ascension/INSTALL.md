@@ -109,7 +109,7 @@ Without a remote that has the autonomy-repair branch, name the local one with
 
 New settings after migration (all optional): `globalMaxCostUsdPerDay`,
 `globalMaxTokensPerDay`, `queenMaxCostUsdPerDay`, `queenMaxTokensPerDay`, `queenWarnTokensPerDay`, `queenWarnCostUsdPerDay`, `allowUnmeteredDrones`, `autoResumeMissions`,
-`allowHarnessSource`, `subscriptionProviders`, `tokenPrices` (see ARCHITECTURE.md). `brain swarm limits` shows the daily budgets, `brain swarm set-limits` changes them. `brain swarm extend` allows more
+`allowHarnessSource`, `allowRepositories`, `subscriptionProviders`, `tokenPrices` (see ARCHITECTURE.md). `brain swarm limits` shows every limit, `brain swarm set-limits` changes them one by one; no token or cost limit is set by default. `brain swarm extend` allows more
 than a daily limit once (a person, in a terminal). `brain swarm recover [--run]` lists or continues
 missions whose runner ended.
 

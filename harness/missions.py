@@ -32,7 +32,7 @@ Delegation (you decide; no human approval is needed for routine dispatch):
 - Answer questions, explain, and do small lookups yourself with the memory tools.
 - Deploy a mission (mission_deploy) when work needs several steps across files: \
 implementation, multi-file investigation, refactors, or anything that benefits from \
-independent verification. Keep plans small: 2-4 waves, at most 4 tasks per wave, \
+independent verification. Keep plans small: 2-4 waves, rarely more than 4 tasks per wave, \
 recon/analysis before build, and ALWAYS a final wave with an independent auditor \
 (and a sentinel for security-sensitive changes).
 - Call mission_limits before planning. Every drone gets one share of the tokens \
@@ -49,6 +49,11 @@ statements): reviewers get the question, these criteria, the report and its cite
 evidence automatically. With several reviewers give each its own tasks in "reviews". Point to files instead of quoting them.
 - To find out why a mission failed, use inspect_mission before redeploying. Do not \
 repeat a failed task unchanged: make it smaller or fix the cause.
+- Every task has an outcome of its own: answered, blocked, failed, cancelled or \
+unstated. A blocked task was not answered, whatever else its report contains; say \
+what it needed. "answered" is the drone's word until a reviewer has checked it.
+- Drones see only the workspace. If a task needs another repository, ask for it by \
+absolute path in "repositories"; the mission then waits for the human to grant it.
 - A mission with a review ends verified, rejected or unverified. Report that word. \
 A halted mission waits for the human; you cannot resume it.
 - After deploying with start=true, use mission_wait / mission_status, then synthesise \
@@ -145,14 +150,19 @@ class MissionHub:
              "reasons": t.get("approvalReasons") or [], "blockedCommand": t.get("blockedCommand")}
             for w in sw.get("waves") or [] for t in w.get("tasks") or []
             if t.get("requiresApproval") and not t.get("approved") and not t.get("rejected")
-            and t.get("status") not in ("done", "failed", "cancelled")]
+            and t.get("status") not in ("done", "failed", "blocked", "cancelled")] + [
+            {"taskId": f"repo:{r.get('name')}", "role": "all drones", "title": f"Read {r.get('path')}",
+             "reasons": ["read-only access to another repository"], "blockedCommand": None}
+            for r in self.brain.ungranted(sw)]
+        summary["repositories"] = [{k: r.get(k) for k in ("name", "path", "granted")}
+                                   for r in sw.get("repositories") or []]
         if full:
             waves = []
             for w in sw.get("waves") or []:
                 tasks = []
                 for t in w.get("tasks") or []:
                     tasks.append({k: t.get(k) for k in (
-                        "id", "role", "title", "status", "attempts", "note", "model", "executor",
+                        "id", "role", "title", "status", "outcome", "attempts", "note", "model", "executor",
                         "usage", "result", "acceptance", "reviews", "requiresApproval", "approvalReasons", "approved",
                         "approvedConsumed", "approvedBy", "rejected", "held", "startedAt", "finishedAt",
                         "ownerSession") if t.get(k) is not None})
@@ -189,7 +199,8 @@ class MissionHub:
     # -- actions -----------------------------------------------------------
     def deploy(self, goal: str, waves: Optional[list] = None, *, budget=None, concurrency=None,
                max_cost_usd=None, origin="unimatrix", cwd: Optional[str] = None, new: bool = True,
-               executor: Optional[str] = None, sources: Optional[list] = None) -> tuple[int, dict]:
+               executor: Optional[str] = None, sources: Optional[list] = None,
+               repositories: Optional[list] = None) -> tuple[int, dict]:
         st = self.settings()
         if origin == "queen":
             missing = self._unusable_roles(waves, executor)
@@ -203,7 +214,8 @@ class MissionHub:
         code, out = self.brain.queen_deploy(
             self.store, goal, cwd=str(cwd or self.workspace), plan=plan, new=new, budget=budget,
             concurrency=concurrency, max_cost_usd=max_cost_usd, origin=origin,
-            executor=executor or os.environ.get("UNIMATRIX_DRONE_EXECUTOR") or None, sources=sources)
+            executor=executor or os.environ.get("UNIMATRIX_DRONE_EXECUTOR") or None, sources=sources,
+            repositories=repositories)
         if code == 0:
             self._emit(out.get("id"), {"type": "deployed"})
         return code, out
@@ -232,7 +244,7 @@ class MissionHub:
         out = {k: st[k] for k in ("maxDispatches", "maxConcurrency", "maxFailures", "taskRetries", "reserveReview",
                                   "maxWaves", "maxTokens", "maxCostUsd", "globalMaxCostUsdPerDay",
                                   "queenMaxTokensPerDay", "queenMaxCostUsdPerDay", "queenWarnTokensPerDay",
-                                  "droneTimeoutSeconds", "allowHarnessSource")}
+                                  "droneTimeoutSeconds", "allowHarnessSource", "allowRepositories")}
         out.update(tokensLeftToday=used["tokensLeftToday"], usedToday=used, modelCallsPerDrone=DEFAULT_STEPS,
                    smallestDroneTokens=self.brain._MIN_DRONE_TOKENS, reviewTokenShare=self.brain._REVIEW_TOKEN_SHARE,
                    note="A drone that reads code usually needs 20000-60000 tokens: every model call resends its "
@@ -404,16 +416,17 @@ def register_mission_tools(registry: Any, hub: MissionHub) -> None:
             return {"error": "no such mission"}
         out = {k: view.get(k) for k in ("id", "state", "goal", "wave", "dispatches", "failures",
                                          "lastCheckpoint", "haltReason", "haltKind", "verification", "usage", "approvals", "running_here")}
-        out["tasks"] = [{"id": t.get("id"), "role": t.get("role"), "status": t.get("status"),
+        out["tasks"] = [{"id": t.get("id"), "role": t.get("role"), "status": t.get("status"), "outcome": t.get("outcome"),
                          "result": _reference(t.get("result"), 800) if t.get("result") else None,
                          "note": t.get("note")}
                         for w in view.get("waves") or [] for t in w.get("tasks") or []]
         return out
 
     def mission_deploy(goal: str, waves: Optional[list] = None, budget: Optional[int] = None,
-                       concurrency: Optional[int] = None, start: bool = True, sources: Optional[list] = None):
+                       concurrency: Optional[int] = None, start: bool = True, sources: Optional[list] = None,
+                       repositories: Optional[list] = None):
         code, out = hub.deploy(goal, waves, budget=budget, concurrency=concurrency, origin="queen",
-                               sources=sources)
+                               sources=sources, repositories=repositories)
         if code != 0:
             return {"error": out.get("reason") or "deploy refused"}
         if start:
@@ -483,7 +496,7 @@ def register_mission_tools(registry: Any, hub: MissionHub) -> None:
         "required": ["role", "title"]}
     registry.register("mission_deploy",
                       "Deploy (and by default start) a drone mission for multi-step work. Waves run in order; "
-                      "tasks in a wave run in parallel (max 4). End with an independent auditor.",
+                      "tasks in a wave run in parallel, as far as maxConcurrency allows. End with an independent auditor.",
                       {"type": "object", "properties": {
                           "goal": {"type": "string"},
                           "waves": {"type": "array", "items": {"type": "object", "properties": {
@@ -493,7 +506,11 @@ def register_mission_tools(registry: Any, hub: MissionHub) -> None:
                           "concurrency": {"type": "integer"}, "start": {"type": "boolean"},
                           "sources": {"type": "array", "items": {"type": "string", "enum": ["harness"]},
                                       "description": "give the drones read-only access to the harness source, for "
-                                                     "missions about The Collective itself (operator setting required)"}},
+                                                     "missions about The Collective itself (operator setting required)"},
+                          "repositories": {"type": "array", "items": {"type": "string"},
+                                           "description": "absolute paths of other git repositories the drones must read "
+                                                          "(read-only, as @repo/NAME). The mission waits until the human "
+                                                          "grants each one"}},
                        "required": ["goal"]}, mission_deploy, changes=True)
     registry.register("mission_status", "Status of one mission (with drone results) or a list of recent missions.",
                       {"type": "object", "properties": {"mission_id": {"type": "string"}}}, mission_status)

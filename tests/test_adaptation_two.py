@@ -170,7 +170,11 @@ def omp(lab, tmp_path, monkeypatch):
     bindir = tmp_path / "bin"
     bindir.mkdir()
     (bindir / "omp").write_text(f"#!{sys.executable}\nimport os, sys, time\n"
-                                f"sys.stdout.write(open({str(tmp_path / 'stream')!r}).read())\nsys.stdout.flush()\n"
+                                f"out = open({str(tmp_path / 'stream')!r}).read()\nask = ' '.join(sys.argv)\n"
+                                "ask += ''.join(open(a[1:]).read() for a in sys.argv if a.startswith('@'))\n"
+                                "if 'OUTCOME: BLOCKED' in ask:  # not the reviewer\n"
+                                "    out = out.replace('VERDICT: PASS', 'OUTCOME: ANSWERED')\n"
+                                "sys.stdout.write(out)\nsys.stdout.flush()\n"
                                 f"exec(open({str(tmp_path / 'after')!r}).read())\n")
     (bindir / "omp").chmod(0o755)
     monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")

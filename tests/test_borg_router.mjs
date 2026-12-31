@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import {
   bare,
@@ -7,6 +8,7 @@ import {
   classifyEval,
   clampConcurrency,
   familyOf,
+  reportOutcome,
   isSafeGoModel,
   isTrainingModel,
   isZdrGoModel,
@@ -595,7 +597,7 @@ test('self-grant: writing borg-settings.json or `unimatrix internet on` is human
 
 // ---------- 10. Concurrency clamp ----------
 
-test('clampConcurrency bounds values to 1..4 and defaults safely', () => {
+test('clampConcurrency bounds values to 1..16 and defaults safely', () => {
   assert.equal(clampConcurrency(undefined), 3);
   assert.equal(clampConcurrency(NaN), 3);
   assert.equal(clampConcurrency(Infinity), 3);
@@ -604,7 +606,17 @@ test('clampConcurrency bounds values to 1..4 and defaults safely', () => {
   assert.equal(clampConcurrency(1), 1);
   assert.equal(clampConcurrency(2), 2);
   assert.equal(clampConcurrency(4), 4);
-  assert.equal(clampConcurrency(5), 4);
-  assert.equal(clampConcurrency(100), 4);
+  assert.equal(clampConcurrency(16), 16);
+  assert.equal(clampConcurrency(17), 16);
+  assert.equal(clampConcurrency(100), 16);
   assert.equal(clampConcurrency(2.9), 2);
 });
+
+const OUTCOMES = JSON.parse(readFileSync(new URL('./fixtures/outcomes.json', import.meta.url), 'utf8'));
+for (const c of OUTCOMES) {
+  test(`stated outcome, as in brain.py: ${c.name}`, () => {
+    const got = reportOutcome(c.report, c.role);
+    assert.equal(got.outcome, c.outcome);
+    if (c.why) assert.equal(got.why, c.why);
+  });
+}

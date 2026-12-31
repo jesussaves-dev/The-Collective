@@ -86,21 +86,22 @@ to defaults, never to "unlimited"):
 
 | Key | Default | Range |
 |---|---|---|
-| `maxConcurrency` | 3 | 1–4 (global across processes) |
-| `maxDispatches` | 12 | 1–40 per mission |
-| `maxFailures` | 4 | 1–40 (circuit breaker; `resume --reset-failures` is a human decision) |
-| `maxWaves` | 6 | 4–12 |
-| `reserveReview` | 1 | 0–5 dispatches kept for independent review |
-| `taskRetries` | 1 | 0–3 per task |
+| `maxConcurrency` | 3 | 1–16 (global across processes) |
+| `maxDispatches` | 12 | 1–500 per mission |
+| `maxFailures` | 4 | 1–100 (circuit breaker; `resume --reset-failures` is a human decision) |
+| `maxWaves` | 6 | 4–50 |
+| `reserveReview` | 1 | 0–20 dispatches kept for independent review |
+| `taskRetries` | 1 | 0–10 per task |
 | `maxCostUsd`, `maxTokens` | none | finite, ≥ 0 / positive integer; stop the mission when reached |
 | `droneExecutor` | auto | `omp` or `unimatrix` |
-| `droneTimeoutSeconds` | 1800 | 30–14400 |
+| `droneTimeoutSeconds` | 1800 | 30–86400 |
 | `droneSandbox` | `auto` | `auto` or `off` (operator opt-out; see below) |
 | `globalMaxCostUsdPerDay`, `globalMaxTokensPerDay` | none | daily limits of all drones, across every mission and interface (UTC day) |
 | `queenMaxCostUsdPerDay`, `queenMaxTokensPerDay` | none | optional daily limits of the Queen's own chat, independent of the drones' |
 | `queenWarnTokensPerDay`, `queenWarnCostUsdPerDay` | 500000, none | a notice when the Queen's use passes this, and each multiple of it; never refuses a call; `null` or 0 is off |
 | `allowUnmeteredDrones` | false | let executors that do not account for each call run while a limit is set, and calls of unknown cost under a cost limit |
 | `allowHarnessSource` | false | let missions deployed with `sources: ["harness"]` and the Queen read this install's source |
+| `allowRepositories` | false | let a mission ask to read other repositories; each one waits for a person's grant |
 | `subscriptionProviders` | `["opencode-go"]` | providers without a per-token charge |
 | `tokenPrices` | none | `{"model": {"input": x, "output": y}}`, USD per million tokens, to estimate a cost the provider does not report |
 | `autoResumeMissions` | true | continue missions whose runner ended when an interface starts |
@@ -209,6 +210,38 @@ inspection calls that succeeded count. The whole report counts for nothing if th
 stream is incomplete or inconsistent, the drone did not end normally, the
 sandbox is off, or a call succeeded that could have run code outside
 the sandbox.
+
+### What a task ends as
+
+A process that exits normally has not necessarily answered. Every drone except
+a reviewer ends its report with `OUTCOME: ANSWERED` or `OUTCOME: BLOCKED why`,
+and the task records `outcome`:
+
+| Outcome | Status | Effect |
+|---|---|---|
+| `answered` | `done` | the work continues |
+| `blocked` | `blocked` | the mission halts (`haltKind` `blocked`); `resume` runs the task again |
+| `failed` | `failed` | counts toward `taskRetries` and `maxFailures` |
+| `cancelled` | held | set by the operator |
+| `unstated` | `done` | the mission cannot be `verified` |
+
+A native drone that left the line out is asked for it once, in a call that holds
+only its own report. A reviewer states a verdict instead. The rule is
+the same in `brain/brain.py` and `omp-extension/borg/router.ts`; both are tested
+against `tests/fixtures/outcomes.json`. Missions from before this rule have
+no `outcome` and are not judged by it.
+
+### Reading other repositories
+
+`brain swarm deploy --repository PATH` (or `repositories` in `mission_deploy`)
+asks to read a repository, if the operator set `allowRepositories`. The mission waits until
+a person grants each one (`brain swarm approve MISSION repo:NAME`, or the
+approval card). Drones then see it under `@repo/NAME/` in their file tools only:
+read-only, without dot-files, credential files, dependencies, symlinks leading out, the
+vault, the store or backups. Files that git ignores are visible; lines that look like
+credentials are withheld. No git command or shell runs there. A grant ends with
+its mission, and turning the setting off closes granted ones too. OMP drones
+cannot read them, so these missions run with the native executor.
 
 ### Reading the harness's own source
 

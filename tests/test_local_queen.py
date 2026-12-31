@@ -82,7 +82,7 @@ def test_cancel_pending_task_holds_it_until_resume(env):
     rc, out = B.queen_cancel(env["store"], sid, "t0")
     assert rc == 0, out
     t = task_of(load(env, sid))
-    assert t["status"] == "pending" and t.get("held") is True
+    assert t["status"] == "pending" and t.get("held") is True and t["outcome"] == "cancelled"
     rc, _ = B.queen_run(env["store"], sid)
     sw = load(env, sid)
     assert task_of(sw)["status"] == "pending" and sw["dispatchesUsed"] == 0

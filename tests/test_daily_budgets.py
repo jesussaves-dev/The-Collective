@@ -15,7 +15,8 @@ from test_op03_web import _request, web  # noqa: F401
 from harness.metering import RecordingProvider  # noqa: E402
 
 KEYS = {"queenMaxTokensPerDay", "queenMaxCostUsdPerDay", "queenWarnTokensPerDay", "queenWarnCostUsdPerDay",
-        "globalMaxTokensPerDay", "globalMaxCostUsdPerDay"}
+        "globalMaxTokensPerDay", "globalMaxCostUsdPerDay", "maxTokens", "maxCostUsd", "maxDispatches",
+        "maxFailures", "maxWaves", "maxConcurrency", "reserveReview", "taskRetries", "droneTimeoutSeconds"}
 
 
 def cli(root, *args, typed=None, env=None):

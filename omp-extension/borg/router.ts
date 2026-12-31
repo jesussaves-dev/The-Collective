@@ -83,7 +83,12 @@ export const WRITER_ROLES: Record<DroneRole, boolean> = {
 export const CONSERVE_AT = 0.80;
 export const FULL_AT = 0.98;
 export const DEFAULT_MAX_CONCURRENCY = 3;
-export const HOST_MAX_CONCURRENCY = 4;
+/** What each whole-number limit may be; same table as _BORG_RANGES in brain/brain.py. */
+export const BORG_RANGES = {
+  maxConcurrency: [1, 16], maxDispatches: [1, 500], maxFailures: [1, 100], maxWaves: [4, 50],
+  reserveReview: [0, 20], taskRetries: [0, 10],
+} as const;
+export const HOST_MAX_CONCURRENCY = BORG_RANGES.maxConcurrency[1];
 export const DEFAULT_MAX_DISPATCHES = 12;
 export const DEFAULT_MAX_FAILURES = 4;
 export const DEFAULT_MAX_WAVES = 6;
@@ -874,7 +879,9 @@ export type WaveTask = {
   approvalReasons?: string[];
   approved?: boolean;
   approvedConsumed?: boolean;
-  status: "pending" | "running" | "done" | "failed" | "blocked-approval";
+  /** "blocked": the drone ended and said it could not answer. */
+  status: "pending" | "running" | "done" | "failed" | "blocked" | "blocked-approval";
+  outcome?: "answered" | "blocked" | "failed" | "cancelled" | "unstated";
   note?: string;
   agentName?: string;
   model?: string;
@@ -899,6 +906,46 @@ export type WaveTask = {
   reportChecked?: boolean;
   usage?: Record<string, number>;
 };
+
+// ---------- Stated outcome of a report ----------
+// The same rule as report_outcome and _task_outcome in brain/brain.py; both
+// are held to tests/fixtures/outcomes.json.
+const REPORT_MAX = 64 * 1024;
+const FENCE = /^[ \t]*(`{3,}(?!`)|~{3,}(?!~))[^\n]*\n([\s\S]*?)^[ \t]*\1[`~]*[ \t]*$/gm;
+const OUTCOME_LINE = /^[\s*_#`-]*OUTCOME\s*:[\s*_`]*(ANSWERED|BLOCKED)\b(.*)/i;
+const VERDICT_LINE = /^[\s*_#`-]*VERDICT\s*:[\s*_`]*(PASS|FAIL|INCONCLUSIVE)\b/i;
+const BLOCKED_SIGN = /(?:^|[:\u2013\u2014-]\s*)BLOCKED\b(?=\s*(?:$|[:;,.(\u2013\u2014-]))/;
+const BLOCKED_WORD = /^(?:result|status|outcome|task)\b[\w ]{0,20}[:\u2013\u2014-]\s*blocked\b(?=\s*(?:$|[:;,.(\u2013\u2014-]))/i;
+
+export function reportOutcome(report: unknown, role?: string): { outcome: "answered" | "blocked" | "unstated"; why: string } {
+  const text = typeof report === "string" ? report : "";
+  const lines = text.slice(0, REPORT_MAX).replace(FENCE, "\n").split(/\r?\n/).map(l => l.trim())
+    .filter(l => l && l[0] !== ">" && l[0] !== "|");
+  let at = -1;
+  let last: RegExpMatchArray | null = null;
+  lines.forEach((l, i) => {
+    const m = l.match(OUTCOME_LINE);
+    // Both words on the line: the instruction repeated, not an outcome.
+    if (m && !/\b(?:ANSWERED|BLOCKED)\b/i.test(m[2])) [at, last] = [i, m];
+  });
+  const m = last as RegExpMatchArray | null;
+  if (m && m[1].toUpperCase() === "BLOCKED") {
+    const why = m[2].replace(/^[ *_`:.\u2013\u2014-]+|[ *_`:.\u2013\u2014-]+$/g, "") || lines[at + 1] || "it does not say why";
+    return { outcome: "blocked", why: why.slice(0, 300) };
+  }
+  if (m && at >= lines.length - 3) return { outcome: "answered", why: "" };
+  for (const [i, line] of lines.slice(0, 5).entries()) {
+    const bare = line.replace(/[*_#`]+/g, "").trim();
+    const title = line[0] === "#" || (line.startsWith("**") && line.replace(/\.+$/, "").endsWith("**"));
+    if ((title && BLOCKED_SIGN.test(bare)) || (i === 0 && /^BLOCKED\b/.test(bare) && BLOCKED_SIGN.test(bare)) || BLOCKED_WORD.test(bare)) {
+      return { outcome: "blocked", why: bare.slice(0, 300) };
+    }
+  }
+  if ((role === "auditor" || role === "sentinel") && VERDICT_LINE.test(text.trim().split("\n").at(-1) ?? "")) {
+    return { outcome: "answered", why: "" };
+  }
+  return { outcome: "unstated", why: "" };
+}
 
 // ---------- Execution-boundary command classification ----------
 // Authoritative authorization for bash/eval tool calls: parse the actual

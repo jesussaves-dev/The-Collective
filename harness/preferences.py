@@ -17,6 +17,7 @@ from .provider import (_TIMEOUT_ENV, DEFAULT_BASE_URL, DEFAULT_CONNECT_TIMEOUT, 
                        MAX_TIMEOUT, MIN_TIMEOUT, Provider, ProviderConfigError, _validate_base_url, is_loopback,
                        offline)
 
+_ENV_PROVIDER = ('UNIMATRIX_MODEL', 'UNIMATRIX_BASE_URL', 'UNIMATRIX_API_KEY', 'OPENCODE_API_KEY')
 ENDPOINTS = {'opencode-go': DEFAULT_BASE_URL, 'openai': 'https://api.openai.com/v1',
              'openrouter': 'https://openrouter.ai/api/v1', 'deepseek': 'https://api.deepseek.com/v1',
              'groq': 'https://api.groq.com/openai/v1', 'mistral': 'https://api.mistral.ai/v1'}
@@ -206,6 +207,20 @@ def role_models():
     return load()['roles']
 
 
+def first_available(bindings):
+    """The first of these that the active saved provider offers. None if the
+    environment names the provider, or it offers none of them."""
+    if offline() or any(os.getenv(k) for k in _ENV_PROVIDER):
+        return None
+    try:
+        data = load()
+    except ProviderConfigError:
+        return None
+    name = data['active']
+    models = (data['profiles'].get(name) or {}).get('models') or []
+    return next((b for b in bindings if b.partition('/')[0] == name and b.partition('/')[2] in models), None)
+
+
 @contextmanager
 def _omp():
     # Never initialize, migrate, refresh or write the OMP database. Use live WAL
@@ -287,8 +302,7 @@ def resolve(transport=None, binding=None):
         return provider, 'env'
     # Environment and saved configurations are separate units. Never combine
     # a saved credential with a shell-supplied destination (or vice versa).
-    if binding == 'env' or (binding is None and any(os.getenv(k) for k in
-            ('UNIMATRIX_MODEL', 'UNIMATRIX_BASE_URL', 'UNIMATRIX_API_KEY', 'OPENCODE_API_KEY'))):
+    if binding == 'env' or (binding is None and any(os.getenv(k) for k in _ENV_PROVIDER)):
         return _from_env(transport), 'env'
     data = load()
     name = data['active']

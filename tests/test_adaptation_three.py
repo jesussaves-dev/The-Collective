@@ -185,13 +185,13 @@ def test_a_drone_that_answers_with_a_call_is_corrected_once(lab):
                 return 200, ("read_file", {"path": "a.txt", "limit": 5}), 20, 0
             return 200, "ok\nVERDICT: PASS", 20, 0
         seen.append(req)
-        return 200, (RECORDED if len(seen) == 1 else "CONFIRMED a.txt:1"), 20, 0
+        return 200, (RECORDED if len(seen) == 1 else "CONFIRMED a.txt:1\nOUTCOME: ANSWERED"), 20, 0
 
     lab.provider(script)
     _c, m = lab.deploy(WORK, AUDIT)
     code, view = lab.run(m["id"])
     assert code == 0 and view["verification"]["status"] == "verified"
-    assert lab.task(m["id"], "g")["result"] == "CONFIRMED a.txt:1"
+    assert lab.task(m["id"], "g")["result"] == "CONFIRMED a.txt:1\nOUTCOME: ANSWERED"
     assert len(seen) == 2 and any("Nothing in it was executed" in m["content"] for m in seen[1]["messages"])
 
 
@@ -360,7 +360,7 @@ def readers(lab):
     def script(req, n):
         if req.get("tools"):
             return 200, ("read_file", {"path": f"f{n % 30}.txt", "limit": 200}), 150, 0
-        return 200, "CONFIRMED f1.txt:1\nVERDICT: PASS", 900, 0
+        return 200, "CONFIRMED f1.txt:1\n" + ("VERDICT: PASS" if role_of(req) == "auditor" else "OUTCOME: ANSWERED"), 900, 0
 
     return lab.provider(script)
 
