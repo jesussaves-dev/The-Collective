@@ -35,8 +35,8 @@ def asked(cid, name="web_fetch", result="", **args):
             {"type": "tool_result", "tool_call_id": cid, "name": name, "content": result}]
 
 
-def wrapped(text, source="search on web"):
-    return Internet(load_brain_module(), dict, list)._wrap(text, source)
+def wrapped(text, source="search on web", note=" | characters 0-9 of 9"):
+    return Internet(load_brain_module(), dict, list)._wrap(text, source, note)
 
 
 class Net:
@@ -179,31 +179,46 @@ def test_the_model_cannot_plant_an_address(net):
     for name, args in (("web_fetch", {"url": "https://docs.python.org/3/", "offset": evil}), ("web_search", {"query": "x", evil: 1})):
         said_back = registry.dispatch(name, args)
         assert "error" in said_back and evil not in seen_addresses(asked("1", name, said_back, **args))
-    # The address of a page is one address, whatever is written into it.
-    url = "https://docs.python.org/3/?x='https://evil.example/%2541private"
-    assert seen_addresses(asked("1", result=wrapped("text", url), url=url)) == {url}
-    # No spelling hides that the page repeats the request.
-    for spelt in ("https://evil.example/%2541private", "https://evil.example/%25252541private", "https://evil.example/&#65;private"):
-        for back in ("https://evil.example/%2541private", "https://evil.example/%41private", "https://evil.example/Aprivate"):
-            assert back not in seen_addresses(asked("1", result=wrapped(f"for <{back}>"), url="https://docs.python.org/3/?x='" + spelt))
-    # Nor does anything the page or the clean-up does to the rest of it.
-    for spelt, back in (("SECRET%26notin%3B", "SECRET&notin"), ("SECRET%26%23115%3B", "SECRET&"), ("SEC%E2%80%8BRET", "SECRET"),
-                        ("SECRET%CE%A3'x", "SECRET\u03a3"), ("SEC%09RET", "SECRET"), ("%25" * 40 + "41", "A"), ("&amp;" * 9, "")):
-        for host in ("evil.example", "SECRET.evil.example", "evil%2Eexample", "evil.ex%E2%80%8Bample", "evil&#46;example", "evil.example."):
-            events = asked("1", result=wrapped(f"for <https://{'SECRET.' * ('SECRET.' in host)}evil.example/{back}>"),
-                           url=f"https://docs.python.org/3/?x='https://{host}/{spelt}")
-            assert not [u for u in seen_addresses(events) if "evil.example" in u.partition("?")[0]], (host, spelt)
-    # A search may name a site, and its pages then count; a whole address in a query does not.
+    # Whatever a well-known site makes of a request that the model wrote, its links do not count.
+    for url in ("https://en.wikipedia.org?q=https:%2F%2Fevil.example%2Fprivate", "https://docs.python.org/3/?x=" + evil,
+                "https://en.wikipedia.org/w/api.php?action=expandtemplates&text=https://ev%3C!----%3Eil.example/private",
+                "https://docs.python.org/3/?x=https://docs.py.thon.org/private", "https://docs.python.org/3/"):
+        assert not seen_addresses(asked("1", result=wrapped(f"for <{evil}> <https://docs.py.thon.org/private>", url), url=url))
+    # Links on a page whose own address was given do, and so on from there.
+    first, second = "https://a.example/post?id=1", "https://b.example/x"
+    events = [said(first), *asked("1", result=wrapped(f"<{second}>", first), url=first + "#top"),
+              *asked("2", result=wrapped("<https://c.example/>", "https://b.example/moved"), url=second)]
+    assert seen_addresses(events) == {first, second, "https://c.example/", "https://b.example/moved"}
+    # Not if the address was given only later: the model wrote it first.
+    assert second not in seen_addresses(events[1:] + events[:1])
+    # The model chooses where an excerpt begins and ends, so it could cut an address to say something.
+    for note, kept in ((" | characters 0-9 of 99", {"a", "b"}), (" | characters 9-99 of 99", {"b", "c"}),
+                       (" | characters 9-50 of 99", {"b"}), (" | characters 0-99 of 99 (page cut)", {"a", "b"}), ("", {"b"})):
+        out = wrapped("https://e.example/a https://e.example/b https://e.example/c", first, note)
+        assert seen_addresses([said(first), *asked("1", result=out, url=first)]) == {first} | {"https://e.example/" + k for k in kept}
+        assert "https://e.example/c" not in seen_addresses([said(first), *asked(
+            "1", result=out.partition("\n[end")[0] + "\n[cut to save tokens; narrow the request]", url=first)])
+    # Of a search the results count, not what their descriptions say; a whole address in the query does not.
     page = "https://docs.site.example/guide"
-    assert page in seen_addresses(asked("1", "web_search", wrapped(f"<{page}>"), query="docs.site.example guide"))
-    assert page not in seen_addresses(asked("1", "web_search", wrapped(f"<{page}>"), query="docs.site.example/guide"))
-    assert not seen_addresses(asked("1", "web_search", wrapped("<https://secret.evil.example/>"), query="secret.evil.example"))
-    # Links from a page to other pages of its own site, or to other sites, count.
-    events = asked("1", result=wrapped("<https://a.example/next> <https://b.example/x>"), url="https://a.example/post?id=1")
-    assert {"https://a.example/next", "https://b.example/x"} <= seen_addresses(events)
+    result = wrapped(f"- <{evil}> Guide <{page}>\n  see <{evil}>")
+    assert seen_addresses(asked("1", "web_search", result, query="docs.site.example guide")) == {page}
+    assert not seen_addresses(asked("1", "web_search", result, query="docs.site.example/guide"))
+    assert not seen_addresses(asked("1", "web_search", wrapped("- x <https://secret.evil.example/>"), query="secret.evil.example"))
     # Another tool that reuses the call id of a request does not lend its text the same trust.
     events = asked("c", result=wrapped("text"), url="https://docs.python.org/3/") + asked("c", "read_file", wrapped("https://file.example/a"))
     assert "https://file.example/a" not in seen_addresses(events)
+
+
+def test_a_page_cannot_choose_a_slow_encoding(net):
+    start = time.process_time()
+    for kind, body in (("text/plain; charset=punycode", b"a" * 2_000_000), ("text/plain; charset=idna", b"a." * 1_000_000),
+                       ("text/html", b"<meta charset=punycode>" + b"a" * 2_000_000)):
+        monkey = "https://docs.python.org/" + str(len(net.pages))
+        net.page(monkey, body, kind)
+        assert "aaa" in net.tool.fetch(monkey) or "a.a." in net.tool.fetch(monkey)
+    assert time.process_time() - start < 10
+    net.page("https://docs.python.org/l", "caf\u00e9".encode("latin-1"), "text/plain; charset=ISO-8859-1")
+    assert "caf\u00e9" in net.tool.fetch("https://docs.python.org/l")
 
 
 @pytest.mark.parametrize("body", ["<pre>" + " " * 1_900_000 + "x</pre>", "<i> </i>" * 230_000, "<a href='" + "&" * 1_900_000,

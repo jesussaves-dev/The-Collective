@@ -273,8 +273,10 @@ whose outcome is unknown stays refused until a restart.
 owner turns it on. `unimatrix internet check` tests what works.
 
 * Only HTTPS to public addresses, on port 443. The address that was checked is the one connected to. No cookies, credentials or proxies are sent.
-* A page can be fetched if the operator gave its address, if it came from an earlier internet result, or if its host is on the
-  built-in list of documentation and code hosts. This limits what a hostile page can make a model send out.
+* A page can be fetched if the operator gave its address, if its host is on the built-in list of documentation and code
+  hosts, or if it was a search result or a link on a page that was itself given or found this way. Links on a listed
+  site whose address the model composed do not count, because a site can repeat what it was asked. This limits what a
+  hostile page can make a model send out; which of a page's links the model opens can still say something.
 * Results name their source and are marked as untrusted text, not instructions. Size and time are limited.
 * Search covers GitHub, arXiv and Wikipedia. General web search needs a SearXNG server. PDFs and pages that need
   JavaScript cannot be read.

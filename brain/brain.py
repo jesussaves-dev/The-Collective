@@ -5668,7 +5668,7 @@ def _borg_settings_change(store, changes):
                 os.chmod(path, old.st_mode & 0o777)
     except _QueenLockUnavailable as e:
         return f"mission store busy: {e}"
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, RecursionError) as e:
         return f"borg-settings.json was not changed: it cannot be read or written ({type(e).__name__})"
     return None
 

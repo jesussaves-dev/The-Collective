@@ -149,8 +149,8 @@ class MeteredProvider(_PromptEstimate):
         if left is not None and hasattr(self.provider, "timeout"):
             # The drone's own time ends the call, whether it is silent or active.
             silence, longest = self._base_limits()
-            self.provider.timeout = max(1.0, min(silence, left - 2))
-            self.provider.deadline = max(1.0, min(longest, left - 2))
+            self.provider.timeout = max(0.1, min(silence, left - 2))
+            self.provider.deadline = max(0.1, min(longest, left - 2))
         began = time.monotonic()
         try:
             response = self.provider.complete(messages, tools=tools, **kwargs)

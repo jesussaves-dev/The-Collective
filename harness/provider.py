@@ -190,11 +190,34 @@ class _Link:
 
         class Connection(base):
             def connect(self):
+                # In a thread: a name lookup has no time limit and cannot be
+                # interrupted. Whoever is second closes a connection made too late.
                 self.timeout = max(0.1, min(link.connect, link.ends - time.monotonic()))
-                try:
-                    super().connect()
-                except OSError as exc:
-                    raise _ConnectFailed(exc, self.timeout) from None
+                over, late, failed = threading.Event(), threading.Event(), []
+
+                def work():
+                    try:
+                        base.connect(self)
+                    except BaseException as exc:
+                        failed.append(exc)
+                    over.set()
+                    if late.is_set():
+                        self.close()
+
+                threading.Thread(target=work, daemon=True, name="provider-connect").start()
+                until = time.monotonic() + self.timeout * 2  # the name, then the connection
+                while not over.wait(0.05):
+                    if link.reason or time.monotonic() >= until:
+                        late.set()
+                        if over.is_set():
+                            self.close()
+                        if link.reason:
+                            raise _Ended(link.reason)
+                        raise _ConnectFailed(TimeoutError(), self.timeout)
+                if failed:
+                    if isinstance(failed[0], OSError):
+                        raise _ConnectFailed(failed[0], self.timeout) from None
+                    raise failed[0]
                 link.attach(self.sock)
 
         return Connection

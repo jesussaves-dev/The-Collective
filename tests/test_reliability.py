@@ -109,6 +109,29 @@ def test_the_deadline_ends_even_an_active_answer(endpoint):
     assert exc.value.kind == "timeout" and len(endpoint.requests) == 1
 
 
+@pytest.mark.parametrize("limits, cancel, kind", [({"deadline": 0.6}, None, "timeout"), ({}, 0.4, "cancelled"), ({}, None, "connect")])
+def test_a_name_lookup_that_hangs_is_bounded(endpoint, monkeypatch, limits, cancel, kind):
+    free, tried = threading.Event(), []
+
+    def lookup(*args, **kwargs):
+        tried.append(1)
+        free.wait(20)
+        raise OSError
+    monkeypatch.setattr("socket.getaddrinfo", lookup)
+    p = endpoint.provider(timeout=30, **limits)
+    p.connect_timeout = 30 if limits or cancel else 0.3
+    if cancel:
+        p.cancel_event = threading.Event()
+        threading.Timer(cancel, p.cancel_event.set).start()
+    start = time.monotonic()
+    try:
+        with pytest.raises(ProviderError) as exc:
+            p.complete(MSG)
+    finally:
+        free.set()
+    assert exc.value.kind == kind and time.monotonic() - start < 4 and tried and not endpoint.requests
+
+
 def test_a_cancellation_ends_a_silent_request(endpoint):
     endpoint.parts = [(20, DONE)]
     p = endpoint.provider(timeout=30)
@@ -219,6 +242,12 @@ def test_the_web_settings_keep_and_change_timeouts(web):
     assert call("POST", refused)[0] == 400 and call()[1]["internet"]["internetAccess"] is False
     assert call("POST", {**same, "timeouts": {"default": 77}, "internet": {"searxngUrl": "http://search.example"}})[0] == 400
     assert preferences.timeouts()["default"] == 300
+    file = web["app"].mission_hub().store.parent / "borg-settings.json"
+    before = file.read_text() if file.exists() else None
+    file.write_text('{"a":' * 200_000)
+    assert call("POST", {**same, "timeouts": {"default": 77}, "internet": {"internetAccess": True}})[0] == 400
+    assert preferences.timeouts()["default"] == 300
+    file.unlink() if before is None else file.write_text(before)
     status, out = call("POST", {**same, "timeouts": {"default": 90}, "internet": {"internetAccess": True}})
     assert status == 200 and out["internet"]["internetAccess"] is True
     assert out["timeouts"] == {"default": 90, "connect": 15, "deadline": 1800, "models": {"env/slow": 600}}

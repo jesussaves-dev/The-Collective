@@ -10,8 +10,9 @@ What comes back is written by strangers and may try to steer the model:
 * it is handed over as untrusted reference data, with its address and date,
   without scripts, comments, hidden elements and invisible characters;
 * a page cannot make the model send data out in an address. An address is
-  fetched only if the operator wrote it, an earlier result contained it, or
-  its host is a well-known one below;
+  fetched only if the operator wrote it, its host is a well-known one below,
+  or it was a search result or a link on a page whose own address was not
+  the model's (``seen_addresses``);
 * a request carries no credential, cookie or proxy, is a GET over HTTPS on
   port 443, and is refused if it contains something credential-shaped;
 * every address a name resolves to must be public, and the connection goes to
@@ -20,6 +21,7 @@ What comes back is written by strangers and may try to steer the model:
 
 from __future__ import annotations
 
+import codecs
 import html
 import http.client
 import ipaddress
@@ -66,6 +68,10 @@ source.android.com docs.oasis-open.org nvd.nist.gov
 """.split())
 MARK = "[untrusted web content "
 _URL = re.compile(r"https://[^\s<>\"'`\\\]\[(){}|^]+", re.I)
+_RESULT = re.compile(r"^- .*<(https://[^<>\s]+)>$", re.I | re.M)  # as search() writes them
+# Python knows encodings that take minutes for a page of the allowed size.
+_CHARSETS = re.compile(r"utf-(8|16)(-[lb]e)?|ascii|iso8859-\d+|cp(125\d|866|874|932|949|950)|koi8-[ru]|gb2312|gbk|"
+                       r"gb18030|big5|shift_jis|euc_(jp|kr)|iso2022_jp")
 _TEXT_TYPES = re.compile(r"^(text/.+|application/(json|xml|xhtml\+xml|javascript|[\w.-]+\+(json|xml)))$", re.I)
 _BLOCK = frozenset("p div section article main header li ul ol dl dt dd table tr pre blockquote br hr h1 h2 h3 h4 "
                    "h5 h6 figure figcaption details summary form".split())
@@ -296,9 +302,10 @@ def _get(url: str, may_go: Callable[[str], bool]) -> tuple:
             if not charset and (m := re.search(rb"<meta[^>]{0,200}charset=[\"']?([\w-]{1,40})", data[:4096], re.I)):
                 charset = m.group(1).decode("ascii", "replace")
             try:
-                text = data[:MAX_BYTES].decode(charset or "utf-8", "replace")
-            except LookupError:
-                text = data[:MAX_BYTES].decode("utf-8", "replace")
+                charset = codecs.lookup(charset or "utf-8").name
+            except (LookupError, ValueError):
+                charset = "utf-8"
+            text = data[:MAX_BYTES].decode(charset if _CHARSETS.fullmatch(charset) else "utf-8", "replace")
             return url, kind, text, len(data) > MAX_BYTES
         except InternetError:
             raise
@@ -328,43 +335,45 @@ def _spellings(text: str) -> Optional[set]:
 
 
 def _letters(text: str) -> str:
-    return "".join(c for c in text.casefold() if c.isalnum() or c in "-/?:")
+    return "".join(c for c in unicodedata.normalize("NFKC", text).casefold() if c.isalnum() or c in "-/?:")
 
 
 def _links(text: str) -> set:
     return {m.group(0).rstrip(".,;:!?*_").partition("#")[0] for m in _URL.finditer(text or "")}
 
 
+def _normal(url: str) -> Optional[str]:
+    try:
+        return _ascii_url(*_split(url.strip().partition("#")[0]))
+    except InternetError:
+        return None
+
+
+def _page_links(head: str, body: str) -> set:
+    """Links the page itself has: the model chooses where an excerpt begins
+    and ends, so an address that touches a cut is not the page's."""
+    end = body.rfind("\n[end of untrusted web content " + head[len(MARK):].partition(" ")[0])
+    span = re.search(r" \| characters (\d+)-(\d+) of (\d+)( \(page cut\))?", head)
+    text = body[:end] if end >= 0 else body.rpartition("\n[")[0]
+    if end < 0 or not span or span[2] != span[3] or span[4]:
+        text = text[:max(text.rfind(" "), text.rfind("\n")) + 1]
+    if not span or span[1] != "0":
+        text = re.sub(r"\A\S+", "", text)
+    return _links(text)
+
+
 def seen_addresses(events: list, operator: bool = True) -> set:
     """Addresses the operator wrote, or that came back from these tools.
 
-    A page may repeat what it was asked, in some other spelling. So a host
-    that the model had written into a request to another host does not count
-    as found: the rest of such an address could be the model's own text."""
-    named, found, asked, calls = set(), set(), [], {}
-    for ev in events or []:
-        kind = ev.get("type")
-        if kind == "user" and operator:
-            named |= _links(str(ev.get("content") or ""))
-        elif kind == "assistant":
-            for call in ev.get("tool_calls") or []:
-                if isinstance(call, dict) and call.get("name") in ("web_fetch", "web_search"):
-                    calls[call.get("id")] = True
-                    args = call.get("arguments")
-                    args = args if isinstance(args, dict) else {}
-                    asked += [(k, str(args[k])) for k in ("url", "query") if args.get(k)]
-        elif kind == "tool_result" and ev.get("tool_call_id") in calls and ev.get("name") in ("web_fetch", "web_search"):
-            # Only what _wrap() returned: an error may repeat the model's arguments.
-            head, _, body = str(ev.get("content") or "").partition("\n")
-            if head.startswith(MARK):
-                found |= _links(body)
-                source = head.split(" | ")[1]
-                if source.startswith("https://"):
-                    found.add(source)
-    texts = []
-    for kind, text in asked:
-        host, _, rest = text.partition("://")[2].partition("/") if kind == "url" else ("", "", text)
-        texts.append((kind, _letters(host), _spellings(rest)))
+    A site may repeat what it was asked, in any spelling. So the links of a
+    page count only if its own address was already one of these when the model
+    asked for it: then nothing in the request was the model's. Of a search
+    only the addresses of its results count, unless the query contained them."""
+    seen, normal, calls, queries = set(), set(), {}, []
+
+    def add(urls) -> None:
+        seen.update(urls)
+        normal.update(n for n in map(_normal, urls) if n)
 
     def own(url: str) -> bool:
         try:
@@ -374,9 +383,31 @@ def seen_addresses(events: list, operator: bool = True) -> set:
             return True
         # A query may name a site; only a whole address in it is suspicious.
         whole = (host,) if len(url.partition("://")[2].rstrip("/")) == len(parts.netloc) else (host + "/", host + "?", host + ":")
-        return any(spellings is None or any(form in text for form in ((host,) if kind == "url" else whole) for text in spellings)
-                   for kind, asked_host, spellings in texts if asked_host != host)
-    return named | {u for u in found if not own(u)}
+        return any(spellings is None or any(form in text for form in whole for text in spellings) for spellings in queries)
+
+    for ev in events or []:
+        kind = ev.get("type")
+        if kind == "user" and operator:
+            add(_links(str(ev.get("content") or "")))
+        elif kind == "assistant":
+            for call in ev.get("tool_calls") or []:
+                if isinstance(call, dict) and call.get("name") in ("web_fetch", "web_search"):
+                    args = call.get("arguments")
+                    args = args if isinstance(args, dict) else {}
+                    calls[call.get("id")] = (call["name"], _normal(str(args.get("url") or "")) in normal)
+                    if args.get("query"):
+                        queries.append(_spellings(str(args["query"])))
+        elif kind == "tool_result" and ev.get("tool_call_id") in calls:
+            tool, given = calls[ev["tool_call_id"]]
+            # Only what _wrap() returned: an error may repeat the model's arguments.
+            head, _, body = str(ev.get("content") or "").partition("\n")
+            if ev.get("name") != tool or not head.startswith(MARK):
+                continue
+            if tool == "web_search":
+                add({u for u in _RESULT.findall(body) if not own(u)})
+            elif given:
+                add(_page_links(head, body) | {s for s in head.split(" | ")[1:2] if s.startswith("https://")})
+    return seen
 
 
 class Internet:
@@ -415,8 +446,7 @@ class Internet:
             start = max(0, int(offset or 0))
         except (TypeError, ValueError):
             raise InternetError("offset must be a number") from None
-        seen = {_ascii_url(*_split(u)) for u in self._seen() if _usable(u)}
-        named = _ascii_url(host, parts) in seen
+        named = _ascii_url(host, parts) in {_normal(u) for u in self._seen()}
         if not named and host not in KNOWN_HOSTS:
             raise InternetError(f"{host[:100]} is not a well-known documentation or code host, and this exact address was "
                                 "neither given by the operator nor in an earlier result. Search first, or ask the operator for it.")
@@ -469,14 +499,6 @@ class Internet:
         return self._wrap("\n".join(lines), f"search on {source}")
 
 
-def _usable(url: str) -> bool:
-    try:
-        _split(url)
-        return True
-    except InternetError:
-        return False
-
-
 def _search(query: str, source: str, searxng: Optional[str]) -> list:
     """[(title, address, description)] of up to eight results."""
     known = lambda url: _get(url, lambda target: target in KNOWN_HOSTS)[2]  # noqa: E731
@@ -519,7 +541,7 @@ def _search(query: str, source: str, searxng: Optional[str]) -> list:
                             + ("; allow the json format in SearXNG's settings.yml" if source == "web" and code == 403 else "")) from None
     except (ValueError, KeyError, TypeError, AttributeError, zlib.error, ElementTree.ParseError):
         raise InternetError(f"search on {source} gave an answer that cannot be read") from None
-    return [r for r in rows if _usable(str(r[1]))][:8]
+    return [r for r in rows if _normal(str(r[1]))][:8]
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):

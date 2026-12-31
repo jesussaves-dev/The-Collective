@@ -944,11 +944,14 @@ class WebApp:
             data = preferences.with_timeouts(data, body.get("timeouts", {}))
             preferences.save(data, previous)
             if body.get("internet"):  # the other file: both change, or neither
-                hub = self.mission_hub()
-                code, out = hub.brain.internet_set(hub.store, body["internet"])
-                if code:
+                try:
+                    hub = self.mission_hub()
+                    code, out = hub.brain.internet_set(hub.store, body["internet"])
+                    if code:
+                        raise ApiError(400, out["reason"])
+                except Exception:
                     preferences.save(previous, data)
-                    raise ApiError(400, out["reason"])
+                    raise
         except ProviderConfigError as exc:
             raise ApiError(400, str(exc)) from None
         return self.settings()
