@@ -96,6 +96,48 @@ export type SwarmWave = {
   tasks: WaveTask[];
 };
 
+export type HaltKind = "tokens" | "cost" | "dispatches" | "breaker" | "wave-failed" | "unmetered" | "stopped";
+
+export type Verification = {
+  status: "verified" | "rejected" | "unverified";
+  reason: string;
+  by: string[];
+};
+
+const HALT_KINDS: Record<string, true> = {
+  tokens: true, cost: true, dispatches: true, breaker: true, "wave-failed": true, unmetered: true, stopped: true,
+};
+
+/** Persist a halt with the shared-store contract fields (kind, timestamp, unverified verification). */
+export function markHalted(sw: SwarmState, kind: HaltKind, reason: string): void {
+  sw.active = false;
+  sw.halted = true;
+  sw.haltKind = kind;
+  sw.haltedAt = new Date().toISOString();
+  sw.haltReason = reason;
+  sw.verification = { status: "unverified", reason, by: [] };
+}
+
+/** Map a sharedStoreRefusal message to its halt kind; null means block-only. Only exhausted token/cost limits halt: the unmetered refusal is a settings fix (nothing spent) and stop is an operator request, so neither halts here. */
+export function haltKindForRefusal(reason: string): HaltKind | null {
+  if (/do not report usage/i.test(reason)) return null;
+  if (/token limit/i.test(reason)) return "tokens";
+  if (/spending limit/i.test(reason)) return "cost";
+  return null;
+}
+
+/** Contract status label: ACTIVE / HALTED, else COMPLETE unless review is required and unverified. */
+export function swarmStatusLabel(sw: SwarmState): string {
+  if (sw.active) return "ACTIVE";
+  if (sw.halted) return "HALTED";
+  const complete = sw.waves.length > 0 && sw.waves.every(w => w.tasks.length > 0 && w.tasks.every(t => t.status === "done"));
+  if (!complete) return "STAGED";
+  if (sw.reviewRequired && sw.verification?.status !== "verified") {
+    return sw.verification?.status === "rejected" ? "REJECTED" : "UNVERIFIED";
+  }
+  return "COMPLETE";
+}
+
 export type SwarmState = {
   id: string;
   goal: string;
@@ -103,6 +145,12 @@ export type SwarmState = {
   active: boolean;
   halted?: boolean;
   haltReason?: string | null;
+  haltKind?: HaltKind | string | null;
+  haltedAt?: string | null;
+  checkpoint?: Record<string, unknown> | null;
+  reviewRequired?: boolean;
+  verification?: Verification;
+  sources?: string[];
   policy: SwarmPolicy;
   maxConcurrency: number;
   maxDispatches: number;
@@ -125,7 +173,10 @@ export type SwarmState = {
   maxCostUsd?: number | null;
   maxTokens?: number | null;
   taskRetries?: number;
-  usage?: { promptTokens: number; completionTokens: number; costUsd: number; costKnown?: boolean; reported?: number };
+  usage?: {
+    promptTokens: number; completionTokens: number; costUsd: number; costKnown?: boolean; reported?: number;
+    estimatedCostUsd?: number; subscriptionTokens?: number; unknownCostTokens?: number; unreported?: number;
+  };
   origin?: string;
   droneExecutor?: string;
   droneTimeoutSeconds?: number;
@@ -145,18 +196,36 @@ export type GlobalLimits = {
 export function ledgerToday(text: string, now = new Date()): { costUsd: number; promptTokens: number; completionTokens: number } {
   const since = `${now.toISOString().slice(0, 10)}T00:00:00`;
   const out = { costUsd: 0, promptTokens: 0, completionTokens: 0 };
+  const count = (v: unknown): number => {
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  };
+  // Outstanding reservations (written before a provider call, settled by a
+  // later call/release row for the same id) count as spent tokens today.
+  const outstanding = new Map<string, number>();
   for (const line of text.split("\n")) {
     if (!line.trim()) continue;
     try {
       const e = JSON.parse(line);
-      if (!e || typeof e !== "object" || String(e.at ?? "") < since) continue;
-      out.promptTokens += Number(e.promptTokens) || 0;
-      out.completionTokens += Number(e.completionTokens) || 0;
-      out.costUsd += Number.isFinite(e.costUsd) ? e.costUsd : 0;
+      if (!e || typeof e !== "object") continue;
+      if (e.kind === "queen") continue; // Queen rows never count.
+      const id = typeof e.id === "string" && e.id ? e.id : null;
+      if (e.kind === "call" || e.kind === "release") {
+        if (id) outstanding.delete(id);
+      }
+      if (String(e.at ?? "") < since) continue;
+      if (e.kind === "reserve") {
+        if (id) outstanding.set(id, (outstanding.get(id) ?? 0) + count(e.reservedTokens));
+        continue;
+      }
+      out.promptTokens += count(e.promptTokens);
+      out.completionTokens += count(e.completionTokens);
+      out.costUsd += count(e.costUsd) + count(e.estimatedCostUsd);
     } catch {
       // A torn last line from a concurrent append: skip it.
     }
   }
+  for (const tokens of outstanding.values()) out.promptTokens += tokens;
   return out;
 }
 
@@ -348,6 +417,19 @@ export function mergeMonotonicFacts(ours: SwarmState, disk: SwarmState): void {
   };
   const u = maxUsage(o.usage, d.usage);
   if (u) o.usage = u;
+  // Halt/review facts: fill missing details from disk only while we are
+  // halted ourselves, so an explicit recover (halted=false) can clear them.
+  if (o.halted === true) {
+    if (o.haltKind === undefined && d.haltKind !== undefined) o.haltKind = d.haltKind;
+    if (o.haltedAt === undefined && d.haltedAt !== undefined) o.haltedAt = d.haltedAt;
+    if (o.verification === undefined && d.verification !== undefined) o.verification = d.verification;
+    if (o.checkpoint === undefined && d.checkpoint !== undefined) o.checkpoint = d.checkpoint;
+  }
+  if (d.reviewRequired === true) o.reviewRequired = true;
+  if (Array.isArray(d.sources) && d.sources.length > 0) {
+    const ours = Array.isArray(o.sources) ? (o.sources as string[]) : [];
+    o.sources = [...ours, ...(d.sources as string[]).filter(s => !ours.includes(s))];
+  }
   const diskTasks = new Map<string, Record<string, unknown>>();
   (disk.waves ?? []).forEach((w, wi) => (w.tasks ?? []).forEach(t => diskTasks.set(`${wi}:${t.id}`, t as unknown as Record<string, unknown>)));
   (ours.waves ?? []).forEach((w, wi) => (w.tasks ?? []).forEach(task => {
@@ -373,8 +455,24 @@ export function mergeMonotonicFacts(ours: SwarmState, disk: SwarmState): void {
       if (dt.approvedConsumed === true && dt.approvedAt === t.approvedAt) t.approvedConsumed = true;
     }
     if (dt.cancelRequested === true) t.cancelRequested = true;
+    // Written only by the Python metering of a running drone: a stale copy
+    // here would lose calls it already counted.
+    for (const k of ["meter", "tokenBudget"] as const) {
+      if (dt[k] === undefined) delete t[k];
+      else t[k] = dt[k];
+    }
     const tu = maxUsage(t.usage, dt.usage);
-    if (tu) t.usage = tu;
+    if (tu) {
+      // maxUsage keeps numerics only; restore the string cost basis (disk wins).
+      const du = rec(dt.usage);
+      const ou = rec(t.usage);
+      const basis = ["actual", "subscription", "estimated", "unknown"];
+      const picked = typeof du.costBasis === "string" && basis.includes(du.costBasis)
+        ? du.costBasis
+        : typeof ou.costBasis === "string" && basis.includes(ou.costBasis) ? ou.costBasis : undefined;
+      if (picked) (tu as Record<string, unknown>).costBasis = picked;
+      t.usage = tu;
+    }
   }));
 }
 
@@ -410,6 +508,41 @@ export function hydrateSwarm(raw: unknown, cwd: string): SwarmState | null {
 function sharedExtensionFields(d: Record<string, unknown>): Partial<SwarmState> {
   const out: Partial<SwarmState> = {};
   const num = (v: unknown) => typeof v === "number" && Number.isFinite(v) && v >= 0;
+  // Shared-store contract fields written by either Queen (see ARCHITECTURE.md):
+  // halt kind/timestamp, runner checkpoint object, review gate, verification, sources.
+  if (typeof d.haltKind === "string" && Object.hasOwn(HALT_KINDS, d.haltKind)) out.haltKind = d.haltKind as HaltKind;
+  else if (d.haltKind === null) out.haltKind = null;
+  if (typeof d.haltedAt === "string") out.haltedAt = String(d.haltedAt).slice(0, 40);
+  else if (d.haltedAt === null) out.haltedAt = null;
+  if (d.checkpoint && typeof d.checkpoint === "object" && !Array.isArray(d.checkpoint)) {
+    try {
+      const json = JSON.stringify(d.checkpoint);
+      if (json.length <= 16 * 1024) out.checkpoint = JSON.parse(json) as Record<string, unknown>;
+    } catch {
+      // Unserialisable checkpoint: drop it rather than failing hydration.
+    }
+  } else if (d.checkpoint === null) {
+    out.checkpoint = null;
+  }
+  if (typeof d.reviewRequired === "boolean") out.reviewRequired = d.reviewRequired;
+  if (d.verification && typeof d.verification === "object" && !Array.isArray(d.verification)) {
+    const v = rec(d.verification);
+    if (v.status === "verified" || v.status === "rejected" || v.status === "unverified") {
+      out.verification = {
+        status: v.status,
+        reason: typeof v.reason === "string" ? String(v.reason).slice(0, 500) : "",
+        by: Array.isArray(v.by)
+          ? v.by.filter((x): x is string => typeof x === "string").map(x => x.slice(0, 120)).slice(0, 20)
+          : [],
+      };
+    }
+  }
+  if (Array.isArray(d.sources)) {
+    out.sources = d.sources
+      .filter((x): x is string => typeof x === "string")
+      .map(x => x.slice(0, 200))
+      .slice(0, 50);
+  }
   if (d.stopRequested === true) out.stopRequested = true;
   if (num(d.maxCostUsd)) out.maxCostUsd = d.maxCostUsd as number;
   if (num(d.maxTokens)) out.maxTokens = Math.floor(d.maxTokens as number);
@@ -439,13 +572,20 @@ function sharedExtensionFields(d: Record<string, unknown>): Partial<SwarmState> 
   }
   if (d.usage && typeof d.usage === "object") {
     const u = rec(d.usage);
+    const unknownCostTokens = num(u.unknownCostTokens) ? Math.floor(u.unknownCostTokens as number) : 0;
+    const unreported = num(u.unreported) ? Math.floor(u.unreported as number) : 0;
     out.usage = {
       promptTokens: num(u.promptTokens) ? Math.floor(u.promptTokens as number) : 0,
       completionTokens: num(u.completionTokens) ? Math.floor(u.completionTokens as number) : 0,
       costUsd: num(u.costUsd) ? (u.costUsd as number) : 0,
-      costKnown: u.costKnown !== false,
+      // Cost is unknown whenever tokens were unpriced or a drone never reported.
+      costKnown: u.costKnown !== false && unknownCostTokens === 0 && unreported === 0,
       reported: num(u.reported) ? Math.floor(u.reported as number) : 0,
     };
+    if (num(u.estimatedCostUsd)) out.usage.estimatedCostUsd = u.estimatedCostUsd as number;
+    if (num(u.subscriptionTokens)) out.usage.subscriptionTokens = Math.floor(u.subscriptionTokens as number);
+    if (num(u.unknownCostTokens)) out.usage.unknownCostTokens = unknownCostTokens;
+    if (num(u.unreported)) out.usage.unreported = unreported;
   }
   return out;
 }
@@ -973,9 +1113,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     if (outcome === "failed" && sw.active) {
       sw.failures += 1;
       if (sw.failures >= sw.maxFailures) {
-        sw.active = false;
-        sw.halted = true;
-        sw.haltReason = `Swarm circuit breaker tripped after ${sw.failures}/${sw.maxFailures} failures. Run /drones recover or /drones stop.`;
+        markHalted(sw, "breaker", `Swarm circuit breaker tripped after ${sw.failures}/${sw.maxFailures} failures. Run /drones recover or /drones stop.`);
       }
     }
     persistSwarm(ctx, sw);
@@ -995,10 +1133,14 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     const wave = sw.waves[sw.currentWave - 1];
     if (!wave || wave.tasks.length === 0) return;
     if (!wave.tasks.every(t => t.status === "done" || t.status === "failed")) return;
-    if (wave.tasks.some(t => t.status === "failed")) {
-      // Never advance past failures or claim verification: stay on this wave so the
-      // Queen can retry within budget (the failure breaker still halts at maxFailures).
-      void checkpointSwarm(ctx, sw, `Wave ${wave.index} finished with failed tasks; not advancing`).catch(() => undefined);
+    const failedIds = wave.tasks.filter(t => t.status === "failed").map(t => t.id);
+    if (failedIds.length > 0) {
+      // A wave finished with failures halts the mission (never advance past
+      // failures or claim verification); recover reopens it for a retry.
+      const reason = `Wave ${wave.index} finished with failed tasks (${failedIds.join(", ")}); halting mission. Run /drones recover to retry or /drones stop.`;
+      markHalted(sw, "wave-failed", reason);
+      persistSwarm(ctx, sw);
+      void checkpointSwarm(ctx, sw, reason).catch(() => undefined);
       return;
     }
     if (sw.currentWave >= sw.waves.length) {
@@ -1434,9 +1576,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     if (sw?.active) {
       sw.failures += 1;
       if (sw.failures >= sw.maxFailures) {
-        sw.active = false;
-        sw.halted = true;
-        sw.haltReason = `Swarm circuit breaker tripped after ${sw.failures}/${sw.maxFailures} failures. Run /drones recover or /drones stop.`;
+        markHalted(sw, "breaker", `Swarm circuit breaker tripped after ${sw.failures}/${sw.maxFailures} failures. Run /drones recover or /drones stop.`);
       }
       persistSwarm(ctx, sw);
     }
@@ -1870,6 +2010,14 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
       }
       const shared = sharedStoreRefusal(curSw, globalLimits());
       if (shared) {
+        const kind = haltKindForRefusal(shared);
+        // Spending refusals halt the mission only when nothing is running;
+        // with drones in flight they merely block this spawn.
+        if (kind && liveMap.size === 0 && liveRunningCount(curSw) === 0) {
+          markHalted(curSw, kind, shared);
+          persistSwarm(ctx, curSw);
+          void checkpointSwarm(ctx, curSw, shared).catch(() => undefined);
+        }
         notify(ctx, `Drones BLOCKED spawn (${agent}): ${shared}`, "warning");
         return { block: true, reason: shared };
       }
@@ -1916,9 +2064,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
           notify(ctx, `Drones BLOCKED spawn (${agent}): ${reason}`, "warning");
           return { block: true, reason };
         }
-        curSw.active = false;
-        curSw.halted = true;
-        curSw.haltReason = reason;
+        markHalted(curSw, /dispatch budget exhausted/i.test(reason) ? "dispatches" : "breaker", reason);
         persistSwarm(ctx, curSw);
         void checkpointSwarm(ctx, curSw, reason).catch(() => undefined);
         notify(ctx, reason, "warning");
@@ -2020,11 +2166,12 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
           lines.push("swarm: idle (default OMP / omp-hybrid / omp-go routing undisturbed)");
         } else {
           const wave = sw.waves[sw.currentWave - 1];
-          const complete = sw.waves.length > 0 && sw.waves.every(w => w.tasks.length > 0 && w.tasks.every(t => t.status === "done"));
-          const status = sw.active ? "ACTIVE" : sw.halted ? "HALTED (blocking)" : complete ? "COMPLETE" : "STAGED";
+          const status = swarmStatusLabel(sw);
           lines.push(
             `swarm: ${sw.id} [${status}] policy=${effectivePolicy(sw.policy, presetOf(ctx))}`,
             ...(sw.halted && sw.haltReason ? [`halt reason: ${sw.haltReason}`] : []),
+            ...(sw.haltKind ? [`haltKind: ${sw.haltKind}`] : []),
+            ...(sw.verification ? [`verification: ${sw.verification.status}${sw.verification.reason ? ` — ${sw.verification.reason}` : ""}${sw.verification.by.length ? ` (by ${sw.verification.by.join(", ")})` : ""}`] : []),
             `goal: ${sw.goal}`,
             `limits: in-flight=${liveSlots.length}/${sw.maxConcurrency}${liveSlots.length ? ` (${liveSlots.map(s => s.jobId || s.requestedName || s.agent).join(", ")})` : ""} | dispatches=${sw.dispatchesUsed}/${sw.maxDispatches} | failures=${sw.failures}/${sw.maxFailures} | autonomy=${sw.autonomy ? "on" : "off"} | review-reserve=${sw.reserveReview}`,
             `wave ${sw.currentWave}/${sw.waves.length}: ${wave?.name ?? "?"}`,
@@ -2297,9 +2444,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
           releaseSlotsForWaveTask(sessionKey(ctx), t.id);
           sw.failures += 1;
           if (sw.failures >= sw.maxFailures) {
-            sw.active = false;
-            sw.halted = true;
-            sw.haltReason = `Swarm circuit breaker tripped after ${sw.failures}/${sw.maxFailures} failures. Run /drones recover or /drones stop.`;
+            markHalted(sw, "breaker", `Swarm circuit breaker tripped after ${sw.failures}/${sw.maxFailures} failures. Run /drones recover or /drones stop.`);
           }
           const cp = await checkpointSwarm(ctx, sw, `Failed ${t.id}: ${t.note}`);
           notify(ctx, `Marked ${t.id} failed (${sw.failures}/${sw.maxFailures}). ${cp}`, "warning");
@@ -2378,6 +2523,10 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
           sw.failures = 0;
           sw.halted = false;
           sw.haltReason = null;
+          sw.haltKind = null;
+          sw.haltedAt = null;
+          sw.verification = undefined;
+          sw.checkpoint = null;
           sw.active = true;
           // Reopen only genuinely orphaned "running" tasks: not live in this
           // session AND ownership not live in any process (fresh heartbeat
@@ -2394,9 +2543,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
           }
           persistSwarm(ctx, sw);
         } else {
-          sw.active = false;
-          sw.halted = true;
-          sw.haltReason = `Swarm dispatch budget exhausted (${sw.dispatchesUsed}/${sw.maxDispatches}). Run /drones stop or start a new swarm.`;
+          markHalted(sw, "dispatches", `Swarm dispatch budget exhausted (${sw.dispatchesUsed}/${sw.maxDispatches}). Run /drones stop or start a new swarm.`);
           persistSwarm(ctx, sw);
         }
         notify(ctx, `Recovered swarm ${sw.id} at wave ${sw.currentWave}/${sw.waves.length} [${sw.active ? "ACTIVE" : "HALTED"}] (dispatches ${sw.dispatchesUsed}/${sw.maxDispatches}).`, "info");
@@ -2412,6 +2559,9 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
         sw.active = false;
         sw.halted = false;
         sw.haltReason = null;
+        // Stop does not halt, so it never sets a haltKind; clear any stale one.
+        sw.haltKind = null;
+        sw.haltedAt = null;
         clearInFlight(sessionKey(ctx), branchOf(ctx).length);
         const cp = await checkpointSwarm(ctx, sw, "Swarm halted by operator");
         notify(ctx, `Halted swarm ${sw.id}. Default OMP routing restored. ${cp}`, "info");

@@ -3,6 +3,10 @@
 // operator stop and spending limits recorded there.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import register from '../omp-extension/second-brain.ts';
 import { sharedStoreRefusal } from '../omp-extension/borg/drones.ts';
 
 const base = {
@@ -106,4 +110,217 @@ test('a newer human re-approval survives a stale write-back that saw the old one
   assert.equal(x.approved, true);
   assert.equal(x.approvedConsumed, undefined);
   assert.equal(x.approvedAt, '2026-12-30T11:00:00Z');
+});
+
+test('hydrateSwarm preserves halt/review/verification/sources and new usage fields', async () => {
+  const { hydrateSwarm, mergeMonotonicFacts } = await import('../omp-extension/borg/drones.ts');
+  const taskUsage = { promptTokens: 3, estimatedCostUsd: 0.01, costBasis: 'estimated' };
+  const raw = {
+    ...base, haltKind: 'wave-failed', haltedAt: '2026-12-30T04:05:06Z', checkpoint: { note: 'runner cp', wave: 1 },
+    reviewRequired: true, verification: { status: 'unverified', reason: 'pending review', by: ['queen'] },
+    sources: ['brain', 'web-ui'], halted: true,
+    usage: { promptTokens: 10, completionTokens: 5, costUsd: 0.1, costKnown: true, estimatedCostUsd: 0.25, subscriptionTokens: 100, unknownCostTokens: 5, unreported: 1 },
+    waves: [{ index: 1, name: 'W1', tasks: [{ id: 't', role: 'builder', title: 'x', status: 'failed', usage: taskUsage }] }],
+  };
+  const sw = hydrateSwarm(JSON.parse(JSON.stringify(raw)), '/x');
+  assert.equal(sw.haltKind, 'wave-failed');
+  assert.equal(sw.haltedAt, '2026-12-30T04:05:06Z');
+  assert.deepEqual(sw.checkpoint, { note: 'runner cp', wave: 1 });
+  assert.equal(sw.reviewRequired, true);
+  assert.deepEqual(sw.verification, { status: 'unverified', reason: 'pending review', by: ['queen'] });
+  assert.deepEqual(sw.sources, ['brain', 'web-ui']);
+  assert.equal(sw.usage.estimatedCostUsd, 0.25);
+  assert.equal(sw.usage.subscriptionTokens, 100);
+  assert.equal(sw.usage.unknownCostTokens, 5);
+  assert.equal(sw.usage.unreported, 1);
+  assert.equal(sw.usage.costKnown, false);
+  assert.deepEqual(sw.waves[0].tasks[0].usage, taskUsage);
+  assert.equal(hydrateSwarm({ ...raw, haltKind: 'bogus' }, '/x').haltKind, undefined);
+  assert.equal(hydrateSwarm({ ...raw, checkpoint: { blob: 'x'.repeat(17000) } }, '/x').checkpoint, undefined);
+  assert.equal(hydrateSwarm({ ...raw, checkpoint: [1, 2] }, '/x').checkpoint, undefined);
+  assert.equal(hydrateSwarm({ ...raw, verification: { status: 'bogus', reason: 'r', by: [] } }, '/x').verification, undefined);
+  assert.deepEqual(hydrateSwarm({ ...raw, sources: ['ok', 7, null] }, '/x').sources, ['ok']);
+  const ours = { ...base, halted: true, waves: [{ index: 1, name: 'W', tasks: [{ id: 't', role: 'builder', title: 'x', status: 'failed', usage: { estimatedCostUsd: 0.01, costBasis: 'estimated' } }] }] };
+  const disk = { ...base, halted: true, haltKind: 'tokens', haltedAt: '2026-12-30T01:00:00Z', verification: { status: 'unverified', reason: 'disk', by: [] }, waves: [{ index: 1, name: 'W', tasks: [{ id: 't', role: 'builder', title: 'x', status: 'failed', usage: { estimatedCostUsd: 0.02, costBasis: 'subscription' } }] }] };
+  mergeMonotonicFacts(ours, disk);
+  assert.equal(ours.haltKind, 'tokens');
+  assert.equal(ours.verification.reason, 'disk');
+  assert.equal(ours.waves[0].tasks[0].usage.costBasis, 'subscription');
+  assert.equal(ours.waves[0].tasks[0].usage.estimatedCostUsd, 0.02);
+});
+
+test('ledgerToday counts outstanding reservations only, skips queen rows and bad numbers', async () => {
+  const { ledgerToday } = await import('../omp-extension/borg/drones.ts');
+  const now = new Date('2026-12-30T15:00:00Z');
+  const at = '2026-12-30T02:00:00';
+  const rows = [
+    JSON.stringify({ kind: 'reserve', id: 'old', at: '2026-12-29T23:00:00', reservedTokens: 999 }),
+    JSON.stringify({ kind: 'call', id: 'c1', at, promptTokens: 10, completionTokens: 5, costUsd: 0.1 }),
+    JSON.stringify({ kind: 'reserve', id: 'out', at, reservedTokens: 40 }),
+    JSON.stringify({ kind: 'reserve', id: 'settled-call', at, reservedTokens: 30 }),
+    JSON.stringify({ kind: 'call', id: 'settled-call', at, promptTokens: 7, completionTokens: 3, costUsd: 0.02 }),
+    JSON.stringify({ kind: 'reserve', id: 'settled-release', at, reservedTokens: 20 }),
+    JSON.stringify({ kind: 'release', id: 'settled-release', at }),
+    JSON.stringify({ kind: 'call', id: 'dup', at, promptTokens: 1, completionTokens: 0, costUsd: 0 }),
+    JSON.stringify({ kind: 'reserve', id: 'dup', at, reservedTokens: 15 }),
+    JSON.stringify({ kind: 'queen', at, queenPromptTokens: 500, queenCompletionTokens: 500, promptTokens: 500 }),
+    '{"kind":"call","id":"neg","at":"2026-12-30T02:00:00","promptTokens":-9,"completionTokens":2,"costUsd":-1}',
+    '{"kind":"call","id":"inf","at":"2026-12-30T02:00:00","promptTokens":1e999,"completionTokens":0,"costUsd":0}',
+    JSON.stringify({ kind: 'reserve', id: 'neg-res', at, reservedTokens: -50 }),
+  ].join('\n');
+  assert.deepEqual(ledgerToday(rows, now), { costUsd: 0.1 + 0.02, promptTokens: 73, completionTokens: 10 });
+});
+
+test('refusal halt kinds and contract status labels', async () => {
+  const { haltKindForRefusal, swarmStatusLabel } = await import('../omp-extension/borg/drones.ts');
+  assert.equal(haltKindForRefusal(sharedStoreRefusal({ ...base, maxCostUsd: 1 })), null); // unmetered: block only, never halt
+  assert.equal(haltKindForRefusal(sharedStoreRefusal({ ...base, maxTokens: 10, usage: { promptTokens: 10, completionTokens: 0, costUsd: 0 } }, { allowUnmeteredDrones: true })), 'tokens');
+  assert.equal(haltKindForRefusal(sharedStoreRefusal({ ...base, maxCostUsd: 0.5, usage: { promptTokens: 0, completionTokens: 0, costUsd: 0.5 } }, { allowUnmeteredDrones: true })), 'cost');
+  assert.equal(haltKindForRefusal(sharedStoreRefusal({ ...base, stopRequested: true })), null);
+  const done = [{ index: 1, name: 'W', tasks: [{ id: 't', role: 'builder', title: 'x', status: 'done' }] }];
+  const open = [{ index: 1, name: 'W', tasks: [{ id: 't', role: 'builder', title: 'x', status: 'pending' }] }];
+  const mk = (over) => ({ ...base, waves: done, ...over });
+  assert.equal(swarmStatusLabel(mk({ active: true, reviewRequired: true })), 'ACTIVE');
+  assert.equal(swarmStatusLabel(mk({ active: false, halted: true, reviewRequired: true })), 'HALTED');
+  assert.equal(swarmStatusLabel(mk({ active: false })), 'COMPLETE');
+  assert.equal(swarmStatusLabel(mk({ active: false, reviewRequired: true, verification: { status: 'verified', reason: '', by: [] } })), 'COMPLETE');
+  assert.equal(swarmStatusLabel(mk({ active: false, reviewRequired: true, verification: { status: 'rejected', reason: 'no', by: ['qa'] } })), 'REJECTED');
+  assert.equal(swarmStatusLabel(mk({ active: false, reviewRequired: true, verification: { status: 'unverified', reason: '', by: [] } })), 'UNVERIFIED');
+  assert.equal(swarmStatusLabel(mk({ active: false, reviewRequired: true })), 'UNVERIFIED');
+  assert.equal(swarmStatusLabel({ ...base, active: false, waves: open, reviewRequired: true }), 'STAGED');
+});
+
+function setupHarness() {
+  const root = mkdtempSync(join(tmpdir(), 'collective-shared-'));
+  const cwd = join(root, 'ws');
+  const swarmDir = join(root, 'index', 'swarms');
+  mkdirSync(cwd, { recursive: true });
+  mkdirSync(swarmDir, { recursive: true });
+  process.env.BORG_SWARM_DIR = swarmDir;
+  const events = {}, commands = {}, entries = [], notices = [];
+  const pi = {
+    setLabel() {}, registerTool() {},
+    on(name, fn) { (events[name] ??= []).push(fn); },
+    registerCommand(name, def) { commands[name] = def; },
+    appendEntry(customType, data) { entries.push({ type: 'custom', customType, data }); },
+    async exec() { return { stdout: '', stderr: '', code: 1 }; },
+  };
+  register(pi);
+  const makeCtx = () => ({
+    cwd,
+    model: { provider: 'antigravity-cli', id: 'gemini-4-neon' },
+    sessionManager: { getBranch: () => entries, getSessionId: () => 'sess-1', getEntries: () => entries },
+    ui: { notify(msg, level = 'info') { notices.push({ msg, level }); } },
+  });
+  const emit = async (name, event, ctx) => {
+    let last;
+    for (const fn of events[name] ?? []) { const r = await fn(event, ctx); if (r !== undefined) last = r; }
+    return last;
+  };
+  const diskFile = () => join(swarmDir, readdirSync(swarmDir).find(x => x.endsWith('.json')));
+  const disk = () => JSON.parse(readFileSync(diskFile(), 'utf8'));
+  const writeDisk = (sw) => writeFileSync(diskFile(), JSON.stringify(sw, null, 2));
+  const spawn = async (ctx, tc, agent = 'scout') => {
+    await emit('tool_call', { toolCallId: tc, toolName: 'task', input: { tasks: [{ agent, task: 'do work' }] } }, ctx);
+    return emit('before_subagent_spawn', { agent, patterns: ['antigravity-cli/gemini-4-hydrogen:low'], parentToolCallId: tc, itemIndex: 0 }, ctx);
+  };
+  return { root, cwd, swarmDir, commands, notices, makeCtx, emit, disk, writeDisk, spawn, cleanup: () => rmSync(root, { recursive: true, force: true }) };
+}
+
+test('a wave finishing with failures halts the mission; status shows it and recover clears the halt', async () => {
+  const t = setupHarness();
+  try {
+    const ctx = t.makeCtx();
+    await t.commands.drones.handler('deploy --concurrency 1 --budget 5 --failures 3 failure wave goal', ctx);
+    const sp = await t.spawn(ctx, 'wf-tc-1');
+    assert.equal(sp?.block, undefined);
+    await t.emit('tool_execution_end', { toolCallId: 'wf-tc-1', toolName: 'task', isError: false, result: { details: { results: [{ index: 0, status: 'failed' }] } } }, ctx);
+    await new Promise(r => setTimeout(r, 60));
+    const sw = t.disk();
+    assert.equal(sw.currentWave, 1);
+    assert.equal(sw.active, false);
+    assert.equal(sw.halted, true);
+    assert.equal(sw.haltKind, 'wave-failed');
+    assert.equal(typeof sw.haltedAt, 'string');
+    assert.match(sw.haltReason, /Wave 1 finished with failed tasks \(w1-gather\)/);
+    assert.match(sw.lastCheckpoint, /Wave 1 finished with failed tasks \(w1-gather\)/);
+    assert.deepEqual({ status: sw.verification.status, by: sw.verification.by }, { status: 'unverified', by: [] });
+    await t.commands.drones.handler('status', ctx);
+    const status = t.notices.at(-1).msg;
+    assert.match(status, /\[HALTED\]/);
+    assert.match(status, /haltKind: wave-failed/);
+    assert.match(status, /verification: unverified/);
+    t.writeDisk({ ...t.disk(), checkpoint: { note: 'runner cp' } });
+    await t.commands.drones.handler('recover', ctx);
+    const rec = t.disk();
+    assert.equal(rec.active, true);
+    assert.equal(rec.halted, false);
+    assert.equal(rec.haltKind ?? null, null);
+    assert.equal(rec.haltedAt ?? null, null);
+    assert.equal(rec.verification, undefined);
+    assert.equal(rec.checkpoint ?? null, null);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test('spending refusal at spawn halts only when no drone of the mission is running', async () => {
+  const t = setupHarness();
+  try {
+    const ctx = t.makeCtx();
+    await t.commands.drones.handler('deploy --concurrency 2 --budget 9 --failures 3 refusal goal', ctx);
+    const sp1 = await t.spawn(ctx, 'rf-tc-1');
+    assert.equal(sp1?.block, undefined);
+    writeFileSync(join(t.root, 'index', 'borg-settings.json'), JSON.stringify({ allowUnmeteredDrones: true }));
+    t.writeDisk({ ...t.disk(), maxTokens: 10, usage: { promptTokens: 10, completionTokens: 0, costUsd: 0 } });
+    const blocked = await t.spawn(ctx, 'rf-tc-2');
+    assert.equal(blocked?.block, true);
+    assert.match(blocked.reason, /token limit/);
+    let sw = t.disk();
+    assert.equal(sw.active, true);
+    assert.equal(sw.halted ?? false, false);
+    assert.equal(sw.haltKind ?? null, null);
+    await t.emit('tool_execution_end', { toolCallId: 'rf-tc-1', toolName: 'task', isError: false, result: { details: { results: [{ index: 0, status: 'completed' }] } } }, ctx);
+    await new Promise(r => setTimeout(r, 30));
+    const blocked2 = await t.spawn(ctx, 'rf-tc-3');
+    assert.equal(blocked2?.block, true);
+    sw = t.disk();
+    assert.equal(sw.active, false);
+    assert.equal(sw.halted, true);
+    assert.equal(sw.haltKind, 'tokens');
+    assert.equal(typeof sw.haltedAt, 'string');
+    assert.equal(sw.verification.status, 'unverified');
+  } finally {
+    t.cleanup();
+  }
+});
+
+test('unmetered refusal at spawn only blocks the spawn; it never halts the mission', async () => {
+  const t = setupHarness();
+  try {
+    const ctx = t.makeCtx();
+    await t.commands.drones.handler('deploy --concurrency 1 --budget 5 --failures 3 unmetered goal', ctx);
+    t.writeDisk({ ...t.disk(), maxCostUsd: 1 });
+    const blocked = await t.spawn(ctx, 'um-tc-1');
+    assert.equal(blocked?.block, true);
+    assert.match(blocked.reason, /do not report usage/);
+    const sw = t.disk();
+    assert.equal(sw.active, true);
+    assert.equal(sw.halted ?? false, false);
+    assert.equal(sw.haltKind ?? null, null);
+    assert.equal(sw.verification, undefined);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test('an OMP write keeps the newer metering of a Python drone, and estimates count as spending', async () => {
+  const { mergeMonotonicFacts, ledgerToday } = await import('../omp-extension/borg/drones.ts');
+  const sw = (task) => ({ waves: [{ index: 1, name: 'w', tasks: [{ id: 'a', role: 'builder', title: 't', status: 'running', ...task }] }] });
+  const ours = sw({ meter: { calls: 1, promptTokens: 10 }, tokenBudget: 100 });
+  mergeMonotonicFacts(ours, sw({ meter: { calls: 3, promptTokens: 30 }, tokenBudget: 200 }));
+  assert.deepEqual(ours.waves[0].tasks[0].meter, { calls: 3, promptTokens: 30 });
+  assert.equal(ours.waves[0].tasks[0].tokenBudget, 200);
+  const row = JSON.stringify({ kind: 'call', id: 'x', at: '2026-12-30T12:00:00Z', estimatedCostUsd: 0.5 });
+  assert.equal(ledgerToday(row, new Date('2026-12-30T13:00:00Z')).costUsd, 0.5);
 });

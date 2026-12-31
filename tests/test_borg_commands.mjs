@@ -899,8 +899,15 @@ test('failed wave tasks never auto-advance', async () => {
     await new Promise(r => setTimeout(r, 60));
     const sw = disk();
     assert.equal(sw.currentWave, 1);
-    assert.equal(sw.halted ?? false, false);
-    assert.match(sw.lastCheckpoint ?? '', /failed tasks; not advancing/);
+    // New contract: a finished wave with failures halts instead of staying active.
+    assert.equal(sw.active, false);
+    assert.equal(sw.halted ?? false, true);
+    assert.equal(sw.haltKind, 'wave-failed');
+    assert.equal(typeof sw.haltedAt, 'string');
+    assert.match(sw.haltReason ?? '', /Wave 1 finished with failed tasks \(w1-gather\)/);
+    assert.match(sw.lastCheckpoint ?? '', /Wave 1 finished with failed tasks \(w1-gather\)/);
+    assert.equal(sw.verification?.status, 'unverified');
+    assert.deepEqual(sw.verification?.by, []);
   } finally {
     t.cleanup();
   }
