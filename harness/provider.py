@@ -197,10 +197,29 @@ class _Link:
                 over, late, failed = threading.Event(), threading.Event(), []
                 began, tries = time.monotonic(), [1]
 
+                def dial(address, timeout, source):
+                    """One lookup, then the full time for each address in turn."""
+                    found, last = socket.getaddrinfo(address[0], address[1], 0, socket.SOCK_STREAM), None
+                    tries[0] = len(found)
+                    for family, kind, proto, _, target in found:
+                        sock = None
+                        try:
+                            sock = socket.socket(family, kind, proto)
+                            sock.settimeout(timeout)
+                            if source:
+                                sock.bind(source)
+                            sock.connect(target)
+                            return sock
+                        except OSError as exc:
+                            last = exc
+                            if sock is not None:
+                                sock.close()
+                    raise last or OSError("the name has no address")
+
+                self._create_connection = dial
+
                 def work():
                     try:
-                        # Each address of the name gets the full time in turn.
-                        tries[0] = len(socket.getaddrinfo(self.host, self.port, 0, socket.SOCK_STREAM))
                         base.connect(self)
                     except BaseException as exc:
                         failed.append(exc)

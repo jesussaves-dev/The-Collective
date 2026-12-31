@@ -138,7 +138,13 @@ def test_every_address_of_a_name_gets_its_turn(endpoint, monkeypatch):
     port = endpoint.server_address[1]
     dead = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (f"192.0.2.{n}", port)) for n in (1, 2, 3)]
     live = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
-    monkeypatch.setattr("socket.getaddrinfo", lambda *a, **k: dead + live)
+    lookups = []
+
+    def lookup(*args, **kwargs):  # slower than one connection may take
+        lookups.append(1)
+        time.sleep(0.25)
+        return dead + live
+    monkeypatch.setattr("socket.getaddrinfo", lookup)
 
     class Slow(socket.socket):
         def connect(self, address):
@@ -150,7 +156,20 @@ def test_every_address_of_a_name_gets_its_turn(endpoint, monkeypatch):
     endpoint.parts = [(0, chunk("reached")), (0, DONE)]
     p = endpoint.provider(timeout=5)
     p.connect_timeout = 0.2
-    assert p.complete(MSG).content == "reached" and len(endpoint.requests) == 1
+    assert p.complete(MSG).content == "reached" and len(endpoint.requests) == len(lookups) == 1
+
+
+def test_time_used_up_while_waiting_for_room_makes_no_call_and_frees_the_room():
+    asked, freed = [], []
+
+    def reserve(*_a):
+        time.sleep(0.3)  # another drone holds the lock
+        return {"ok": True, "id": "r1", "limited": True, "completionTokens": 100, "left": None}
+    brain = SimpleNamespace(queen_meter_reserve=reserve, queen_meter_commit=lambda *a, **k: freed.append((a[3], k)))
+    drone = MeteredProvider(SimpleNamespace(complete=lambda *a, **k: asked.append(1)), brain, None, "s", "t", 1, "x", 0.2)
+    with pytest.raises(BudgetRefused, match="time of this drone"):
+        drone.complete(MSG)
+    assert not asked and freed == [("r1", {"released": True})]
 
 
 def test_a_drone_whose_time_is_up_makes_no_call():

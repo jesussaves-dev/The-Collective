@@ -149,6 +149,10 @@ class MeteredProvider(_PromptEstimate):
         grant = self._reserve(prompt) if self.brain is not None else None
         kwargs = {"max_tokens": grant["completionTokens"]} if grant and grant["limited"] else {}
         left = self.seconds_left()
+        if left is not None and left <= 0:  # used up while waiting for the reservation
+            if grant:
+                self.brain.queen_meter_commit(self.store, self.swarm, self.task, grant["id"], released=True)
+            raise BudgetRefused("time", "drone", "the time of this drone is used up", False)
         if left is not None and hasattr(self.provider, "timeout"):
             # The drone's own time ends the call, whether it is silent or active.
             silence, longest = self._base_limits()
