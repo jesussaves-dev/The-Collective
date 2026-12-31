@@ -436,14 +436,14 @@ class QueenTest(unittest.TestCase):
         self.assertEqual(rc, 3, r)
         self.assertIn("Concurrency cap", r["reason"])
 
-    def test_timeout_settles_cancelled_back_to_pending(self):
+    def test_timeout_is_a_failure(self):
         sid = self.deploy()
         rc, r = self.cli("dispatch", sid, "--agent", "scout", "--task", "SLEEPME", "--timeout", "1")
-        self.assertEqual(rc, 5, r)
-        self.assertEqual(r["outcome"], "cancelled")
+        self.assertEqual(rc, 4, r)
+        self.assertEqual(r["outcome"], "failed")
         t = self.task(self.load(sid), "w1-gather")
-        self.assertEqual(t["status"], "pending")
-        self.assertNotIn("ownerPid", t)
+        self.assertEqual(t["status"], "failed")
+        self.assertEqual(self.load(sid)["failures"], 1)
 
     def test_failed_drone_counts_failure_and_blocks_advance(self):
         sid = self.deploy()

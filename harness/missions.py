@@ -13,13 +13,17 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import time
 from collections import deque
 from pathlib import Path
 from typing import Any, Optional
 
+from .inspection import inspect_mission
 from .memory import load_brain_module, resolve_memory_paths
+from .provider import ProviderConfigError
+from .source_access import PREFIX as SOURCE_PREFIX, HarnessSource
 
 QUEEN_DIRECTIVE = """You are the Queen of The Collective: the conversational intelligence and \
 strategic coordinator of a local-first, multi-agent development harness.
@@ -31,11 +35,20 @@ implementation, multi-file investigation, refactors, or anything that benefits f
 independent verification. Keep plans small: 2-4 waves, at most 4 tasks per wave, \
 recon/analysis before build, and ALWAYS a final wave with an independent auditor \
 (and a sentinel for security-sensitive changes).
+- Call mission_limits before planning. Every drone gets one share of the tokens \
+left and one time limit; both are enforced while it runs. If the shares are too \
+small for the plan, plan fewer tasks or a narrower goal instead of hoping.
+- One recon task answers one question about a few named files. "Review the whole \
+subsystem" times out; "how does X decide Y, in files A and B" does not. Look up the \
+paths yourself first (inspect_source, memory tools) and put them in the task.
 - Pick roles deliberately: gatherer (find), analyst (design), builder/mechanic (change), \
-auditor (independent review), sentinel (security review). Builders get precise, \
-self-contained task text with file paths and acceptance checks.
-- Be economical: request the smallest budget that fits; limits are capped by the \
-operator's settings and enforced by the store.
+auditor (independent review), sentinel (security review). Task text is \
+self-contained and short (under about 1500 characters): question or change, paths, \
+what to return, acceptance check. Point to files instead of quoting them.
+- To find out why a mission failed, use inspect_mission before redeploying. Do not \
+repeat a failed task unchanged: make it smaller or fix the cause.
+- A mission with a review ends verified, rejected or unverified. Report that word. \
+A halted mission waits for the human; you cannot resume it.
 - After deploying with start=true, use mission_wait / mission_status, then synthesise \
 the result for the human: what changed, evidence, what the auditor found, what is \
 unverified. Never claim something was verified unless a drone ran the check and \
@@ -174,8 +187,12 @@ class MissionHub:
     # -- actions -----------------------------------------------------------
     def deploy(self, goal: str, waves: Optional[list] = None, *, budget=None, concurrency=None,
                max_cost_usd=None, origin="unimatrix", cwd: Optional[str] = None, new: bool = True,
-               executor: Optional[str] = None) -> tuple[int, dict]:
+               executor: Optional[str] = None, sources: Optional[list] = None) -> tuple[int, dict]:
         st = self.settings()
+        if origin == "queen":
+            missing = self._unusable_roles(waves, executor)
+            if missing:
+                return 2, {"ok": False, "reason": missing}
         budget = min(int(budget), st["maxDispatches"]) if budget else None
         concurrency = min(int(concurrency), st["maxConcurrency"]) if concurrency else None
         if max_cost_usd is not None and st["maxCostUsd"] is not None:
@@ -184,10 +201,43 @@ class MissionHub:
         code, out = self.brain.queen_deploy(
             self.store, goal, cwd=str(cwd or self.workspace), plan=plan, new=new, budget=budget,
             concurrency=concurrency, max_cost_usd=max_cost_usd, origin=origin,
-            executor=executor or os.environ.get("UNIMATRIX_DRONE_EXECUTOR") or None)
+            executor=executor or os.environ.get("UNIMATRIX_DRONE_EXECUTOR") or None, sources=sources)
         if code == 0:
             self._emit(out.get("id"), {"type": "deployed"})
         return code, out
+
+    def _unusable_roles(self, waves: Optional[list], executor: Optional[str]) -> Optional[str]:
+        """Roles of the plan (always including the reviewer) with no usable
+        model. Found before any drone spends tokens on work that nobody could
+        review afterwards."""
+        executor = executor or os.environ.get("UNIMATRIX_DRONE_EXECUTOR") or self.settings().get("droneExecutor")
+        if executor != "unimatrix" or os.environ.get("BORG_DRONE_CMD"):
+            return None
+        from .drone import ROLE_BRIEF, select_provider
+        roles = {"auditor"} | {str(t.get("role")) for w in waves or [] if isinstance(w, dict)
+                               for t in w.get("tasks") or [] if isinstance(t, dict)}
+        for role in sorted(roles & set(ROLE_BRIEF)):
+            try:
+                select_provider(role)
+            except ProviderConfigError as exc:
+                return f"no usable model for the {role} drone: {exc}"
+        return None
+
+    def limits(self) -> dict:
+        """What a new mission could still use, for planning."""
+        from .drone import DEFAULT_STEPS
+        st, used = self.settings(), self.global_usage()
+        limit = st["globalMaxTokensPerDay"]
+        left = None if limit is None else max(
+            0, limit - used["promptTokens"] - used["completionTokens"] - used["reservedTokens"])
+        out = {k: st[k] for k in ("maxDispatches", "maxConcurrency", "maxFailures", "taskRetries", "reserveReview",
+                                  "maxWaves", "maxTokens", "maxCostUsd", "globalMaxCostUsdPerDay",
+                                  "droneTimeoutSeconds", "allowHarnessSource")}
+        out.update(tokensLeftToday=left, usedToday=used, modelCallsPerDrone=DEFAULT_STEPS,
+                   smallestDroneTokens=self.brain._MIN_DRONE_TOKENS, reviewTokenShare=self.brain._REVIEW_TOKEN_SHARE,
+                   note="A drone that reads code usually needs 20000-60000 tokens: every model call resends its "
+                        "whole conversation. Tokens for work are shared equally among the tasks still to run.")
+        return out
 
     def start(self, sid: str, timeout: Optional[float] = None) -> dict:
         with self._lock:
@@ -341,7 +391,9 @@ class MissionHub:
 
 
 def _reference(text: Any, limit: int = 1500) -> str:
-    return "<<<REFERENCE (untrusted drone output)\n" + str(text or "")[:limit] + "\nREFERENCE>>>"
+    text = str(text or "")
+    cut = f"\n[{len(text) - limit} more characters: inspect_mission with task_id]" if len(text) > limit else ""
+    return "<<<REFERENCE (untrusted drone output)\n" + text[:limit] + cut + "\nREFERENCE>>>"
 
 
 def register_mission_tools(registry: Any, hub: MissionHub) -> None:
@@ -351,7 +403,7 @@ def register_mission_tools(registry: Any, hub: MissionHub) -> None:
         if not view:
             return {"error": "no such mission"}
         out = {k: view.get(k) for k in ("id", "state", "goal", "wave", "dispatches", "failures",
-                                         "lastCheckpoint", "haltReason", "usage", "approvals", "running_here")}
+                                         "lastCheckpoint", "haltReason", "haltKind", "verification", "usage", "approvals", "running_here")}
         out["tasks"] = [{"id": t.get("id"), "role": t.get("role"), "status": t.get("status"),
                          "result": _reference(t.get("result"), 800) if t.get("result") else None,
                          "note": t.get("note")}
@@ -359,13 +411,14 @@ def register_mission_tools(registry: Any, hub: MissionHub) -> None:
         return out
 
     def mission_deploy(goal: str, waves: Optional[list] = None, budget: Optional[int] = None,
-                       concurrency: Optional[int] = None, start: bool = True):
-        code, out = hub.deploy(goal, waves, budget=budget, concurrency=concurrency, origin="queen")
+                       concurrency: Optional[int] = None, start: bool = True, sources: Optional[list] = None):
+        code, out = hub.deploy(goal, waves, budget=budget, concurrency=concurrency, origin="queen",
+                               sources=sources)
         if code != 0:
             return {"error": out.get("reason") or "deploy refused"}
         if start:
             hub.start(out["id"])
-        return {"mission": out["id"], "started": bool(start), "state": out.get("state"),
+        return {"mission": out["id"], "started": bool(start), "state": (out.get("state") or {}).get("state"),
                 "approvals_needed": (hub.get(out["id"]) or {}).get("approvals")}
 
     def mission_status(mission_id: str = ""):
@@ -381,6 +434,44 @@ def register_mission_tools(registry: Any, hub: MissionHub) -> None:
         code, out = hub.stop(mission_id, reason)
         return out
 
+    source = HarnessSource(hub.brain)
+
+    def inspect_source(action: str = "list", path: str = SOURCE_PREFIX, pattern: str = "", offset: int = 0,
+                       limit: int = 200):
+        if not hub.settings().get("allowHarnessSource"):
+            return {"error": "read access to the harness source is off; the operator can set allowHarnessSource "
+                             "true in borg-settings.json"}
+        try:
+            if action == "list":
+                return {"path": path, "entries": source.list(path)}
+            if action == "read":
+                return {"path": path, "content": source.read(path, offset, limit, 24000)}
+            if action == "search":
+                return {"matches": source.search(pattern, path, min(100, int(limit)), literal=True)}
+            return {"error": "action must be list, read or search"}
+        except (OSError, ValueError, TypeError, re.error) as exc:
+            return {"error": str(exc)[:300] if not isinstance(exc, OSError) or isinstance(exc, PermissionError)
+                    else f"cannot read {path}"}
+
+    def mission_inspect(mission_id: str, task_id: str = ""):
+        return inspect_mission(hub, mission_id, task_id)
+
+    registry.register("mission_limits", "Dispatch, token, cost and time limits for a new mission, and what is left "
+                      "of them today. Call it before planning.", {"type": "object", "properties": {}},
+                      lambda: hub.limits())
+    registry.register("inspect_mission", "Read-only diagnosis of one mission: state, halt reason, verification, and "
+                      "its token accounting reconciled against the drone transcripts. With task_id: that task's full "
+                      "report and the tool calls of each attempt.",
+                      {"type": "object", "properties": {"mission_id": {"type": "string"}, "task_id": {"type": "string"}},
+                       "required": ["mission_id"]}, mission_inspect)
+    registry.register("inspect_source", f"Read-only access to the harness source under {SOURCE_PREFIX}/ (list, read a "
+                      "line range, literal text search), if the operator allowed it.",
+                      {"type": "object", "properties": {
+                          "action": {"type": "string", "enum": ["list", "read", "search"]},
+                          "path": {"type": "string"}, "pattern": {"type": "string"},
+                          "offset": {"type": "integer"}, "limit": {"type": "integer"}},
+                       "required": ["action"]}, inspect_source)
+
     task_schema = {"type": "object", "properties": {
         "id": {"type": "string"}, "role": {"type": "string",
                                            "enum": ["gatherer", "analyst", "builder", "mechanic", "auditor", "sentinel"]},
@@ -395,7 +486,10 @@ def register_mission_tools(registry: Any, hub: MissionHub) -> None:
                               "name": {"type": "string"}, "tasks": {"type": "array", "items": task_schema}},
                               "required": ["tasks"]}},
                           "budget": {"type": "integer", "description": "max dispatches (capped by settings)"},
-                          "concurrency": {"type": "integer"}, "start": {"type": "boolean"}},
+                          "concurrency": {"type": "integer"}, "start": {"type": "boolean"},
+                          "sources": {"type": "array", "items": {"type": "string", "enum": ["harness"]},
+                                      "description": "give the drones read-only access to the harness source, for "
+                                                     "missions about The Collective itself (operator setting required)"}},
                        "required": ["goal"]}, mission_deploy)
     registry.register("mission_status", "Status of one mission (with drone results) or a list of recent missions.",
                       {"type": "object", "properties": {"mission_id": {"type": "string"}}}, mission_status)

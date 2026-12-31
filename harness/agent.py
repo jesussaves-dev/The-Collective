@@ -577,6 +577,7 @@ def run_agent(
     reserve_steps: int = 2,
     on_progress: Optional[Callable[[dict], None]] = None,
     system_prompt: Optional[str] = None,
+    wrap_up_fn: Optional[Callable[[], Optional[str]]] = None,
 ) -> str:
     """Run one user turn to completion; return the final assistant text.
 
@@ -598,6 +599,9 @@ def run_agent(
     :class:`StepBudgetExhausted` is raised instead of failing: the
     turn is continuable via ``append_user=False``, which injects a
     directive listing completed operations that must not be repeated.
+    ``wrap_up_fn`` (optional) is asked before every provider call; once
+    it returns a reason (time or tokens running out), the turn enters
+    the same tools-disabled final-report phase early.
     ``on_progress`` (optional) receives
     ``{"step", "max_steps", "phase"}`` dicts (start/provider/reserve/
     checkpoint/done) for live budget display.
@@ -635,7 +639,7 @@ def run_agent(
             cancel_event=cancel_event, context_fn=context_fn,
             verify_context_fn=verify_context_fn, append_user=append_user,
             reserve_steps=reserve_steps, on_progress=on_progress,
-            system_prompt=system_prompt,
+            system_prompt=system_prompt, wrap_up_fn=wrap_up_fn,
         )
 
     lock_fn = getattr(store, "turn_lock", None)
@@ -745,6 +749,7 @@ def _run_agent_turn(
     reserve_steps: int = 2,
     on_progress: Optional[Callable[[dict], None]] = None,
     system_prompt: Optional[str] = None,
+    wrap_up_fn: Optional[Callable[[], Optional[str]]] = None,
 ) -> str:
     """Turn body; see ``run_agent`` for the public contract."""
     if max_steps < 1:
@@ -855,6 +860,7 @@ def _run_agent_turn(
                   "then give your final report."
             )
     progress(0, "start")
+    wrap_reason: Optional[str] = None
 
     for step in range(1, max_steps + 1):
         if _is_cancelled(cancel_event):
@@ -862,7 +868,10 @@ def _run_agent_turn(
                 f"agent cancelled before provider call step={step} "
                 f"(session={session_id})"
             )
-        in_reserve = effective_reserve > 0 and step > max_steps - effective_reserve
+        if wrap_reason is None and wrap_up_fn is not None:
+            wrap_reason = wrap_up_fn()
+        in_reserve = bool(wrap_reason) or (
+            effective_reserve > 0 and step > max_steps - effective_reserve)
         messages = build_messages(store.load(session_id),
                                   serve_owned_recall=recall_fn is not None)
         if system_prompt:
@@ -874,9 +883,10 @@ def _run_agent_turn(
                 {"role": "system", "content": resume_directive}]
             resume_directive = None
         if in_reserve:
+            why = (f"Budget reserve: {wrap_reason}" if wrap_reason else
+                   f"Step budget reserve: {max_steps - step + 1} provider call(s) remain")
             messages = messages + [{"role": "system", "content": (
-                f"Step budget reserve: {max_steps - step + 1} provider "
-                "call(s) remain and tools are disabled. Produce your "
+                f"{why} and tools are disabled. Produce your "
                 "final report now: completed work, evidence found, "
                 "and anything still outstanding."
             )}]

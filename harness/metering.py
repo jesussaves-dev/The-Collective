@@ -1,0 +1,170 @@
+"""Admission control for a drone's provider calls.
+
+``MeteredProvider`` wraps a provider for one bound mission task. Before each
+call it reserves the call's worst case in the shared usage ledger
+(``brain.queen_meter_reserve``), so concurrent drones cannot jointly pass a
+limit that each of them alone would respect; afterwards it commits what the
+provider reported. A call that may have been processed but whose usage is
+unknown (timeout, 5xx, a killed drone) keeps its reservation.
+
+The prompt size is an estimate until the provider reports it: one token per
+three bytes for the first call, then the last reported size plus the bytes
+added since. What a limit can still be passed by is the error of that
+estimate for the calls in flight.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from typing import Any, Optional
+
+from .agent import _normalize_response
+from .provider import DEFAULT_BASE_URL, ProviderError
+
+MAX_COMPLETION = 8192
+REPORT_TOKENS = 1536        # kept free for the final report
+WAIT_FOR_ROOM = 30.0        # seconds to wait for calls of other drones to settle
+
+
+class BudgetRefused(Exception):
+    """A provider call was refused before it was made."""
+
+    def __init__(self, kind: str, scope: str, reason: str, wait: bool = False):
+        super().__init__(reason)
+        self.kind, self.scope, self.wait = kind, scope, wait
+
+
+def billing_name(provider: Any, label: Optional[str]) -> Optional[str]:
+    """The provider name a cost basis is looked up by."""
+    if getattr(provider, "base_url", None) == DEFAULT_BASE_URL:
+        return "opencode-go"
+    return (label or "").split("/")[0] or None
+
+
+class MeteredProvider:
+    """``brain`` may be None for an ad-hoc drone without a mission: then only
+    the deadline is enforced."""
+
+    def __init__(self, provider: Any, brain=None, store=None, swarm: Optional[str] = None,
+                 task: Optional[str] = None, attempt: int = 0, label: Optional[str] = None,
+                 timeout_seconds: Optional[float] = None):
+        self.provider = provider
+        self.brain, self.store, self.swarm, self.task, self.attempt = brain, store, swarm, task, attempt
+        self.label = label
+        self.started = time.monotonic()
+        self.timeout_seconds = timeout_seconds
+        self.left: Optional[int] = None      # tokens this drone may still use
+        self.budget: Optional[int] = None
+        self._last_prompt = self._last_bytes = 0
+        self._slowest = 0.0
+
+    def __getattr__(self, name):
+        return getattr(self.provider, name)
+
+    def seconds_left(self) -> Optional[float]:
+        if self.timeout_seconds is None:
+            return None
+        return self.timeout_seconds - (time.monotonic() - self.started)
+
+    def wrap_up(self) -> Optional[str]:
+        """Why the drone must report now instead of using more tools."""
+        left = self.seconds_left()
+        if left is not None and left < max(self.timeout_seconds * 0.25, self._slowest * 1.5 + 5):
+            return f"about {max(0, int(left))} s remain before this drone is stopped"
+        if self.left is not None and self._last_prompt and self.left < 2 * self._last_prompt + 2 * REPORT_TOKENS:
+            return f"about {self.left} tokens of this drone's budget remain"
+        return None
+
+    def tool_output_chars(self, default: int) -> int:
+        """Largest tool output that still leaves room to report on it."""
+        if self.left is None:
+            return default
+        return max(1500, min(default, self.left - 2 * self._last_prompt - REPORT_TOKENS))
+
+    def _estimate(self, size: int) -> int:
+        if not self._last_prompt:
+            return size // 3 + 1
+        delta = size - self._last_bytes
+        return max(1, self._last_prompt + (delta // 3 if delta > 0 else delta // 5))
+
+    def _reserve(self, prompt: int) -> dict:
+        """Room held by other drones' calls is worth waiting for, and never a
+        reason to halt the mission: the calls end."""
+        until = time.monotonic() + WAIT_FOR_ROOM if self.timeout_seconds is None else None
+        while True:
+            r = self.brain.queen_meter_reserve(self.store, self.swarm, self.task, self.attempt, prompt, MAX_COMPLETION,
+                                               billing_name(self.provider, self.label),
+                                               getattr(self.provider, "model", None))
+            if r["ok"]:
+                return r
+            left = self.seconds_left()
+            if not r["wait"] or (until is not None and time.monotonic() >= until) or (left is not None and left < 5):
+                raise BudgetRefused(r["kind"], r["scope"], r["reason"], r["wait"])
+            time.sleep(0.25)
+
+    def complete(self, messages: list, tools: Optional[list] = None):
+        size = len(json.dumps([messages, tools or []]).encode("utf-8"))
+        prompt = self._estimate(size)
+        grant = self._reserve(prompt) if self.brain is not None else None
+        kwargs = {"max_tokens": grant["completionTokens"]} if grant and grant["limited"] else {}
+        left = self.seconds_left()
+        if left is not None and hasattr(self.provider, "timeout"):
+            self.provider.timeout = max(1.0, min(self._base_timeout(), left - 2))
+        began = time.monotonic()
+        try:
+            response = self.provider.complete(messages, tools=tools, **kwargs)
+        except ProviderError as exc:
+            # Certain not to have been processed: give the tokens back.
+            if grant and (exc.kind == "connect" or (exc.status is not None and 400 <= exc.status < 500)):
+                self.brain.queen_meter_commit(self.store, self.swarm, self.task, grant["id"], released=True)
+            raise
+        self._slowest = max(self._slowest, time.monotonic() - began)
+        _content, _calls, usage, telemetry = _normalize_response(response)
+        tel, use = telemetry or {}, usage or {}
+        p = tel.get("prompt_tokens", use.get("prompt_tokens", use.get("input_tokens")))
+        c = tel.get("completion_tokens", use.get("completion_tokens", use.get("output_tokens")))
+        p = p if isinstance(p, int) else None
+        c = c if isinstance(c, int) else None
+        if p is not None:
+            self._last_prompt, self._last_bytes = p, size
+        if grant:
+            if p is not None or c is not None:
+                # A figure the provider left out counts at its reserved size.
+                p = prompt if p is None else p
+                c = grant["completionTokens"] if c is None else c
+                self.brain.queen_meter_commit(
+                    self.store, self.swarm, self.task, grant["id"], p, c, tel.get("cost"),
+                    billing_name(self.provider, self.label), tel.get("model") or getattr(self.provider, "model", None))
+                spent = p + c
+            else:  # usage not reported: the reservation stands
+                spent = prompt + grant["completionTokens"]
+            if grant["left"] is not None:
+                self.left = grant["left"] - spent
+        return response
+
+    def _base_timeout(self) -> float:
+        if not hasattr(self, "_timeout0"):
+            self._timeout0 = float(self.provider.timeout)
+        return self._timeout0
+
+
+class RecordingProvider:
+    """The conversational Queen's provider: its usage is recorded in the same
+    ledger, apart from the drones' and outside their limits."""
+
+    def __init__(self, provider: Any, brain, store):
+        self.provider, self.brain, self.store = provider, brain, store
+
+    def __getattr__(self, name):
+        return getattr(self.provider, name)
+
+    def complete(self, messages: list, tools: Optional[list] = None):
+        response = self.provider.complete(messages, tools=tools)
+        _content, _calls, usage, telemetry = _normalize_response(response)
+        tel, use = telemetry or {}, usage or {}
+        self.brain.record_queen_usage(
+            self.store, tel.get("prompt_tokens", use.get("prompt_tokens")),
+            tel.get("completion_tokens", use.get("completion_tokens")),
+            tel.get("model") or getattr(self.provider, "model", None))
+        return response

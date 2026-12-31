@@ -24,8 +24,12 @@ actual operation (never on the mission text):
 
 Results are written to the ``--result`` JSON file the Queen reads:
 summary, model/provider label and token/cost usage as reported by the
-provider (never estimated). Exit codes: 0 done, 1 failed, 2 configuration
-error, 75 blocked pending human approval.
+provider. Exit codes: 0 done, 1 failed, 2 configuration error, 75 blocked
+pending human approval, 76 a mission or daily limit was reached.
+
+Every provider call is admitted by the shared usage ledger first (see
+``metering``), and a drone that runs low on time or tokens is told to report
+while it still can.
 """
 
 from __future__ import annotations
@@ -34,6 +38,7 @@ import argparse
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -46,14 +51,17 @@ from . import router
 from . import sandbox
 from .agent import AgentError, StepBudgetExhausted, run_agent
 from .memory import SharedMemoryClient, load_brain_module, register_collective_tools, resolve_memory_paths
+from .metering import BudgetRefused, MeteredProvider, billing_name
 from .provider import ProviderConfigError, ProviderError
 from .sessions import SessionStore
+from .source_access import PREFIX as SOURCE_PREFIX, HarnessSource
 from .tools import ToolRegistry
 
-EXIT_DONE, EXIT_FAILED, EXIT_CONFIG, EXIT_BLOCKED = 0, 1, 2, 75
+EXIT_DONE, EXIT_FAILED, EXIT_CONFIG, EXIT_BLOCKED, EXIT_LIMIT = 0, 1, 2, 75, 76
 MAX_READ = 64 * 1024
 MAX_OUTPUT = 12 * 1024
 MAX_WRITE = 512 * 1024
+MAX_SUMMARY = 12000  # what the mission store keeps of one report
 DEFAULT_STEPS = {"gatherer": 16, "analyst": 16, "auditor": 20, "sentinel": 20,
                  "builder": 32, "mechanic": 24, "queen": 16}
 SECRET_FILE = re.compile(r"(^|/)(\.env(\..*)?|.*\.pem|.*\.key|id_(rsa|ed25519|ecdsa)(\.pub)?|\.netrc|\.pgpass|"
@@ -73,7 +81,17 @@ ROLE_BRIEF = {
 }
 
 
-def system_prompt(role: str, cwd: str) -> str:
+def limits_text(steps: int, timeout_seconds: Optional[float], tokens: Optional[int]) -> str:
+    parts = [f"{steps} model calls"]
+    if timeout_seconds:
+        parts.append(f"{int(timeout_seconds)} s in total, commands included")
+    if tokens:
+        parts.append(f"{tokens} tokens; every call resends the whole conversation, so read narrow ranges")
+    return ("\nYour limits: " + "; ".join(parts) + ". Search before you read, answer the question you were given, and "
+            "report before a limit stops you: a partial report with its gaps named is useful, no report is a failure.")
+
+
+def system_prompt(role: str, cwd: str, extra: str = "") -> str:
     return (
         f"{ROLE_BRIEF.get(role, ROLE_BRIEF['builder'])}\n"
         f"You are one drone of The Collective working in {cwd}. Use tools; do not guess file contents.\n"
@@ -83,6 +101,7 @@ def system_prompt(role: str, cwd: str) -> str:
         "refused, do not try to work around it; stop and report what you needed. Never print or copy "
         "credentials. Finish with a short factual summary: what you changed or found, evidence (paths, "
         "test results) and anything left undone."
+        + extra
     )
 
 
@@ -90,6 +109,10 @@ class DroneBlocked(Exception):
     def __init__(self, reasons):
         super().__init__(", ".join(reasons))
         self.reasons = list(reasons)
+
+
+class DroneTerminated(BaseException):
+    """SIGTERM from the Queen (timeout, stop): leave a partial report."""
 
 
 class DroneContext:
@@ -111,6 +134,11 @@ class DroneContext:
         self.tool_calls = 0
         self.approvals_spent: list = []
         self.blocked_command: Optional[str] = None
+        self.source: Optional[HarnessSource] = None      # granted by operator and mission
+        self.meter: Optional[MeteredProvider] = None
+
+    def output_limit(self, default: int) -> int:
+        return self.meter.tool_output_chars(default) if self.meter else default
 
     # -- path confinement -------------------------------------------------
     def resolve(self, raw: str, *, write: bool = False) -> Path:
@@ -172,6 +200,22 @@ def _child_env() -> dict:
     return env
 
 
+# Matches a real header, not source code that spells out this pattern.
+_KEY_HEADER = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+
+
+def _in_private_key(lines: list) -> list:
+    """For each line whether it is part of a private key block. A slice of
+    one carries no header the scanner could recognise."""
+    out, inside = [], False
+    for line in lines:
+        inside = inside or bool(_KEY_HEADER.search(line))
+        out.append(inside)
+        if "-----END" in line:
+            inside = False
+    return out
+
+
 def register_drone_tools(registry: ToolRegistry, ctx: DroneContext) -> None:
     def tool(name, description, props, required, fn):
         def wrapped(**kw):
@@ -187,6 +231,8 @@ def register_drone_tools(registry: ToolRegistry, ctx: DroneContext) -> None:
                           {"type": "object", "properties": props, "required": required}, wrapped)
 
     def list_dir(path: str = "."):
+        if ctx.source and ctx.source.owns(path):
+            return json.dumps({"path": path, "entries": ctx.source.list(path)})
         target = ctx.resolve(path)
         if not target.is_dir():
             raise ValueError(f"not a directory: {path}")
@@ -198,6 +244,9 @@ def register_drone_tools(registry: ToolRegistry, ctx: DroneContext) -> None:
         return json.dumps({"path": path, "entries": entries})
 
     def read_file(path: str, offset: int = 0, limit: int = 400):
+        cap = ctx.output_limit(MAX_READ)
+        if ctx.source and ctx.source.owns(path):
+            return ctx.source.read(path, offset, limit, cap)
         target = ctx.resolve(path)
         data = target.read_bytes()[: 4 * MAX_READ]
         if b"\x00" in data[:4096]:
@@ -205,31 +254,42 @@ def register_drone_tools(registry: ToolRegistry, ctx: DroneContext) -> None:
         lines = data.decode("utf-8", errors="replace").splitlines()
         offset = max(0, int(offset))
         limit = max(1, min(2000, int(limit)))
+        if any(_in_private_key(lines)[offset:offset + limit]):
+            return f"[contents of {path} withheld: part of a private key]"
         chunk = "\n".join(f"{i + 1}: {line}" for i, line in enumerate(lines[offset:offset + limit], start=offset))
-        return ctx.scrub(chunk[:MAX_READ], f"contents of {path}") + (
+        cut = f"\n[cut at {cap} characters; read a smaller range]" if len(chunk) > cap else ""
+        return ctx.scrub(chunk[:cap], f"contents of {path}") + cut + (
             f"\n[{len(lines) - offset - limit} more lines]" if len(lines) > offset + limit else "")
 
     def search_text(pattern: str, path: str = ".", max_results: int = 50):
+        if ctx.source and ctx.source.owns(path):
+            return ctx.source.search(pattern, path, max_results)
         rx = re.compile(pattern)
         root = ctx.resolve(path)
-        out = []
+        out, skipped = [], []
         files = [root] if root.is_file() else (p for p in root.rglob("*") if p.is_file())
         for f in files:
             rel = f.relative_to(ctx.cwd).as_posix()
             if set(rel.split("/")) & set(PROTECTED_DIRS) or SECRET_FILE.search(rel) or "node_modules" in rel:
                 continue
             try:
+                ctx.resolve(str(f))  # a link may lead out of the workspace
                 if f.stat().st_size > 2 * MAX_READ:
                     continue
                 text = f.read_text(encoding="utf-8")
             except (OSError, UnicodeError):
                 continue
-            for n, line in enumerate(text.splitlines(), 1):
-                if rx.search(line):
+            lines = text.splitlines()
+            secret = _in_private_key(lines)
+            if any(secret):
+                skipped.append(rel)
+            for n, line in enumerate(lines, 1):
+                if not secret[n - 1] and rx.search(line):
                     out.append(f"{rel}:{n}: {line[:200]}")
                     if len(out) >= max(1, min(200, int(max_results))):
                         return ctx.scrub("\n".join(out), "search results")
-        return ctx.scrub("\n".join(out) or "(no matches)", "search results")
+        note = f"\n[private key lines not searched in: {', '.join(skipped[:10])}]" if skipped else ""
+        return ctx.scrub(("\n".join(out) or "(no matches)") + note, "search results")
 
     def run_command(command: str, timeout_seconds: int = 300):
         mode, backend = sandbox.mode_for(ctx.sandbox_setting)
@@ -239,6 +299,9 @@ def register_drone_tools(registry: ToolRegistry, ctx: DroneContext) -> None:
                 "namespaces) on this host. Use the file tools, or the operator can set "
                 "droneSandbox to \"off\" in borg-settings.json to run unsandboxed.")})
         timeout_seconds = max(5, min(1800, int(timeout_seconds)))
+        left = ctx.meter.seconds_left() if ctx.meter else None
+        if left is not None:  # leave time to report on the command
+            timeout_seconds = max(1, min(timeout_seconds, int(left - ctx.meter.timeout_seconds * 0.2)))
         if mode == "sandbox":
             try:
                 argv, env = sandbox.build(backend, command, ctx.cwd, ctx.hidden_paths(), _child_env())
@@ -261,9 +324,11 @@ def register_drone_tools(registry: ToolRegistry, ctx: DroneContext) -> None:
             return json.dumps({"exit": None, "error": f"timed out after {timeout_seconds}s"})
         proc = type("Done", (), {"returncode": rc, "stdout": so or b"", "stderr": se or b""})
         out = (proc.stdout + b"\n" + proc.stderr).decode("utf-8", errors="replace")
-        if len(out) > MAX_OUTPUT:
-            out = out[: MAX_OUTPUT // 2] + "\n[... truncated ...]\n" + out[-MAX_OUTPUT // 2:]
-        return json.dumps({"exit": proc.returncode, "output": ctx.scrub(out, "command output")})
+        cap = ctx.output_limit(MAX_OUTPUT)
+        out = ctx.scrub(out, "command output")  # before the cut, which could split a credential
+        if len(out) > cap:
+            out = out[: cap // 2] + "\n[... truncated ...]\n" + out[-(cap // 2):]
+        return json.dumps({"exit": proc.returncode, "output": out})
 
     tool("list_dir", "List a directory inside the workspace.",
          {"path": {"type": "string"}}, [], list_dir)
@@ -362,12 +427,30 @@ def select_provider(role: str, transport=None):
     return provider, label
 
 
+def partial_report(events, why: str, scrub=lambda text, _what: text) -> str:
+    """What is known of a drone that never wrote its report: its last words
+    and the operations it completed."""
+    said, ops = "", []
+    for ev in events or []:
+        if isinstance(ev, dict) and ev.get("type") == "assistant":
+            said = str(ev.get("content") or "").strip() or said
+            for c in ev.get("tool_calls") or []:
+                if isinstance(c, dict):
+                    ops.append(f"{c.get('name')}({scrub(str(c.get('arguments')), 'arguments')[:120]})")
+    out = f"INCOMPLETE: {why}. No final report was written."
+    if ops:
+        out += f"\nTool calls made ({len(ops)}, last 15): " + "; ".join(ops[-15:])
+    if said:
+        out += f"\nLast message: {scrub(said, 'last message')[:3000]}"
+    return out
+
+
 def write_result(path: Optional[str], payload: dict) -> None:
     if not path:
         return
     tmp = f"{path}.tmp"
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(payload, f)
+        json.dump(payload, f, ensure_ascii=False)
     os.replace(tmp, path)
 
 
@@ -375,7 +458,7 @@ def run_drone(prompt_text: str, role: str, cwd: Path, *, store: Optional[Path] =
               swarm: Optional[str] = None, task: Optional[str] = None, result_path: Optional[str] = None,
               root: Optional[Path] = None, transport=None, max_steps: Optional[int] = None,
               provider=None, label: Optional[str] = None, vault: Optional[Path] = None,
-              db: Optional[Path] = None) -> int:
+              db: Optional[Path] = None, attempt: int = 0, timeout_seconds: Optional[float] = None) -> int:
     brain = load_brain_module()
     role = role if role in ROLE_BRIEF else "builder"
     root = Path(root or os.environ.get("UNIMATRIX_ROOT") or Path(__file__).resolve().parent.parent)
@@ -383,13 +466,19 @@ def run_drone(prompt_text: str, role: str, cwd: Path, *, store: Optional[Path] =
     vault = Path(ex_vault) if ex_vault else Path(mem_root) / "vault"
     db = Path(ex_db) if ex_db else Path(mem_root) / "index" / "brain.db"
     sandbox_setting = None
+    settings, record = {}, {}
     if store:
         try:
-            sandbox_setting = brain.borg_settings(Path(store)).get("droneSandbox")
+            settings = brain.borg_settings(Path(store))
+            sandbox_setting = settings.get("droneSandbox")
         except Exception:  # settings are advisory; "auto" is the safe default
             sandbox_setting = None
+        record = (brain._load_swarm(Path(store), swarm) if swarm else None) or {}
     ctx = DroneContext(brain, Path(cwd), role, Path(store) if store else None, swarm,
                        protected_roots=[vault, db.parent], task=task, sandbox_setting=sandbox_setting)
+    # Both must agree, checked again now: the operator may have withdrawn it.
+    if settings.get("allowHarnessSource") is True and "harness" in (record.get("sources") or []):
+        ctx.source = HarnessSource(brain)
     registry = ToolRegistry()
     register_drone_tools(registry, ctx)
     if vault.is_dir():
@@ -417,25 +506,56 @@ def run_drone(prompt_text: str, role: str, cwd: Path, *, store: Optional[Path] =
     # OpenCode Go requires the same opaque conversation header as chat.
     from .cli import _conversation_id
     provider.session_header = _conversation_id(sessions_root, sid)
-    final, status = "", EXIT_DONE
+    bound = next((t for w in record.get("waves") or [] for t in w.get("tasks") or []
+                  if t.get("id") == task and t.get("status") == "running"), None)
+    if swarm and task and store and bound is None:
+        # Orphaned before its first call: nobody would account for it.
+        write_result(result_path, {"summary": "this drone's task is not running", "executor": "unimatrix"})
+        return EXIT_CONFIG
+    metered = MeteredProvider(provider, brain if bound else None, Path(store) if store else None, swarm, task,
+                              attempt or (bound or {}).get("attempts") or 0, label, timeout_seconds)
+    ctx.meter = metered
+    extra = limits_text(steps, timeout_seconds, (bound or {}).get("tokenBudget"))
+    if ctx.source:
+        extra += (f"\nThe source of The Collective itself is readable, read-only, under {SOURCE_PREFIX}/ with "
+                  "list_dir, read_file and search_text (not with run_command).")
+    partial = lambda why: partial_report(sess.load(sid), why, ctx.scrub)  # noqa: E731
+    final, status, halt, killed = "", EXIT_DONE, None, False
     try:
-        final = run_agent(sess, sid, prompt_text, provider, registry, max_steps=steps, log=lambda _m: None,
-                          cancel_event=ctx.cancel, system_prompt=system_prompt(role, str(ctx.cwd)))
+        final = run_agent(sess, sid, prompt_text, metered, registry, max_steps=steps, log=lambda _m: None,
+                          cancel_event=ctx.cancel, system_prompt=system_prompt(role, str(ctx.cwd), extra),
+                          wrap_up_fn=metered.wrap_up)
+        if not (final or "").strip():
+            final, status = partial("the model returned an empty report"), EXIT_FAILED
     except StepBudgetExhausted as exc:
-        final, status = f"step budget exhausted ({exc.steps_used}/{exc.max_steps}); partial work recorded", EXIT_FAILED
+        final = partial(f"step budget exhausted ({exc.steps_used}/{exc.max_steps})")
+        status = EXIT_FAILED
+    except BudgetRefused as exc:
+        final, status = partial(str(exc)), EXIT_FAILED
+        if exc.kind == "stopped":
+            killed = True
+        elif not exc.wait and exc.scope != "drone" and exc.kind in ("tokens", "cost", "unmetered"):
+            status, halt = EXIT_LIMIT, exc.kind
+            final = f"{exc}\n{final}"
     except AgentError as exc:
         final, status = (f"blocked pending human approval: {', '.join(ctx.blocked)}", EXIT_BLOCKED) \
             if ctx.blocked else (f"drone stopped: {exc}"[:500], EXIT_FAILED)
     except ProviderError as exc:
-        final, status = f"provider error ({getattr(exc, 'kind', 'error')}): {exc}"[:500], EXIT_FAILED
-    if ctx.blocked:
-        status = EXIT_BLOCKED
+        why = f"provider error ({getattr(exc, 'kind', 'error')}): {exc}"[:500]
+        final, status = f"{why}\n{partial('the provider failed')}", EXIT_FAILED
+    except DroneTerminated:
+        final, killed = partial("stopped by the Queen (time limit or stop request)"), True
+    if ctx.blocked and not killed:
+        status, halt = EXIT_BLOCKED, None
     info = usage_from_events(sess.load(sid))
     usage = {**info["usage"], "toolCalls": ctx.tool_calls}
-    write_result(result_path, {"summary": (final or "").strip()[:4000], "model": info["model"] or label,
-                               "provider": (label or "").split("/")[0] or None, "executor": "unimatrix",
-                               "usage": usage, "blocked": ctx.blocked,
+    write_result(result_path, {"summary": brain._clip(ctx.scrub(final.strip(), "report"), MAX_SUMMARY),
+                               "model": info["model"] or label,
+                               "provider": billing_name(provider, label), "executor": "unimatrix",
+                               "usage": usage, "blocked": ctx.blocked, "haltKind": halt,
                                "blockedCommand": ctx.blocked_command})
+    if killed:
+        raise DroneTerminated()
     return status
 
 
@@ -452,15 +572,29 @@ def main(argv=None) -> int:
     ap.add_argument("--vault")
     ap.add_argument("--db")
     ap.add_argument("--max-steps", type=int)
+    ap.add_argument("--attempt", type=int, default=0)
+    ap.add_argument("--timeout-seconds", type=float)
     a = ap.parse_args(argv)
     try:
         text = Path(a.prompt_file).read_text(encoding="utf-8")[:32000]
     except OSError as exc:
         print(f"cannot read prompt: {exc}", file=sys.stderr)
         return EXIT_CONFIG
-    return run_drone(text, a.role, Path(a.cwd), store=a.store, swarm=a.swarm, task=a.task,
-                     result_path=a.result, root=Path(a.root) if a.root else None, max_steps=a.max_steps,
-                     vault=Path(a.vault) if a.vault else None, db=Path(a.db) if a.db else None)
+
+    def terminated(_sig, _frame):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)  # once: the report is being written
+        raise DroneTerminated()
+
+    signal.signal(signal.SIGTERM, terminated)
+    try:
+        return run_drone(text, a.role, Path(a.cwd), store=a.store, swarm=a.swarm, task=a.task,
+                         result_path=a.result, root=Path(a.root) if a.root else None, max_steps=a.max_steps,
+                         vault=Path(a.vault) if a.vault else None, db=Path(a.db) if a.db else None,
+                         attempt=a.attempt, timeout_seconds=a.timeout_seconds)
+    except DroneTerminated:  # end as the signal would have, so the Queen sees a killed drone
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        os.kill(os.getpid(), signal.SIGTERM)
+        return EXIT_FAILED
 
 
 if __name__ == "__main__":

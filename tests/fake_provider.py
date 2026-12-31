@@ -25,6 +25,8 @@ def decide(request):
     tools = {t["function"]["name"] for t in request.get("tools") or []}
     user = next((m.get("content") or "" for m in reversed(msgs) if m.get("role") == "user"), "")
     if last.get("role") == "tool":
+        if "VERDICT: PASS" in user:  # the reviewer's instructions name the verdict line
+            return {"content": f"SUMMARY: checked. last tool said: {str(last.get('content'))[:120]}\nVERDICT: PASS"}
         return {"content": f"SUMMARY: finished. last tool said: {str(last.get('content'))[:120]}"}
     if "QUEEN-DELEGATE" in user and "mission_deploy" in tools:
         # No review wave on purpose: the Queen omitted the auditor, so the

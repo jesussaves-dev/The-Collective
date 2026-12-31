@@ -100,7 +100,7 @@ def test_crashed_runner_is_detected_orphans_are_ended_and_the_mission_finishes(e
     assert rc == 0, out
     sw = load(env, sid)
     assert [t["status"] for t in sw["waves"][0]["tasks"]] == ["done", "done"]
-    assert sw["lastCheckpoint"] == "All waves complete"
+    assert sw["lastCheckpoint"].startswith("All waves complete; unverified: no independent review")
 
 
 def test_graceful_shutdown_parks_and_the_next_interface_continues(env, tmp_path):

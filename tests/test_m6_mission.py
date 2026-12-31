@@ -101,7 +101,8 @@ def test_live_mission_strict_go_compaction_recovery(tmp_path, monkeypatch):
     assert final["dispatchesUsed"] == 4  # g1, b1, b2 (post-approval), v1
     assert final["dispatchesUsed"] <= final["maxDispatches"] == 12
     assert all(t["status"] == "done" for w in final["waves"] for t in w["tasks"])
-    assert final["usage"]["promptTokens"] == 40 and final["usage"]["costKnown"] is False
+    assert final["usage"]["promptTokens"] == 40 and final["usage"]["subscriptionTokens"] == 60  # a flat plan
+    assert final["usage"]["costKnown"] is True and final["usage"]["costUsd"] == 0
 
     # --- Pure-router audit: strict-go never selects decoys -----------------
     state = R.RouterState(policy="strict-go")

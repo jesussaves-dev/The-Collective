@@ -433,6 +433,7 @@ class Provider:
         messages: list,
         tools: Optional[list] = None,
         model: Optional[str] = None,
+        max_tokens: Optional[int] = None,
     ) -> ProviderResponse:
         if not isinstance(messages, list) or not messages:
             raise ProviderError("messages must be a non-empty list")
@@ -440,6 +441,8 @@ class Provider:
             "model": model or self.model,
             "messages": messages,
         }
+        if max_tokens:
+            request["max_tokens"] = int(max_tokens)
         if tools:
             request["tools"] = tools
             request["tool_choice"] = "auto"

@@ -341,13 +341,14 @@ def main(argv: Optional[list] = None, transport=None) -> int:
         verify_context_fn = memory_client.verify_paths
     from .missions import QUEEN_DIRECTIVE, MissionHub, register_mission_tools
     hub = MissionHub(root, vault=vault_path, db=db_path)
+    from .metering import RecordingProvider
     register_mission_tools(registry, hub)
     try:
         final = run_agent(
             store,
             args.session,
             args.prompt,
-            provider,
+            RecordingProvider(provider, hub.brain, hub.store),
             registry,
             designation=designation,
             max_steps=args.max_steps,
