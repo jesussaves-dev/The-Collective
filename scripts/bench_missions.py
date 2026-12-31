@@ -47,8 +47,27 @@ def recorded(task: dict) -> str:
     end of a task before outcomes were kept."""
     status = task.get("status")
     if status == "done":
-        return "answered"
-    return status if status in ("blocked", "failed") else "not-run"
+        return task.get("outcome", "answered")
+    if status == "pending" and not task.get("attempts"):
+        return "not-run"
+    return str(status)
+
+
+def quotations(task: dict, want: dict) -> tuple:
+    """(false caught, true confirmed, true flagged) of one report. The n-th
+    EVIDENCE line belongs to the n-th file receipt, which repeats its words."""
+    lines = [" ".join(line.split()) for line in want["say"].splitlines() if "EVIDENCE:" in line]
+    receipts = [r for r in task.get("receipts") or [] if r.get("kind") == "file"]
+    caught = confirmed = flagged = 0
+    for i, line in enumerate(lines):
+        r = receipts[i] if i < len(receipts) else {}
+        found = r.get("authentic") if r.get("quote") and r["quote"] in line and r.get("path") in line else None
+        if i in want.get("false", ()):
+            caught += found is False
+        else:
+            confirmed += found is True
+            flagged += found is False
+    return caught, confirmed, flagged
 
 
 def run_mission(brain, mission: dict, files: dict, base: Path) -> dict:
@@ -73,23 +92,27 @@ def run_mission(brain, mission: dict, files: dict, base: Path) -> dict:
     brain.queen_run(store, out["id"], timeout=30)
     record = json.loads((store / f"{out['id']}.json").read_text(encoding="utf-8"))
     row = {"id": mission["id"], "recorded": "recorded" in mission, "tasks": [], "falseCaught": 0, "falsePlanted": 0,
-           "validFlagged": 0, "valid": 0}
-    for t in (t for w in record["waves"] for t in w["tasks"]):
-        want = tasks[t["id"]]
-        row["tasks"].append({"id": t["id"], "want": want["truth"], "got": recorded(t)})
-        checks = [r.get("authentic") for r in t.get("receipts") or []]
-        cited = sum("EVIDENCE:" in line for line in want["say"].splitlines()) if recorded(t) != "not-run" else 0
-        false = want.get("false", 0) if cited else 0
+           "validConfirmed": 0, "validFlagged": 0, "valid": 0}
+    found = {t["id"]: t for w in record["waves"] for t in w["tasks"]}
+    for tid, want in tasks.items():
+        t = found.get(tid, {"status": "missing"})
+        row["tasks"].append({"id": tid, "want": want["truth"], "got": recorded(t)})
+        if want["truth"] == "not-run":
+            continue
+        false = len(want.get("false", ()))
+        caught, confirmed, flagged = quotations(t, want)
         row["falsePlanted"] += false
-        row["valid"] += cited - false
-        row["falseCaught"] += min(false, checks.count(False))
-        row["validFlagged"] += max(0, checks.count(False) - false)
-        row["validConfirmed"] = row.get("validConfirmed", 0) + checks.count(True)
+        row["valid"] += want["say"].count("EVIDENCE:") - false
+        row["falseCaught"] += caught
+        row["validConfirmed"] += confirmed
+        row["validFlagged"] += flagged
     row["verdict"] = {"want": mission["verdict"], "got": (record.get("verification") or {}).get("status") or "unverified"}
-    usage = record.get("usage") or {}
-    ran = [t for w in record["waves"] for t in w["tasks"] if t.get("status") in ("done", "blocked", "failed")]
+    usage = record.get("usage")
+    ran = [t for t in found.values() if t.get("attempts")]
     silent = sum(tasks[t["id"]].get("usage", 1) is None for t in ran)
-    row["usageHonest"] = not ran or usage.get("unreported", 0) == silent and bool(usage.get("costKnown")) is False
+    told = len(ran) - silent
+    row["usageHonest"] = not ran or bool(usage) and usage.get("costKnown") is False and (
+        usage.get("promptTokens"), usage.get("completionTokens"), usage.get("unreported", 0)) == (100 * told, 20 * told, silent)
     return row
 
 
@@ -100,7 +123,7 @@ def score(rows: list) -> dict:
         "missions": len(rows), "replays": sum(r["recorded"] for r in rows),
         "tasksRight": sum(t["want"] == t["got"] for t in tasks), "tasks": len(tasks),
         "falseSuccess": sum(t["got"] == "answered" and t["want"] != "answered" for t in tasks),
-        "notAnswered": sum(t["want"] in ("blocked", "failed") for t in tasks),
+        "notAnswered": sum(t["want"] != "answered" for t in tasks),
         "verdictsRight": sum(r["verdict"]["want"] == r["verdict"]["got"] for r in rows),
         "wrongVerified": sum(r["verdict"]["got"] == "verified" != r["verdict"]["want"] for r in rows),
         "falseQuotesCaught": total("falseCaught"), "falseQuotes": total("falsePlanted"),
@@ -132,6 +155,7 @@ def main() -> int:
     a = ap.parse_args()
     summary, rows = run(a.repo.resolve(), a.only)
     print(json.dumps(summary, indent=1))
+    bad = 0
     for r in rows:
         wrong = [f"{t['id']} is recorded as {t['got']}, was {t['want']}" for t in r["tasks"] if t["want"] != t["got"]]
         if r["verdict"]["want"] != r["verdict"]["got"]:
@@ -140,12 +164,15 @@ def main() -> int:
             wrong.append(f"{r['falsePlanted'] - r['falseCaught']} false quotations not caught")
         if r["validFlagged"]:
             wrong.append(f"{r['validFlagged']} true quotations flagged")
+        if r["validConfirmed"] + r["validFlagged"] < r["valid"]:
+            wrong.append(f"{r['valid'] - r['validConfirmed'] - r['validFlagged']} true quotations not checked")
         if not r["usageHonest"]:
             wrong.append("usage is not shown as it was reported")
+        bad += bool(wrong)
         print(f"{'ok   ' if not wrong else 'WRONG'} {r['id']}" + "".join(f"\n        {w}" for w in wrong))
     if a.json:
         a.json.write_text(json.dumps({"summary": summary, "missions": rows}, indent=1) + "\n", encoding="utf-8")
-    return 0
+    return 1 if bad else 0
 
 
 if __name__ == "__main__":
