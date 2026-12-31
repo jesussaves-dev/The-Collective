@@ -5683,6 +5683,34 @@ def _queen_plan_waves(plan, goal):
     return waves
 
 
+def _queen_require_audit(waves, goal, budget):
+    """Normalize only model plans. Reviewers must see the finished work."""
+    if any(not w["tasks"] for w in waves):
+        raise ValueError("each wave needs at least one task")
+    last = waves[-1]
+    reviews = [t for t in last["tasks"] if t["role"] in _QUEEN_REVIEW_ROLES]
+    if len(reviews) != len(last["tasks"]):
+        last["tasks"] = [t for t in last["tasks"] if t["role"] not in _QUEEN_REVIEW_ROLES]
+        waves.append({"index": len(waves) + 1, "name": "Independent review", "tasks": reviews})
+    else:
+        reviews = last["tasks"]
+    if not any(t["role"] == "auditor" for t in reviews):
+        if len(reviews) == 4:
+            reviews = []
+            waves.append({"index": len(waves) + 1, "name": "Independent review", "tasks": reviews})
+        ids = {t["id"] for w in waves for t in w["tasks"]}
+        tid = next(f"audit-{i}" for i in range(1, len(ids) + 2) if f"audit-{i}" not in ids)
+        reviews.append(_queen_gate_task({
+            "id": tid, "role": "auditor", "status": "pending",
+            "title": "Independently review the completed work against the goal. Check correctness, "
+                     "regressions and verification evidence; report findings and gaps without editing.",
+        }, goal))
+    required = sum(len(w["tasks"]) for w in waves)
+    if required > budget:
+        raise ValueError(f"plan needs {required} dispatches including mandatory independent review; "
+                         f"budget is {budget}. Reduce the plan or request a sufficient budget.")
+
+
 # ---- Python API (shared by the brain CLI, the standalone harness and its web UI)
 
 def queen_deploy(store, goal, cwd=None, plan=None, new=False, budget=None, concurrency=None,
@@ -5705,6 +5733,8 @@ def queen_deploy(store, goal, cwd=None, plan=None, new=False, budget=None, concu
     retries = max(0, min(3, int(retries if retries is not None else st["taskRetries"])))
     try:
         waves = _queen_plan_waves(plan, goal) if plan is not None else _queen_default_waves(goal, cap)
+        if origin == "queen":
+            _queen_require_audit(waves, goal, budget)
     except (ValueError, TypeError) as e:
         return 2, {"ok": False, "reason": f"invalid plan: {e}"}
     if len(waves) > st["maxWaves"]:

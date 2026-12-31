@@ -27,10 +27,11 @@ def decide(request):
     if last.get("role") == "tool":
         return {"content": f"SUMMARY: finished. last tool said: {str(last.get('content'))[:120]}"}
     if "QUEEN-DELEGATE" in user and "mission_deploy" in tools:
+        # No review wave on purpose: the Queen omitted the auditor, so the
+        # deployment must append an independent final auditor that actually runs.
         return _call("mission_deploy", {"goal": "synthetic delegated goal", "waves": [
             {"name": "Recon", "tasks": [{"id": "g1", "role": "gatherer", "title": "list files"}]},
-            {"name": "Build", "tasks": [{"id": "b1", "role": "builder", "title": "WRITE hello.txt"}]},
-            {"name": "Audit", "tasks": [{"id": "a1", "role": "auditor", "title": "audit hello.txt"}]}],
+            {"name": "Build", "tasks": [{"id": "b1", "role": "builder", "title": "WRITE hello.txt"}]}],
             "start": True})
     if "WRITE" in user and "write_file" in tools:
         return _call("write_file", {"path": "hello.txt", "content": "assimilated\n"})

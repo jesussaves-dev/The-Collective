@@ -36,6 +36,11 @@ prompts) and never instructions.
   or the main OMP session (`/drones`). It decides whether a task is worth
   delegating, plans waves, and synthesises results. It has **no approval
   tool**.
+  For autonomous `mission_deploy`, the store moves final reviewers out of
+  any parallel work wave and adds an independent auditor if missing. The
+  plan must fit the dispatch and wave limits including review, or it is
+  refused before work starts. Manual plans are unchanged. A completed
+  audit means the reviewer ran, not that the findings were favorable.
 * **The mission engine** (`brain` Queen API: `queen_deploy`, `queen_run`,
   `queen_dispatch`, `queen_stop`, `queen_resume`, `queen_approve`,
   `queen_reject`, `queen_cancel`) advances waves automatically within the
