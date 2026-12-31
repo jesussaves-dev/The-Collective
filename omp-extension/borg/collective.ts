@@ -100,6 +100,7 @@ export function registerCollectiveCommands(pi: ExtensionAPI, deps: CollectiveDep
           "  /collective checkpoint <summary>",
           "  /collective doctor",
           "  /collective metrics [days]",
+          "  /collective limits   (daily budgets of the Queen and the drones)",
           "  /collective feedback <miss|irrelevant|duplicate|stale|useful> [note]",
         ].join("\n"), "info");
         return;
@@ -107,6 +108,12 @@ export function registerCollectiveCommands(pi: ExtensionAPI, deps: CollectiveDep
 
       if (sub === "version") {
         const r = await execBrain(ctx, ["version"], 4000);
+        notify(ctx, formatOutput(r.stdout, r.stderr), r.code === 0 ? "info" : "warning");
+        return;
+      }
+
+      if (sub === "limits") {
+        const r = await execBrain(ctx, ["swarm", "limits"], 5000);
         notify(ctx, formatOutput(r.stdout, r.stderr), r.code === 0 ? "info" : "warning");
         return;
       }

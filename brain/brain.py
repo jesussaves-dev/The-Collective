@@ -3881,6 +3881,8 @@ _S_SAFE_GIT_READ_SUBCMDS = frozenset({
 })
 _S_SELF_GRANT_RE = _lazy_re(r"\bswarm\s+(?:approve|reject|resume|recover|deploy|run|dispatch|stop|cancel|extend)\b|\bbudget-grants\b|\bdrones?\s+approve\b"
                               r"|/drones\s+(?:approve|reject|resume|stop|cancel|retry)\b|\bswarm\s+\$"
+                              # showing the budget settings is fine, changing them is not
+                              r"|\bswarm\s+limits\b[^|;&]*?(?:--(?!json\b)|[$`])"
                               # a mission verb the shell builds at run time: substitution, glob, brace, xargs
                               r"|\bbrain\b[^|;&\n]*\bswarm\s+[^\s|;&]*[`$*?\[{]|\bxargs\b[^|;&\n]*\bswarm\b", re.I)
 _S_QUOTES_RE = _lazy_re(r"[\"'\\]")
@@ -5049,6 +5051,7 @@ _BORG_DEFAULTS = {"autonomy": True, "maxConcurrency": 3, "maxDispatches": 12, "m
                   "maxTokens": None, "droneExecutor": None, "droneTimeoutSeconds": 1800,
                   "droneSandbox": "auto", "globalMaxCostUsdPerDay": None, "globalMaxTokensPerDay": None,
                   "queenMaxCostUsdPerDay": None, "queenMaxTokensPerDay": None,
+                  "queenWarnCostUsdPerDay": None, "queenWarnTokensPerDay": 500_000,
                   "allowUnmeteredDrones": False, "allowHarnessSource": False,
                   "subscriptionProviders": ["opencode-go"], "tokenPrices": {}}
 _BORG_EXECUTORS = ("omp", "unimatrix")
@@ -5098,6 +5101,11 @@ def borg_settings(store=None):
         v = raw.get(f"{pool}MaxTokensPerDay")
         if isinstance(v, int) and not isinstance(v, bool) and v > 0:
             out[f"{pool}MaxTokensPerDay"] = v
+    # Notice levels: they inform and never refuse. null or 0 turns one off.
+    for key, kinds in (("queenWarnTokensPerDay", (int,)), ("queenWarnCostUsdPerDay", (int, float))):
+        v = raw.get(key, out[key])
+        if v is None or (type(v) in kinds and math.isfinite(v) and v >= 0):
+            out[key] = v or None
     out["allowUnmeteredDrones"] = raw.get("allowUnmeteredDrones") is True
     out["autoResumeMissions"] = raw.get("autoResumeMissions") is not False
     # Operator opt-in: self-assessment missions may read (never write) the
@@ -5130,6 +5138,8 @@ def borg_settings(store=None):
 #   queen-reserve, queen, queen-release: the same for the conversational
 #            Queen's own calls. Her figures use other field names and her own
 #            limits (queenMax...PerDay): neither pool can use up the other.
+#            She has no limit unless the operator sets one: a person is in the
+#            conversation. queenWarn...PerDay only informs.
 # A reserve that is never closed (drone killed mid-call, provider that reports
 # no usage) keeps counting at its reserved size: spending nobody can prove
 # away is spending. A limit is checked before every provider call, not only
@@ -5531,27 +5541,94 @@ def global_usage(store, since=None):
     out["queenReservedTokens"] = sum(r["tokens"] for r in out.pop("queenOpen").values())
     out.pop("maxCallCostUsd")
     out.pop("queenMaxCallCostUsd")
+    out["queenTokens"] = out["queenPromptTokens"] + out["queenCompletionTokens"] + out["queenReservedTokens"]
     out["totalTokens"] = sum(out[k] for k in ("promptTokens", "completionTokens", "reservedTokens", "queenPromptTokens",
                                               "queenCompletionTokens", "queenReservedTokens"))
     out["costKnown"] = not out["unknownCostTokens"] and not out["unreported"]
-    now, day = _iso_now(), _day_limits(store, borg_settings(store))
+    st = borg_settings(store)
+    now, day = _iso_now(), _day_limits(store, st)
+    out["queenWarnings"] = _queen_notices(st, out["queenTokens"], out["queenCostUsd"] + out["queenEstimatedCostUsd"])
     out["grants"] = [{k: g[k] for k in ("id", "pool", "mission", "tokens", "usd", "until")}
                      for g in _budget_grants(store) if g["from"] <= now < g["until"]]
     out["tokensLeftToday"] = None if day["tokens"] is None else max(0, day["tokens"] - _tokens_used(day["scan"]))
     return out
 
 
+def _queen_notices(st, tokens, usd, spent_tokens=None, spent_usd=None):
+    """What to tell the operator about the Queen's use today; it never stops
+    a call. With `spent_...` (one call): only a level that this call passed,
+    at each multiple of it, so a long day is not a notice per call."""
+    out = []
+    for key, used, spent, show in (("queenWarnTokensPerDay", tokens, spent_tokens, lambda n: f"{n:,} tokens"),
+                                   ("queenWarnCostUsdPerDay", usd, spent_usd, lambda n: f"${n:.2f}")):
+        level = st[key]
+        if level and used >= level and (spent is None or used // level > max(0, used - spent) // level):
+            out.append(f"The Queen has used {show(used)} today (UTC); the notice level is {show(level)}. Nothing is blocked. "
+                       "Settings: `brain swarm limits`.")
+    return out
+
+
+# The operator's daily budget settings, one key each: the Queen's and the
+# drones' are changed apart.
+_BUDGET_KEYS = {"queenMaxTokensPerDay": "Queen, hard limit in tokens", "queenMaxCostUsdPerDay": "Queen, hard limit in USD",
+                "queenWarnTokensPerDay": "Queen, notice at tokens", "queenWarnCostUsdPerDay": "Queen, notice at USD",
+                "globalMaxTokensPerDay": "Drones, hard limit in tokens", "globalMaxCostUsdPerDay": "Drones, hard limit in USD"}
+
+
+def budget_limits(store):
+    st = borg_settings(store)
+    return {k: st[k] for k in _BUDGET_KEYS}
+
+
+def budget_limits_set(store, changes):
+    """HUMAN-ONLY: change daily budget settings; None turns one off. Callers:
+    `brain swarm limits` (typed confirmation in a terminal) and the web UI
+    (operator token). Never a tool. Everything else in borg-settings.json
+    stays as it is; every interface reads the file again at each use."""
+    no = lambda why: (2, {"ok": False, "reason": why})  # noqa: E731
+    if not isinstance(changes, dict) or not changes or set(changes) - set(_BUDGET_KEYS):
+        return no("give one or more of: " + ", ".join(_BUDGET_KEYS))
+    for k, v in changes.items():
+        whole = "Tokens" in k
+        if v is not None and not (type(v) in ((int,) if whole else (int, float)) and 0 < v <= (10 ** 12 if whole else 10 ** 6)):
+            return no(f"{k} must be {'a whole number' if whole else 'a number'} above 0, or off")
+    store = Path(store)
+    path = (store.parent / "borg-settings.json").resolve()
+    try:
+        with _SwarmLock(store):
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                raw = {}
+            if not isinstance(raw, dict):
+                raise ValueError("not an object")
+            raw.update(changes)
+            atomic_write(path, json.dumps(raw, indent=2) + "\n")
+    except _QueenLockUnavailable as e:
+        return no(f"mission store busy: {e}")
+    except (OSError, ValueError) as e:
+        return no(f"borg-settings.json was not changed: it cannot be read or written ({type(e).__name__})")
+    return 0, {"ok": True, "limits": budget_limits(store)}
+
+
 def queen_chat_reserve(store, prompt_tokens, completion_tokens, provider=None, model=None):
     """Admission of one provider call of the conversational Queen against her
-    own daily limits. {"ok": True, "id", "completionTokens"} (`id` None: no
-    limit is set, nothing was reserved) or {"ok": False, "reason"}."""
+    own daily limits, if the operator set any. {"ok": True, "id",
+    "completionTokens"} (None: no limit, so the answer is not shortened) or
+    {"ok": False, "reason"}."""
     store = Path(store)
     no = lambda reason: {"ok": False, "reason": str(reason)}  # noqa: E731
     st = borg_settings(store)
     max_tokens, max_cost = st["queenMaxTokensPerDay"], st["queenMaxCostUsdPerDay"]
-    if max_tokens is None and max_cost is None:
-        return {"ok": True, "id": None, "completionTokens": None}
     prompt, grant = max(1, int(prompt_tokens)), max(_MIN_COMPLETION, int(completion_tokens))
+    if max_tokens is None and max_cost is None:
+        # Recorded all the same: a call that never reports its usage must not
+        # vanish. A ledger that cannot be written does not stop a person's chat.
+        basis, _actual, est = _cost_basis(st, provider, model, prompt, grant, None)
+        rid = os.urandom(8).hex()
+        written = _ledger_write(store, {"kind": "queen-reserve", "id": rid, "reservedTokens": prompt + grant,
+                                        **({"reservedUsd": round(est, 8)} if basis != "unknown" else {})})
+        return {"ok": True, "id": rid if written else None, "completionTokens": None}
     try:
         with _SwarmLock(store):
             day = _day_limits(store, st, pool="queen")
@@ -5562,7 +5639,8 @@ def queen_chat_reserve(store, prompt_tokens, completion_tokens, provider=None, m
                 if max_tokens - used < prompt + _MIN_COMPLETION:
                     return no(f"the Queen's daily token limit is reached ({used}/{max_tokens} used, the next call needs "
                               f"about {prompt + _MIN_COMPLETION}). Drones have their own limit and are not affected. The "
-                              "operator can extend queenMaxTokensPerDay once with `brain swarm extend --pool queen`; it renews at 00:00 UTC.")
+                              "operator can allow more today with `brain swarm extend --pool queen --tokens 60000 --reason \"...\"`, "
+                              "or turn queenMaxTokensPerDay off with `brain swarm limits --queen-max-tokens off`. It renews at 00:00 UTC.")
                 grant = min(grant, max_tokens - used - prompt)
             basis, _actual, est = _cost_basis(st, provider, model, prompt, grant, None)
             worst = est if basis in ("subscription", "estimated") else scan["queenMaxCallCostUsd"] or None
@@ -5574,7 +5652,8 @@ def queen_chat_reserve(store, prompt_tokens, completion_tokens, provider=None, m
                     r["usd"] if r["usd"] is not None else scan["queenMaxCallCostUsd"] for r in opened)
                 if spent >= max_cost or spent + (worst or 0) > max_cost:
                     return no(f"the Queen's daily spending limit is reached (${spent:.4f} of ${max_cost:.4f}; the next "
-                              f"call may cost ${worst or 0:.4f}). Drones have their own limit and are not affected.")
+                              f"call may cost ${worst or 0:.4f}). Drones have their own limit and are not affected. The operator can "
+                              "turn it off with `brain swarm limits --queen-max-usd off`.")
                 if worst is None and not st["allowUnmeteredDrones"] and any(r["usd"] is None for r in opened):
                     return no("queenMaxCostUsdPerDay is set and an earlier call of unknown cost was never accounted for. "
                               "Set tokenPrices or subscriptionProviders.")
@@ -5590,17 +5669,27 @@ def queen_chat_reserve(store, prompt_tokens, completion_tokens, provider=None, m
 def queen_chat_commit(store, rid, prompt=None, completion=None, cost=None, provider=None, model=None, released=False):
     """Record one call of the conversational Queen and close its reserve.
     `released`: the call never ran. A call without figures records nothing,
-    so its reserve, if any, keeps counting."""
+    so its reserve, if any, keeps counting. Returns the notices this call
+    gave rise to."""
     p, c = _ledger_num(prompt), _ledger_num(completion)
+    st, spent, usd = borg_settings(store), p + c, 0.0
     if released:
         if rid:
             _ledger_write(store, {"kind": "queen-release", "id": rid})
-    elif prompt is not None or completion is not None:
-        basis, actual, est = _cost_basis(borg_settings(store), provider, model, p, c, cost)
+        return []
+    if prompt is not None or completion is not None:
+        basis, actual, est = _cost_basis(st, provider, model, p, c, cost)
+        usd = actual + est
         money = {"actual": {"queenCostUsd": round(actual, 8)},
                  "estimated": {"queenEstimatedCostUsd": round(est, 8)}}.get(basis, {})
         _ledger_write(store, {"kind": "queen", "id": rid or os.urandom(8).hex(), "model": str(model or "")[:120] or None,
                               "queenPromptTokens": p, "queenCompletionTokens": c, "costBasis": basis, **money})
+    if not (st["queenWarnTokensPerDay"] or st["queenWarnCostUsdPerDay"]):
+        return []
+    scan = _ledger_scan(store)
+    if rid in scan["queenOpen"]:
+        spent = scan["queenOpen"][rid]["tokens"]
+    return _queen_notices(st, _tokens_used(scan, "queen"), scan["queenCostUsd"] + scan["queenEstimatedCostUsd"], spent, usd)
 
 
 def _executor_is_metered(sw, store):
@@ -7486,6 +7575,11 @@ def _extend_command(a, store):
         print(json.dumps(out))
         return rc
     pool, amount = "queen" if a.pool == "queen" else "global", a.tokens if a.tokens is not None else a.usd
+    if amount is None or not a.reason.strip():
+        print("brain swarm extend: say how much and why, for example\n"
+              f"  brain swarm extend --pool {a.pool} --tokens 60000 --reason \"finish today's review\"\n"
+              "(--usd N for a spending limit). To change or turn off a daily limit: brain swarm limits --help", file=sys.stderr)
+        return 2
     u = global_usage(store)
     used = u["queenPromptTokens"] + u["queenCompletionTokens"] + u["queenReservedTokens"] if pool == "queen" \
         else u["promptTokens"] + u["completionTokens"] + u["reservedTokens"]
@@ -7501,6 +7595,43 @@ def _extend_command(a, store):
     print(json.dumps(out))
     if rc == 0 and a.mission and (_load_swarm(store, a.mission) or {}).get("halted"):
         print(f"The mission is halted; continue it with: brain swarm resume {a.mission}", file=sys.stderr)
+    return rc
+
+
+def _limits_command(a, store):
+    """`brain swarm limits`: show the daily budgets; changing one is a human act."""
+    changes = {k: getattr(a, k) for k in _BUDGET_KEYS if getattr(a, k) is not None}
+    changes = {k: None if v == "off" else v for k, v in changes.items()}
+    now = budget_limits(store)
+    show = lambda k, v: "off" if v is None else f"${v:g}" if "Usd" in k else f"{v:,}"  # noqa: E731
+    if not changes:
+        u = global_usage(store)
+        if a.json:
+            print(json.dumps({"limits": now, "today": u}))
+            return 0
+        print("Daily budgets (UTC day), the same for OMP, terminal and web:")
+        for k, label in _BUDGET_KEYS.items():
+            print(f"  {label:<30}{show(k, now[k])}")
+        print(f"Used today: Queen {u['queenTokens']:,} tokens, drones "
+              f"{u['promptTokens'] + u['completionTokens'] + u['reservedTokens']:,} tokens")
+        for text in u["queenWarnings"]:
+            print("Notice: " + text)
+        print("Change: brain swarm limits --drones-max-tokens 60000 --queen-max-tokens off  (see --help), or in the web settings")
+        return 0
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print(json.dumps({"ok": False, "refused": True, "reason": "changing a budget is a human act: run `brain swarm "
+                          "limits` in an interactive terminal, or use the web settings"}))
+        return 3
+    for k, v in changes.items():
+        print(f"{_BUDGET_KEYS[k]}: {show(k, now[k])} -> {show(k, v)}", file=sys.stderr)
+    after = {**now, **changes}
+    if after["globalMaxTokensPerDay"] is None and after["globalMaxCostUsdPerDay"] is None:
+        print("Drones will have no daily limit. The limits of each mission still apply.", file=sys.stderr)
+    if input("Type yes to save: ").strip().lower() != "yes":
+        print(json.dumps({"ok": False, "refused": True, "reason": "not confirmed; nothing changed"}))
+        return 3
+    rc, out = budget_limits_set(store, changes)
+    print(json.dumps(out))
     return rc
 
 
@@ -7537,6 +7668,8 @@ def _queen_command(a, store):
         rc = 0
     elif a.sw_cmd == "extend":
         return _extend_command(a, store)
+    elif a.sw_cmd == "limits":
+        return _limits_command(a, store)
     elif a.sw_cmd == "approve":
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
             print(json.dumps({"ok": False, "refused": True,
@@ -7564,13 +7697,13 @@ def _queen_command(a, store):
 def _swarm_command(a):
     """Shared Borg swarm state: same JSON store the OMP extension writes."""
     store = swarm_store_dir()
-    if a.sw_cmd in ("deploy", "dispatch", "run", "cancel", "stop", "resume", "approve", "reject", "recover", "extend") \
+    if a.sw_cmd in ("deploy", "dispatch", "run", "cancel", "stop", "resume", "approve", "reject", "recover", "extend", "limits") \
             and os.environ.get("BORG_DRONE") == "1":
         # Defence in depth behind the sandbox and the SELF_GRANT verdict: a
         # drone never steers missions (its own or another's).
         print("brain swarm: mission control is refused inside a drone (BORG_DRONE=1)", file=sys.stderr)
         return 2
-    if a.sw_cmd in ("deploy", "dispatch", "run", "cancel", "stop", "resume", "approve", "recover", "extend"):
+    if a.sw_cmd in ("deploy", "dispatch", "run", "cancel", "stop", "resume", "approve", "recover", "extend", "limits"):
         return _queen_command(a, store)
     settings_path = store.parent / "borg-settings.json"
     settings = None
@@ -7792,6 +7925,18 @@ def main(argv=None):
     p.add_argument("id"); p.add_argument("--reset-failures", action="store_true", help="clear a tripped circuit breaker")
     p = sw_sub.add_parser("approve", help="approve one gated task (interactive terminal only; human act)")
     p.add_argument("id"); p.add_argument("task_id")
+    p = sw_sub.add_parser("limits", help="show the daily budgets of the Queen and the drones, or change them (interactive terminal)")
+    amount = {"tokens": lambda s: "off" if s.lower() == "off" else int(s.replace(",", "").replace("_", "")),
+              "usd": lambda s: "off" if s.lower() == "off" else float(s)}
+    amount["tokens"].__name__, amount["usd"].__name__ = "whole number or off", "number or off"
+    for opt, key, about in (("queen-max-tokens", "queenMaxTokensPerDay", "refuse the Queen's calls above this (off by default)"),
+                            ("queen-max-usd", "queenMaxCostUsdPerDay", "the same in USD"),
+                            ("queen-warn-tokens", "queenWarnTokensPerDay", "only tell when the Queen passes this"),
+                            ("queen-warn-usd", "queenWarnCostUsdPerDay", "the same in USD"),
+                            ("drones-max-tokens", "globalMaxTokensPerDay", "hard limit of all drones together"),
+                            ("drones-max-usd", "globalMaxCostUsdPerDay", "the same in USD")):
+        p.add_argument("--" + opt, dest=key, metavar="N|off", type=amount[opt.rsplit("-", 1)[1]], help=about + ", per UTC day")
+    p.add_argument("--json", action="store_true")
     p = sw_sub.add_parser("extend", help="allow more than a daily limit, once (interactive terminal only; human act)")
     p.add_argument("--tokens", type=int); p.add_argument("--usd", type=float)
     p.add_argument("--reason", default="", help="kept with the grant")

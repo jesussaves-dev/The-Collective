@@ -917,9 +917,15 @@ function renderLimits() {
       rows.push(["Daily reserved", fmtNum(gu.reservedTokens) + " tok reserved", Number(gu.reservedTokens) > 0 ? "amber" : "dim"]);
     }
     if ("queenPromptTokens" in gu || "queenCompletionTokens" in gu) {
-      rows.push(["Queen", fmtNum(gu.queenPromptTokens) + " in / " + fmtNum(gu.queenCompletionTokens) + " out", "dim",
+      rows.push(["Queen", fmtNum(gu.queenPromptTokens) + " in / " + fmtNum(gu.queenCompletionTokens) + " out",
+        (gu.queenWarnings || []).length ? "amber" : "dim",
         queenPoolText(STATE.telemetry.global_limits)]);
     }
+    const day = STATE.telemetry.global_limits || {};
+    const drones = [];
+    if (day.globalMaxTokensPerDay != null) drones.push(fmtNum(day.globalMaxTokensPerDay) + " tok");
+    if (day.globalMaxCostUsdPerDay != null) drones.push(fmtUsd(day.globalMaxCostUsdPerDay));
+    rows.push(["Drones, daily limit", drones.join(" / ") || "off", drones.length ? "" : "amber"]);
     if ("totalTokens" in gu) rows.push(["Drones + Queen today", fmtNum(gu.totalTokens) + " tok", "dim"]);
     for (const g of gu.grants || []) {
       rows.push(["Budget extension " + g.id,
@@ -937,7 +943,11 @@ function queenPoolText(limits) {
   const own = [];
   if (l.queenMaxTokensPerDay != null) own.push(fmtNum(l.queenMaxTokensPerDay) + " tok");
   if (l.queenMaxCostUsdPerDay != null) own.push(fmtUsd(l.queenMaxCostUsdPerDay));
-  return "Queen use outside the drone limit, " + (own.length ? "own daily limit " + own.join(" / ") : "no limit of her own set");
+  const at = [];
+  if (l.queenWarnTokensPerDay != null) at.push(fmtNum(l.queenWarnTokensPerDay) + " tok");
+  if (l.queenWarnCostUsdPerDay != null) at.push(fmtUsd(l.queenWarnCostUsdPerDay));
+  return "Queen use outside the drone limit, " + (own.length ? "own daily limit " + own.join(" / ") : "no limit of her own set") +
+    (at.length ? ", notice at " + at.join(" / ") : "");
 }
 
 function renderMissionDetail() {
@@ -1502,6 +1512,9 @@ function handleChatEvent(ev, ctx) {
     ctx.note("Channel locked · model " + (ev.model || "default"));
   } else if (ev.type === "status") {
     ctx.note(ev.text);
+  } else if (ev.type === "notice") {
+    toast(ev.text, "amber");
+    refreshTelemetry();
   } else if (ev.type === "event" && ev.event) {
     const label = "TOOL · " + (ev.event.name || ev.event.tool || ev.event.type);
     addMessage("tool", label, ev.event.text || "", { summary: label + " (" + String(ev.event.text || "").length + " chars)" });
@@ -2168,12 +2181,22 @@ $("#assim-capture").addEventListener("click", async () => {
 /* =====================================================================
  * 15. Settings
  * ===================================================================== */
+const BUDGET_FIELDS = [
+  ["queenMaxTokensPerDay", "Queen: hard limit, tokens"],
+  ["queenMaxCostUsdPerDay", "Queen: hard limit, USD"],
+  ["queenWarnTokensPerDay", "Queen: notice at, tokens"],
+  ["queenWarnCostUsdPerDay", "Queen: notice at, USD"],
+  ["globalMaxTokensPerDay", "Drones: hard limit, tokens"],
+  ["globalMaxCostUsdPerDay", "Drones: hard limit, USD"],
+];
+
 async function refreshSettings() {
   const body = clear($("#settings-body"));
-  let s;
+  let s, limits;
   try {
-    s = await api("/api/settings");
+    [s, limits] = await Promise.all([api("/api/settings"), api("/api/limits")]);
     STATE.settings = s;
+    STATE.limits = limits;
   } catch (e) {
     body.appendChild(el("p", "form-error", e.message));
     return;
@@ -2258,6 +2281,37 @@ async function refreshSettings() {
   g4.appendChild(sL);
   g4.appendChild(el("p", "muted tiny", "Provider calls per Queen turn. The last two run tool-free to force a final report; an exhausted turn checkpoints and can be continued."));
   body.appendChild(g4);
+
+  const g5 = el("div", "settings-group");
+  g5.appendChild(el("h3", "sub-title", "Daily budgets (UTC day)"));
+  g5.appendChild(el("p", "muted tiny", "Empty means off. A notice only informs; a hard limit refuses calls. " +
+    "Shared with OMP and the terminal, in force from the next call. Limits of single missions are separate."));
+  const bGrid = el("div", "role-grid");
+  for (const [key, label] of BUDGET_FIELDS) {
+    const l = el("label", null, label);
+    const inp = el("input");
+    inp.type = "number";
+    inp.name = key;
+    inp.min = "0";
+    inp.step = key.includes("Tokens") ? "1" : "any";
+    inp.placeholder = "off";
+    inp.value = limits[key] == null ? "" : String(limits[key]);
+    l.appendChild(inp);
+    bGrid.appendChild(l);
+  }
+  g5.appendChild(bGrid);
+  body.appendChild(g5);
+}
+
+/** Only what the operator changed here, so another interface's change survives. */
+function changedBudgets(f) {
+  const out = {};
+  for (const [key] of BUDGET_FIELDS) {
+    const text = f.elements[key].value.trim();
+    const value = text === "" ? null : Number(text);
+    if (value !== (STATE.limits[key] == null ? null : STATE.limits[key])) out[key] = value;
+  }
+  return out;
 }
 
 $("#settings-form").addEventListener("submit", async (e) => {
@@ -2272,14 +2326,18 @@ $("#settings-form").addEventListener("submit", async (e) => {
   const roles = {};
   $$("input[name^='role-']", f).forEach((i) => { if (i.value.trim()) roles[i.name.slice(5)] = i.value.trim(); });
   const parsed = parseInt(f.elements["chat-max-steps"] ? f.elements["chat-max-steps"].value : "", 10);
-  const out = await guarded(f, () => post("/api/settings", {
-    active: f.elements.active ? (f.elements.active.value || null) : s.active,
-    profiles, roles,
-    chat_max_steps: Number.isFinite(parsed) ? parsed : (s.chat_max_steps == null ? 24 : s.chat_max_steps),
-  }));
+  const out = await guarded(f, async () => {
+    const budgets = changedBudgets(f);
+    if (Object.keys(budgets).length) STATE.limits = await post("/api/limits", budgets);
+    return post("/api/settings", {
+      active: f.elements.active ? (f.elements.active.value || null) : s.active,
+      profiles, roles,
+      chat_max_steps: Number.isFinite(parsed) ? parsed : (s.chat_max_steps == null ? 24 : s.chat_max_steps),
+    });
+  });
   if (out) {
     toast("Settings saved");
-    await Promise.all([refreshModels(), refreshSettings()]);
+    await Promise.all([refreshModels(), refreshSettings(), refreshTelemetry()]);
   }
 });
 

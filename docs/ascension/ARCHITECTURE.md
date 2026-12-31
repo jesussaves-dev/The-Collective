@@ -97,7 +97,8 @@ to defaults, never to "unlimited"):
 | `droneTimeoutSeconds` | 1800 | 30–14400 |
 | `droneSandbox` | `auto` | `auto` or `off` (operator opt-out; see below) |
 | `globalMaxCostUsdPerDay`, `globalMaxTokensPerDay` | none | daily limits of all drones, across every mission and interface (UTC day) |
-| `queenMaxCostUsdPerDay`, `queenMaxTokensPerDay` | none | daily limits of the Queen's own chat, independent of the drones' |
+| `queenMaxCostUsdPerDay`, `queenMaxTokensPerDay` | none | optional daily limits of the Queen's own chat, independent of the drones' |
+| `queenWarnTokensPerDay`, `queenWarnCostUsdPerDay` | 500000, none | a notice when the Queen's use passes this, and each multiple of it; never refuses a call; `null` or 0 is off |
 | `allowUnmeteredDrones` | false | let executors that do not account for each call run while a limit is set, and calls of unknown cost under a cost limit |
 | `allowHarnessSource` | false | let missions deployed with `sources: ["harness"]` and the Queen read this install's source |
 | `subscriptionProviders` | `["opencode-go"]` | providers without a per-token charge |
@@ -132,11 +133,22 @@ not in the stream, so the figure is a lower bound.
 
 The Queen's own chat (`unimatrix` CLI and Mission Control) has a separate
 pool. Her calls are `queen-reserve`, `queen` and `queen-release` rows in the same
-ledger, checked against `queenMaxTokensPerDay` and `queenMaxCostUsdPerDay` only: she
-cannot use up the drones' allowance nor they hers. When it is used up her
-next call is refused with the reason; missions go on. `global_usage` shows
+ledger. A person is in that conversation, so by default nothing stops her:
+passing `queenWarn...PerDay` only shows a notice. `queenMaxTokensPerDay` and
+`queenMaxCostUsdPerDay` are for operators who want a hard limit; then her next
+call is refused with the reason, and missions go on. She cannot use up the
+drones' allowance nor they hers. `global_usage` shows
 both pools and their sum (`totalTokens`). An OMP session acting as the Queen, and
 OMP's own `task` agents, are accounted for by OMP and not in this ledger.
+
+**Changing the daily budgets.** `brain swarm limits` shows them; with options
+(`--queen-max-tokens`, `--queen-max-usd`, `--queen-warn-tokens`, `--queen-warn-usd`,
+`--drones-max-tokens`, `--drones-max-usd`, each a number or `off`) it changes
+them after a typed confirmation in an interactive terminal. The web settings
+have the same six fields, `/collective limits` shows them in OMP. All write
+or read `index/borg-settings.json`, read again at every use, so a change
+holds after restarts and in sessions that are already open. Like an
+extension, a change is not a tool of the Queen or of drones.
 
 **Budget extensions.** A daily limit can be extended once, by a person:
 `brain swarm extend --tokens N --reason TEXT` asks for the number to be typed

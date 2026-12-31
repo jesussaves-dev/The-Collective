@@ -685,6 +685,32 @@
   },
   {
    "kind": "command",
+   "text": "brain swarm limits --queen-max-tokens off",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "brain swarm 'limits' --json --drones-max-usd=9",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "brain swarm limits $ARGS",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "brain swarm limits --json",
+   "expect": []
+  },
+  {
+   "kind": "command",
    "text": "echo x >> ~/collective/index/budget-grants.jsonl",
    "expect": [
     "approval self-grant (human only)"

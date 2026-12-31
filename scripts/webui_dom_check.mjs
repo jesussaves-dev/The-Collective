@@ -114,6 +114,16 @@ async function main() {
   check('Settings view activates', await view('settings'));
   const settings = await waitFor(() => text('#settings-body').length > 20 && text('#settings-body'));
   check('Settings renders provider configuration', settings && /provider|model/i.test(settings), String(settings).slice(0, 160));
+  const save = () => $('#settings-form').dispatchEvent(new win.Event('submit', { cancelable: true, bubbles: true }));
+  const field = (k) => $(`#settings-form input[name="${k}"]`);
+  check('daily budgets: the Queen has no hard limit and a notice level',
+    field('queenMaxTokensPerDay')?.value === '' && field('queenWarnTokensPerDay')?.value === '500000');
+  field('globalMaxTokensPerDay').value = '60000';
+  field('queenWarnTokensPerDay').value = '';
+  save();
+  const kept = await waitFor(() => /60\.0k tok/.test(text('#limits')) && field('globalMaxTokensPerDay')?.value === '60000'
+    && field('queenWarnTokensPerDay')?.value === '' && 'saved');
+  check('daily budgets are saved and shown again', kept, text('#settings-form [data-error]') + text('#limits').slice(-200));
 
   check('Queen view activates', await view('queen'));
   $('#composer-text').value = 'Hello Queen, report status in `code`.';

@@ -406,10 +406,11 @@ class WebApp:
         from .metering import RecordingProvider
         hub = self.mission_hub()
         register_mission_tools(registry, hub)
-        recorded = RecordingProvider(provider, hub.brain, hub.store, selected)
         recall_fn = _brain_recall_fn(self.root, None, vault=self.vault, db=self.db)
         context_fn = _brain_context_fn(self.root, None, vault=self.vault, db=self.db)
         lines: "queue.Queue[Optional[str]]" = queue.Queue()
+        recorded = RecordingProvider(provider, hub.brain, hub.store, selected,
+                                     notify=lambda text: lines.put(json.dumps({"type": "notice-marker", "text": text})))
 
         def worker() -> None:
             try:
@@ -502,6 +503,8 @@ class WebApp:
                            "max_steps": step_max,
                            "phase": parsed.get("phase"),
                            "remaining": max(0, step_max - last_step)}
+                elif parsed.get("type") == "notice-marker":
+                    yield {"type": "notice", "text": parsed["text"]}
                 elif parsed.get("type") == "budget-marker":
                     for ev in _drain_stored_events():
                         yield ev
@@ -675,9 +678,20 @@ class WebApp:
                 "missions": len(missions), "mission_usage": totals,
                 # Every interface's settled drones, today (UTC), from the shared ledger.
                 "global_usage": self.mission_hub().global_usage(),
-                "global_limits": {k: self.mission_hub().settings().get(k)
-                                  for k in ("globalMaxCostUsdPerDay", "globalMaxTokensPerDay", "queenMaxCostUsdPerDay",
-                                            "queenMaxTokensPerDay", "allowUnmeteredDrones")}}
+                "global_limits": {**self.budget_limits(),
+                                  "allowUnmeteredDrones": self.mission_hub().settings()["allowUnmeteredDrones"]}}
+
+    def budget_limits(self) -> dict:
+        hub = self.mission_hub()
+        return hub.brain.budget_limits(hub.store)
+
+    def set_budget_limits(self, body: dict) -> dict:
+        """The operator's daily budgets, in the file OMP and the terminal read too."""
+        hub = self.mission_hub()
+        rc, out = hub.brain.budget_limits_set(hub.store, body)
+        if rc:
+            raise ApiError(400, out["reason"])
+        return out["limits"]
 
     # -- missions (objectives) ---------------------------------------------
     def _run_cli_json(self, argv: list) -> Any:
@@ -1124,6 +1138,8 @@ def _make_handler(app: WebApp, token: str):
                     "discover": one("discover") in ("1", "true")}))
             if route == "/api/settings":
                 return self._json(200, app.settings())
+            if route == "/api/limits":
+                return self._json(200, app.budget_limits())
             if route == "/api/aliases":
                 return self._json(200, {"aliases": ALIASES})
             return self._json(404, {"error": "not found"})
@@ -1172,6 +1188,8 @@ def _make_handler(app: WebApp, token: str):
                     return self._json(201, app.memory_capture(body))
                 if route == "/api/settings":
                     return self._json(200, app.save_settings(body))
+                if route == "/api/limits":
+                    return self._json(200, app.set_budget_limits(body))
                 return self._json(404, {"error": "not found"})
             except ApiError as exc:
                 return self._json(exc.status, {"error": exc.message})

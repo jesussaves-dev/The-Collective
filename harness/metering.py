@@ -188,11 +188,12 @@ class MeteredProvider(_PromptEstimate):
 
 class RecordingProvider(_PromptEstimate):
     """The conversational Queen's provider: every call is recorded in the
-    shared ledger and held to her own daily limits. The drones' limits and
-    hers are separate pools."""
+    shared ledger. She has no daily limit unless the operator sets one;
+    `notify` gets a text when her use passes a notice level. The drones'
+    limits are a separate pool."""
 
-    def __init__(self, provider: Any, brain, store, label: Optional[str] = None):
-        self.provider, self.brain, self.store, self.label = provider, brain, store, label
+    def __init__(self, provider: Any, brain, store, label: Optional[str] = None, notify=None):
+        self.provider, self.brain, self.store, self.label, self.notify = provider, brain, store, label, notify
 
     def __getattr__(self, name):
         return getattr(self.provider, name)
@@ -205,7 +206,7 @@ class RecordingProvider(_PromptEstimate):
         if not grant["ok"]:
             raise ProviderError(f"No provider call was made: {grant['reason']}", kind="budget")
         rid = grant["id"]
-        kwargs = {"max_tokens": grant["completionTokens"]} if rid else {}
+        kwargs = {"max_tokens": grant["completionTokens"]} if grant["completionTokens"] else {}
         try:
             response = self.provider.complete(messages, tools=tools, **kwargs)
         except ProviderError as exc:
@@ -216,6 +217,8 @@ class RecordingProvider(_PromptEstimate):
         if p is not None:
             self._last_prompt, self._last_bytes = p, size
         if rid and (p is None) != (c is None):  # a figure left out counts at its reserved size
-            p, c = prompt if p is None else p, grant["completionTokens"] if c is None else c
-        self.brain.queen_chat_commit(self.store, rid, p, c, cost, billed, used_model or model)
+            p, c = prompt if p is None else p, (grant["completionTokens"] or MAX_COMPLETION) if c is None else c
+        for text in self.brain.queen_chat_commit(self.store, rid, p, c, cost, billed, used_model or model):
+            if self.notify:
+                self.notify(text)
         return response

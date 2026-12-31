@@ -360,6 +360,12 @@ def build_view(root, session_id: Optional[str] = None,
                 view["recall"] = {"status": "injected", "budget": budget,
                                   "sha": sha12}
     view["graph"] = graph if graph is not None else _graph_lane(root, db_path)
+    try:
+        from .memory import load_brain_module
+        brain, missions = load_brain_module(), _mission_store(root, db_path)
+        view["budget"] = {**brain.budget_limits(missions), "usage": brain.global_usage(missions)}
+    except Exception:  # a monitor shows the rest when the budgets cannot be read
+        view["budget"] = None
     return view
 
 
@@ -838,6 +844,16 @@ def _panels(v: dict, width: int, focus: Optional[str], reduced: bool, chat,
             Line(bg=BG_PANEL).add("Theme         ", S_SLATE).add("Borg Obsidian-Emerald · 24-bit Truecolor", S_JADE),
             Line(bg=BG_PANEL).add("Env flags     ", S_SLATE).add("NO_COLOR · UNIMATRIX_REDUCED_MOTION=1", S_SLATE),
         ]
+        budget = v.get("budget")
+        if budget:
+            u = budget["usage"]
+            drones = u["promptTokens"] + u["completionTokens"] + u["reservedTokens"]
+            for label, used, words in (
+                    ("Queen today   ", u["queenTokens"], (("limit", "queenMaxTokensPerDay"), ("notice at", "queenWarnTokensPerDay"))),
+                    ("Drones today  ", drones, (("limit", "globalMaxTokensPerDay"),))):
+                inner.append(Line(bg=BG_PANEL).add(label, S_SLATE).add(f"{used:,} tok", S_TEXT).add("".join(
+                    f" · {w} {format(budget[k], ',') if budget[k] else 'off'}" for w, k in words), S_SLATE))
+            inner.append(Line(bg=BG_PANEL).add("Budgets       ", S_SLATE).add("brain swarm limits", S_CYAN))
         if chat:
             inner.append(Line(bg=BG_PANEL).add("─" * max(4, box_w - 6), S_BORDER))
             inner.append(Line(bg=BG_PANEL).add(" ^O ", S_KEYCAP_CYAN).add("  ", BG_PANEL)
@@ -1021,6 +1037,8 @@ def render_frame(view, width, height, *, color=False, focus=None, offset=0,
         if error:
             action = "^G r" if talking else "r"
             top.append(Line(bg=BG_ERR).add(f" !! {error}  ·  {action} reload", S_ERR_TEXT))
+    for text in ((v.get("budget") or {}).get("usage") or {}).get("queenWarnings", ()):
+        top.append(Line(bg=BG_PANEL).add(" ◈ ", S_CYAN_BOLD).add(text, S_AMBER))
     if notice:
         top.append(Line(bg=BG_ALERT if "stopped" in notice.lower() or "failed" in notice.lower() else BG_PANEL)
                    .add(" ◈ ", S_CYAN_BOLD).add(notice, S_AMBER_BOLD))
@@ -1150,6 +1168,7 @@ def _signature(root: Path, session_id, db_path):
         chosen = None
     if chosen:
         paths.append(root / "sessions" / f"{chosen}.jsonl")
+    paths += [store.parent / "borg-settings.json", store / "usage-ledger.jsonl"]
     sig = []
     for p in paths:
         try:
