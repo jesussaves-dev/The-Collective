@@ -79,7 +79,7 @@ def main() -> int:
                 continue
             n = rng.randrange(len(lines))
             line = lines[n].strip()
-            if not 15 <= len(line) <= 160 or '"' in line or "`" in line or not re.search(r"[A-Za-z]{3}", line):
+            if not 15 <= len(line) <= 160 or not re.search(r"[A-Za-z]{3}", line):
                 continue
             [r] = brain.check_evidence(f'EVIDENCE: {name}:{n + 1} "{line}"', was) or [None]
             if not r or r["authentic"] is not True:
@@ -120,7 +120,7 @@ def main() -> int:
     if a.json:
         a.json.write_text(json.dumps(out, indent=2))
     v, p = out["valid"], out["planted"]
-    ok = v["flagged"] <= 0.05 * v["checked"] and p["flagged"] == p["checked"] + p["no_verdict"] and v["checked"] and p["checked"]
+    ok = v["flagged"] + v["no_verdict"] <= 0.05 * (v["checked"] + v["no_verdict"]) and p["flagged"] == p["checked"] + p["no_verdict"] and v["checked"] and p["checked"]
     print("targets met" if ok else "TARGET MISSED")
     return 0 if ok else 1
 

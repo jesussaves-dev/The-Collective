@@ -45,6 +45,12 @@ work with Obsidian **closed** (requirement) ⇒ plain Markdown + our own index,
 Obsidian as optional human viewer/editor later. No Obsidian installation made
 (needs user decision; nothing here depends on it).
 
+## Evidence and drift (2026-12-31)
+
+Ideas compared before building evidence receipts. Read as search excerpts, not in full; no code was taken:
+ECT (arXiv 2608.23623), PCM (2610.39109), Maat (2609.34017), MemTrace (2610.04838), Concord (2610.05281),
+ClickHouse Loom, KellerAI/freshlint, alchimestre/stale-recall-bench, "Reconstructed, Not Stale".
+
 ## Licensing
 
 All borrowed *ideas* are MIT; code here is new, stdlib-only (Python PSF, SQLite

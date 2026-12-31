@@ -762,7 +762,7 @@ def index_note(db, path: Path, rel: str):
         db.execute("DELETE FROM fts WHERE rowid=?", (cid,))
     db.execute("DELETE FROM chunks WHERE path=?", (rel,))
     db.execute("DELETE FROM links WHERE src=?", (rel,))
-    body = _RECEIPT_BLOCK.sub("", body)  # for programs; the readable list above it stays
+    body = _without_blocks(body)  # for programs; the readable list above it stays
     if secret:
         meta, body = {}, ""
     parts = Path(rel).parts
@@ -1987,17 +1987,18 @@ _CITED_MAX = 2 * 1024 * 1024
 _QUOTE_MAX = 300
 _EVIDENCE_LINE = _lazy_re(r"[\s*_#`+(\[-]{0,12}(?:\d{1,3}[.)])?[\s*_`]{0,8}EVIDENCE(?:\s?\d{1,3})?[\s*_`]{0,8}:"
                           r"[\s*_]{0,8}(\S.*)", re.I | re.S)
-_CITED = _lazy_re(r"[`*_\"'(\[]{0,4}([\w.@+~/-]{1,300})"
+_CITED = _lazy_re(r"[`*_\"'(\[]{0,4}([\w.@+~/\[\]-]{1,300})"
                   r"(?:(?::|#L|,? \(?lines? )(\d{1,7})(?:\s?[-\u2013]\s?L?\d{1,7})?(?:, ?\d{1,7}(?:-\d{1,7})?){0,20}"
                   r"(?::\d{1,5})?)?(?![\w/])[`*_)\]]{0,4}")
 _ELLIPSIS = _lazy_re(r"\s*(?:\[(?:\.{3}|\u2026)\]|\((?:\.{3}|\u2026)\)|\.{3,}|\u2026)\s*")
 _COMMENT_MARK = _lazy_re(r"^(?:#+|//+|/\*+|\*+/?|>+|--|;+)\s*")
 _STRAIGHT = str.maketrans("\u201c\u201d\u201e\u201f\u00ab\u00bb\u2018\u2019", "\"\"\"\"\"\"''")
-_CREDENTIAL_NAME = _lazy_re(r"(^|/)(\.git|\.env(\..*)?|.*\.pem|.*\.key|id_(rsa|ed25519|ecdsa).*|\.netrc|\.pgpass|\.npmrc|"
-                            r"\.pypirc|credentials(\.json)?|.*\.p12|.*\.pfx|\.aws|\.ssh|\.gnupg)(/|$)", re.I)
-_RECEIPT_BLOCK = _lazy_re(r"^```json receipts[ \t]*\r?\n(.*?)^```[ \t]*(?:\r?\n|\Z)", re.S | re.M)
-_EVIDENCE_SECTION = _lazy_re(r"^## Evidence[ \t]*\r?\n(?:[ \t]*\r?\n)*(?:- [^\n]*\n)*(?:[ \t]*\r?\n)*"
-                             r"```json receipts[ \t]*\r?\n(?:\{[^\n]*\n)*```[ \t]*(?:\r?\n|\Z)", re.M)
+_CREDENTIAL_NAME = _lazy_re(
+    r"(^|/)(\.git|\.env(\.[^/]*)?|[^/]*\.(env|pem|key|jks|keystore|kdbx|tfstate|tfstate\.backup|p12|pfx)|"
+    r"id_(rsa|ed25519|ecdsa)[^/]*|\.netrc|\.pgpass|\.npmrc|\.pypirc|\.git-credentials|"
+    r"(credentials|secrets?)(\.(ya?ml|json|toml|ini))?|providers\.json|auth\.json|"
+    r"\.aws|\.ssh|\.gnupg|\.docker|\.kube)(/|$)", re.I)
+_BLOCK_OPEN = "```json receipts"
 
 
 def _source_git(root, *args, data=None):
@@ -2024,8 +2025,8 @@ class _Quotable:
 
     def __init__(self, data):
         self.blob = _blob_id(data)
-        self.forms = [self._flat(data.decode("utf-8", "replace"))]
-        self.raw = data
+        self.text = data.decode("utf-8", "replace").translate(_STRAIGHT)
+        self.forms = [self._flat(self.text)]
 
     @staticmethod
     def _flat(text, bare=False):
@@ -2041,7 +2042,7 @@ class _Quotable:
 
     def bare(self):
         if len(self.forms) == 1:
-            self.forms.append(self._flat(self.raw.decode("utf-8", "replace"), bare=True))
+            self.forms.append(self._flat(self.text, bare=True))
         return self.forms[1]
 
 
@@ -2064,12 +2065,24 @@ def _places(hay, piece, whole_left, whole_right, limit=2000):
     return out
 
 
+def _pieces(quote):
+    """The parts around `...`, each with: must it begin, and end, with a whole
+    word? Not where the dots are written against it, as in `def allow...`."""
+    out, at, left = [], 0, True
+    for m in [*_ELLIPSIS.finditer(quote), None]:
+        part = quote[at:m.start()] if m else quote[at:]
+        if any(c.isalnum() for c in part):
+            out.append((part, left, not m or m[0][0].isspace()))
+        if m:
+            at, left = m.end(), m[0][-1].isspace()
+    return out
+
+
 def _match_pieces(form, pieces, hint):
     """(first line, largest gap in lines) of the pieces in this order, nearest
     to the hinted line; None when they are not there in this order."""
     hay, starts, numbers = form
-    last = len(pieces) - 1
-    found = [_places(hay, p, i == 0, i == last) for i, p in enumerate(pieces)]
+    found = [_places(hay, *p) for p in pieces]
     if not all(found):
         return None
     line = lambda pos: numbers[bisect.bisect_right(starts, pos) - 1]
@@ -2092,11 +2105,11 @@ def _match_pieces(form, pieces, hint):
 
 def _quote_forms(quote):
     """The quotation, then the same without what a model adds in copying:
-    emphasis, a line number from the file viewer, escapes, curly quotation marks."""
+    emphasis, a line number from the file viewer, escapes."""
     out = [quote]
     for change in (lambda q: q.strip("`").strip("*"), lambda q: re.sub(r"^\d{1,7}\s?[:|]\s?", "", q),
                    lambda q: re.sub(r"\\[nrt]", " ", q.replace('\\"', '"').replace("\\'", "'")),
-                   lambda q: q.strip("\"'"), lambda q: q.translate(_STRAIGHT)):
+                   lambda q: q.strip("\"'")):
         for q in list(out):
             q = " ".join(change(q).split())
             if q and q not in out:
@@ -2107,7 +2120,7 @@ def _quote_forms(quote):
 def _find_quote(source, quote, hint=None):
     """(True, False or None, line, why): is the quotation in this text? `...`
     may stand for words left out. None when that cannot be told."""
-    quote = " ".join(quote.split())
+    quote = " ".join(quote.translate(_STRAIGHT).split())
     if not any(c.isalnum() for c in quote):
         return None, None, "the quotation has no words"
     forms, unsure = _quote_forms(quote), None
@@ -2116,29 +2129,40 @@ def _find_quote(source, quote, hint=None):
         for q in forms:
             if bare:
                 q = _COMMENT_MARK.sub("", q)
-            cut = [p for p in _ELLIPSIS.split(q) if any(c.isalnum() for c in p)]
+            if not q:
+                continue
+            whole, cut = [(q, True, True)], _pieces(q)
             if len(cut) > 12:
                 return None, None, "too many pieces to compare"
-            for pieces in ([q], cut) if cut and cut != [q] else ([q],):
-                got = q and _match_pieces(form, pieces, hint)
+            for pieces in (whole, cut) if cut and cut != whole else (whole,):
+                got = _match_pieces(form, [(p, True, True) for p, _l, _r in pieces], hint)
                 if not got:
+                    got = unsure is None and pieces is cut and _match_pieces(form, cut, hint)
+                    if got:
+                        unsure = got[0], "its dots cut through a word"
                     continue
                 line, gap = got
                 if gap > 60:
                     unsure = unsure or (line, "its parts are far apart in the file")
-                elif sum(c.isalnum() for p in pieces for c in p) < 6 and not (hint and abs(line - hint) <= 2):
+                elif sum(c.isalnum() for p in pieces for c in p[0]) < 6 and not (hint and abs(line - hint) <= 2):
                     unsure = unsure or (line, "too short to tell")
                 else:
                     return True, line, ""
     if unsure:
         return None, *unsure
     flat = source.forms[0][0]
-    tight = "".join(quote.split())
-    if sum(c.isalnum() for c in tight) >= 12 and tight in "".join(flat.split()):
-        return None, None, "its spacing differs from the source"
-    spans = [s.strip() for s in quote.translate(_STRAIGHT).split('"')[0::2] if any(c.isalnum() for c in s)]
-    if len(spans) > 1 and all(s in flat for s in spans):
+    tight = re.sub(r"[\s*`]+", "", quote)
+    if sum(c.isalnum() for c in tight) >= 6 and re.search(
+            r"(?<!\w)" + r"[\s*`]*".join(map(re.escape, tight)) + r"(?!\w|\.\d)", flat):
+        return None, None, "its spacing or emphasis differs from the source"
+    parts = quote.split('"')
+    spans = [s.strip() for s in parts[0::2] if any(c.isalnum() for c in s)]
+    if len(spans) > 1 and all(re.fullmatch(r"\W*(and|or|then|with|plus)?\W*", s) for s in parts[1::2]) \
+            and all(s in flat for s in spans):
         return None, None, "several quotations in one line"
+    m = re.match(r"([^\"`]{6,})[\"`]\s+(?:\(|(?:and|in|but|not|from|which|is|at)\s)", quote)
+    if m and m[1].strip() in flat:
+        return None, None, "only its first part is there"
     return False, None, "these words are not there"
 
 
@@ -2175,13 +2199,18 @@ def _evidence_line(line):
     rest = m[1]
     shell = re.match(r"`?\$ ", rest)
     if shell:
-        command, arrow, said = re.split(r"(=>|\u2192)", rest[shell.end():], maxsplit=1) \
-            if re.search(r"=>|\u2192", rest) else (rest[shell.end():], "", "")
+        rest = rest[shell.end():]
+        arrows = list(re.finditer(r"=>|\u2192", rest))
+        # The first one outside quotation marks: a command may contain it too.
+        m = next((m for m in arrows if not any(rest[:m.start()].count(q) % 2 for q in "\"'")), arrows and arrows[0])
+        command, said = (rest[:m.start()], rest[m.end():]) if m else (rest, "")
         return {"kind": "command", "command": " ".join(command.split()).strip("`").strip(), "quote": _quoted_part(said)}
     m = _CITED.match(rest)
     if not m or re.match(r"\W*\w+://", rest):
         return None
     path = m[1].rstrip(".")
+    if path.count("]") > path.count("["):  # `[a.py]`, or `[id]/page.tsx`
+        path = path[:-1] if path.endswith("]") else "[" + path
     if not _names_file(path):
         return None
     out = {"kind": "file", "path": path, "quote": _quoted_part(rest[m.end():])}
@@ -2203,9 +2232,14 @@ class _CitedFiles:
         self.sources, self.refuse = sources, refuse
         said = (_source_git(self.cwd, "rev-parse", "--show-toplevel", "HEAD") or b"").decode("utf-8", "replace").split("\n")
         repo = len(said) > 1 and Path(os.path.realpath(said[0]))
-        self.top = repo if repo and self.cwd.is_relative_to(repo) else self.cwd
+        if not repo or not self.cwd.is_relative_to(repo) or not (repo / ".git").exists():  # core.worktree can say anything
+            repo = None
+        self.top = repo or self.cwd
         self.commit = said[1] if repo else None
         self.within = self.top if within == "repository" else self.cwd
+        # The user may cite a note; a drone does not see the vault.
+        self.private = () if within == "repository" else [
+            Path(os.path.realpath(d)) for d in (VAULT, DB.parent, ROOT / "backups")]
         self.texts, self.names = {}, None
 
     def locate(self, raw):
@@ -2223,24 +2257,30 @@ class _CitedFiles:
         path = Path(raw).expanduser() if raw.startswith("~/") else Path(raw)
         real = Path(os.path.realpath(self.cwd / path))
         if not real.is_relative_to(self.within):
-            raise _NotRead(None if path.is_absolute() else False, "outside the workspace")
-        if _CREDENTIAL_NAME.search(real.relative_to(self.within).as_posix()):
+            raise _NotRead(None, "outside the workspace")
+        if _CREDENTIAL_NAME.search(real.relative_to(self.within).as_posix()) \
+                or any(real.is_relative_to(d) for d in self.private):
             raise _NotRead(None, "that file is not opened for checks")
         if self.refuse:
             try:
-                self.refuse(raw)
+                self.refuse(str(real))
             except PermissionError:
                 raise _NotRead(None, "that file is not shown to drones") from None
             except ValueError:
                 raise _NotRead(None, "not a usable path") from None
         return real, self.top, self.commit
 
-    def read(self, real):
-        """The text now in the file; None when there is no such file."""
+    def read(self, real, raw=""):
+        """The text now in the file; None when there is no such file. Of a
+        read-only tree, what the tree shows: some lines are withheld."""
         if real not in self.texts:
             if len(self.texts) >= 60:
                 raise _NotRead(None, "too many files to check")
-            self.texts[real] = _read_cited(real)
+            tree = next((s for s in self.sources if s.owns(raw)), None)
+            try:
+                self.texts[real] = _Quotable("\n".join(tree.lines(real)).encode()) if tree else _read_cited(real)
+            except (OSError, ValueError):
+                self.texts[real] = "the file cannot be read"
         if isinstance(self.texts[real], str):
             raise _NotRead(None, self.texts[real])
         return self.texts[real]
@@ -2268,11 +2308,12 @@ def _read_cited(real):
         fd = os.open(real, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except (FileNotFoundError, NotADirectoryError):
         return None
-    except OSError:
+    except (OSError, ValueError):
         return "the file cannot be opened"
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        return "not a regular file"
     with os.fdopen(fd, "rb") as f:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return "not a regular file"
         data = f.read(_CITED_MAX + 1)
     if len(data) > _CITED_MAX:
         return "the file is too large to check"
@@ -2287,9 +2328,10 @@ def _tracked(root):
 def _check_file(r, files):
     raw, quote, hint = r["path"], r["quote"], r.get("hint")
     real, root, commit = files.locate(raw)
-    text, rel = files.read(real), os.path.relpath(real, root)
+    text, rel, deleted = files.read(real, raw), os.path.relpath(real, root), False
     if text is None and not raw.startswith(("@", "/")):
         text = files.committed(rel) if commit else None
+        deleted = text is not None
         if text is None:
             for other in files.same_name(raw) if quote else ():
                 try:
@@ -2301,14 +2343,16 @@ def _check_file(r, files):
                     text, rel = got, os.path.relpath(real, root)
                     break
     if text is None:
-        raise _NotRead(False if hint else None, "no such file")
+        raise _NotRead(False if hint or quote and re.search(r"/.*\.\w+$", raw) else None, "no such file")
     r.update(file=rel, root=_home_path(root))
     if commit:
         r["commit"] = commit
     if not quote:
         raise _NotRead(None, "nothing is quoted")
     ok, line, why = _find_quote(text, quote, hint)
-    if ok is False and commit:
+    if ok and deleted:
+        why = "in the committed version; the file was deleted since"
+    elif ok is False and commit:
         before = files.committed(rel)
         if before and before.blob != text.blob:
             old = _find_quote(before, quote, hint)
@@ -2324,18 +2368,26 @@ def _check_command(r, commands):
         raise _NotRead(None, "the commands of this drone are not on record")
     if not r["quote"]:
         raise _NotRead(None, "nothing is quoted")
-    ran = [c for c in commands if " ".join(c[0].split()) == r["command"]]
+    part = re.compile(r"(?<![\w./\"'-])" + re.escape(r["command"]) + r"(?![\w./-])")
+    ran, longer, others = [], [], []
+    for command, code, output in reversed(commands):
+        flat = " ".join(command.split())
+        (ran if flat == r["command"] else longer if part.search(flat) else others).append((flat, code, output))
     unsure = None
-    for command, code, output in [*reversed(ran), *(c for c in reversed(commands) if c not in ran)]:
+    for flat, code, output in [*ran, *longer, *others]:
         ok, _line, why = _find_quote(_Quotable(output.encode("utf-8", "replace")), r["quote"])
-        if ok:
+        shown = "" if find_secrets(flat) else f": {flat[:120]}"
+        if ok and (flat, code, output) in others:
+            unsure = unsure or "another command printed these words" + shown
+        elif ok:
             r.update(authentic=True, output=sha(output))
             if isinstance(code, int):
                 r["exit"] = code
-            if (command, code, output) not in ran:
-                r["why"] = "from another command" + ("" if find_secrets(command) else f": {' '.join(command.split())[:120]}")
+            if flat != r["command"]:
+                r["why"] = "as part of a longer command" + shown
             return
-        unsure = why if ok is None else unsure
+        elif ok is None:
+            unsure = unsure or why
     if unsure:
         raise _NotRead(None, unsure)
     raise _NotRead(False, "its output does not have these words" if ran else "no command of this drone printed these words")
@@ -2422,14 +2474,48 @@ def _receipt_state(r):
     return said + (f": {r['why']}" if r.get("why") else "")
 
 
+def _receipt_blocks(lines):
+    """(first, last) line of each receipt block."""
+    out, start = [], None
+    for i, line in enumerate(lines):
+        bare = line.rstrip(" \t\r")
+        if start is None and bare == _BLOCK_OPEN:
+            start = i
+        elif start is not None and bare == "```":
+            out.append((start, i)); start = None
+    return out
+
+
+def _without_blocks(text, section=False):
+    """The text without its receipt blocks; with `section`, also without the
+    heading and the list above each."""
+    lines = text.split("\n")
+    for start, end in reversed(_receipt_blocks(lines)):
+        if section:
+            i = start - 1
+            while i >= 0 and not lines[i].strip(): i -= 1
+            while i >= 0 and lines[i].startswith("- "): i -= 1
+            while i >= 0 and not lines[i].strip(): i -= 1
+            if i >= 0 and lines[i].rstrip() == "## Evidence":
+                start = i
+        lines[start:end + 1] = []
+    return "\n".join(lines)
+
+
+def _unclaimed(text):
+    """Only a check writes receipts: in a text that comes in, a block, or a
+    part of one, is not read as such."""
+    return _without_blocks(text).replace(_BLOCK_OPEN, "```json")
+
+
 def note_receipts(body):
     """The receipts a note carries."""
-    out = []
-    for m in _RECEIPT_BLOCK.finditer(body):
-        for line in m[1].splitlines():
+    out, lines = [], body.split("\n")
+    for start, end in _receipt_blocks(lines):
+        for line in lines[start + 1:end]:
             try:
                 out.append(json.loads(line))
-            except ValueError:
+            except (ValueError, RecursionError):
                 pass
     return clean_receipts(out)
 
@@ -2442,8 +2528,9 @@ def _render_receipts(receipts):
         ticks = "`" * (1 + max((len(t) for t in re.findall("`+", quote)), default=0))
         pad = " " if "`" in quote else ""
         support = (r.get("support") or {}).get("verdict")
+        why = (", " + r["why"].replace("[[", "[ [")) if r.get("why") else ""
         listed.append(f"- `{_receipt_label(r).replace('`', '').replace('[[', '[ [')}`: {ticks}{pad}{quote}{pad}{ticks} "
-                      f"(found {r.get('checked', '')}; "
+                      f"(found {r.get('checked', '')}{why}; "
                       + (f"a reviewer judged the claim {support})" if support else "whether it proves the claim is not judged)"))
         # "[[" stands only inside strings here, and must not become a link.
         data.append(json.dumps(r, ensure_ascii=False).replace("[[", "[\\u005b"))
@@ -2451,7 +2538,7 @@ def _render_receipts(receipts):
 
 
 def _without_evidence(body):
-    return _EVIDENCE_SECTION.sub("", body).strip()
+    return _without_blocks(body, section=True).strip()
 
 
 def _proven(lines, repo, title):
@@ -2460,7 +2547,9 @@ def _proven(lines, repo, title):
     out = []
     for text in lines:
         got = check_evidence("EVIDENCE: " + " ".join(text.split()), repo or os.getcwd(), within="repository")
-        if not got or got[0]["authentic"] is not True:
+        # Words of an earlier version would need a re-check at once.
+        gone = got and got[0]["authentic"] is True and _recheck_receipt(got[0])[0] in ("changed", "missing")
+        if not got or got[0]["authentic"] is not True or gone:
             why = _receipt_state(got[0]) if got else "expected path:line \"exact words of that line\""
             print(f"REFUSED: evidence {text[:160]!r}: {why}", file=sys.stderr)
             return None
@@ -2469,16 +2558,17 @@ def _proven(lines, repo, title):
 
 
 def _task_receipts(spec):
-    """The authentic receipts of a mission task, `MISSION/TASK`."""
+    """The receipts of a mission task, `MISSION/TASK`, that still hold."""
     sid, _, tid = str(spec).partition("/")
     sw = _load_swarm(swarm_store_dir(), sid) if re.fullmatch(r"[\w.-]+", sid) else None
     task = _find_task(sw, tid)[1] if sw else None
     if task is None:
         print(f"REFUSED: no such mission task: {spec}", file=sys.stderr)
         return None
-    good = [r for r in clean_receipts(task.get("receipts")) if r["authentic"] is True]
+    good = [r for r in clean_receipts(task.get("receipts"))
+            if r["authentic"] is True and _recheck_receipt(r)[0] not in ("changed", "missing")]
     if not good:
-        print(f"REFUSED: {spec} has no evidence that was found in its source", file=sys.stderr)
+        print(f"REFUSED: {spec} has no evidence that is in its source now", file=sys.stderr)
         return None
     return good
 
@@ -2492,15 +2582,32 @@ def _receipts_from_args(a, title):
     return None if more is None else out + more
 
 
+def _open_to_recheck(root, real):
+    """A note may come from elsewhere: its receipts must not make the check
+    look into home itself, hidden directories or credential files."""
+    home = Path(os.path.realpath(Path.home()))
+    if root == home or root in home.parents or not real.is_relative_to(root):
+        return False
+    hidden = root.is_relative_to(home) and any(p.startswith(".") for p in root.relative_to(home).parts)
+    return not hidden and not _CREDENTIAL_NAME.search(real.as_posix())
+
+
 def _recheck_receipt(r):
     """(state, why): ok, moved, changed, missing, unreachable or unchecked."""
+    try:
+        return _compare_again(r)
+    except (OSError, ValueError, RuntimeError):  # a path no system accepts
+        return "unchecked", "its source cannot be opened"
+
+
+def _compare_again(r):
     if r["kind"] != "file" or not r.get("root") or not r.get("file") or not r.get("quote"):
         return "unchecked", "nothing to compare with"
     root = Path(os.path.realpath(Path(r["root"]).expanduser()))
     if not root.is_dir():
         return "unreachable", f"{r['root']} is not there"
     label, real = r["file"], Path(os.path.realpath(root / r["file"]))
-    if not real.is_relative_to(root) or _CREDENTIAL_NAME.search(real.relative_to(root).as_posix()):
+    if not _open_to_recheck(root, real):
         return "unchecked", f"{label} is not opened for checks"
     text = _read_cited(real)
     if isinstance(text, str):
@@ -2508,18 +2615,19 @@ def _recheck_receipt(r):
     if text:
         if text.blob == r.get("blob"):
             return "ok", ""
-        ok, line, _why = _find_quote(text, r["quote"], r.get("line"))
+        ok, line, why = _find_quote(text, r["quote"], r.get("line"))
         if ok:
             return ("ok", "") if line == r.get("line") else ("moved", f"{label}:{line}")
+        return ("unchecked", f"{label}: {why}") if ok is None else ("changed", f"{label} no longer has the quoted words")
     for name in _tracked(root):
         other = Path(os.path.realpath(root / name))
-        if posixpath.basename(name) == posixpath.basename(label) and other != real and other.is_relative_to(root):
+        if posixpath.basename(name) == posixpath.basename(label) and other != real and _open_to_recheck(root, other):
             got = _read_cited(other)
             if isinstance(got, _Quotable):
                 ok, line, _why = _find_quote(got, r["quote"])
                 if ok:
                     return "moved", f"{name}:{line}"
-    return ("changed", f"{label} no longer has the quoted words") if text else ("missing", f"{label} is gone")
+    return "missing", f"{label} is gone"
 
 
 def recheck(paths=(), project=None, flag=False, as_json=False):
@@ -2555,7 +2663,7 @@ def recheck(paths=(), project=None, flag=False, as_json=False):
                "needsRecheck": reason, "flagged": bool(old),
                "evidence": [{"source": _receipt_label(r), "state": state, "why": why} for r, state, why in states]}
         if flag and (not old or old.startswith("evidence:")) and old != reason and (reason or not unsure):
-            row["flagged"] = bool(reason) if _set_recheck(p, reason) else bool(old)
+            row["flagged"] = bool(reason) if _set_recheck(p, text, reason) else bool(old)
             failed += row["flagged"] != bool(reason)
         out.append(row)
     if flag:
@@ -2574,14 +2682,16 @@ def recheck(paths=(), project=None, flag=False, as_json=False):
     return 1 if failed else 0
 
 
-def _set_recheck(p, reason):
-    """Set or clear the flag, and nothing else, in one note."""
+def _set_recheck(p, seen, reason):
+    """Set or clear the flag, and nothing else, in one note that is still
+    the text that was `seen`."""
     rel = str(p.relative_to(VAULT))
     with WriteLock():
         skipped = record_history("external edits", quiet=True)
-        parts = _split_front(p.read_bytes().decode("utf-8"))
-        if skipped is None or rel in skipped or parts is None or not parts[1]:
-            print(f"not flagged: {rel}: its current version could not be saved or its properties not edited", file=sys.stderr)
+        parts = _split_front(seen)
+        if skipped is None or rel in skipped or parts is None or not parts[1] or p.read_bytes() != seen.encode("utf-8"):
+            print(f"flag not changed: {rel}: the note was just edited, its current version could not be saved, "
+                  "or its properties cannot be edited", file=sys.stderr)
             return False
         atomic_write(p, _join_front(*parts, {RECHECK_FIELD: json.dumps(reason, ensure_ascii=False)} if reason else {},
                                     drop=(RECHECK_FIELD,)))
@@ -2614,8 +2724,7 @@ def _join_front(nl, front, rest, updates, drop=()):
 def remember(title, body, project=None, typ="fact", status="hypothesis", tags=None, source="", *,
              evidence=None, outcome="", origin="", done_when="", next_step="", objective="",
              artifacts=None, fixes=None, resolves=None, causes=None, relates=None, receipts=None):
-    # Only a check writes receipts: a block that came with the text proves nothing.
-    body = _RECEIPT_BLOCK.sub("", body)
+    body = _unclaimed(body)
     proof = _render_receipts(receipts) if receipts else ""
     if receipts and not source.strip():
         source = _receipt_label(receipts[0])
@@ -2691,7 +2800,8 @@ def remember(title, body, project=None, typ="fact", status="hypothesis", tags=No
             if previous is None or p.stat().st_mtime_ns > previous.stat().st_mtime_ns:
                 previous = p
             if (_without_evidence(b) == body.strip() and fact_fields(m2) == fact
-                    and {r.get("quote") for r in receipts or ()} <= {r.get("quote") for r in note_receipts(b)}
+                    and {(r.get("file"), r.get("quote")) for r in receipts or ()}
+                    <= {(r.get("file"), r.get("quote")) for r in note_receipts(b)}
                     and (not evidence or m2.get("source") == source)
                     and all(m2.get(k) == v for k, v in traits.items())):
                 print(f"exists (dedup, status={m2.get('status', 'unresolved')}): {p.relative_to(VAULT)}")
@@ -2781,7 +2891,7 @@ def update_note(path_arg, status=None, title=None, reason="", source="", outcome
             return 2
         nl, front, text = parts
         if proof:
-            text = _RECEIPT_BLOCK.sub("", _EVIDENCE_SECTION.sub("", text)).rstrip() + nl * 2 + proof.replace("\n", nl) + nl
+            text = _without_blocks(text, section=True).rstrip() + nl * 2 + proof.replace("\n", nl) + nl
         updates = {"updated": date.today().isoformat()}
         if status: updates["status"] = status
         if outcome: updates["outcome"] = outcome
@@ -2862,7 +2972,7 @@ def resume(project=None, budget=1500, reindex=True, source="cli", objective=None
         except (OSError, UnicodeError): return None
         if sha(text) != r["hash"]: return None
         meta, body = parse_note(text)
-        return meta, _RECEIPT_BLOCK.sub("", body)
+        return meta, _without_blocks(body)
     # Open objectives first, in at most half the budget, then the latest handoff for
     # each and the newest one overall, then pending work before other recent notes.
     goals = [r for r in rows if r["type"] == "objective" and r["stored"] != "verified"]
@@ -2958,7 +3068,7 @@ def checkpoint(objective_path, summary, title="", source="", project=None):
     """
     if find_secrets("\n".join([summary, title, source, str(project or "")])):
         print("REFUSED: checkpoint contains a suspected secret.", file=sys.stderr); return 2
-    body = _RECEIPT_BLOCK.sub("", summary).strip()  # only a check writes receipts
+    body = _unclaimed(summary).strip()
     if not body:
         print("checkpoint needs a non-empty summary", file=sys.stderr); return 2
     proj = slugify(project or infer_project(unmapped="inbox"))
@@ -6957,7 +7067,8 @@ def _queen_verification(sw):
     pending = [str(t.get("id")) for _w, t in _all_tasks(sw) if t.get("status") != "done"]
     unassigned = _queen_unreviewed(waves)
     silent = [str(t.get("id")) for _w, t in _all_tasks(sw) if t.get("role") not in _QUEEN_REVIEW_ROLES
-              and (not str(t.get("result") or "").strip() or _report_problem(t))]
+              and (not str(t.get("result") or "").strip() or _report_problem(t)
+                   or str(t["result"]).startswith("[report withheld:"))]
     verdicts = {str(t.get("id")): _review_verdict(t) for t in reviews}
     failed = [k for k, v in verdicts.items() if v == "FAIL"]
     if failed:
@@ -6980,7 +7091,10 @@ def _queen_verification(sw):
     if invented:
         return {"status": "unverified", "reason": f"quoted evidence is not in its source: {', '.join(invented)}"[:300],
                 "by": []}
-    weak = [f"{tid}#{n}" for t in reviews for tid, n in _unsupported(sw, t)]
+    weak = list(dict.fromkeys(
+        [f"{tid}#{n}" for t in reviews for tid, n in _unsupported(sw, t)]
+        + [f"{t.get('id')}#{r.get('n')}" for _w, t in _all_tasks(sw) for r in t.get("receipts") or []
+           if (r.get("support") or {}).get("verdict") == "unsupported"]))
     if weak:
         return {"status": "unverified", "reason": f"a reviewer says the evidence does not prove the claim: {', '.join(weak)}"[:300],
                 "by": []}

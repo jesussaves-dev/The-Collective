@@ -54,6 +54,26 @@ read-time warning, not a stored status. Check both sources before marking
 anything stale. Different keys or free prose can hide disagreements; alternate
 spellings of the same value can trigger false alarms.
 
+## Evidence receipts
+
+`brain remember|capture|update --evidence 'path:line "exact words"'` compares the
+words with the file and refuses the note if they are not there. The note then
+ends with a section `## Evidence`: one readable line per quotation and a
+```` ```json receipts ```` block, one JSON object per line. Only the check writes
+that block; one that comes with a note's text is removed. Fields (`v: 1`):
+
+- `kind` file or command; `root`, `file`, `line`, `blob`, `commit` say where;
+  `line` is a hint, the words decide. `quote`, `claim`, `checked` (date).
+- `authentic`: the words are in the source. Decided by the program.
+  true, false, or null for "could not be checked".
+- `support` (`verdict`, `by`): whether the words prove the claim. Decided by a
+  reviewer, never by the program. Absent means nobody judged it.
+
+`brain recheck [--flag]` compares the evidence with the sources as they are now.
+`--flag` sets `needs-recheck: "evidence: ..."` in the frontmatter, and removes it
+when the words are back. Text, status and `updated` stay as they are: a changed
+source does not make a note false. A reviewer or the user decides.
+
 Graph conventions (full rules in repo `docs/GRAPHIFY.md`): wikilinks
 (`[[projects/<project>/<note>#Heading|label]]`) and quoted flat
 frontmatter `supersedes:` / `objective:` are extracted as

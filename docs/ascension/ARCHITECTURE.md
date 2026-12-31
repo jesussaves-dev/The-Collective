@@ -231,6 +231,29 @@ the same in `brain/brain.py` and `omp-extension/borg/router.ts`; both are tested
 against `tests/fixtures/outcomes.json`. Missions from before this rule have
 no `outcome` and are not judged by it.
 
+### Evidence receipts
+
+A drone proves a claim with `EVIDENCE: path:line "exact words"` or
+`EVIDENCE: $ command => "words of its output"`. When the drone ends, code
+compares the words with the file, or with the output of the commands that drone
+ran, and stores a receipt with the task. Two questions stay apart:
+
+| Question | Who answers | Field |
+|---|---|---|
+| Are the words in the source? | the program | `authentic`: true, false, null (not checkable) |
+| Do they prove the claim? | the reviewer, `UNSUPPORTED: TASK#N why` | `support` |
+
+One false quotation, or one `UNSUPPORTED` line, keeps the mission from being
+`verified`, also after a PASS. The reviewer sees the result of each comparison.
+`null` changes nothing. A quotation without the `EVIDENCE:` label is not checked.
+
+The format and its only checker are in `brain/brain.py`. The standalone harness
+imports it; OMP calls `brain evidence check`. A note takes receipts with
+`--evidence` or `--receipts-from MISSION/TASK`; the fields and
+`brain recheck` are described in `vault/_meta/schema.md`. OMP's own `task` drones and
+external executors have no record of their commands, so command evidence stays
+unchecked there.
+
 ### Reading other repositories
 
 `brain swarm deploy --repository PATH` (or `repositories` in `mission_deploy`)

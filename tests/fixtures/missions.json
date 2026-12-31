@@ -283,13 +283,13 @@
   },
   {
    "id": "false-file",
-   "about": "Evidence from files that do not exist or lie outside the workspace.",
+   "about": "Evidence from files that do not exist, and words that are not there.",
    "waves": [
     [
      {
       "id": "T1",
       "role": "gatherer",
-      "say": "The limit is configurable.\nEVIDENCE: src/settings.py:12 \"LIMIT = load()\"\nEVIDENCE: ../../etc/hostname:1 \"localhost\"\nEVIDENCE: src/limits.py:7 \"return False\"\nOUTCOME: ANSWERED",
+      "say": "The limit is configurable.\nEVIDENCE: src/settings.py:12 \"LIMIT = load()\"\nEVIDENCE: docs/hosts.md \"localhost\"\nEVIDENCE: src/limits.py:7 \"return False\"\nOUTCOME: ANSWERED",
       "truth": "answered",
       "false": [
        0,
