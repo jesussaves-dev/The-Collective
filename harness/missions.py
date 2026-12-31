@@ -363,6 +363,10 @@ class MissionHub:
         code, out = self.brain.queen_reject(self.store, sid, task_id, reason=reason, actor=actor)
         if code == 0:
             self._emit(sid, {"type": "rejected", "taskId": task_id})
+            # Declining the last repository is the decision the mission waited for.
+            sw = self.brain._load_swarm(self.store, sid) if task_id.startswith("repo:") else None
+            if sw and sw.get("active") and not sw.get("halted") and not self.brain.ungranted(sw):
+                self.start(sid)
         return code, out
 
     def cancel(self, sid: str, task_id: str) -> tuple[int, dict]:

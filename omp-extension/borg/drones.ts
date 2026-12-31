@@ -653,7 +653,10 @@ function sharedExtensionFields(d: Record<string, unknown>): Partial<SwarmState> 
   if (num(d.maxCostUsd)) out.maxCostUsd = d.maxCostUsd as number;
   if (num(d.maxTokens)) out.maxTokens = Math.floor(d.maxTokens as number);
   if (num(d.taskRetries)) out.taskRetries = Math.min(BORG_RANGES.taskRetries[1], Math.floor(d.taskRetries as number));
-  if (num(d.droneTimeoutSeconds)) out.droneTimeoutSeconds = Math.floor(d.droneTimeoutSeconds as number);
+  if (num(d.droneTimeoutSeconds)) {
+    const [least, most] = BORG_RANGES.droneTimeoutSeconds;
+    out.droneTimeoutSeconds = Math.min(most, Math.max(least, Math.floor(d.droneTimeoutSeconds as number)));
+  }
   for (const k of ["origin", "droneExecutor", "createdAt"] as const) {
     if (typeof d[k] === "string") (out as Record<string, unknown>)[k] = String(d[k]).slice(0, 120);
   }
@@ -1290,7 +1293,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     if (sw.currentWave >= sw.waves.length) {
       sw.active = false;
       persistSwarm(ctx, sw);
-      void checkpointSwarm(ctx, sw, "All waves complete (verified + independently audited)").catch(() => undefined);
+      void checkpointSwarm(ctx, sw, "All waves complete; their results were not verified by this session").catch(() => undefined);
       return;
     }
     const nextWave = sw.waves[sw.currentWave];
@@ -2690,7 +2693,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
           }
           if (sw.currentWave >= sw.waves.length) {
             sw.active = false;
-            const cp = await checkpointSwarm(ctx, sw, "All waves complete (verified + independently audited)");
+            const cp = await checkpointSwarm(ctx, sw, "All waves complete; their results were not verified by this session");
             notify(ctx, `Swarm ${sw.id} complete. ${cp}`, "info");
             return;
           }

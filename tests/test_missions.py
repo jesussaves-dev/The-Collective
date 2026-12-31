@@ -3,6 +3,7 @@ repositories it may read. SIMULATION: scripted drones or a loopback provider."""
 import importlib.util
 import json
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -170,6 +171,47 @@ def test_a_repository_is_read_only_as_far_as_it_goes(lab, other):  # noqa: F811
         with pytest.raises((PermissionError, ValueError)):
             view.read(f"@repo/other/{bad}")
     assert not view.owns("@repo/otherwise/a") and not view.owns("@harness/a")
+
+
+def test_credentials_and_other_installs_stay_unread(lab, tmp_path):  # noqa: F811
+    repo = tmp_path / "install"
+    for d in ("brain", "vault", "sessions", "src"):
+        (repo / d).mkdir(parents=True)
+        (repo / d / "note.md").write_text("needle")
+    (repo / "brain" / "brain.py").write_text("needle")
+    (repo / "src" / "loop").symlink_to(repo / "src")
+    names = ("prod.env", "terraform.tfstate.backup", "secrets.yml", "secret.json")
+    for name in names:
+        (repo / "src" / name).write_text("needle")
+    (repo / "src" / "conf.py").write_text(
+        "url = 'https://me:hunter2pass@host/x'\nSECRET_KEY_BASE = 'abcdefabcdef'\n"
+        "aws_secret_access_key: abcdefabcdef\nneedle = 1\n")
+    view = RepositorySource(lab.brain, "i", str(repo))
+    found = view.search("needle").splitlines()
+    assert sorted(x.split(":")[0] for x in found) == [
+        "@repo/i/brain/brain.py", "@repo/i/brain/note.md", "@repo/i/src/conf.py", "@repo/i/src/note.md"]
+    text = view.read("@repo/i/src/conf.py")
+    assert "hunter2" not in text and "abcdef" not in text and "needle = 1" in text
+    for bad in ("vault/note.md", "sessions/note.md", *(f"src/{n}" for n in names)):
+        with pytest.raises(PermissionError):
+            view.read(f"@repo/i/{bad}")
+
+
+def test_a_long_word_is_scanned_quickly(lab):  # noqa: F811
+    t0 = time.monotonic()
+    assert lab.brain.find_secrets("a" * (1 << 20)) == []
+    assert time.monotonic() - t0 < 2
+    assert lab.brain.find_secrets('{"db_password": "' + "x1y2z3w4" + '"}')
+
+
+def test_declining_the_last_repository_lets_the_mission_run(lab, other):  # noqa: F811
+    lab.provider(lambda req, _n: (200, "x\nOUTCOME: ANSWERED", 10, 0))
+    lab.settings(allowRepositories=True)
+    _, out = lab.deploy([("g1", "gatherer", "x")], AUDIT, repositories=[str(other)])
+    sid, started = out["id"], []
+    lab.hub.start = started.append
+    assert lab.hub.reject(sid, "repo:other", "no", "op")[0] == 0
+    assert started == [sid]
 
 
 def test_a_replaced_repository_is_not_the_granted_one(lab, other, tmp_path):  # noqa: F811

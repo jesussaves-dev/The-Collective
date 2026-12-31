@@ -563,7 +563,8 @@ def run_drone(prompt_text: str, role: str, cwd: Path, *, store: Optional[Path] =
     if settings.get("allowHarnessSource") is True and "harness" in (record.get("sources") or []):
         ctx.sources.append(HarnessSource(brain))
     lost = []
-    private = [*protected, Path(mem_root) / "backups", *([store] if store else [])]
+    private = [*protected, Path(mem_root) / "backups", Path(mem_root) / "sessions", *sandbox.collective_hidden_paths(),
+               *([store] if store else [])]
     for repo in record.get("repositories") or []:
         if repo.get("granted") is not True:
             continue

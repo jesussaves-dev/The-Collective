@@ -37,8 +37,14 @@ MAX_FILE = 2 * 1024 * 1024
 WITHHELD = "[line withheld: credential-shaped]"
 MAX_CHARS = 48 * 1024
 _KEY_MARK = re.compile(r"-----(BEGIN|END) [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?")
-_CREDENTIAL_FILE = re.compile(r"(\.pem|\.jks|\.keystore|\.kdbx|\.tfstate|\.key|\.p12|\.pfx|^id_(rsa|ed25519|ecdsa).*|^credentials.*|^providers\.json|"
-                              r"^auth\.json)$", re.I)
+_CREDENTIAL_FILE = re.compile(
+    r"(\.pem|\.jks|\.keystore|\.kdbx|\.tfstate|\.tfstate\.backup|\.key|\.p12|\.pfx|\.env|"
+    r"^id_(rsa|ed25519|ecdsa).*|^credentials.*|^secrets?\.(ya?ml|json|toml|ini|env)|"
+    r"^providers\.json|^auth\.json)$", re.I)
+# What the vault's scanner does not call a secret, but a repository may hold.
+_CREDENTIAL_LINE = re.compile(
+    r"://[^/\s@:]*:[^/\s@]+@|(?<![\w-])[\w-]*?secret[_-]?(?:access[_-]?)?key(?:[_-]?base)?[\"']?\s*[:=]\s*[\"']?[^\s\"',}]{8,}",
+    re.I)
 
 
 class ReadOnlyTree:
@@ -110,7 +116,7 @@ class ReadOnlyTree:
         key = (str(path), st.st_mtime_ns, st.st_size)
         if key in self._cache:
             return self._cache[key]
-        lines = self._raw(path)
+        lines = [WITHHELD if _CREDENTIAL_LINE.search(line) else line for line in self._raw(path)]
         if self.brain.find_secrets("\n".join(lines)):
             in_key = False
             for i, line in enumerate(lines):
@@ -158,7 +164,9 @@ class ReadOnlyTree:
                 break
             path = stack.pop()
             if path.is_dir():
-                stack.extend(reversed(self._children(path)))
+                # A link to a directory of this tree is met at its own place;
+                # following it could go in circles.
+                stack.extend(c for c in reversed(self._children(path)) if not (c.is_symlink() and c.is_dir()))
                 continue
             try:
                 path = self.resolve(self._virtual(path))
@@ -194,6 +202,8 @@ class RepositorySource(ReadOnlyTree):
             raise ValueError(f"{path} is no longer the directory that was granted")
         super().__init__(brain, root, f"{REPOSITORY_PREFIX}/{name}", f"repository {name}")
         self._private = [Path(p).resolve() for p in private]
+        if (root / "brain" / "brain.py").is_file():  # another install of the Collective
+            self._private += [root / d for d in ("vault", "index", "backups", "sessions")]
 
     def resolve(self, raw: str) -> Path:
         real = super().resolve(raw)

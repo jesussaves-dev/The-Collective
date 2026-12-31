@@ -86,7 +86,7 @@ export const DEFAULT_MAX_CONCURRENCY = 3;
 /** What each whole-number limit may be; same table as _BORG_RANGES in brain/brain.py. */
 export const BORG_RANGES = {
   maxConcurrency: [1, 16], maxDispatches: [1, 500], maxFailures: [1, 100], maxWaves: [4, 50],
-  reserveReview: [0, 20], taskRetries: [0, 10],
+  reserveReview: [0, 20], taskRetries: [0, 10], droneTimeoutSeconds: [30, 86_400],
 } as const;
 export const HOST_MAX_CONCURRENCY = BORG_RANGES.maxConcurrency[1];
 export const DEFAULT_MAX_DISPATCHES = 12;
@@ -925,8 +925,8 @@ export function reportOutcome(report: unknown, role?: string): { outcome: "answe
   let last: RegExpMatchArray | null = null;
   lines.forEach((l, i) => {
     const m = l.match(OUTCOME_LINE);
-    // Both words on the line: the instruction repeated, not an outcome.
-    if (m && !/\b(?:ANSWERED|BLOCKED)\b/i.test(m[2])) [at, last] = [i, m];
+    // "ANSWERED or BLOCKED": the instruction repeated, not an outcome.
+    if (m && (m[1].toUpperCase() === "BLOCKED" || !/\b(?:ANSWERED|BLOCKED)\b/.test(m[2]))) [at, last] = [i, m];
   });
   const m = last as RegExpMatchArray | null;
   if (m && m[1].toUpperCase() === "BLOCKED") {
@@ -937,7 +937,7 @@ export function reportOutcome(report: unknown, role?: string): { outcome: "answe
   for (const [i, line] of lines.slice(0, 5).entries()) {
     const bare = line.replace(/[*_#`]+/g, "").trim();
     const title = line[0] === "#" || (line.startsWith("**") && line.replace(/\.+$/, "").endsWith("**"));
-    if ((title && BLOCKED_SIGN.test(bare)) || (i === 0 && /^BLOCKED\b/.test(bare) && BLOCKED_SIGN.test(bare)) || BLOCKED_WORD.test(bare)) {
+    if ((title && BLOCKED_SIGN.test(bare)) || (i === 0 && BLOCKED_SIGN.exec(bare)?.index === 0) || BLOCKED_WORD.test(bare)) {
       return { outcome: "blocked", why: bare.slice(0, 300) };
     }
   }

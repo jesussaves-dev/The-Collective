@@ -147,7 +147,9 @@ SECRET_PATTERNS = [
 ]
 # Credential assignment incl. JSON syntax and prefixed keys (db_password=, "api_key":)
 CRED_ASSIGN = _lazy_re(
-    r'''(?i)["']?[\w-]*?(?:api[_-]?key|password|passwd|secret|token)["']?\s*[:=]\s*["']?([^\s"',}]{4,})''')
+    # From the start of a word only: one long word would otherwise be scanned
+    # again from each of its characters.
+    r'''(?i)(?<![\w-])["']?[\w-]*?(?:api[_-]?key|password|passwd|secret|token)["']?\s*[:=]\s*["']?([^\s"',}]{4,})''')
 PLACEHOLDER_VALUES = {"required", "string", "example", "redacted", "rotation",
                       "rotate", "optional", "changeme", "mandatory", "your-api-key",
                       "xxx", "xxxx", "todo", "none", "null"}
@@ -4919,6 +4921,7 @@ def _reset_stale_running(sw, store=None):
             t.pop("drone", None)
             if t.pop("cancelRequested", None):
                 t["held"] = True
+                t["outcome"] = "cancelled"
                 t["lastError"] = "cancelled by operator; held until resume"
     if changed and store is not None:
         _save_swarm(store, sw)
@@ -6192,8 +6195,8 @@ def report_outcome(text):
     last = None
     for i, line in enumerate(lines):
         m = _OUTCOME.match(line)
-        # Both words on the line: the instruction repeated, not an outcome.
-        if m and not re.search(r"\b(ANSWERED|BLOCKED)\b", m[2]):
+        # "ANSWERED or BLOCKED": the instruction repeated, not an outcome.
+        if m and (m[1].upper() == "BLOCKED" or not re.search(r"\b(ANSWERED|BLOCKED)\b", m[2])):
             last = (i, m)
     if last:
         i, m = last
@@ -7609,6 +7612,7 @@ def queen_cancel(store, sid, task_id):
             # a human resumes the mission; it is never silently re-dispatched.
             task.pop("cancelRequested", None)
             task["held"] = True
+            task["outcome"] = "cancelled"
             task["note"] = "cancelled by operator; held until resume"
             _save_swarm(store, sw)
             return 0, {"ok": True, "taskId": task_id, "status": task.get("status")}
@@ -7667,6 +7671,8 @@ def queen_resume(store, sid, reset_failures=False):
             for _w, t in _all_tasks(sw):
                 t.pop("cancelRequested", None)
                 t.pop("held", None)
+                if t.get("outcome") == "cancelled":
+                    del t["outcome"]
                 if t.get("status") == "blocked" or (t.get("status") == "failed" and reset_failures and not t.get("rejected")):
                     t["status"] = "pending"
             sw["lastCheckpoint"] = "Resumed by operator"
