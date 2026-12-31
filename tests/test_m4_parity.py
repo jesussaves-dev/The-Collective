@@ -2,13 +2,14 @@
 binary on identical disposable fixture copies.
 
 Both binaries are exercised as subprocesses against tmp roots containing a
-copy of their own `brain/` tree (baseline: ~/collective/brain,
-read-only source; standalone: this repo's brain/). Identical fixture notes
+copy of their own `brain/` tree (baseline: `brain/` of the last commit before
+the Final Ascension cutover, or UNIMATRIX_BASELINE_BRAIN; standalone: this repo's brain/). Identical fixture notes
 and identical command sequences; JSON compared exactly (list order is
 contractual) after canonicalization (tmp-root path replacement, enrollment
 timestamp normalization). No code or vault under ~/collective is
 written: the baseline copy derives its ROOT from its own location.
 """
+import atexit
 import json
 import os
 import re
@@ -21,8 +22,24 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-BASELINE_BRAIN = Path(os.environ.get('UNIMATRIX_BASELINE_BRAIN',
-                                     str(Path.home() / 'collective' / 'brain')))
+BASELINE_COMMIT = 'ce1404eb0b5b14ea52a96813909cde8b5e087984'
+
+
+def baseline_brain():
+    """The baseline tree. The install in ~/collective is no longer it: since the
+    cutover that is this code, and comparing the code with itself shows nothing."""
+    named = os.environ.get('UNIMATRIX_BASELINE_BRAIN')
+    if named:
+        return Path(named)
+    tmp = tempfile.mkdtemp(prefix='parity-baseline-')
+    atexit.register(shutil.rmtree, tmp, ignore_errors=True)
+    tar = subprocess.run(['git', '-C', str(REPO), 'archive', BASELINE_COMMIT, 'brain'], capture_output=True)
+    if tar.returncode == 0:
+        subprocess.run(['tar', '-x', '-C', tmp], input=tar.stdout, check=True)
+    return Path(tmp) / 'brain'
+
+
+BASELINE_BRAIN = baseline_brain()
 if os.environ.get('UNIMATRIX_REQUIRE_PARITY') == '1' \
         and not BASELINE_BRAIN.is_dir():
     raise RuntimeError('qualified baseline brain/ tree not present')
@@ -103,7 +120,7 @@ class Side:
 
     def run(self, *args):
         env = {k: v for k, v in os.environ.items()
-               if not k.startswith(('BRAIN_', 'GIT_', 'UNIMATRIX_'))}
+               if not k.startswith(('BRAIN_', 'COLLECTIVE_', 'GIT_', 'UNIMATRIX_'))}
         env['BRAIN_NO_METRICS'] = '1'
         return subprocess.run(
             [sys.executable, str(self.root / 'brain/brain.py'), *args],
