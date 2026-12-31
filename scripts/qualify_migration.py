@@ -166,8 +166,9 @@ def main() -> int:
                               "--cwd", str(tmp / "ws-new"), "--new"], env_run, install).stdout)
         run([*brain, "swarm", "run", dep["id"]], env_run, install)
         new_sw = json.loads((install / "index" / "swarms" / f"{dep['id']}.json").read_text())
-        check("a new mission runs to completion after migration",
-              new_sw.get("lastCheckpoint") == "All waves complete", new_sw.get("lastCheckpoint"))
+        check("a new mission runs to completion after migration, unverified as nobody reviewed it",
+              new_sw.get("lastCheckpoint") == "All waves complete; unverified: no independent review was planned",
+              new_sw.get("lastCheckpoint"))
         sub = run([sys.executable, str(install / "bin" / "unimatrix"), "--help"], env, install, check=False)
         check("the standalone harness starts from the migrated install", sub.returncode == 0, sub.stderr[-200:])
 
