@@ -191,6 +191,50 @@ def test_telemetry_is_measured(web):
     assert info["process"]["threads"] >= 1 and info["drones_live"] == 0
 
 
+def test_telemetry_aggregates_new_usage_fields(web, monkeypatch):
+    hub = web["app"].mission_hub()
+    monkeypatch.setattr(hub, "settings", lambda: {})
+    monkeypatch.setattr(hub, "global_usage", lambda: {"reservedTokens": 5, "queenPromptTokens": 7,
+                                                      "queenCompletionTokens": 3})
+    monkeypatch.setattr(hub, "list", lambda limit=50: [
+        {"usage": {"promptTokens": 100, "completionTokens": 50, "costUsd": 1.25,
+                   "estimatedCostUsd": 0.25, "subscriptionTokens": 100, "unknownCostTokens": 0,
+                   "unreported": 0, "costKnown": True, "reported": 1}},
+        {"usage": {"promptTokens": 10, "completionTokens": 5, "costUsd": 0.0,
+                   "estimatedCostUsd": 0.0, "subscriptionTokens": 0, "unknownCostTokens": 15,
+                   "unreported": 1, "costKnown": False, "reported": 0}},
+        # Legacy record: none of the new fields present.
+        {"usage": {"promptTokens": 20, "completionTokens": 10, "costUsd": 0.5,
+                   "costKnown": True, "reported": 1}},
+    ])
+    status, body = _request(web["base"], "/api/telemetry", token=web["token"])
+    assert status == 200, body
+    totals = json.loads(body)["mission_usage"]
+    assert totals["promptTokens"] == 130
+    assert totals["completionTokens"] == 65
+    assert totals["costUsd"] == pytest.approx(1.75)
+    assert totals["estimatedCostUsd"] == pytest.approx(0.25)
+    assert totals["subscriptionTokens"] == 100
+    assert totals["unknownCostTokens"] == 15
+    assert totals["unreported"] == 1
+    assert totals["reported"] == 2
+    assert totals["costKnown"] is False  # AND-ed; unknown/unreported also force it false
+
+    # All-known records keep costKnown true, with the new fields summed (0 here).
+    monkeypatch.setattr(hub, "list", lambda limit=50: [
+        {"usage": {"promptTokens": 20, "completionTokens": 10, "costUsd": 0.5,
+                   "costKnown": True, "reported": 1}},
+    ])
+    status, body = _request(web["base"], "/api/telemetry", token=web["token"])
+    assert status == 200, body
+    totals = json.loads(body)["mission_usage"]
+    assert totals["costKnown"] is True
+    assert totals["estimatedCostUsd"] == 0.0
+    assert totals["subscriptionTokens"] == 0
+    assert totals["unknownCostTokens"] == 0
+    assert totals["unreported"] == 0
+
+
 def _find_note_paths(value, found=None):
     if found is None:
         found = []

@@ -82,17 +82,35 @@ function fmtUsd(v) {
   const n = Number(v) || 0;
   return "$" + (n > 0 && n < 1 ? n.toFixed(4) : n.toFixed(2));
 }
-/** Mission/aggregate usage {promptTokens, completionTokens, costUsd, costKnown, reported}. */
+/** Mission/aggregate usage {promptTokens, completionTokens, costUsd, estimatedCostUsd,
+ * subscriptionTokens, unknownCostTokens, unreported, costKnown, reported}. */
 function costText(u) {
   if (!u) return { text: "—", tone: "dim" };
   const tokens = (Number(u.promptTokens) || 0) + (Number(u.completionTokens) || 0);
-  if (!Number(u.reported) && !tokens && !Number(u.costUsd)) return { text: "no usage reported", tone: "dim" };
-  if (u.costKnown === false) {
-    return Number(u.costUsd) > 0
-      ? { text: "≥ " + fmtUsd(u.costUsd) + " (partial)", tone: "amber" }
-      : { text: "cost n/a", tone: "dim" };
+  const cost = Number(u.costUsd) || 0;
+  const estimated = Number(u.estimatedCostUsd) || 0;
+  const subscriptionTokens = Number(u.subscriptionTokens) || 0;
+  const unknownCostTokens = Number(u.unknownCostTokens) || 0;
+  const unreported = Number(u.unreported) || 0;
+  if (!Number(u.reported) && !tokens && !cost && !estimated && !subscriptionTokens && !unknownCostTokens && !unreported) {
+    return { text: "no usage reported", tone: "dim" };
   }
-  return { text: fmtUsd(u.costUsd), tone: "" };
+  const parts = [];
+  if (cost > 0) parts.push(fmtUsd(cost));
+  if (estimated > 0) parts.push("~" + fmtUsd(estimated) + " est.");
+  if (subscriptionTokens > 0) parts.push("subscription");
+  if (unknownCostTokens > 0) parts.push("cost unknown for " + fmtNum(unknownCostTokens) + " tok");
+  if (!parts.length) {
+    if (u.costKnown === false) return { text: "cost n/a", tone: "dim" };
+    parts.push(fmtUsd(cost));
+  }
+  const incomplete = u.costKnown === false || unknownCostTokens > 0 || unreported > 0;
+  let text = parts.join(" · ");
+  if (incomplete && (cost > 0 || estimated > 0)) {
+    text = "≥ " + text;
+    if (cost > 0 && !estimated && !subscriptionTokens && !unknownCostTokens && !unreported) text += " (partial)";
+  }
+  return { text, tone: incomplete ? "amber" : "" };
 }
 function tokenText(u) {
   if (!u) return "—";
@@ -101,14 +119,33 @@ function tokenText(u) {
   if (!p && !c) return "none reported";
   return fmtNum(p) + " in / " + fmtNum(c) + " out";
 }
-/** Per-task usage {promptTokens, completionTokens, steps, toolCalls, costUsd?}. */
+/** Per-task usage {promptTokens, completionTokens, steps, toolCalls, costUsd?,
+ * costBasis?: "actual"|"subscription"|"estimated"|"unknown", estimatedCostUsd?}. */
 function taskUsageText(u) {
   if (!u || typeof u !== "object" || !Object.keys(u).length) return "no usage reported";
   const parts = [];
   if (u.promptTokens || u.completionTokens) parts.push(fmtNum(u.promptTokens) + "/" + fmtNum(u.completionTokens) + " tok");
   if (u.steps) parts.push(u.steps + " steps");
   if (u.toolCalls) parts.push(u.toolCalls + " tools");
-  parts.push(typeof u.costUsd === "number" ? fmtUsd(u.costUsd) : "cost not reported by provider");
+  const tokens = (Number(u.promptTokens) || 0) + (Number(u.completionTokens) || 0);
+  let costPart;
+  if (u.costBasis === "subscription") {
+    costPart = "subscription";
+  } else if (u.costBasis === "estimated") {
+    const est = typeof u.estimatedCostUsd === "number" ? u.estimatedCostUsd
+      : (typeof u.costUsd === "number" ? u.costUsd : null);
+    costPart = est === null ? (tokens ? "cost unknown for " + fmtNum(tokens) + " tok" : "cost unknown")
+      : "~" + fmtUsd(est) + " est.";
+  } else if (u.costBasis === "unknown") {
+    costPart = tokens ? "cost unknown for " + fmtNum(tokens) + " tok" : "cost unknown";
+  } else if (typeof u.costUsd === "number") {
+    costPart = fmtUsd(u.costUsd);
+  } else if (typeof u.estimatedCostUsd === "number") {
+    costPart = "~" + fmtUsd(u.estimatedCostUsd) + " est.";
+  } else {
+    costPart = "cost not reported by provider";
+  }
+  parts.push(costPart);
   return parts.join(" · ");
 }
 function fmtTime(iso) {
@@ -544,19 +581,24 @@ async function refreshTelemetry() {
     STATE.telemetry = null;
   }
   renderTopbar();
+  if (STATE.fleet && STATE.fleet.settings) renderLimits();
 }
 
 function fleetUsage() {
   const missions = (STATE.fleet && STATE.fleet.missions) || null;
   if (!missions) return STATE.telemetry ? Object.assign({ reported: null }, STATE.telemetry.mission_usage) : null;
-  const tot = { promptTokens: 0, completionTokens: 0, costUsd: 0, costKnown: true, reported: 0 };
+  const tot = { promptTokens: 0, completionTokens: 0, costUsd: 0, estimatedCostUsd: 0, subscriptionTokens: 0, unknownCostTokens: 0, unreported: 0, costKnown: true, reported: 0 };
   for (const m of missions) {
     const u = m.usage || {};
     tot.promptTokens += Number(u.promptTokens) || 0;
     tot.completionTokens += Number(u.completionTokens) || 0;
     tot.costUsd += Number(u.costUsd) || 0;
+    tot.estimatedCostUsd += Number(u.estimatedCostUsd) || 0;
+    tot.subscriptionTokens += Number(u.subscriptionTokens) || 0;
+    tot.unknownCostTokens += Number(u.unknownCostTokens) || 0;
+    tot.unreported += Number(u.unreported) || 0;
     tot.reported += Number(u.reported) || 0;
-    if (u.costKnown === false) tot.costKnown = false;
+    if (u.costKnown === false || Number(u.unknownCostTokens) > 0 || Number(u.unreported) > 0) tot.costKnown = false;
   }
   return tot;
 }
@@ -578,6 +620,16 @@ function renderTopbar() {
   costEl.textContent = c.text;
   costEl.className = "telem-val " + (c.tone === "dim" ? "muted-val" : "amber");
   costEl.title = "Provider-reported mission spend; tokens without a reported price are not converted to cost.";
+  const gu = t && t.global_usage;
+  if (gu && ("reservedTokens" in gu || "queenPromptTokens" in gu || "queenCompletionTokens" in gu)) {
+    const daily = [];
+    if ("reservedTokens" in gu) daily.push("Daily reserved: " + fmtNum(gu.reservedTokens) + " tok reserved");
+    if ("queenPromptTokens" in gu || "queenCompletionTokens" in gu) {
+      daily.push("Queen: " + fmtNum(gu.queenPromptTokens) + " in / " + fmtNum(gu.queenCompletionTokens) +
+        " out · Queen use outside the drone limit");
+    }
+    costEl.title += " " + daily.join(" · ") + ".";
+  }
   const rss = t && t.process ? t.process.rss_mb : null;
   $("#tm-rss").textContent = rss ? rss + " MB" : (t && t.process && t.process.max_rss_mb ? "peak " + t.process.max_rss_mb + " MB" : "n/a");
   if (t && t.process) {
@@ -762,7 +814,9 @@ function stateTag(state, m) {
   // ACTIVE in the store but with no drone running anywhere and no runner
   // here: deployed without starting, or waiting for another interface.
   if (state === "ACTIVE" && m && m.engaged === false) return tag("STANDBY", "amber");
-  return tag(state || "?", state === "ACTIVE" || state === "COMPLETE" ? "emerald" : state === "HALTED" ? "crimson" : "");
+  return tag(state || "?", state === "ACTIVE" || state === "COMPLETE" ? "emerald"
+    : state === "HALTED" || state === "REJECTED" ? "crimson"
+    : state === "UNVERIFIED" ? "amber" : "");
 }
 function taskTone(t) {
   if (t.rejected || t.status === "cancelled") return "failed";
@@ -856,7 +910,17 @@ function renderLimits() {
     ["Drone executor", st.droneExecutor || "default", "cyan"],
     ["Drone timeout", st.droneTimeoutSeconds ? fmtDuration(st.droneTimeoutSeconds) : "—"],
   ];
-  for (const [k, v, cls] of rows) box.appendChild(kv(k, v === undefined || v === null ? "—" : String(v), cls));
+  const gu = STATE.telemetry && STATE.telemetry.global_usage;
+  if (gu) {
+    if ("reservedTokens" in gu) {
+      rows.push(["Daily reserved", fmtNum(gu.reservedTokens) + " tok reserved", Number(gu.reservedTokens) > 0 ? "amber" : "dim"]);
+    }
+    if ("queenPromptTokens" in gu || "queenCompletionTokens" in gu) {
+      rows.push(["Queen", fmtNum(gu.queenPromptTokens) + " in / " + fmtNum(gu.queenCompletionTokens) + " out", "dim",
+        "Queen use outside the drone limit"]);
+    }
+  }
+  for (const [k, v, cls, sub] of rows) box.appendChild(kv(k, v === undefined || v === null ? "—" : String(v), cls, sub));
   $("#deploy-limits").textContent = "Ceilings: ≤ " + st.maxDispatches + " dispatches, ≤ " + st.maxConcurrency +
     " concurrent" + (st.maxCostUsd != null ? ", ≤ " + fmtUsd(st.maxCostUsd) : "") + ". Larger requests are clamped by the engine.";
 }
@@ -881,7 +945,14 @@ function renderMissionDetail() {
   head.appendChild(left);
   head.appendChild(missionControls(m));
   box.appendChild(head);
-  if (m.haltReason) box.appendChild(el("p", "detail-note halt", "Halted: " + m.haltReason));
+  if (m.haltReason || m.haltKind) {
+    box.appendChild(el("p", "detail-note halt",
+      "Halted" + (m.haltKind ? " (" + m.haltKind + ")" : "") + ": " + (m.haltReason || "")));
+  }
+  if (m.verification && typeof m.verification === "object" && m.verification.status) {
+    box.appendChild(el("p", "detail-note",
+      "Verification: " + m.verification.status + (m.verification.reason ? " - " + m.verification.reason : "")));
+  }
   if (m.lastCheckpoint) box.appendChild(el("p", "detail-note", "Checkpoint: " + m.lastCheckpoint));
 
   // ---- stats

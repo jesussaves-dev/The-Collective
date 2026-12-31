@@ -403,7 +403,10 @@ class WebApp:
         registry = ToolRegistry()
         register_collective_tools(registry, self.memory_client())
         from .missions import QUEEN_DIRECTIVE, register_mission_tools
-        register_mission_tools(registry, self.mission_hub())
+        from .metering import RecordingProvider
+        hub = self.mission_hub()
+        register_mission_tools(registry, hub)
+        recorded = RecordingProvider(provider, hub.brain, hub.store)
         recall_fn = _brain_recall_fn(self.root, None, vault=self.vault, db=self.db)
         context_fn = _brain_context_fn(self.root, None, vault=self.vault, db=self.db)
         lines: "queue.Queue[Optional[str]]" = queue.Queue()
@@ -411,7 +414,7 @@ class WebApp:
         def worker() -> None:
             try:
                 final = run_agent(
-                    store, session_id, text, provider, registry,
+                    store, session_id, text, recorded, registry,
                     log=lambda line: lines.put(str(line)),
                     recall_fn=recall_fn, context_fn=context_fn,
                     verify_context_fn=self.memory_client().verify_paths,
@@ -647,13 +650,21 @@ class WebApp:
         missions = self.mission_hub().list()
         # "reported" counts drone results whose provider reported usage; a
         # zero total with reported == 0 means "unknown", never "free".
-        totals = {"promptTokens": 0, "completionTokens": 0, "costUsd": 0.0, "costKnown": True, "reported": 0}
+        totals = {"promptTokens": 0, "completionTokens": 0, "costUsd": 0.0, "estimatedCostUsd": 0.0,
+                  "subscriptionTokens": 0, "unknownCostTokens": 0, "unreported": 0,
+                  "costKnown": True, "reported": 0}
         for m in missions:
             u = m.get("usage") or {}
             totals["promptTokens"] += int(u.get("promptTokens") or 0)
             totals["completionTokens"] += int(u.get("completionTokens") or 0)
             totals["costUsd"] += float(u.get("costUsd") or 0.0)
-            totals["costKnown"] = totals["costKnown"] and u.get("costKnown", True)
+            totals["estimatedCostUsd"] += float(u.get("estimatedCostUsd") or 0.0)
+            totals["subscriptionTokens"] += int(u.get("subscriptionTokens") or 0)
+            totals["unknownCostTokens"] += int(u.get("unknownCostTokens") or 0)
+            totals["unreported"] += int(u.get("unreported") or 0)
+            totals["costKnown"] = (totals["costKnown"] and u.get("costKnown", True)
+                                  and not int(u.get("unknownCostTokens") or 0)
+                                  and not int(u.get("unreported") or 0))
             totals["reported"] += int(u.get("reported") or 0)
         return {"process": {"rss_mb": round(rss_kb / 1024, 1) if rss_kb else None,
                             "max_rss_mb": round(usage.ru_maxrss / 1024, 1),
