@@ -174,7 +174,12 @@ def main() -> int:
         new_files = extract(a.new, install)
         f1 = fingerprint(install, env)
         searches_by_phase["f1"] = f1["searches"]
-        check("migration leaves every vault file byte-identical", f1["vault"] == f0["vault"])
+        # The schema is part of the code: it may change, but only to the new revision's text.
+        schema = "vault/_meta/schema.md"
+        changed = sorted(p for p in {*f0["vault"], *f1["vault"]} if f0["vault"].get(p) != f1["vault"].get(p))
+        check("migration leaves every vault file byte-identical, except the note schema that comes with the code",
+              not changed or (changed == [schema] and (install / schema).read_bytes() == git("show", f"{a.new}:{schema}")),
+              changed)
         check("vault history is untouched", f1["historyHead"] == f0["historyHead"], f1["historyHead"])
         check("the same notes are listed", f1["noteCount"] == f0["noteCount"], (f0["noteCount"], f1["noteCount"]))
         check("the rehearsal searches are not vacuous", all(f0["searches"].values()), f0["searches"])

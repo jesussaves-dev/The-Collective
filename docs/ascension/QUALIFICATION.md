@@ -100,6 +100,50 @@ Evidence, all from host tests and simulations; no real provider was asked:
   applied, each with a regression test where the behavior can be tested.
 - Not tested: streaming against the real OpenCode Go endpoint; pages that need a browser and PDF files cannot be read; the
   request to the search service has a limit per read, not in total.
+- Last corrections `af73af9`: two findings about connections fixed, 187 targeted tests passed; not reviewed again on their own.
+
+## Evolution, stages 0 to 2 (branch `feat/evolution`, December 31)
+
+Stage 0 is a fixed set of 18 missions with known answers, 6 of them replays of recorded failures. Stage 1 records honest
+outcomes, makes limits optional, meters every call and grants repositories per mission. Stage 2 adds evidence receipts and the
+`needs-recheck` flag. All numbers come from host tests and simulations with scripted drones; no real model was asked.
+
+| `bench_missions.py` | production `b2de9cf` | `feat/reliability` | stage 1 | stage 2 |
+|---|---|---|---|---|
+| Tasks recorded right | 25/37 | 26/37 | 37/37 | 37/37 |
+| Unanswered tasks counted as success | 12/15 | 11/15 | 0/15 | 0/15 |
+| Verdicts right | 11/18 | 11/18 | 15/18 | 18/18 |
+| Missions wrongly `verified` | 7 | 7 | 3 | 0 |
+| False quotations caught | 0/6 | 0/6 | 0/6 | 6/6 |
+| True quotations confirmed | 0/13 | 0/13 | 0/13 | 13/13 |
+
+One planted citation was changed during stage 2: a file outside the workspace is now never opened and gives no verdict, so the
+set cites a missing file instead. A unit test covers the outside case.
+
+Drift, `bench_evidence.py`, five runs over the history of three local repositories, exact quotations only:
+
+| Quotations | Checked | Flagged | No verdict |
+|---|---|---|---|
+| Still in the file | 1948 | 0 | 0 |
+| Gone from the file | 52 | 52 | 0 |
+| Planted, never there | 1999 | 1999 | 0 |
+
+- Full suites on `f8cb381`: 1140 Python tests passed, 1 skipped; 99 Node tests passed; the jsdom check of the web UI passed.
+- Rehearsal on a copy of the production data: every note, search and mission is unchanged, also after the rollback. The only vault
+  file that changes is the tracked `_meta/schema.md`, which now describes receipts.
+- Independent reviews of stage 2, from the source only: NOT READY several times. Every blocking finding was fixed and has a
+  regression test; the last review, of `f8cb381`, is READY.
+- Not run: a comparison with a single agent at equal token use, which needs real models.
+
+Limits of the evidence check:
+
+- It shows that words are in a file or an output, not that they support the claim. That stays with the reviewer.
+- Quotations without the `EVIDENCE:` label are not checked. Words left out with `...` can still mislead.
+- A drone can print any words with a command it names. In `cd DIR && COMMAND`, an error of `cd` is credited to the command.
+- `UNSUPPORTED: T1#1 - #3` with spaces names only 1 and 3, and `T1#1, 2 are` only 1; `T1#1-3:` names all three.
+- Drift is checked on request only (`brain recheck`), and only for notes with receipts; older notes have none. Repositories in hidden
+  directories, other than worktrees, and paths named like credentials are left unchecked.
+- OMP's own drones cannot prove a command's output, and their missions are never `verified`. `/assimilate` takes no evidence yet.
 
 ## Known limits
 
