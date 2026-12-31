@@ -406,7 +406,7 @@ class WebApp:
         from .metering import RecordingProvider
         hub = self.mission_hub()
         register_mission_tools(registry, hub)
-        recorded = RecordingProvider(provider, hub.brain, hub.store)
+        recorded = RecordingProvider(provider, hub.brain, hub.store, selected)
         recall_fn = _brain_recall_fn(self.root, None, vault=self.vault, db=self.db)
         context_fn = _brain_context_fn(self.root, None, vault=self.vault, db=self.db)
         lines: "queue.Queue[Optional[str]]" = queue.Queue()
@@ -676,7 +676,8 @@ class WebApp:
                 # Every interface's settled drones, today (UTC), from the shared ledger.
                 "global_usage": self.mission_hub().global_usage(),
                 "global_limits": {k: self.mission_hub().settings().get(k)
-                                  for k in ("globalMaxCostUsdPerDay", "globalMaxTokensPerDay", "allowUnmeteredDrones")}}
+                                  for k in ("globalMaxCostUsdPerDay", "globalMaxTokensPerDay", "queenMaxCostUsdPerDay",
+                                            "queenMaxTokensPerDay", "allowUnmeteredDrones")}}
 
     # -- missions (objectives) ---------------------------------------------
     def _run_cli_json(self, argv: list) -> Any:

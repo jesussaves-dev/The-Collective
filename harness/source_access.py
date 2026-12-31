@@ -24,8 +24,7 @@ SUFFIXES = {".py", ".ts", ".mjs", ".js", ".md", ".json", ".css", ".html", ".sh",
 MAX_FILE = 2 * 1024 * 1024
 WITHHELD = "[line withheld: credential-shaped]"
 MAX_CHARS = 48 * 1024
-_KEY_BEGIN = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY")
-_KEY_END = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY")
+_KEY_MARK = re.compile(r"-----(BEGIN|END) [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?")
 _CREDENTIAL_FILE = re.compile(r"(\.pem|\.key|\.p12|\.pfx|^id_(rsa|ed25519|ecdsa).*|^credentials.*|^providers\.json|"
                               r"^auth\.json)$", re.I)
 
@@ -102,10 +101,10 @@ class HarnessSource:
         if self.brain.find_secrets("\n".join(lines)):
             in_key = False
             for i, line in enumerate(lines):
-                in_key = in_key or bool(_KEY_BEGIN.search(line))
-                if in_key or self.brain.find_secrets(line):
-                    if _KEY_END.search(line):
-                        in_key = False
+                touched = in_key
+                for mark in _KEY_MARK.finditer(line):  # one line may end a key and begin the next
+                    touched, in_key = True, mark[1] == "BEGIN"
+                if touched or self.brain.find_secrets(line):
                     lines[i] = WITHHELD
             # An assignment may continue on the next line ("name:" + value).
             for i in range(len(lines) - 1):

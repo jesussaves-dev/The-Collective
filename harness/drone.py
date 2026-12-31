@@ -59,6 +59,7 @@ from .tools import ToolRegistry
 
 EXIT_DONE, EXIT_FAILED, EXIT_CONFIG, EXIT_BLOCKED, EXIT_LIMIT = 0, 1, 2, 75, 76
 MAX_READ = 64 * 1024
+MAX_FILE = 2_000_000        # larger files are only read or searched in part
 MAX_OUTPUT = 12 * 1024
 MAX_WRITE = 512 * 1024
 MAX_SUMMARY = 12000  # what the mission store keeps of one report
@@ -200,8 +201,8 @@ def _child_env() -> dict:
     return env
 
 
-# Matches a real header, not source code that spells out this pattern.
-_KEY_HEADER = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+# Matches a real marker, not source code that spells out this pattern.
+_KEY_MARK = re.compile(r"-----(BEGIN|END) [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?(?=-----)")
 
 
 def _in_private_key(lines: list) -> list:
@@ -209,10 +210,10 @@ def _in_private_key(lines: list) -> list:
     one carries no header the scanner could recognise."""
     out, inside = [], False
     for line in lines:
-        inside = inside or bool(_KEY_HEADER.search(line))
-        out.append(inside)
-        if "-----END" in line:
-            inside = False
+        touched = inside
+        for mark in _KEY_MARK.finditer(line):  # one line may end a key and begin the next
+            touched, inside = True, mark[1] == "BEGIN"
+        out.append(touched)
     return out
 
 
@@ -248,7 +249,10 @@ def register_drone_tools(registry: ToolRegistry, ctx: DroneContext) -> None:
         if ctx.source and ctx.source.owns(path):
             return ctx.source.read(path, offset, limit, cap)
         target = ctx.resolve(path)
-        data = target.read_bytes()[: 4 * MAX_READ]
+        with open(target, "rb") as f:
+            data = f.read(MAX_FILE + 1)
+        partial = f"\n[only the first {MAX_FILE} bytes of this file can be read]" if len(data) > MAX_FILE else ""
+        data = data[:MAX_FILE]
         if b"\x00" in data[:4096]:
             raise ValueError(f"binary file not read: {path}")
         lines = data.decode("utf-8", errors="replace").splitlines()
@@ -259,14 +263,23 @@ def register_drone_tools(registry: ToolRegistry, ctx: DroneContext) -> None:
         chunk = "\n".join(f"{i + 1}: {line}" for i, line in enumerate(lines[offset:offset + limit], start=offset))
         cut = f"\n[cut at {cap} characters; read a smaller range]" if len(chunk) > cap else ""
         return ctx.scrub(chunk[:cap], f"contents of {path}") + cut + (
-            f"\n[{len(lines) - offset - limit} more lines]" if len(lines) > offset + limit else "")
+            f"\n[{len(lines) - offset - limit} more lines]" if len(lines) > offset + limit else "") + partial
 
     def search_text(pattern: str, path: str = ".", max_results: int = 50):
         if ctx.source and ctx.source.owns(path):
             return ctx.source.search(pattern, path, max_results)
         rx = re.compile(pattern)
         root = ctx.resolve(path)
-        out, skipped = [], []
+        out, keys, large = [], [], []
+
+        def answer():
+            text = "\n".join(out) or "(no matches)"
+            for what, names in (("private key lines not searched in", keys), ("too large, not searched", large)):
+                if names:
+                    more = f" and {len(names) - 10} more" if len(names) > 10 else ""
+                    text += f"\n[{what}: {', '.join(names[:10])}{more}]"
+            return ctx.scrub(text, "search results")
+
         files = [root] if root.is_file() else (p for p in root.rglob("*") if p.is_file())
         for f in files:
             rel = f.relative_to(ctx.cwd).as_posix()
@@ -274,7 +287,8 @@ def register_drone_tools(registry: ToolRegistry, ctx: DroneContext) -> None:
                 continue
             try:
                 ctx.resolve(str(f))  # a link may lead out of the workspace
-                if f.stat().st_size > 2 * MAX_READ:
+                if f.stat().st_size > MAX_FILE:
+                    large.append(rel)
                     continue
                 text = f.read_text(encoding="utf-8")
             except (OSError, UnicodeError):
@@ -282,14 +296,13 @@ def register_drone_tools(registry: ToolRegistry, ctx: DroneContext) -> None:
             lines = text.splitlines()
             secret = _in_private_key(lines)
             if any(secret):
-                skipped.append(rel)
+                keys.append(rel)
             for n, line in enumerate(lines, 1):
                 if not secret[n - 1] and rx.search(line):
                     out.append(f"{rel}:{n}: {line[:200]}")
                     if len(out) >= max(1, min(200, int(max_results))):
-                        return ctx.scrub("\n".join(out), "search results")
-        note = f"\n[private key lines not searched in: {', '.join(skipped[:10])}]" if skipped else ""
-        return ctx.scrub(("\n".join(out) or "(no matches)") + note, "search results")
+                        return answer()
+        return answer()
 
     def run_command(command: str, timeout_seconds: int = 300):
         mode, backend = sandbox.mode_for(ctx.sandbox_setting)
@@ -519,6 +532,10 @@ def run_drone(prompt_text: str, role: str, cwd: Path, *, store: Optional[Path] =
     if ctx.source:
         extra += (f"\nThe source of The Collective itself is readable, read-only, under {SOURCE_PREFIX}/ with "
                   "list_dir, read_file and search_text (not with run_command).")
+    if "collective_search" in registry.names():
+        extra += ("\nThe Collective's memory tools search this project and shared notes. If those do not answer and "
+                  "another project may, repeat the query with project=\"all\" or its slug; say in your report which "
+                  "project and note such a finding comes from, and check that it holds here.")
     partial = lambda why: partial_report(sess.load(sid), why, ctx.scrub)  # noqa: E731
     final, status, halt, killed = "", EXIT_DONE, None, False
     try:

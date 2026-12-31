@@ -249,7 +249,7 @@ class MissionStore(unittest.TestCase):
         sid = self.deploy(self.plan([{"id": "a", "role": "gatherer", "title": "one"}]), max_cost_usd=1.0)
         rc, out = B.queen_dispatch(self.store, sid)
         self.assertNotEqual(rc, 0)
-        self.assertIn("does not report usage", json.dumps(out))
+        self.assertIn("does not account for each provider call", json.dumps(out))
         (self.store.parent / "borg-settings.json").write_text(json.dumps({"allowUnmeteredDrones": True}))
         rc, out = B.queen_dispatch(self.store, sid)
         self.assertEqual(rc, 0, out)

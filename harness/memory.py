@@ -734,7 +734,7 @@ def register_collective_tools(registry: Any, client: SharedMemoryClient, bound_o
                 "budget": {"type": "integer", "description": "Token budget (100-4000, default 1200)"},
                 "brief": {"type": "boolean", "description": "Return compact titles and metadata"},
                 "json": {"type": "boolean", "description": "Return structured JSON passages"},
-                "project": {"type": "string", "description": "Optional project slug or 'all'; omit for the session/default project"},
+                "project": {"type": "string", "description": "Project slug, or 'all' to search every project (each result names its project and path). Omit for the current project plus shared notes; widen only when that does not answer"},
             },
             "required": ["query"],
         },
@@ -748,7 +748,7 @@ def register_collective_tools(registry: Any, client: SharedMemoryClient, bound_o
             "properties": {
                 "query": {"type": "string", "description": "Technical query, file path, or claim key"},
                 "budget": {"type": "integer", "description": "Token budget (100-1500, default 450)"},
-                "project": {"type": "string", "description": "Optional project slug or 'all'; omit for the session/default project"},
+                "project": {"type": "string", "description": "Project slug, or 'all' to search every project (each result names its project and path). Omit for the current project plus shared notes; widen only when that does not answer"},
             },
             "required": ["query"],
         },

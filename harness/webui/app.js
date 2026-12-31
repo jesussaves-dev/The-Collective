@@ -626,8 +626,9 @@ function renderTopbar() {
     if ("reservedTokens" in gu) daily.push("Daily reserved: " + fmtNum(gu.reservedTokens) + " tok reserved");
     if ("queenPromptTokens" in gu || "queenCompletionTokens" in gu) {
       daily.push("Queen: " + fmtNum(gu.queenPromptTokens) + " in / " + fmtNum(gu.queenCompletionTokens) +
-        " out · Queen use outside the drone limit");
+        " out · " + queenPoolText(t.global_limits));
     }
+    if ("totalTokens" in gu) daily.push("Drones and Queen together: " + fmtNum(gu.totalTokens) + " tok today");
     costEl.title += " " + daily.join(" · ") + ".";
   }
   const rss = t && t.process ? t.process.rss_mb : null;
@@ -917,12 +918,21 @@ function renderLimits() {
     }
     if ("queenPromptTokens" in gu || "queenCompletionTokens" in gu) {
       rows.push(["Queen", fmtNum(gu.queenPromptTokens) + " in / " + fmtNum(gu.queenCompletionTokens) + " out", "dim",
-        "Queen use outside the drone limit"]);
+        queenPoolText(STATE.telemetry.global_limits)]);
     }
+    if ("totalTokens" in gu) rows.push(["Drones + Queen today", fmtNum(gu.totalTokens) + " tok", "dim"]);
   }
   for (const [k, v, cls, sub] of rows) box.appendChild(kv(k, v === undefined || v === null ? "—" : String(v), cls, sub));
   $("#deploy-limits").textContent = "Ceilings: ≤ " + st.maxDispatches + " dispatches, ≤ " + st.maxConcurrency +
     " concurrent" + (st.maxCostUsd != null ? ", ≤ " + fmtUsd(st.maxCostUsd) : "") + ". Larger requests are clamped by the engine.";
+}
+
+function queenPoolText(limits) {
+  const l = limits || {};
+  const own = [];
+  if (l.queenMaxTokensPerDay != null) own.push(fmtNum(l.queenMaxTokensPerDay) + " tok");
+  if (l.queenMaxCostUsdPerDay != null) own.push(fmtUsd(l.queenMaxCostUsdPerDay));
+  return "Queen use outside the drone limit, " + (own.length ? "own daily limit " + own.join(" / ") : "no limit of her own set");
 }
 
 function renderMissionDetail() {

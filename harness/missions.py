@@ -232,6 +232,7 @@ class MissionHub:
             0, limit - used["promptTokens"] - used["completionTokens"] - used["reservedTokens"])
         out = {k: st[k] for k in ("maxDispatches", "maxConcurrency", "maxFailures", "taskRetries", "reserveReview",
                                   "maxWaves", "maxTokens", "maxCostUsd", "globalMaxCostUsdPerDay",
+                                  "queenMaxTokensPerDay", "queenMaxCostUsdPerDay",
                                   "droneTimeoutSeconds", "allowHarnessSource")}
         out.update(tokensLeftToday=left, usedToday=used, modelCallsPerDrone=DEFAULT_STEPS,
                    smallestDroneTokens=self.brain._MIN_DRONE_TOKENS, reviewTokenShare=self.brain._REVIEW_TOKEN_SHARE,

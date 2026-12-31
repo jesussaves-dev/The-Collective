@@ -42,7 +42,30 @@ def billing_name(provider: Any, label: Optional[str]) -> Optional[str]:
     return (label or "").split("/")[0] or None
 
 
-class MeteredProvider:
+class _PromptEstimate:
+    _last_prompt = _last_bytes = 0
+
+    def _estimate(self, size: int) -> int:
+        if not self._last_prompt:
+            return size // 3 + 1
+        delta = size - self._last_bytes
+        return max(1, self._last_prompt + (delta // 3 if delta > 0 else delta // 5))
+
+
+def _figures(response) -> tuple:
+    """(prompt tokens, completion tokens, cost, model) the provider reported."""
+    _content, _calls, usage, telemetry = _normalize_response(response)
+    tel, use = telemetry or {}, usage or {}
+    p = tel.get("prompt_tokens", use.get("prompt_tokens", use.get("input_tokens")))
+    c = tel.get("completion_tokens", use.get("completion_tokens", use.get("output_tokens")))
+    return (p if isinstance(p, int) else None), (c if isinstance(c, int) else None), tel.get("cost"), tel.get("model")
+
+
+def _never_processed(exc: ProviderError) -> bool:
+    return exc.kind == "connect" or (exc.status is not None and 400 <= exc.status < 500)
+
+
+class MeteredProvider(_PromptEstimate):
     """``brain`` may be None for an ad-hoc drone without a mission: then only
     the deadline is enforced."""
 
@@ -56,7 +79,6 @@ class MeteredProvider:
         self.timeout_seconds = timeout_seconds
         self.left: Optional[int] = None      # tokens this drone may still use
         self.budget: Optional[int] = None
-        self._last_prompt = self._last_bytes = 0
         self._slowest = 0.0
 
     def __getattr__(self, name):
@@ -81,12 +103,6 @@ class MeteredProvider:
         if self.left is None:
             return default
         return max(1500, min(default, self.left - 2 * self._last_prompt - REPORT_TOKENS))
-
-    def _estimate(self, size: int) -> int:
-        if not self._last_prompt:
-            return size // 3 + 1
-        delta = size - self._last_bytes
-        return max(1, self._last_prompt + (delta // 3 if delta > 0 else delta // 5))
 
     def _reserve(self, prompt: int) -> dict:
         """Room held by other drones' calls is worth waiting for, and never a
@@ -116,16 +132,11 @@ class MeteredProvider:
             response = self.provider.complete(messages, tools=tools, **kwargs)
         except ProviderError as exc:
             # Certain not to have been processed: give the tokens back.
-            if grant and (exc.kind == "connect" or (exc.status is not None and 400 <= exc.status < 500)):
+            if grant and _never_processed(exc):
                 self.brain.queen_meter_commit(self.store, self.swarm, self.task, grant["id"], released=True)
             raise
         self._slowest = max(self._slowest, time.monotonic() - began)
-        _content, _calls, usage, telemetry = _normalize_response(response)
-        tel, use = telemetry or {}, usage or {}
-        p = tel.get("prompt_tokens", use.get("prompt_tokens", use.get("input_tokens")))
-        c = tel.get("completion_tokens", use.get("completion_tokens", use.get("output_tokens")))
-        p = p if isinstance(p, int) else None
-        c = c if isinstance(c, int) else None
+        p, c, cost, model = _figures(response)
         if p is not None:
             self._last_prompt, self._last_bytes = p, size
         if grant:
@@ -134,8 +145,8 @@ class MeteredProvider:
                 p = prompt if p is None else p
                 c = grant["completionTokens"] if c is None else c
                 self.brain.queen_meter_commit(
-                    self.store, self.swarm, self.task, grant["id"], p, c, tel.get("cost"),
-                    billing_name(self.provider, self.label), tel.get("model") or getattr(self.provider, "model", None))
+                    self.store, self.swarm, self.task, grant["id"], p, c, cost,
+                    billing_name(self.provider, self.label), model or getattr(self.provider, "model", None))
                 spent = p + c
             else:  # usage not reported: the reservation stands
                 spent = prompt + grant["completionTokens"]
@@ -149,22 +160,36 @@ class MeteredProvider:
         return self._timeout0
 
 
-class RecordingProvider:
-    """The conversational Queen's provider: its usage is recorded in the same
-    ledger, apart from the drones' and outside their limits."""
+class RecordingProvider(_PromptEstimate):
+    """The conversational Queen's provider: every call is recorded in the
+    shared ledger and held to her own daily limits. The drones' limits and
+    hers are separate pools."""
 
-    def __init__(self, provider: Any, brain, store):
-        self.provider, self.brain, self.store = provider, brain, store
+    def __init__(self, provider: Any, brain, store, label: Optional[str] = None):
+        self.provider, self.brain, self.store, self.label = provider, brain, store, label
 
     def __getattr__(self, name):
         return getattr(self.provider, name)
 
     def complete(self, messages: list, tools: Optional[list] = None):
-        response = self.provider.complete(messages, tools=tools)
-        _content, _calls, usage, telemetry = _normalize_response(response)
-        tel, use = telemetry or {}, usage or {}
-        self.brain.record_queen_usage(
-            self.store, tel.get("prompt_tokens", use.get("prompt_tokens")),
-            tel.get("completion_tokens", use.get("completion_tokens")),
-            tel.get("model") or getattr(self.provider, "model", None))
+        size = len(json.dumps([messages, tools or []]).encode("utf-8"))
+        prompt = self._estimate(size)
+        billed, model = billing_name(self.provider, self.label), getattr(self.provider, "model", None)
+        grant = self.brain.queen_chat_reserve(self.store, prompt, MAX_COMPLETION, billed, model)
+        if not grant["ok"]:
+            raise ProviderError(f"No provider call was made: {grant['reason']}", kind="budget")
+        rid = grant["id"]
+        kwargs = {"max_tokens": grant["completionTokens"]} if rid else {}
+        try:
+            response = self.provider.complete(messages, tools=tools, **kwargs)
+        except ProviderError as exc:
+            if _never_processed(exc):
+                self.brain.queen_chat_commit(self.store, rid, released=True)
+            raise
+        p, c, cost, used_model = _figures(response)
+        if p is not None:
+            self._last_prompt, self._last_bytes = p, size
+        if rid and (p is None) != (c is None):  # a figure left out counts at its reserved size
+            p, c = prompt if p is None else p, grant["completionTokens"] if c is None else c
+        self.brain.queen_chat_commit(self.store, rid, p, c, cost, billed, used_model or model)
         return response

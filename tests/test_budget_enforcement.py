@@ -354,6 +354,7 @@ def test_source_view_shows_only_allowlisted_files_and_hides_credentials(lab, tmp
     secret = "sk-" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4"
     begin, end = "-----BEGIN " + "PRIVATE KEY-----", "-----END " + "PRIVATE KEY-----"
     (root / "harness" / "x.py").write_text(f"def f():\n    token = '{secret}'\n{begin}\nMIIabcBODY\n{end}\n    return 1\n")
+    (root / "harness" / "y.py").write_text(f"{begin}\nMIIoneBODY\n{end}{begin}\nMIItwoBODY\n{end}\nlast = 1\n")
     (root / "index" / "s.json").write_text("{}")
     (root / "vault" / "n.md").write_text("private")
     (root / "harness" / "creds.pem").write_text("x")
@@ -361,7 +362,9 @@ def test_source_view_shows_only_allowlisted_files_and_hides_credentials(lab, tmp
     (root / "docs" / ".private" / "n.md").write_text("private")
     (root / "providers.json").write_text("{}")
     view = HarnessSource(lab.brain, root)
-    assert view.list() == ["docs/", "harness/"] and view.list("@harness/harness") == ["x.py"]
+    assert view.list() == ["docs/", "harness/"] and view.list("@harness/harness") == ["x.py", "y.py"]
+    chained = view.read("@harness/harness/y.py")
+    assert "BODY" not in chained and "last = 1" in chained
     text = view.read("@harness/harness/x.py")
     assert "def f()" in text and "return 1" in text and secret not in text and "MIIabcBODY" not in text
     assert "private" not in view.search("private|MIIabc", "@harness")
@@ -492,6 +495,28 @@ def test_drone_tools_do_not_leak_through_links_or_slices(lab, tmp_path):
     assert "MARK" not in reg.dispatch("read_file", {"path": "k.txt", "offset": 2, "limit": 1})
     assert "after" in reg.dispatch("read_file", {"path": "k.txt", "offset": 4, "limit": 1})
     assert "not searched in: k.txt" in reg.dispatch("search_text", {"pattern": "MIIbody"})
+    # A PGP key, and a line that ends one block and begins the next.
+    dash, kind = "-" * 5, "PRIVATE " + "KEY"
+    for i, opening in enumerate((f"{dash}BEGIN PGP {kind} BLOCK{dash}",
+                                 f"{dash}END CERTIFICATE{dash}{dash}BEGIN {kind}{dash}",
+                                 f"{key}\nx\n{dash}END {kind}{dash}{dash}BEGIN {kind}{dash}",
+                                 f"{key}\nx\n{dash}END {kind}{dash}BEGIN {kind}{dash}")):
+        (lab.work / f"key{i}.txt").write_text(f"intro\n{opening}\nMIIbodyMARK\n{dash}END {kind}{dash}\nafter\n")
+        last = 2 + opening.count("\n")
+        assert "MARK" not in reg.dispatch("read_file", {"path": f"key{i}.txt", "offset": last, "limit": 1}), opening
+        assert "after" in reg.dispatch("read_file", {"path": f"key{i}.txt", "offset": last + 2, "limit": 1})
+    assert "MARK" not in reg.dispatch("search_text", {"pattern": "MIIbody"})
+    # Incomplete searches say so, also when they stop early, and count what they do not name.
+    for i in range(12):
+        (lab.work / f"b{i:02}.txt").write_text(f"{key}\nMIIbody\n")
+    (lab.work / "zz.txt").write_text("needle\n" * 5)
+    assert "more]" in reg.dispatch("search_text", {"pattern": "needle"})
+    (lab.work / "mix.txt").write_text(f"{key}\nMIIbody\n{dash}END {kind}{dash}\n" + "needle\n" * 5)
+    assert "searched in: mix.txt" in reg.dispatch("search_text", {"pattern": "needle", "path": "mix.txt", "max_results": 2})
+    with open(lab.work / "big.bin", "wb") as f:
+        f.write(b"line\n" * (drone.MAX_FILE // 5 + 1))
+    assert "too large, not searched: big.bin" in reg.dispatch("search_text", {"pattern": "needle"})
+    assert "only the first" in reg.dispatch("read_file", {"path": "big.bin", "offset": 1, "limit": 1})
     # Code that only spells out the pattern is not a key: the rest stays readable.
     pattern = "-----BEGIN " + "[A-Z ]*PRIVATE KEY-----"
     (lab.work / "scan.py").write_text(f'RULE = r"{pattern}"\ndef later():\n    pass\n')

@@ -135,7 +135,7 @@ TRAITS = {"outcome": ("supported", "refuted", "inconclusive"),
 TYPES = ("discovery", "decision", "experiment", "failure", "lesson", "task",
          "handoff", "fact", "question", "objective")
 SECRET_PATTERNS = [
-    (r"-----BEGIN [A-Z ]*PRIVATE KEY-----", "private key"),
+    (r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----", "private key"),
     (r"\b(AKIA|ASIA)[0-9A-Z]{16}\b", "AWS key"),
     (r"\bgh[pousr]_[A-Za-z0-9]{20,}\b", "GitHub token"),
     (r"\bgithub_pat_[A-Za-z0-9_]{20,}\b", "GitHub fine-grained PAT"),
@@ -5021,6 +5021,7 @@ _BORG_DEFAULTS = {"autonomy": True, "maxConcurrency": 3, "maxDispatches": 12, "m
                   "maxWaves": 6, "reserveReview": 1, "taskRetries": 1, "maxCostUsd": None,
                   "maxTokens": None, "droneExecutor": None, "droneTimeoutSeconds": 1800,
                   "droneSandbox": "auto", "globalMaxCostUsdPerDay": None, "globalMaxTokensPerDay": None,
+                  "queenMaxCostUsdPerDay": None, "queenMaxTokensPerDay": None,
                   "allowUnmeteredDrones": False, "allowHarnessSource": False,
                   "subscriptionProviders": ["opencode-go"], "tokenPrices": {}}
 _BORG_EXECUTORS = ("omp", "unimatrix")
@@ -5063,12 +5064,13 @@ def borg_settings(store=None):
     # refuse the shell when none does.
     if raw.get("droneSandbox") in _BORG_SANDBOX:
         out["droneSandbox"] = raw["droneSandbox"]
-    v = raw.get("globalMaxCostUsdPerDay")
-    if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0:
-        out["globalMaxCostUsdPerDay"] = float(v)
-    v = raw.get("globalMaxTokensPerDay")
-    if isinstance(v, int) and not isinstance(v, bool) and v > 0:
-        out["globalMaxTokensPerDay"] = v
+    for pool in ("global", "queen"):  # drones and the Queen's chat: independent daily pools
+        v = raw.get(f"{pool}MaxCostUsdPerDay")
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0:
+            out[f"{pool}MaxCostUsdPerDay"] = float(v)
+        v = raw.get(f"{pool}MaxTokensPerDay")
+        if isinstance(v, int) and not isinstance(v, bool) and v > 0:
+            out[f"{pool}MaxTokensPerDay"] = v
     out["allowUnmeteredDrones"] = raw.get("allowUnmeteredDrones") is True
     out["autoResumeMissions"] = raw.get("autoResumeMissions") is not False
     # Operator opt-in: self-assessment missions may read (never write) the
@@ -5098,7 +5100,9 @@ def borg_settings(store=None):
 #   release  the call never reached the provider (closes the reserve)
 #   settle   a drone ended (also rows without a kind): usage not already in
 #            its call rows
-#   queen    the conversational Queen's own calls; shown, outside drone limits
+#   queen-reserve, queen, queen-release: the same for the conversational
+#            Queen's own calls. Her figures use other field names and her own
+#            limits (queenMax...PerDay): neither pool can use up the other.
 # A reserve that is never closed (drone killed mid-call, provider that reports
 # no usage) keeps counting at its reserved size: spending nobody can prove
 # away is spending. A limit is checked before every provider call, not only
@@ -5234,8 +5238,10 @@ def _ledger_scan(store, since=None, sid=None):
     # skipping it could only hide spending.
     out = {"since": since, "dispatches": 0, "reported": 0, "unreported": 0, "promptTokens": 0,
            "completionTokens": 0, "costUsd": 0.0, "estimatedCostUsd": 0.0, "subscriptionTokens": 0,
-           "unknownCostTokens": 0, "queenPromptTokens": 0, "queenCompletionTokens": 0,
-           "maxCallCostUsd": 0.0, "open": {}}
+           "unknownCostTokens": 0, "maxCallCostUsd": 0.0, "open": {},
+           "queenCalls": 0, "queenPromptTokens": 0, "queenCompletionTokens": 0, "queenCostUsd": 0.0,
+           "queenEstimatedCostUsd": 0.0, "queenSubscriptionTokens": 0, "queenUnknownCostTokens": 0,
+           "queenMaxCallCostUsd": 0.0, "queenOpen": {}}
     head = '{"at": "'
     try:
         with open(Path(store) / _LEDGER, encoding="utf-8", errors="replace") as f:
@@ -5252,9 +5258,8 @@ def _ledger_scan(store, since=None, sid=None):
                 if sid is not None and e.get("swarm") != sid:
                     continue
                 kind = e.get("kind")
-                if kind == "queen":
-                    out["queenPromptTokens"] += _ledger_num(e.get("queenPromptTokens"))
-                    out["queenCompletionTokens"] += _ledger_num(e.get("queenCompletionTokens"))
+                if str(kind).startswith("queen"):
+                    _queen_ledger_row(out, kind, e)
                     continue
                 if kind == "reserve":
                     out["open"][str(e.get("id"))] = {
@@ -5285,34 +5290,114 @@ def _ledger_scan(store, since=None, sid=None):
                     out["unknownCostTokens"] += p + c
     except OSError:
         pass
-    out["costUsd"] = round(out["costUsd"], 6)
-    out["estimatedCostUsd"] = round(out["estimatedCostUsd"], 6)
+    for k in ("costUsd", "estimatedCostUsd", "queenCostUsd", "queenEstimatedCostUsd"):
+        out[k] = round(out[k], 6)
     return out
+
+
+def _queen_ledger_row(out, kind, e):
+    if kind == "queen-reserve":
+        out["queenOpen"][str(e.get("id"))] = {
+            "tokens": _ledger_num(e.get("reservedTokens")),
+            "usd": _ledger_num(e["reservedUsd"], float) if "reservedUsd" in e else None}
+        return
+    out["queenOpen"].pop(str(e.get("id")), None)
+    if kind != "queen":
+        return
+    p, c = _ledger_num(e.get("queenPromptTokens")), _ledger_num(e.get("queenCompletionTokens"))
+    actual, est = _ledger_num(e.get("queenCostUsd"), float), _ledger_num(e.get("queenEstimatedCostUsd"), float)
+    out["queenCalls"] += 1
+    out["queenPromptTokens"] += p
+    out["queenCompletionTokens"] += c
+    out["queenCostUsd"] += actual
+    out["queenEstimatedCostUsd"] += est
+    out["queenMaxCallCostUsd"] = max(out["queenMaxCallCostUsd"], actual + est)
+    if e.get("costBasis") == "subscription":
+        out["queenSubscriptionTokens"] += p + c
+    elif e.get("costBasis") not in ("actual", "estimated"):
+        out["queenUnknownCostTokens"] += p + c
 
 
 def global_usage(store, since=None):
     """Totals over the ledger since `since` (ISO time; default: today UTC).
-    `reservedTokens`: calls in flight or never accounted for."""
+    `reservedTokens`: calls in flight or never accounted for. Plain names are
+    the drones' pool, `queen...` the Queen's, `totalTokens` both together."""
     out = _ledger_scan(store, since)
     out["reservedTokens"] = sum(r["tokens"] for r in out.pop("open").values())
+    out["queenReservedTokens"] = sum(r["tokens"] for r in out.pop("queenOpen").values())
     out.pop("maxCallCostUsd")
+    out.pop("queenMaxCallCostUsd")
+    out["totalTokens"] = sum(out[k] for k in ("promptTokens", "completionTokens", "reservedTokens", "queenPromptTokens",
+                                              "queenCompletionTokens", "queenReservedTokens"))
     out["costKnown"] = not out["unknownCostTokens"] and not out["unreported"]
     return out
 
 
-def record_queen_usage(store, prompt, completion, model=None):
-    """The conversational Queen's own provider calls. Direct chat is outside
-    the drone limits, but it is visible beside them."""
-    if _ledger_num(prompt) or _ledger_num(completion):
-        _ledger_write(store, {"kind": "queen", "model": str(model or "")[:120] or None,
-                              "queenPromptTokens": _ledger_num(prompt),
-                              "queenCompletionTokens": _ledger_num(completion)})
+def queen_chat_reserve(store, prompt_tokens, completion_tokens, provider=None, model=None):
+    """Admission of one provider call of the conversational Queen against her
+    own daily limits. {"ok": True, "id", "completionTokens"} (`id` None: no
+    limit is set, nothing was reserved) or {"ok": False, "reason"}."""
+    store = Path(store)
+    no = lambda reason: {"ok": False, "reason": str(reason)}  # noqa: E731
+    st = borg_settings(store)
+    max_tokens, max_cost = st["queenMaxTokensPerDay"], st["queenMaxCostUsdPerDay"]
+    if max_tokens is None and max_cost is None:
+        return {"ok": True, "id": None, "completionTokens": None}
+    prompt, grant = max(1, int(prompt_tokens)), max(_MIN_COMPLETION, int(completion_tokens))
+    try:
+        with _SwarmLock(store):
+            scan = _ledger_scan(store)
+            opened = scan["queenOpen"].values()
+            if max_tokens is not None:
+                used = scan["queenPromptTokens"] + scan["queenCompletionTokens"] + sum(r["tokens"] for r in opened)
+                if max_tokens - used < prompt + _MIN_COMPLETION:
+                    return no(f"the Queen's daily token limit is reached ({used}/{max_tokens} used, the next call needs "
+                              f"about {prompt + _MIN_COMPLETION}). Drones have their own limit and are not affected. The "
+                              "operator can raise queenMaxTokensPerDay in borg-settings.json; it renews at 00:00 UTC.")
+                grant = min(grant, max_tokens - used - prompt)
+            basis, _actual, est = _cost_basis(st, provider, model, prompt, grant, None)
+            worst = est if basis in ("subscription", "estimated") else scan["queenMaxCallCostUsd"] or None
+            if max_cost is not None and worst != 0:
+                if scan["queenUnknownCostTokens"] and not st["allowUnmeteredDrones"]:
+                    return no("queenMaxCostUsdPerDay is set, but the provider did not report what the Queen's calls cost, "
+                              "so it could not be enforced. Set tokenPrices or subscriptionProviders.")
+                spent = scan["queenCostUsd"] + scan["queenEstimatedCostUsd"] + sum(
+                    r["usd"] if r["usd"] is not None else scan["queenMaxCallCostUsd"] for r in opened)
+                if spent >= max_cost or spent + (worst or 0) > max_cost:
+                    return no(f"the Queen's daily spending limit is reached (${spent:.4f} of ${max_cost:.4f}; the next "
+                              f"call may cost ${worst or 0:.4f}). Drones have their own limit and are not affected.")
+                if worst is None and not st["allowUnmeteredDrones"] and any(r["usd"] is None for r in opened):
+                    return no("queenMaxCostUsdPerDay is set and an earlier call of unknown cost was never accounted for. "
+                              "Set tokenPrices or subscriptionProviders.")
+            rid = os.urandom(8).hex()
+            if not _ledger_write(store, {"kind": "queen-reserve", "id": rid, "reservedTokens": prompt + grant,
+                                         **({} if worst is None else {"reservedUsd": round(worst, 8)})}):
+                return no("the usage ledger cannot be written; no provider call without accounting")
+            return {"ok": True, "id": rid, "completionTokens": grant}
+    except _QueenLockUnavailable as e:
+        return no(f"usage accounting unavailable: {e}")
+
+
+def queen_chat_commit(store, rid, prompt=None, completion=None, cost=None, provider=None, model=None, released=False):
+    """Record one call of the conversational Queen and close its reserve.
+    `released`: the call never ran. A call without figures records nothing,
+    so its reserve, if any, keeps counting."""
+    p, c = _ledger_num(prompt), _ledger_num(completion)
+    if released:
+        if rid:
+            _ledger_write(store, {"kind": "queen-release", "id": rid})
+    elif prompt is not None or completion is not None:
+        basis, actual, est = _cost_basis(borg_settings(store), provider, model, p, c, cost)
+        money = {"actual": {"queenCostUsd": round(actual, 8)},
+                 "estimated": {"queenEstimatedCostUsd": round(est, 8)}}.get(basis, {})
+        _ledger_write(store, {"kind": "queen", "id": rid or os.urandom(8).hex(), "model": str(model or "")[:120] or None,
+                              "queenPromptTokens": p, "queenCompletionTokens": c, "costBasis": basis, **money})
 
 
 def _executor_is_metered(sw, store):
-    """Only `unimatrix drone` reports provider usage. An operator template
-    (BORG_DRONE_CMD) or an omp drone does not, so a cost or token limit
-    cannot be enforced for them."""
+    """Can a limit be enforced while the drone runs? Only `unimatrix drone`
+    asks before each provider call. An omp drone reports at its end what its
+    event stream showed, which leaves out OMP's own auxiliary calls."""
     template = os.environ.get("BORG_DRONE_CMD")
     if template:
         return "{result}" in template  # a template that writes the result file can report usage
@@ -5449,8 +5534,8 @@ def _global_refusal(sw, store, role="builder"):
         return why
     if not st["allowUnmeteredDrones"]:
         if not _executor_is_metered(sw, store):
-            return _refuse("unmetered", "Spending or token limits are set, but this drone executor does not report "
-                                        "usage, so they could not be enforced. Use droneExecutor \"unimatrix\", or set "
+            return _refuse("unmetered", "Spending or token limits are set, but this drone executor does not account "
+                                        "for each provider call, so they could not be enforced. Use droneExecutor \"unimatrix\", or set "
                                         "allowUnmeteredDrones true.")
         if (g is not None and g["unknownCostTokens"]) or (
                 sw.get("maxCostUsd") is not None and _usage_totals(sw)["unknownCostTokens"]):
@@ -5917,6 +6002,113 @@ def _queen_executor(sw, store=None):
     return "omp" if shutil.which("omp") else "unimatrix"
 
 
+_OMP_LINE_MAX = 8 * 1024 * 1024
+# Tools whose success shows the drone looked at something, and others that
+# are harmless. Any other tool that succeeded may have run code outside the
+# sandbox, which could write to the event stream itself.
+_OMP_INSPECT = {"read", "grep", "glob", "find", "ls", "ast_grep", "bash"}
+_OMP_NEUTRAL = {"todo", "wait", "ask", "yield", "web_search", "edit", "write", "ast_edit", "unimatrix_explore",
+                "collective_search", "collective_context", "collective_capture", "collective_checkpoint"}
+
+
+class _OmpReport:
+    """What an OMP drone did, from the event stream OMP itself writes
+    (`--mode json`) to a pipe only this process reads. The model's text is
+    JSON-escaped in there and its contained shell cannot reach the pipe, so
+    neither can add an event. Everything unexpected counts against it: the
+    report then carries no tool calls, and a review without them verifies
+    nothing."""
+
+    def __init__(self, stream, contained=True):
+        self.stream, self.trusted = stream, contained
+        self.started, self.seen, self.inspected = {}, set(), 0
+        self.prompt = self.completion = self.steps = 0
+        self.text = self.model = self.provider = None
+        self.first, self.ended = True, False
+        self.sandbox = re.compile(r"'?" + re.escape(str(Path(__file__).resolve().parents[1] / "bin" / "borg-sandbox"))
+                                  + r"'? -c '[^']*'\Z")
+        self.thread = threading.Thread(target=self._read, daemon=True)
+        self.thread.start()
+
+    def _read(self):
+        try:
+            with self.stream:
+                while line := self.stream.readline(_OMP_LINE_MAX):
+                    if not line.endswith(b"\n") and len(line) == _OMP_LINE_MAX:
+                        while line and not line.endswith(b"\n"):  # drop the rest of it
+                            line = self.stream.readline(_OMP_LINE_MAX)
+                        self.trusted = False
+                        continue
+                    if line.startswith(b'{"type":"message_update"'):  # partial text, repeated often
+                        continue
+                    try:
+                        self._event(json.loads(line))
+                    except (ValueError, TypeError, AttributeError, RecursionError):
+                        self.trusted = False  # not the stream we know; keep reading for the usage
+        except (OSError, ValueError):
+            self.trusted = False
+
+    def _event(self, e):
+        kind, call = e.get("type"), e.get("toolCallId")
+        if self.first:
+            self.first = False
+            self.trusted = self.trusted and kind == "session"
+        elif kind == "session":
+            self.trusted = False
+        if kind == "agent_start":
+            self.ended = False
+        elif kind == "agent_end":
+            self.ended = True
+        elif kind == "tool_execution_start":
+            if not isinstance(call, str) or call in self.seen:
+                self.trusted = False
+                return
+            self.seen.add(call)
+            name, args = str(e.get("toolName")).lower(), e.get("args")
+            command = args.get("command") if isinstance(args, dict) else None
+            ok = name in _OMP_INSPECT or name in _OMP_NEUTRAL
+            if name == "bash":  # with a name or pty it is a service: started is not succeeded
+                ok = (isinstance(command, str) and bool(self.sandbox.match(command.strip()))
+                      and set(args) <= {"command", "i", "timeout", "cwd"})
+            looked = name in _OMP_INSPECT and not (isinstance(args, dict) and re.search(r"://|\bwww\.", str(args.get("path"))))
+            self.started[call] = (name, ok, looked)
+        elif kind == "tool_execution_end":
+            name, ok, looked = self.started.pop(call, (None, False, False))
+            if name is None or str(e.get("toolName")).lower() != name or (e.get("isError") is not True and not ok):
+                self.trusted = False
+            elif e.get("isError") is False and looked:
+                self.inspected += 1
+        elif kind == "message_end":
+            m = e.get("message")
+            if isinstance(m, dict) and m.get("role") == "assistant":
+                u = m.get("usage") if isinstance(m.get("usage"), dict) else {}
+                self.steps += 1
+                self.prompt += sum(_ledger_num(u.get(k)) for k in ("input", "cacheRead", "cacheWrite"))
+                self.completion += _ledger_num(u.get("output"))
+                self.model, self.provider = m.get("model"), m.get("provider")
+                self.text = "\n".join(str(b.get("text")) for b in m.get("content") or [] if isinstance(b, dict)
+                                      and b.get("type") == "text") if m.get("stopReason") == "stop" else None
+
+    def result(self, returncode):
+        """The result record, as _read_drone_result keeps it. The cost OMP
+        names is its price list, not a charge, so it is left out."""
+        self.thread.join(timeout=5)  # a leftover child may hold the pipe open
+        whole = (not self.thread.is_alive() and self.trusted and returncode == 0 and self.ended
+                 and not self.started and bool((self.text or "").strip()))
+        out = {"executor": "omp"}
+        for key, value in (("model", self.model), ("provider", self.provider)):
+            if isinstance(value, str):
+                out[key] = value[:120]
+        if self.steps:
+            out["usage"] = {"promptTokens": self.prompt, "completionTokens": self.completion, "steps": self.steps,
+                            "toolCalls": self.inspected if whole else 0}
+        if (self.text or "").strip():
+            hits = find_secrets(self.text)
+            out["summary"] = (f"[report withheld: the Collective secret scanner flagged {', '.join(sorted(set(hits)))}]"
+                              if hits else _clip(self.text.strip(), _SUMMARY_MAX))
+        return out
+
+
 def _queen_run_subprocess(sw, task, prompt_path, result_path=None, store=None, layout=None, timeout_s=None):
     """Start one drone. BORG_DRONE_CMD (operator-set shell template; {prompt},
     {cwd}, {result}, {role}, {swarm}, {task} are shell-quoted) overrides the
@@ -5924,7 +6116,7 @@ def _queen_run_subprocess(sw, task, prompt_path, result_path=None, store=None, l
     the provider-independent `unimatrix drone`."""
     import shlex
     template = os.environ.get("BORG_DRONE_CMD", "")
-    cwd = str(sw.get("cwd") or "") or None
+    cwd = os.path.abspath(sw["cwd"]) if sw.get("cwd") else None
     if template:
         subs = {"{prompt}": prompt_path, "{cwd}": str(sw.get("cwd") or ""), "{result}": result_path or "",
                 "{role}": str(task.get("role") or ""), "{swarm}": str(sw.get("id") or ""),
@@ -5949,20 +6141,26 @@ def _queen_run_subprocess(sw, task, prompt_path, result_path=None, store=None, l
         return subprocess.Popen(argv, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                 start_new_session=True)
     ext = Path(__file__).resolve().parents[1] / "omp-extension" / "second-brain.ts"
+    # --untrusted-project, started outside it: nothing in the workspace, which
+    # an earlier drone may have written, configures OMP or is run by it (MCP
+    # servers, language servers, extensions, .env).
     argv = ["omp", "--profile", os.environ.get("BORG_DRONE_PROFILE", "borgqual"),
-            "--no-extensions", "-e", str(ext), "--cwd", str(sw.get("cwd") or ""),
-            "-p", f"@{prompt_path}"]
+            "--untrusted-project", "--no-extensions", "-e", str(ext), "--cwd", cwd or os.getcwd(),
+            "--mode", "json", "-p", f"@{prompt_path}"]
     # The OMP session is itself the drone: the extension then requires every
     # shell command to go through bin/borg-sandbox, refuses eval and
     # out-of-workspace writes, and spends only this task's approval.
     env = dict(os.environ, BORG_DRONE="1", BORG_SWARM_ID=str(sw.get("id") or ""),
-               BORG_TASK_ID=str(task.get("id") or ""), BORG_SWARM_DIR=str(store or swarm_store_dir()))
+               BORG_TASK_ID=str(task.get("id") or ""), BORG_SWARM_DIR=os.path.abspath(store or swarm_store_dir()),
+               BORG_SANDBOX="off" if os.environ.get("BORG_SANDBOX") == "off" else "auto")
     if layout:
         for key in ("root", "vault", "db"):
             if layout.get(key):
-                env[f"UNIMATRIX_{key.upper()}"] = str(layout[key])
-    return subprocess.Popen(argv, cwd=cwd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                env[f"UNIMATRIX_{key.upper()}"] = os.path.abspath(layout[key])
+    proc = subprocess.Popen(argv, cwd="/", env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                             start_new_session=True)
+    proc.omp_report = _OmpReport(proc.stdout, "off" not in (env["BORG_SANDBOX"], borg_settings(store)["droneSandbox"]))
+    return proc
 
 
 def _terminate_drone(proc, grace=5.0):
@@ -6065,7 +6263,8 @@ def _queen_execute(store, sid, task_id, prompt_text, timeout_s=None, run_stop=No
             rc = proc.wait()
         stop_evt.set()
         refresher.join(timeout=2)
-        result = _read_drone_result(result_path)
+        report = getattr(proc, "omp_report", None)
+        result = report.result(rc) if report else _read_drone_result(result_path)
     finally:
         with _queen_children_lock:
             _queen_children.discard(proc)
@@ -6325,6 +6524,9 @@ def queen_deploy(store, goal, cwd=None, plan=None, new=False, budget=None, concu
                 except (OSError, ValueError):
                     continue
                 if isinstance(old, dict) and old.get("cwd") == cwd and old.get("active") and old.get("id"):
+                    if sources and sources != old.get("sources"):
+                        return 2, {"ok": False, "reason": f"mission {old['id']} is active in this workspace without the "
+                                                          "requested source access; finish or stop it, or deploy a new one"}
                     return 0, {"ok": True, "resumed": True, "id": old["id"], "state": _swarm_summary(old)}
         sw = {"id": _queen_id(), "goal": goal, "cwd": cwd, "active": True, "halted": False,
               "haltReason": None, "policy": "go-first", "maxConcurrency": cap,

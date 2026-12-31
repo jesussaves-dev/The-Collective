@@ -348,7 +348,7 @@ def main(argv: Optional[list] = None, transport=None) -> int:
             store,
             args.session,
             args.prompt,
-            RecordingProvider(provider, hub.brain, hub.store),
+            RecordingProvider(provider, hub.brain, hub.store, args.binding),
             registry,
             designation=designation,
             max_steps=args.max_steps,
