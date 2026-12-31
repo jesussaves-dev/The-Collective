@@ -21,6 +21,8 @@ import {
   containedInner,
   droneWriteRefusal,
   classifyDroneTool,
+  droneGlobBase,
+  dronePathCandidates,
   dronePathArgs,
   droneOpaquePath,
   droneReadRefusal,
@@ -56,7 +58,7 @@ import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, re
 import { spawnSync } from "node:child_process";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { realpathSync } from "node:fs";
+import { readlinkSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 const USAGE_MAX_AGE_MS = 2 * 60_000;
@@ -208,7 +210,7 @@ export function ledgerToday(text: string, now = new Date()): { costUsd: number; 
     try {
       const e = JSON.parse(line);
       if (!e || typeof e !== "object") continue;
-      if (e.kind === "queen") continue; // Queen rows never count.
+      if (String(e.kind ?? "").startsWith("queen")) continue; // The Queen has her own limits.
       const id = typeof e.id === "string" && e.id ? e.id : null;
       if (e.kind === "call" || e.kind === "release") {
         if (id) outstanding.delete(id);
@@ -1612,21 +1614,34 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
   }
 
   function realOrSelf(p: string): string {
-    // Resolve symlinks on the longest existing prefix, so a link a drone made
-    // inside the workspace cannot carry a write outside it.
-    let head = p;
-    const tail: string[] = [];
-    for (let i = 0; i < 64; i++) {
-      try {
-        return join(realpathSync(head), ...tail.reverse());
-      } catch {
-        const parent = dirname(head);
-        if (parent === head) return p;
-        tail.push(head.slice(parent.length + 1));
-        head = parent;
+    // The way the kernel resolves it, one component at a time: `..` applies to
+    // where a link led, and a link is followed even if its target does not
+    // exist yet, since a write would create it there.
+    const todo = p.split("/");
+    let at = "/";
+    for (let links = 0; todo.length > 0;) {
+      const seg = todo.shift() as string;
+      if (!seg || seg === ".") continue;
+      if (seg === "..") {
+        at = dirname(at);
+        continue;
       }
+      const next = join(at, seg);
+      let link: string | null = null;
+      try {
+        link = readlinkSync(next);
+      } catch {
+        // Not a link, or not there.
+      }
+      if (link === null) {
+        at = next;
+        continue;
+      }
+      if (++links > 40) return "/dev/null"; // a loop: refused for reads and writes
+      if (link.startsWith("/")) at = "/";
+      todo.unshift(...link.split("/"));
     }
-    return p;
+    return at;
   }
 
   // Cross-interface stop/cancel for drones running in this process. OMP gives
@@ -1719,6 +1734,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
   /** Every path a drone tool call names, checked: writes stay in the
    * workspace, reads stay out of home, /proc and the Collective's data. */
   function droneFileRefusal(toolName: string, cls: string, input: Record<string, unknown>, ctx: unknown): string | null {
+    if (/^(collective|unimatrix)_/.test(toolName)) return null; // our own tools: `source` there is a citation
     const paths = dronePathArgs(input);
     const writes = new Set(droneWritePathArgs(input));
     if (cls === "write" && paths.length === 0) return `Drone ${toolName} refused: no target path to check`;
@@ -1735,15 +1751,27 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
       if (/^file:\/\//i.test(raw)) {
         raw = `file://${raw.slice(7)}`;
         try { raw = fileURLToPath(raw); } catch { return `Drone ${toolName} refused: unreadable file URL (${raw})`; }
-      } else if (cls !== "write" && /^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) {
-        continue; // a web address in a read tool is not a local path
+      } else if (cls !== "write" && /^(https?:\/\/[^\s;,]+|local:\/\/[\w.-]+(:[\w,+:-]*)?|skill:\/\/[\w-]+(\/[\w-][\w.-]*)*)$/i.test(raw)) {
+        continue; // a web address, this session's own spilled output or a skill is not a local path
       }
+      const isWrite = cls === "write" || writes.has(original);
       const opaque = droneOpaquePath(raw);
       if (opaque) return `Drone ${toolName} refused: ${opaque} (${raw})`;
-      const target = realOrSelf(raw.startsWith("/") ? raw : join(cwd, raw));
-      const isWrite = cls === "write" || writes.has(original);
-      const why = isWrite ? droneWriteRefusal(target, cwd, writeRoots) : droneReadRefusal(target, cwd, all);
-      if (why) return `Drone ${toolName} refused: ${why}`;
+      const inside = (p: string) => (p.startsWith(`${cwd}/`) ? p.slice(cwd.length + 1) : p);
+      const pieces = dronePathCandidates(inside(raw));
+      if (!pieces) return `Drone ${toolName} refused: use a simpler path (${raw.slice(0, 200)})`;
+      for (const piece of pieces) {
+        if (piece.startsWith("~")) return `Drone ${toolName} refused: use a plain path, not ~ (${raw})`;
+        const base = droneGlobBase(piece);
+        // Hosts differ in whether `..` is taken off before or after links.
+        for (const full of piece === base ? [piece] : [piece, base]) {
+          for (const p of full.startsWith("/") ? [full, join(full)] : [`${cwd}/${full}`, join(cwd, full)]) {
+            const target = realOrSelf(p);
+            const why = isWrite ? droneWriteRefusal(target, cwd, writeRoots) : droneReadRefusal(target, cwd, all);
+            if (why) return `Drone ${toolName} refused: ${why}`;
+          }
+        }
+      }
     }
     return null;
   }

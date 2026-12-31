@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtempSync, mkdirSync, copyFileSync, rmSync, writeFileSync, readFileSync, readdirSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, copyFileSync, rmSync, writeFileSync, readFileSync, readdirSync, existsSync, symlinkSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -1083,7 +1083,60 @@ test('every drone tool is classified: other command runners refused, every path 
     await allowed('read', { path: 'src/ok.txt' });
     await allowed('read', { path: '/usr/include/stdio.h' });
     await allowed('grep', { pattern: 'x' });
-    await allowed('lsp', { action: 'hover', file: 'src/ok.txt' });
+    // A language server is started from, and builds, the project: host code execution.
+    await blocked('lsp', { action: 'hover', file: 'src/ok.txt' });
+    await blocked('lsp', { action: 'diagnostics', file: '*' });
+    // Lists, selectors and globs the host expands after this check.
+    const home = homedir();
+    await blocked('grep', { pattern: 'x', path: `src;${home}/.ssh` });
+    await blocked('glob', { path: `src ${home}/.ssh/*` });
+    await blocked('glob', { path: '{/home/x,src}/*' });
+    await blocked('glob', { path: 'src/{.,x}./../../y' });
+    await blocked('glob', { path: `src/{${home}/.ssh/a b,c}` });
+    await blocked('read', { path: 'ssh://host/etc/passwd' });
+    await blocked('read', { path: 'session://abc' });
+    await allowed('glob', { path: 'src/**/*.{ts,js};!**/*.test.ts' });
+    await allowed('read', { path: 'ok.txt:10-20' });
+    await allowed('read', { path: 'src/ok.txt:5-16,40-50:raw' });
+    await blocked('edit', { path: 'a', edits: [{ op: 'update', rename: `${home}/new-file` }] });
+    // Links: to a file that does not exist yet, behind a selector, in a loop.
+    const cwd = ctx.cwd;
+    symlinkSync(join(tmpdir(), 'not-there-yet', 'zz.fish'), join(cwd, 'dangling'));
+    symlinkSync('/etc', join(cwd, 'out'));
+    symlinkSync('loop', join(cwd, 'loop'));
+    symlinkSync(join(home, '.ssh'), join(cwd, 'keys'));
+    await blocked('write', { path: 'dangling', content: 'x' });
+    await blocked('write', { path: 'out/x', content: 'x' });
+    await blocked('write', { path: 'loop', content: 'x' });
+    await blocked('read', { path: 'keys/id:1-5' });
+    await blocked('read', { path: 'keys:1-5' });
+    await blocked('read', { path: 'keys:L1-200' });
+    symlinkSync(join(home, '.ssh'), join(cwd, '!k'));
+    await blocked('read', { path: '!k' });
+    // `..` after a link is where the link leads, not where its name stands.
+    symlinkSync(join(home, '.config'), join(cwd, 's'));
+    symlinkSync('s/../newfile', join(cwd, 'l'));
+    await blocked('write', { path: 'l', content: 'x' });
+    await blocked('write', { path: 's/../newfile', content: 'x' });
+    symlinkSync(join(t.swarmDir, 'brain.db'), join(cwd, 'x.db'));
+    await blocked('write', { path: 'x.db:table', content: '{}' });
+    await blocked('read', { path: 'x.db:table?q=1' });
+    // Wrappers and lists, whatever comes first in them.
+    await blocked('write', { path: `[${home}/.bashrc#0000]`, content: 'x' });
+    await blocked('grep', { pattern: 'x', path: `https://example.invalid;${home}/.ssh` });
+    await blocked('grep', { pattern: 'x', path: `src,${home}/.ssh` });
+    await blocked('ast_edit', { path: `src;${home}/other`, edits: [] });
+    await blocked('grep', { pattern: 'x', path: '/' });
+    await blocked('glob', { path: '/h*/x/.ssh' });
+    await blocked('read', { path: 'src/$HOME/x' });
+    await allowed('glob', { path: 'src/{a,b}.ts' });
+    await allowed('glob', { path: '**/*.{test,spec}.ts' });
+    await allowed('glob', { path: 'src/{a,b}/c.ts' });
+    await allowed('glob', { path: '/usr/include/**/*.h' });
+    await allowed('read', { path: 'app/[...slug]/page.tsx' });
+    await allowed('write', { path: 'app/[slug]/page.tsx', content: 'x' });
+    await allowed('write', { path: join(cwd, 'src', 'new file.txt'), content: 'x' });
+    await allowed('collective_capture', { source: 'log: see https://example.invalid/build.log', path: undefined });
     await allowed('fetch', { url: 'https://example.invalid/docs' });
     await allowed('ast_edit', { path: 'src/ok.ts', edits: [] });
     // Verification round: more routes.

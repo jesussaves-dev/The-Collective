@@ -1534,12 +1534,11 @@ const EXEC_NAME = /(^|[_-])(exec|execute|shell|bash|python|ssh|eval|repl|termina
 const WRITE_NAME = /(write|edit|patch|rename|move|delete|remove|mkdir|create|save|replace|apply|upload|download|copy)|(^|[_-])(mv|rm|cp)([_-]|$)/;
 const WRITE_FLAG = /^(rewrite|replace|replacement|apply|write|fix|in_?place)$/i;
 const ACTION_RUN = /^(eval|evaluate|execute|exec|run|script|javascript|js)/i;
-const LSP_WRITE_ACTION = /rename|code_?action|format|fix|apply|edit|organize/i;
-const PATH_KEY = /^(path|paths|file|files|file_?path|filepath|filename|notebook_?path|target|target_?path|destination|dest|dir|directory|cwd|workdir|working_?dir(ectory)?|uri|old_?path|new_?path|source|src|output|output_?path|out_?file|out)$/i;
+const PATH_KEY = /^(path|paths|file|files|file_?path|filepath|filename|notebook_?path|target|target_?path|destination|dest|dir|directory|cwd|workdir|working_?dir(ectory)?|uri|old_?path|new_?path|rename|source|src|output|output_?path|out_?file|out)$/i;
 const CODE_KEY = /^(command|commands|cmd|code|script|source_?code|cell|cells|program|argv|args|exec|shell)$/i;
 const URL_KEY = /^(url|uri|href|link)$/i;
 /** Keys that name where a tool puts its output: always checked as writes. */
-const WRITE_KEY = /^(output|output_?path|out_?file|out|destination|dest|to|target|target_?path|target_?file|new_?path)$/i;
+const WRITE_KEY = /^(output|output_?path|out_?file|out|destination|dest|to|target|target_?path|target_?file|new_?path|rename)$/i;
 const GLOB_KEY = /^(glob|globs|include|exclude|pattern)$/i;
 const NOTEBOOK_RUN = /exec|run|kernel|evaluate/i;
 
@@ -1548,10 +1547,9 @@ export function classifyDroneTool(toolName: string, input: Record<string, unknow
   if (n === "bash") return "bash";
   if (n === "eval") return "eval";
   if (DRONE_EXEC_TOOLS.has(n) || EXEC_NAME.test(n)) return "exec";
-  if (n === "lsp") {
-    const action = [input.action, input.op, input.operation, input.method].find(v => typeof v === "string") as string | undefined;
-    return action && LSP_WRITE_ACTION.test(action) ? "write" : "other";
-  }
+  // Language servers and their diagnostics run the project's own code (build
+  // scripts, node_modules/.bin) on the host, outside the sandbox.
+  if (n === "lsp") return "exec";
   const action = [input.action, input.op, input.operation, input.mode, input.method].find(v => typeof v === "string") as string | undefined;
   if (action && ACTION_RUN.test(action)) return "exec";
   if (n.startsWith("notebook") || n === "jupyter") {
@@ -1585,8 +1583,8 @@ export function dronePathArgs(input: unknown, depth = 0): string[] {
       else if (Array.isArray(v)) for (const x of v) if (typeof x === "string") out.push(x);
     } else if (URL_KEY.test(k) && typeof v === "string" && /^file:/i.test(v)) {
       out.push(v); // a file: URL in a fetch-like tool is a local path
-    } else if (GLOB_KEY.test(k) && typeof v === "string" && /^[\/~]/.test(v)) {
-      out.push(v.split(/[*?[{]/)[0] || "/"); // an absolute glob reads from its fixed prefix
+    } else if (GLOB_KEY.test(k) && typeof v === "string" && /^[\/~]|^(\.\.\/)/.test(v)) {
+      out.push(v.split(/[*?[{]/)[0] || "/"); // such a glob reads from its fixed prefix
     } else if (WRITE_KEY.test(k) && typeof v === "string") {
       out.push(v);
     }
@@ -1612,11 +1610,49 @@ export function droneWritePathArgs(input: unknown, depth = 0): string[] {
   return out;
 }
 
+const PATH_BREAK = /[;,\s:?!#@|=<>()[\]{}"'`]/;
+
+/** Every fragment of a path argument the host could take for a path of its
+ * own: tools split lists, unwrap `[path#TAG]`, strip selectors (`a.db:table`,
+ * `x:10-20`), expand braces. Rather than follow each syntax, whatever lies
+ * between two such characters is a candidate. Null: too many to check. */
+export function dronePathCandidates(path: string): string[] | null {
+  let forms = [path];
+  for (let i = 0; forms.some(f => /\{[^{}]*\}/.test(f)); i++) {
+    if (i > 8) return null;
+    forms = forms.flatMap(f => {
+      const m = /\{([^{}]*)\}/.exec(f);
+      return m ? m[1].split(",").map(x => f.slice(0, m.index) + x + f.slice(m.index + m[0].length)) : [f];
+    });
+    if (forms.length > 64) return null;
+  }
+  const out = new Set<string>([path]);
+  // The unexpanded form too: a host may split on the comma without expanding.
+  for (const f of new Set([path, ...forms])) {
+    const cuts = [-1];
+    for (let i = 0; i < f.length; i++) if (PATH_BREAK.test(f[i])) cuts.push(i);
+    cuts.push(f.length);
+    if (cuts.length > 40) return null;
+    for (let i = 0; i < cuts.length; i++) for (let j = i + 1; j < cuts.length; j++) {
+      const piece = f.slice(cuts[i] + 1, cuts[j]);
+      // What follows a character class continues that name: `[slug]/page.tsx`.
+      if (piece && !(piece.startsWith("/") && f[cuts[i]] === "]")) out.add(piece);
+    }
+  }
+  return [...out];
+}
+
+/** The directory a glob starts from; the path itself when it is none. */
+export function droneGlobBase(path: string): string {
+  const at = path.search(/[*?[{]/);
+  return at < 0 ? path : path.slice(0, path.lastIndexOf("/", at) + 1) || ".";
+}
+
 /** A path the host may expand in ways the boundary cannot see. */
 export function droneOpaquePath(p: string): string | null {
   if (p.startsWith("~")) return "use a plain path, not ~";
-  if (p.startsWith("@")) return "use a plain path, not @";
-  if (/^[a-z][a-z0-9+.-]*:/i.test(p)) return "use a plain path, not a URL";
+  if (/[a-z][a-z0-9+.-]*:\/\//i.test(p) || /^file:/i.test(p)) return "use a plain path, not a URL";
+  if (/\\|\$\{|\$[A-Z_]{2,}/.test(p)) return "use a plain path without escapes or variables";
   if (p.includes("\0")) return "path must not contain NUL";
   return null;
 }
@@ -1645,6 +1681,10 @@ export function droneReadRefusal(path: string, cwd: string, hiddenRoots: readonl
   // user's home directory.
   for (const p of ["/var/tmp", "/dev/shm", "/run/user", "/home", "/root", "/Users"]) {
     if (under(p)) return `drones cannot read ${p} outside the workspace`;
+  }
+  // A search from a directory above those would walk into them.
+  if (["/", "/var", "/run", "/tmp"].includes(abs) || hiddenRoots.some(h => norm(h).startsWith(`${abs}/`))) {
+    return `drones cannot search all of ${abs}`;
   }
   if (under("/tmp") && /^\/tmp\/(borg|collective|unimatrix)/i.test(abs)) return "other drones' files in /tmp are not readable";
   for (const h of hiddenRoots) {
