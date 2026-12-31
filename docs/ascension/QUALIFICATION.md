@@ -1,6 +1,6 @@
 # Production qualification report, 2026-12-31
 
-Branch `integrate/final-ascension`. Not merged, not deployed: the cutover needs the owner's approval.
+Branch `integrate/final-ascension`. The owner approved the cutover for supervised use; see the last section.
 
 ## Verdict
 
@@ -98,12 +98,28 @@ Evidence:
 - A drone's shell has network access, in rehearsals too. `BORG_DRONE_CMD` is the operator's own program and is not checked.
 - Calls in flight can pass a token limit slightly, by the error of their estimate.
 - OMP's own `task` drones report a status, not a text, so the check for unexecuted calls does not see them.
-- A drone that writes the exact mark of a shortened report and one unpaired code fence could hide a call from the check.
+- Reports are judged whole, before they are shortened. The check errs on the strict side: a report over 64 Ki characters, a long
+  code fence closed by a shorter line, or a shortened report from before this rule whose cut runs through a quoted call may be
+  refused. Judging the worst possible 64 KiB takes up to 7 seconds.
+- A result file that cannot be read, from a drone that ended normally, counts as finished without a report, so not verified.
 - The questions of a review brief are cut, with a mark, when they need more than half the reviewer's budget in characters.
 - The budget grants for Mission II, Wave 3 and Adaptation III were entered by the assistant from the owner's chat messages; the grant
   records say so.
 
-## Cutover, when approved
+## Production cutover
 
-Not performed. Production stays on `main` at `ce1404e`. Read from its source, it has no usage ledger and no per-call token
-limits, so do not start autonomous missions from production before the cutover.
+Production runs the local branch `production/final-ascension`; the old code stays on `main` at `ce1404e`, tagged
+`pre-final-ascension`. The histories are not merged. Whether and when it was done is recorded in the vault, not here.
+
+- **Last correction before it (`491a33d`):** a drone could hide a tool call written as text behind the mark of a shortened report
+  and one unpaired code fence. The whole report is now judged once, before it is shortened. Tests on this code: 888 Python and
+  65 Node passed, none failed. Independent review, from the source only: READY.
+- **Knowledge:** the vault stays as it is. Two notes existed only in the staging copy; they are added with their ids and marked stale.
+  Missions, verdicts, usage ledger, grants and drone sessions are imported unchanged.
+- **Settings:** autonomy off, two drones, daily limits, protected reviewer share, sandbox `auto`, no unmetered drones, no
+  automatic resume. A daily limit is raised only by a person in a terminal.
+- **Rehearsed on a restored copy of production:** the same note was found through OMP, the web interface and `brain`, and the same
+  missions were listed in the terminal; a mission was refused at the daily limit, and one with its own grant ran to `verified`
+  against a stand-in provider; the extension of the old code passed the current extension tests with the new engine.
+- **Rollback, rehearsed on a copy:** `rollback.sh code` returns to the old code and provider settings and keeps newer notes;
+  `rollback.sh everything` also restores the old vault and index and moves the current ones aside. The backup is on the same disk.

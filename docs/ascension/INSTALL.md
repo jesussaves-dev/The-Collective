@@ -1,9 +1,8 @@
 # Installing, migrating to and rolling back the Ascension candidate
 
-**Status: not executed anywhere real.** Nothing here was run against the
-owner's production `~/collective`, a real vault, a real provider or real
-hardware. Every step that changes the production install is the owner's
-decision; this branch is never merged by an agent.
+**Status:** the migration was rehearsed on a restored copy of the owner's
+`~/collective`; see the last section of QUALIFICATION.md. Every step that
+changes a production install is its owner's decision.
 
 ## Requirements
 
@@ -105,6 +104,8 @@ then follows this section and the rollback below, and checks that vault
 files and history are byte-identical, the same notes and search hits are
 found, the legacy mission survives and a new one runs, and that rollback
 restores the old code's view exactly. It never reads your real install.
+Without a remote that has the autonomy-repair branch, name the local one with
+`--autonomy`.
 
 New settings after migration (all optional): `globalMaxCostUsdPerDay`,
 `globalMaxTokensPerDay`, `queenMaxCostUsdPerDay`, `queenMaxTokensPerDay`, `allowUnmeteredDrones`, `autoResumeMissions`,
