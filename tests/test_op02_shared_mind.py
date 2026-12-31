@@ -166,7 +166,8 @@ def test_run_agent_cache_preserving_context_deltas(tmp_path):
     ctx_events = [e for e in events if e.get("type") == "context"]
     assert len(ctx_events) == 2
 
-    # Warm context deltas are capped at 3 and dropped if recall is suppressed
+    # Every warm delta stays (dropping the oldest would break the cached prefix);
+    # compaction bounds them, and a suppressed recall drops them.
     events_extra = list(events)
     for i in range(3, 6):
         events_extra.append({
@@ -176,7 +177,9 @@ def test_run_agent_cache_preserving_context_deltas(tmp_path):
         })
     built = build_messages(events_extra)
     ctx_built = [m for m in built if "<untrusted-collective-context>" in m["content"]]
-    assert len(ctx_built) == 3
+    assert len(ctx_built) == 5
+    events_extra.append({"type": "recall", "customType": "collective.recall", "content": None, "suppressed": True})
+    assert "<untrusted-collective-context>" not in json.dumps(build_messages(events_extra))
 
 
 def test_router_approval_gate_precision_and_safeguards(tmp_path):

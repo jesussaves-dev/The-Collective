@@ -157,8 +157,8 @@ def _validate_project(raw: Any, *, allow_all: bool, tool: str) -> tuple[Optional
         if allow_all:
             return "all", None
         return None, (
-            "project 'all' is not supported for unimatrix_explore: graph views are "
-            "single-project; pass a project slug or omit project"
+            f"project 'all' is not supported for {tool}, which is single-project; "
+            "pass a project slug or omit project"
         )
     if (
         "/" in text or "\\" in text or "\x00" in text or ".." in text
@@ -175,8 +175,8 @@ def _validate_project(raw: Any, *, allow_all: bool, tool: str) -> tuple[Optional
         if allow_all:
             return "all", None
         return None, (
-            "project 'all' is not supported for unimatrix_explore: graph views are "
-            "single-project; pass a project slug or omit project"
+            f"project 'all' is not supported for {tool}, which is single-project; "
+            "pass a project slug or omit project"
         )
     return slug, None
 
@@ -561,11 +561,17 @@ class SharedMemoryClient:
 
 
 def register_collective_tools(registry: Any, client: SharedMemoryClient, bound_objective: Optional[str] = None,
-                              repo: Any = "") -> None:
+                              repo: Any = "", live: Optional[Any] = None) -> None:
     """Register the shared Collective & Unimatrix tools on a ToolRegistry.
-    Evidence paths are relative to `repo`, or to the current directory."""
+    Evidence paths are relative to `repo`, or to the current directory.
+    `live()`: the texts now in the prompt; a passage among them is not sent
+    a second time."""
     if registry is None:
         return
+
+    def fresh(text: str) -> str:
+        from .context import without_repeats
+        return without_repeats(text, live()) if live else text
 
     def _capture(
         title: str,
@@ -584,7 +590,11 @@ def register_collective_tools(registry: Any, client: SharedMemoryClient, bound_o
         causes: str = "",
         relates: str = "",
         evidence: str = "",
+        project: str = "",
     ) -> str:
+        slug, bad = _validate_project(project or None, allow_all=False, tool="collective_capture")
+        if bad:
+            return json.dumps({"error": bad, "code": 2})
         rc, out, err = client.capture(
             title,
             body,
@@ -603,6 +613,7 @@ def register_collective_tools(registry: Any, client: SharedMemoryClient, bound_o
             relates=relates,
             evidence=evidence,
             repo=repo,
+            project=None if slug == "current" else slug,
         )
         msg = (out + err).strip()
         if rc != 0:
@@ -647,7 +658,7 @@ def register_collective_tools(registry: Any, client: SharedMemoryClient, bound_o
         if text == "(no matches)":
             return f"(no matches; project={eff or 'all'})"
         scope = eff or "all"
-        return text if scope in text[:120] else f"(project={scope})\n{text}"
+        return fresh(text if scope in text[:120] else f"(project={scope})\n{text}")
 
     def _context(query: str, budget: int = 450, project: str = "") -> str:
         eff, err = client._resolve_project(project or None, allow_all=True, tool="collective_context")
@@ -664,7 +675,7 @@ def register_collective_tools(registry: Any, client: SharedMemoryClient, bound_o
         text = str(res.get("text") or "")
         if eff and f"project={eff}" not in text:
             text = f"(project={eff})\n{text}"
-        return text
+        return fresh(text)
 
     def _explore(
         action: str,
@@ -704,7 +715,7 @@ def register_collective_tools(registry: Any, client: SharedMemoryClient, bound_o
                 "source": {"type": "string", "description": "Evidence pointer (file:line, commit, log, or URL)"},
                 "type": {"type": "string", "description": "handoff|decision|failure|experiment|lesson|task|discovery"},
                 "objective": {"type": "string", "description": "Optional vault-relative objective path"},
-                "outcome": {"type": "string", "description": "supported|refuted|inconclusive"},
+                "outcome": {"type": "string", "description": "Only for type experiment: supported|refuted|inconclusive"},
                 "claim": {"type": "string", "description": "Optional dotted/structured claim key"},
                 "value": {"type": "string", "description": "Optional literal claim value"},
                 "basis": {"type": "string", "description": "Optional provenance basis (historical|current|checkout|remote-release)"},
@@ -715,6 +726,7 @@ def register_collective_tools(registry: Any, client: SharedMemoryClient, bound_o
                 "causes": {"type": "string", "description": "Optional comma-separated note paths"},
                 "relates": {"type": "string", "description": "Optional comma-separated note paths"},
                 "evidence": {"type": "string", "description": "Optional quotation that proves the note: path:line \"exact words of that line\"; refused when the words are not there"},
+                "project": {"type": "string", "description": "Project slug the note belongs to, as shown in search results. Omit for the current project; a note without a known project waits in the inbox"},
             },
             "required": ["title", "body", "source"],
         },

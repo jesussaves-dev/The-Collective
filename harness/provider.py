@@ -643,6 +643,7 @@ class Provider:
         self.cancel_event: Any = None   # ends a request that is under way
         self.received = 0               # bytes of the answer so far, for display
         self._ends: Optional[float] = None  # when the request under way must be over
+        self.timing: dict = {}          # ttfb_ms and total_ms of the last answered request
         self.stream = str(os.environ.get(_STREAM_ENV) or "").lower() not in ("0", "off", "no", "false")
         self.session_header = None
 
@@ -683,6 +684,7 @@ class Provider:
         if self.base_url == DEFAULT_BASE_URL and self.session_header:
             req.add_header("x-opencode-session", self.session_header)
         self.received = 0
+        self.timing, began = {}, time.monotonic()
         with _Link(timeout, self.connect_timeout, self.deadline, self.cancel_event, self._ends) as link:
             try:
                 with open_url(req, timeout, link) as resp:
@@ -700,6 +702,9 @@ class Provider:
                 raise link.error(exc, self.received) from None
         if not isinstance(parsed, dict):
             raise ProviderError("provider returned a non-object JSON response")
+        if "first" in self.timing:
+            self.timing["ttfb_ms"] = int((self.timing.pop("first") - began) * 1000)
+        self.timing["total_ms"] = int((time.monotonic() - began) * 1000)
         return parsed
 
     def _count(self, data: bytes) -> bytes:
@@ -726,6 +731,7 @@ class Provider:
             line = self._count(resp.readline(MAX_RESPONSE_BYTES))
             text = line.decode("utf-8", "replace").rstrip("\r\n")
             if text.startswith("data:"):
+                self.timing.setdefault("first", time.monotonic())
                 data.append(text[5:].removeprefix(" "))
             elif not text and data:  # a blank line or the end of the stream
                 stream.feed("\n".join(data))
@@ -783,6 +789,8 @@ class Provider:
                 raise classified from None
         assert response is not None
         parsed = self._parse(response, request_model=request["model"])
+        if self.timing and parsed.telemetry is not None:
+            parsed.telemetry.update(self.timing)
         # Only normalized fields can reach history, tool execution or the UI.
         if self.contains_key(parsed):
             raise ProviderError("provider echoed a credential; response discarded")

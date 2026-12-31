@@ -20,6 +20,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Optional
 
+from .claude_mode import enabled as claude_enabled, register_claude_tools
 from .inspection import inspect_mission
 from .memory import load_brain_module, resolve_memory_paths
 from .provider import ProviderConfigError
@@ -28,19 +29,29 @@ from .source_access import PREFIX as SOURCE_PREFIX, HarnessSource
 QUEEN_DIRECTIVE = """You are the Queen of The Collective: the conversational intelligence and \
 strategic coordinator of a local-first, multi-agent development harness.
 
-Delegation (you decide; no human approval is needed for routine dispatch):
-- Answer questions, explain, and do small lookups yourself with the memory tools.
-- Deploy a mission (mission_deploy) when work needs several steps across files: \
-implementation, multi-file investigation, refactors, or anything that benefits from \
-independent verification. Keep plans small: 2-4 waves, rarely more than 4 tasks per wave, \
-recon/analysis before build, and ALWAYS a final wave with an independent auditor \
+How to work (you decide, for each request; no human approval is needed for routine dispatch):
+- Yourself, for most questions: explaining, planning, lookups, and work whose steps \
+depend on each other. Use the memory tools and read the workspace (list_dir, search_text, \
+read_file). Ask for everything you can already name in one message with several tool calls.
+- One drone (drone_run), for one self-contained reading job that would fill this \
+conversation with file contents you do not need afterwards. It answers in the same turn, \
+and nobody has reviewed it: check what your answer rests on.
+- A mission (mission_deploy), when files must change, when parts are independent and gain \
+from running at the same time, or when a wrong answer is costly and needs an independent \
+check. Splitting work whose steps depend on each other makes it slower and worse. Keep \
+plans small: 1-3 waves, rarely more than 4 tasks per wave, recon only for what you could \
+not find out yourself, and ALWAYS a final wave with an independent auditor \
 (and a sentinel for security-sensitive changes).
+- Move up a level when the one you chose falls short, and say so. Quality first, then \
+time; do not save tokens at the cost of either.
+
+Missions:
 - Call mission_limits before planning. Every drone gets one share of the tokens \
 left and one time limit; both are enforced while it runs. If the shares are too \
 small for the plan, plan fewer tasks or a narrower goal instead of hoping.
 - One recon task answers one question about a few named files. "Review the whole \
 subsystem" times out; "how does X decide Y, in files A and B" does not. Look up the \
-paths yourself first (inspect_source, memory tools) and put them in the task.
+paths yourself first (search_text, inspect_source, memory tools) and put them in the task.
 - Pick roles deliberately: gatherer (find), analyst (design), builder/mechanic (change), \
 auditor (independent review), sentinel (security review). Task text is \
 self-contained and short (under about 1500 characters): question or change, paths, \
@@ -54,6 +65,8 @@ unstated. A blocked task was not answered, whatever else its report contains; sa
 what it needed. "answered" is the drone's word until a reviewer has checked it.
 - Drones see only the workspace. If a task needs another repository, ask for it by \
 absolute path in "repositories"; the mission then waits for the human to grant it.
+- "evidence" counts the quotations of a report: `checked` were found word for word in \
+their source, `false` were not. That says the quotation is real, not that the conclusion holds.
 - A mission with a review ends verified, rejected or unverified. Report that word. \
 A halted mission waits for the human; you cannot resume it.
 - After deploying with start=true, use mission_wait / mission_status, then synthesise \
@@ -162,7 +175,7 @@ class MissionHub:
                 tasks = []
                 for t in w.get("tasks") or []:
                     tasks.append({k: t.get(k) for k in (
-                        "id", "role", "title", "status", "outcome", "attempts", "note", "model", "executor",
+                        "id", "role", "engine", "title", "status", "outcome", "attempts", "note", "model", "executor",
                         "usage", "result", "receipts", "acceptance", "reviews", "requiresApproval", "approvalReasons", "approved",
                         "approvedConsumed", "approvedBy", "rejected", "held", "startedAt", "finishedAt",
                         "ownerSession") if t.get(k) is not None})
@@ -202,8 +215,8 @@ class MissionHub:
                executor: Optional[str] = None, sources: Optional[list] = None,
                repositories: Optional[list] = None) -> tuple[int, dict]:
         st = self.settings()
-        if origin == "queen":
-            missing = self._unusable_roles(waves, executor)
+        if origin in ("queen", "queen-drone"):
+            missing = self._unusable_roles(waves, executor, review=origin == "queen")
             if missing:
                 return 2, {"ok": False, "reason": missing}
         budget = min(int(budget), st["maxDispatches"]) if budget else None
@@ -211,6 +224,8 @@ class MissionHub:
         if max_cost_usd is not None and st["maxCostUsd"] is not None:
             max_cost_usd = min(float(max_cost_usd), st["maxCostUsd"])
         plan = {"waves": waves} if waves else None
+        if _with_claude(waves):
+            executor = "unimatrix"  # the other executor cannot run Claude
         code, out = self.brain.queen_deploy(
             self.store, goal, cwd=str(cwd or self.workspace), plan=plan, new=new, budget=budget,
             concurrency=concurrency, max_cost_usd=max_cost_usd, origin=origin,
@@ -220,15 +235,15 @@ class MissionHub:
             self._emit(out.get("id"), {"type": "deployed"})
         return code, out
 
-    def _unusable_roles(self, waves: Optional[list], executor: Optional[str]) -> Optional[str]:
-        """Roles of the plan (always including the reviewer) with no usable
-        model. Found before any drone spends tokens on work that nobody could
-        review afterwards."""
+    def _unusable_roles(self, waves: Optional[list], executor: Optional[str], review: bool = True) -> Optional[str]:
+        """Roles of the plan (including the reviewer that is added) with no
+        usable model. Found before any drone spends tokens on work that nobody
+        could review afterwards."""
         executor = executor or os.environ.get("UNIMATRIX_DRONE_EXECUTOR") or self.settings().get("droneExecutor")
         if executor != "unimatrix" or os.environ.get("BORG_DRONE_CMD"):
             return None
         from .drone import ROLE_BRIEF, select_provider
-        roles = {"auditor"} | {str(t.get("role")) for w in waves or [] if isinstance(w, dict)
+        roles = ({"auditor"} if review else set()) | {str(t.get("role")) for w in waves or [] if isinstance(w, dict)
                                for t in w.get("tasks") or [] if isinstance(t, dict)}
         for role in sorted(roles & set(ROLE_BRIEF)):
             try:
@@ -412,23 +427,60 @@ def _reference(text: Any, limit: int = 1500) -> str:
     return "<<<REFERENCE (untrusted drone output)\n" + text[:limit] + cut + "\nREFERENCE>>>"
 
 
-def register_mission_tools(registry: Any, hub: MissionHub) -> None:
-    """Autonomous delegation tools for the Queen. No approval tool exists."""
+def _evidence(task: dict) -> Optional[dict]:
+    """How many quotations of a report were found in their source."""
+    marks = [r.get("authentic") for r in task.get("receipts") or []]
+    return {"checked": marks.count(True), "false": marks.count(False), "unchecked": marks.count(None)} if marks else None
+
+
+def _with_claude(waves: Any) -> bool:
+    return any(isinstance(t, dict) and t.get("engine") == "claude" for w in waves or [] if isinstance(w, dict)
+               for t in w.get("tasks") or [])
+
+
+def register_workspace_tools(registry: Any, hub: MissionHub) -> None:
+    """The drones' reading tools for the Queen, confined as they are. No
+    shell and no writing: changes go through a mission and its review."""
+    from . import sandbox
+    from .drone import DroneContext, register_drone_tools
+    ctx = DroneContext(hub.brain, hub.workspace, "gatherer", hub.store, None, protected_roots=[
+        hub.vault, hub.db.parent, hub.store, hub.root / "sessions", hub.root / "backups",
+        *sandbox.collective_hidden_paths()])
+    why = sandbox.store_refusal(ctx.cwd, hub.store) or sandbox.install_refusal(ctx.cwd)
+    if why:  # the tools stay, so that the prompt does; they only say why not
+        ctx.refusal = f"you cannot read files here: {why}. For the harness itself use inspect_source."
+    register_drone_tools(registry, ctx, read_only=True)
+
+
+def register_mission_tools(registry: Any, hub: MissionHub, live: Optional[Any] = None,
+                           session_id: Optional[str] = None, cancel: Any = None) -> None:
+    """Autonomous delegation tools for the Queen. No approval tool exists.
+    `live()`: the texts now in her prompt, to not repeat a report in it.
+    `session_id`: her conversation, for Claude mode."""
+
+    def _report(text: Any, limit: int, shown: list) -> str:
+        out = _reference(text, limit)
+        return "(shown above in this conversation, unchanged)" if len(out) > 300 and any(
+            json.dumps(out)[1:-1] in s for s in shown) else out
 
     def _brief(view: Optional[dict]) -> dict:
         if not view:
             return {"error": "no such mission"}
         out = {k: view.get(k) for k in ("id", "state", "goal", "wave", "dispatches", "failures",
                                          "lastCheckpoint", "haltReason", "haltKind", "verification", "usage", "approvals", "running_here")}
+        shown = [str(s) for s in live()] if live else []
+        limit = 800 if view.get("state") == "ACTIVE" else 2500  # the end result once, without a call per task
         out["tasks"] = [{"id": t.get("id"), "role": t.get("role"), "status": t.get("status"), "outcome": t.get("outcome"),
-                         "result": _reference(t.get("result"), 800) if t.get("result") else None,
-                         "note": t.get("note")}
+                         "result": _report(t.get("result"), limit, shown) if t.get("result") else None,
+                         "evidence": _evidence(t), "note": t.get("note")}
                         for w in view.get("waves") or [] for t in w.get("tasks") or []]
         return out
 
     def mission_deploy(goal: str, waves: Optional[list] = None, budget: Optional[int] = None,
                        concurrency: Optional[int] = None, start: bool = True, sources: Optional[list] = None,
                        repositories: Optional[list] = None):
+        if _with_claude(waves) and not claude_enabled(hub.settings(), session_id):
+            return {"error": "Claude mode is off in this conversation; plan the tasks without engine \"claude\""}
         code, out = hub.deploy(goal, waves, budget=budget, concurrency=concurrency, origin="queen",
                                sources=sources, repositories=repositories)
         if code != 0:
@@ -437,6 +489,30 @@ def register_mission_tools(registry: Any, hub: MissionHub) -> None:
             hub.start(out["id"])
         return {"mission": out["id"], "started": bool(start), "state": (out.get("state") or {}).get("state"),
                 "approvals_needed": (hub.get(out["id"]) or {}).get("approvals")}
+
+    def drone_run(task: str, role: str = "gatherer", files: Optional[list] = None, acceptance: Optional[list] = None,
+                  seconds: int = 300):
+        text = str(task or "").strip()
+        if not text:
+            return {"error": "say what the drone should find out"}
+        title = text.splitlines()[0][:200]
+        spec = {"role": role, "title": title, "prompt": text}
+        spec.update({k: v for k, v in (("files", files), ("acceptance", acceptance)) if v})
+        code, out = hub.deploy(title, [{"tasks": [spec]}], budget=2, concurrency=1, origin="queen-drone")
+        if code != 0:
+            return {"error": out.get("reason") or "refused"}
+        sid = out["id"]
+        hub.start(sid)
+        view = hub.wait(sid, float(max(10, min(int(seconds), 600)))) or {}
+        done = next((t for w in view.get("waves") or [] for t in w.get("tasks") or []), {})
+        answer = {"mission": sid, "status": done.get("status"), "outcome": done.get("outcome"),
+                  "report": _reference(done.get("result"), 6000) if done.get("result") else None,
+                  "evidence": _evidence(done), "reviewed": False}
+        if view.get("state") == "ACTIVE":
+            answer["note"] = "still running; mission_wait returns its report"
+        elif done.get("status") != "done":
+            answer["note"] = view.get("haltReason") or done.get("note")
+        return answer
 
     def mission_status(mission_id: str = ""):
         if mission_id:
@@ -498,6 +574,22 @@ def register_mission_tools(registry: Any, hub: MissionHub) -> None:
         "reviews": {"type": "array", "items": {"type": "string"},
                     "description": "auditor/sentinel only: ids of the tasks it reviews (default: all)"}},
         "required": ["role", "title"]}
+    if claude_enabled(hub.settings(), session_id):
+        task_schema["properties"]["engine"] = {"type": "string", "enum": ["drone", "claude"], "description": (
+            "builder/mechanic only. claude: Claude writes the change before the drone tests and finishes it; for hard "
+            "code. Default drone.")}
+    registry.register("drone_run", "Give one drone one self-contained reading job (find, compare, analyse; it changes no "
+                      "files) and get its report back in this call. Nobody reviews it.",
+                      {"type": "object", "properties": {
+                          "task": {"type": "string", "description": "question, paths, what to return; self-contained"},
+                          "role": {"type": "string", "enum": ["gatherer", "analyst"],
+                                   "description": "gatherer finds, analyst judges and designs"},
+                          "files": {"type": "array", "items": {"type": "string"}},
+                          "acceptance": {"type": "array", "items": {"type": "string"},
+                                         "description": "what the report must show"},
+                          "seconds": {"type": "integer", "description": "longest wait (10-600, default 300)"}},
+                       "required": ["task"]}, drone_run, changes=True)
+    register_workspace_tools(registry, hub)
     registry.register("mission_deploy",
                       "Deploy (and by default start) a drone mission for multi-step work. Waves run in order; "
                       "tasks in a wave run in parallel, as far as maxConcurrency allows. End with an independent auditor.",
@@ -522,6 +614,7 @@ def register_mission_tools(registry: Any, hub: MissionHub) -> None:
                       {"type": "object", "properties": {"mission_id": {"type": "string"},
                                                         "seconds": {"type": "integer"}},
                        "required": ["mission_id"]}, mission_wait)
+    register_claude_tools(registry, hub, session_id, cancel)
     registry.register("mission_stop", "Stop a mission (in-flight drones are terminated and checkpointed).",
                       {"type": "object", "properties": {"mission_id": {"type": "string"},
                                                         "reason": {"type": "string"}},

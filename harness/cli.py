@@ -145,6 +145,43 @@ def _brain_context_fn(
     return context_fn
 
 
+def _print_usage(root: Path, store: SessionStore, session_id: Optional[str]) -> int:
+    from .cache import session_usage
+    from .missions import MissionHub
+    if session_id is None:
+        session_id = max(store.list_ids(), key=lambda i: store.path_for(i).stat().st_mtime, default=None)
+    if session_id:
+        u = session_usage(store.load(session_id))
+        print(f"conversation {session_id}: {u['calls']} calls ({', '.join(f'{m} {n}' for m, n in u['models'].items())})")
+        if u["calls"]:
+            print(f"  input          {u['prompt']:,} tokens: {u['fresh']:,} fresh, {u['cached']:,} from the cache ({u['hit_rate']:.1%})")
+            print(f"  output         {u['output']:,} tokens")
+            print(f"  reported cost  ${u['cost']:.4f}")
+            if u["ttfb_ms"] is not None:
+                print(f"  waiting        {u['ttfb_ms'] / 1000:.1f} s to the first byte (median), {u['total_ms'] / 1000:.0f} s in all calls")
+            for cause, row in sorted(u["lost"].items(), key=lambda kv: -kv[1]["tokens"]):
+                print(f"  cache lost     {row['tokens']:,} tokens in {row['calls']} calls: {cause}")
+            if u["unreported"]:
+                print(f"  {u['unreported']} calls without cache figures count as fresh")
+    hub = MissionHub(root)
+    day = hub.brain.global_usage(hub.store)
+    print("today (UTC)")
+    for name, sent, cached, out in (
+            ("Queen", day["queenPromptTokens"], day["queenCachedTokens"], day["queenCompletionTokens"]),
+            ("drones", day["promptTokens"], day["cachedTokens"], day["completionTokens"])):
+        print(f"  {name:<8} {sent:,} in ({cached / sent if sent else 0:.0%} from the cache), {out:,} out")
+    _print_claude(day)
+    return 0
+
+
+def _print_claude(day: dict) -> None:
+    if day["claudeRuns"]:
+        sent = day["claudePromptTokens"]
+        print(f"  Claude   {sent:,} in ({day['claudeCachedTokens'] / sent if sent else 0:.0%} from the cache), "
+              f"{day['claudeCompletionTokens']:,} out in {day['claudeRuns']} runs today, from your Claude plan "
+              f"(worth about ${day['claudeEstimateUsd']:.2f} by the program's estimate, not billed)")
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="unimatrix", description="Unimatrix harness")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -191,6 +228,15 @@ def _build_parser() -> argparse.ArgumentParser:
     internet.add_argument("action", nargs="?", choices=("on", "off", "check"))
     internet.add_argument("--search-url", help="SearXNG address for general web search, or off")
     internet.add_argument("--root", default=None, help="root dir (default: UNIMATRIX_ROOT, COLLECTIVE_ROOT or installation)")
+
+    claude = sub.add_parser("claude", help="show or switch Claude mode: Claude plans, writes and reviews with your Claude plan")
+    claude.add_argument("action", nargs="?", choices=("on", "off", "status"), default="status")
+    claude.add_argument("--session", default=None, help="with on: only this conversation (default: all)")
+    claude.add_argument("--root", default=None, help="root dir (default: UNIMATRIX_ROOT, COLLECTIVE_ROOT or installation)")
+
+    usage = sub.add_parser("usage", help="what a conversation used: fresh, cached and output tokens, cache losses, waiting time")
+    usage.add_argument("--session", default=None, help="session id (default: the latest)")
+    usage.add_argument("--root", default=None, help="root dir (default: UNIMATRIX_ROOT, COLLECTIVE_ROOT or installation)")
 
     sessions = sub.add_parser("sessions", help="list session ids and event counts")
     sessions.add_argument("--root", default=None, help="root dir (default: UNIMATRIX_ROOT, COLLECTIVE_ROOT or installation)")
@@ -257,6 +303,9 @@ def main(argv: Optional[list] = None, transport=None) -> int:
                 continue
             print(f"{session_id}: {n}")
         return 0
+
+    if args.command == "usage":
+        return _print_usage(root, store, args.session)
 
     from .provider import ProviderConfigError, ProviderError
     from .preferences import chat_max_steps, resolve
@@ -330,6 +379,36 @@ def main(argv: Optional[list] = None, transport=None) -> int:
             print(f"{'ok  ' if worked else 'FAIL'} {what:<18}{detail}")
         return 0 if all(worked for what, worked, _ in rows if what != "web search" or now["searxngUrl"]) else 1
 
+    if args.command == "claude":
+        from .claude_mode import ClaudeUnavailable, sign_in
+        from .missions import MissionHub
+        hub = MissionHub(root)
+        if args.action != "status":
+            if os.environ.get("BORG_DRONE") == "1" or not (sys.stdin.isatty() and sys.stdout.isatty()):
+                print("error: switching Claude mode is a human act: use an interactive terminal or the web settings",
+                      file=sys.stderr)
+                return 3
+            code, out = hub.brain.claude_set(hub.store, args.action == "on", args.session)
+            if code:
+                print(f"error: {out['reason']}", file=sys.stderr)
+                return code
+        now = hub.settings()
+        scope = f"conversation {now['claudeSession']}" if now["claudeSession"] else "all conversations"
+        print(f"Claude mode  {'on, ' + scope if now['claudeMode'] else 'off'}")
+        _print_claude(hub.brain.global_usage(hub.store))
+        if not now["claudeMode"]:
+            return 0
+        try:
+            account = sign_in(hub.workspace)
+            problem = account["problem"]
+            print(f"sign-in      {problem or 'Claude subscription' + (' (' + str(account['plan']) + ')' if account['plan'] else '')}")
+        except ClaudeUnavailable as exc:
+            problem = str(exc)
+            print(f"sign-in      {problem}")
+        print("billing      your Claude plan only; a run stops when the program reports use beyond it. To rule out any\n"
+              "             extra charge, keep \"extra usage\" switched off in your Claude account.")
+        return 1 if problem else 0
+
     if args.command == "compact":
         from .metering import RecordingProvider
         from .missions import MissionHub
@@ -356,7 +435,8 @@ def main(argv: Optional[list] = None, transport=None) -> int:
         return 0
 
     # chat
-    from .agent import AgentError, StepBudgetExhausted, record_turn_error, run_agent, turn_actions, turn_state
+    from .agent import (AgentError, StepBudgetExhausted, prompt_texts, record_turn_error, run_agent, turn_actions,
+                        turn_state)
     from .tools import ToolRegistry
     try:
         if args.session is None:
@@ -426,18 +506,21 @@ def main(argv: Optional[list] = None, transport=None) -> int:
     context_fn = None
     verify_context_fn = None
     registry = ToolRegistry()
+    live = lambda: prompt_texts(store.load(args.session))  # noqa: E731
     if not args.no_recall:
         from .memory import SharedMemoryClient, register_collective_tools
 
         memory_client = SharedMemoryClient(root=root, vault=vault_path, db=db_path)
-        register_collective_tools(registry, memory_client, bound_objective=args.objective)
+        register_collective_tools(registry, memory_client, bound_objective=args.objective, live=live)
         recall_fn = _brain_recall_fn(root, args.objective, vault=vault_path, db=db_path)
         context_fn = _brain_context_fn(root, args.objective, vault=vault_path, db=db_path)
         verify_context_fn = memory_client.verify_paths
     from .missions import QUEEN_DIRECTIVE, MissionHub, register_mission_tools
     hub = MissionHub(root, vault=vault_path, db=db_path)
     from .metering import RecordingProvider
-    register_mission_tools(registry, hub)
+    register_mission_tools(registry, hub, live=live, session_id=args.session)
+    from .compaction import register_history_tool
+    register_history_tool(registry, lambda: store.load(args.session))
     from .internet import register_internet_tools
     register_internet_tools(registry, hub.brain, hub.store, lambda: store.load(args.session))
     try:

@@ -155,6 +155,8 @@ async function main() {
   formField('timeout-default').value = '120';
   formField('internet-access').value = 'on';
   formField('internet-search-url').value = 'http://127.0.0.1:8888';
+  check('Claude mode is off until a person chooses it', formField('claude-mode')?.value === 'off');
+  formField('claude-mode').value = 'all';
   let settingsBefore = settingsPosts.length;
   let savedInput = formField('timeout-default');
   save();
@@ -163,11 +165,14 @@ async function main() {
     sentSettings && JSON.stringify(sentSettings.timeouts) === '{"default":120}'
     && JSON.stringify(sentSettings.internet) === '{"internetAccess":true,"searxngUrl":"http://127.0.0.1:8888"}',
     JSON.stringify(sentSettings && { timeouts: sentSettings.timeouts, internet: sentSettings.internet }));
+  check('saving settings sends the chosen Claude mode',
+    JSON.stringify(sentSettings?.claude) === '{"claudeMode":true,"claudeSession":null}', JSON.stringify(sentSettings?.claude));
   // The form is rebuilt from the server after a save; a fresh input element
   // (not just the values we typed) marks that refresh as landed.
   const savedShown = await waitFor(() => formField('timeout-default') && formField('timeout-default') !== savedInput
     && formField('timeout-default').value === '120' && formField('internet-access').value === 'on'
     && formField('internet-search-url').value === 'http://127.0.0.1:8888');
+  check('the saved Claude mode is shown again', savedShown && formField('claude-mode').value === 'all');
   check('the saved timeout and internet choice are shown again', savedShown,
     `default=${formField('timeout-default')?.value} access=${formField('internet-access')?.value} url=${formField('internet-search-url')?.value}`);
   settingsBefore = settingsPosts.length;

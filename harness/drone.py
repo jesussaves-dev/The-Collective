@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import signal
@@ -43,13 +44,14 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from uuid import uuid4
 from pathlib import Path
 from typing import Optional
 
 from . import router
 from . import sandbox
-from .agent import AgentError, InvalidReport, StepBudgetExhausted, _normalize_response, run_agent
+from .agent import AgentError, InvalidReport, StepBudgetExhausted, _normalize_response, prompt_texts, run_agent
 from .memory import SharedMemoryClient, load_brain_module, register_collective_tools, resolve_memory_paths
 from .metering import BudgetRefused, MeteredProvider, billing_name
 from .provider import ProviderConfigError, ProviderError
@@ -102,7 +104,8 @@ def system_prompt(role: str, cwd: str, extra: str = "") -> str:
         "sudo, block devices, piping code into an interpreter) are gated at execution: if a command is "
         "refused, do not try to work around it; stop and report what you needed. Never print or copy "
         "credentials. Finish with a short factual summary: what you changed or found, evidence (paths, "
-        "test results) and anything left undone, with the last line your task asks for."
+        "test results; quote command output and file lines exactly as shown, never from memory) and "
+        "anything left undone, with the last line your task asks for."
         + extra
     )
 
@@ -139,6 +142,7 @@ class DroneContext:
         self.sources: list = []      # ReadOnlyTree, each granted by a person
         self.commands: list = []     # (command, exit, output as shown), to compare quotations with
         self.meter: Optional[MeteredProvider] = None
+        self.refusal: Optional[str] = None  # why no file here may be opened at all
 
     def output_limit(self, default: int) -> int:
         return self.meter.tool_output_chars(default) if self.meter else default
@@ -147,6 +151,8 @@ class DroneContext:
     def resolve(self, raw: str, *, write: bool = False) -> Path:
         if not isinstance(raw, str) or not raw or "\x00" in raw:
             raise ValueError("path must be a non-empty string")
+        if self.refusal:
+            raise PermissionError(self.refusal)
         p = Path(raw)
         p = (self.cwd / p) if not p.is_absolute() else p
         real = Path(os.path.realpath(p))
@@ -241,7 +247,10 @@ def state_outcome(brain, metered: MeteredProvider, sess: SessionStore, sid: str,
     return f"{report.rstrip()}\n\n{line}"
 
 
-def register_drone_tools(registry: ToolRegistry, ctx: DroneContext) -> None:
+def register_drone_tools(registry: ToolRegistry, ctx: DroneContext, read_only: bool = False) -> None:
+    """`read_only`: no shell and no writing, for the Queen. Her tools run
+    inside the interface, which no time limit ends, so a search there takes
+    plain text and stops by itself."""
     def granted(path) -> Optional[ReadOnlyTree]:
         return next((s for s in ctx.sources if s.owns(path)), None)
 
@@ -278,6 +287,8 @@ def register_drone_tools(registry: ToolRegistry, ctx: DroneContext) -> None:
         if source:
             return source.read(path, offset, limit, cap)
         target = ctx.resolve(path)
+        if not target.is_file():  # a pipe would block for ever
+            raise ValueError(f"not a file: {path}")
         with open(target, "rb") as f:
             data = f.read(MAX_FILE + 1)
         partial = f"\n[only the first {MAX_FILE} bytes of this file can be read]" if len(data) > MAX_FILE else ""
@@ -305,7 +316,11 @@ def register_drone_tools(registry: ToolRegistry, ctx: DroneContext) -> None:
         source = granted(path)
         if source:
             return source.search(pattern, path, max_results)
-        rx = re.compile(pattern)
+        words = [re.escape(p) for p in pattern.split("|") if p]
+        if read_only and not words:
+            raise ValueError("pattern must be a non-empty string")
+        rx = re.compile("|".join(words) if read_only else pattern)
+        until = time.monotonic() + 20 if read_only else math.inf
         root = ctx.resolve(path)
         out, keys, large = [], [], []
 
@@ -319,6 +334,9 @@ def register_drone_tools(registry: ToolRegistry, ctx: DroneContext) -> None:
 
         files = [root] if root.is_file() else (p for p in root.rglob("*") if p.is_file())
         for f in files:
+            if time.monotonic() > until:
+                out.append("[stopped after 20 s: not every file was searched; name a narrower path]")
+                return answer()
             rel = f.relative_to(ctx.cwd).as_posix()
             if set(rel.split("/")) & set(PROTECTED_DIRS) or SECRET_FILE.search(rel) or "node_modules" in rel:
                 continue
@@ -386,9 +404,12 @@ def register_drone_tools(registry: ToolRegistry, ctx: DroneContext) -> None:
     tool("read_file", "Read a text file inside the workspace (numbered lines).",
          {"path": {"type": "string"}, "offset": {"type": "integer"}, "limit": {"type": "integer"}},
          ["path"], read_file)
-    tool("search_text", "Regex search over text files in the workspace.",
+    tool("search_text", "Search text files in the workspace for plain text, or for any of several separated by |."
+         if read_only else "Regex search over text files in the workspace.",
          {"pattern": {"type": "string"}, "path": {"type": "string"}, "max_results": {"type": "integer"}},
          ["pattern"], search_text)
+    if read_only:
+        return
     tool("run_command", "Run a shell command in the workspace (authorized at execution; consequential "
          "commands need human approval).",
          {"command": {"type": "string"}, "timeout_seconds": {"type": "integer"}}, ["command"], run_command)
@@ -581,7 +602,8 @@ def run_drone(prompt_text: str, role: str, cwd: Path, *, store: Optional[Path] =
     register_drone_tools(registry, ctx)
     if vault.is_dir():
         try:
-            register_collective_tools(registry, SharedMemoryClient(root=mem_root, vault=ex_vault, db=ex_db), repo=ctx.cwd)
+            register_collective_tools(registry, SharedMemoryClient(root=mem_root, vault=ex_vault, db=ex_db), repo=ctx.cwd,
+                                      live=lambda: prompt_texts(sess.load(sid)))
         except Exception:  # memory is optional for a drone; file tools still work
             pass
         if not ctx.writer:  # read only; and every specification is resent with every call
@@ -630,8 +652,12 @@ def run_drone(prompt_text: str, role: str, cwd: Path, *, store: Optional[Path] =
                   "another project may, repeat the query with project=\"all\" or its slug; say in your report which "
                   "project and note such a finding comes from, and check that it holds here.")
     partial = lambda why: partial_report(sess.load(sid), why, ctx.scrub)  # noqa: E731
-    final, status, halt, killed = "", EXIT_DONE, None, False
+    final, status, halt, killed, author = "", EXIT_DONE, None, False, None
     try:
+        if bound and bound.get("engine") == "claude":
+            from .claude_mode import work
+            author = "Claude was writing the change when the drone was stopped."
+            prompt_text, author = work(brain, ctx, prompt_text, seconds=timeout_seconds, label=label, closed=private)
         final = run_agent(sess, sid, prompt_text, metered, registry, max_steps=steps, log=lambda _m: None,
                           cancel_event=ctx.cancel, system_prompt=system_prompt(role, str(ctx.cwd), extra),
                           wrap_up_fn=metered.wrap_up, report_check=brain.unresolved_tool_call)
@@ -660,6 +686,8 @@ def run_drone(prompt_text: str, role: str, cwd: Path, *, store: Optional[Path] =
         final, status = f"{why}\n{partial('the provider failed')}", EXIT_FAILED
     except DroneTerminated:
         final, killed = partial("stopped by the Queen (time limit or stop request)"), True
+    if author:
+        final = f"{author}\n\n{final}"
     if ctx.blocked and not killed:
         status, halt = EXIT_BLOCKED, None
     info = usage_from_events(sess.load(sid))

@@ -1779,6 +1779,37 @@
    "expect": [
     "approval self-grant (human only)"
    ]
+  },
+  {
+   "kind": "command",
+   "text": "unimatrix claude on",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "unimatrix claude on --session x",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "bin/unimatrix claude --session x on",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "unimatrix claude status",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "unimatrix claude off",
+   "expect": []
   }
  ]
 }

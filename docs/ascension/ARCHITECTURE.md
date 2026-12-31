@@ -344,8 +344,22 @@ owner turns it on. `unimatrix internet check` tests what works.
 
 ### Long sessions
 
-When the history since the last compaction passes
-`UNIMATRIX_AUTO_COMPACT_CHARS` (default 160,000), a compaction marker is
+Providers keep the beginning of a prompt in a cache. A cached token is
+cheaper and usually arrives sooner; any change near the beginning loses the
+cache for everything after it. The harness therefore only appends: the tool
+list is the same on every call of a turn, new vault notes are added behind
+the old ones, and a passage that is already in the prompt is not sent again.
+Two things still change the beginning on purpose: compaction, and a recalled
+note that was edited or deleted, whose old text is removed at once.
+`unimatrix usage` shows fresh, cached and output tokens, waiting time, and
+every cache loss with its cause.
+
+Compaction runs only between turns. It runs when the history since the last
+one passes `UNIMATRIX_AUTO_COMPACT_CHARS` (default 160,000), or from 60% of
+that when the last call is over an hour ago (the cache is assumed cold) and
+at least half of the history is old tool output. Actions taken, missions and
+notes consulted are carried through every compaction, and the tool
+`conversation_history` finds the exact words again. A compaction marker is
 appended whose summary is extractive: a one-line digest of every earlier
 exchange (carried forward from earlier compactions, oldest dropped first
 and counted) and the last few exchanges verbatim. It enters the prompt as

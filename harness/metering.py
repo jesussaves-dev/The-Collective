@@ -56,12 +56,14 @@ class _PromptEstimate:
 
 
 def _figures(response) -> tuple:
-    """(prompt tokens, completion tokens, cost, model) the provider reported."""
+    """(prompt tokens, completion tokens, cost, model, cached prompt tokens)
+    the provider reported."""
     _content, _calls, usage, telemetry = _normalize_response(response)
     tel, use = telemetry or {}, usage or {}
     p = tel.get("prompt_tokens", use.get("prompt_tokens", use.get("input_tokens")))
     c = tel.get("completion_tokens", use.get("completion_tokens", use.get("output_tokens")))
-    return (p if isinstance(p, int) else None), (c if isinstance(c, int) else None), tel.get("cost"), tel.get("model")
+    return ((p if isinstance(p, int) else None), (c if isinstance(c, int) else None), tel.get("cost"), tel.get("model"),
+            tel.get("cached_tokens"))
 
 
 class MeteredProvider(_PromptEstimate):
@@ -167,7 +169,7 @@ class MeteredProvider(_PromptEstimate):
                 self.brain.queen_meter_commit(self.store, self.swarm, self.task, grant["id"], released=True)
             raise
         self._slowest = max(self._slowest, time.monotonic() - began)
-        p, c, cost, model = _figures(response)
+        p, c, cost, model, cached = _figures(response)
         if p is not None:
             self._last_prompt, self._last_bytes = p, size
         self._written, self._results = c or 0, 0
@@ -179,7 +181,8 @@ class MeteredProvider(_PromptEstimate):
                 c = grant["completionTokens"] if c is None else c
                 self.brain.queen_meter_commit(
                     self.store, self.swarm, self.task, grant["id"], p, c, cost,
-                    billing_name(self.provider, self.label), model or getattr(self.provider, "model", None))
+                    billing_name(self.provider, self.label), model or getattr(self.provider, "model", None),
+                    cached=cached)
                 spent = p + c
             else:  # usage not reported: the reservation stands
                 spent = prompt + grant["completionTokens"]
@@ -220,12 +223,13 @@ class RecordingProvider(_PromptEstimate):
             if never_processed(exc):
                 self.brain.queen_chat_commit(self.store, rid, released=True)
             raise
-        p, c, cost, used_model = _figures(response)
+        p, c, cost, used_model, cached = _figures(response)
         if p is not None:
             self._last_prompt, self._last_bytes = p, size
         if rid and (p is None) != (c is None):  # a figure left out counts at its reserved size
             p, c = prompt if p is None else p, (grant["completionTokens"] or MAX_COMPLETION) if c is None else c
-        for text in self.brain.queen_chat_commit(self.store, rid, p, c, cost, billed, used_model or model):
+        for text in self.brain.queen_chat_commit(self.store, rid, p, c, cost, billed, used_model or model,
+                                                       cached=cached):
             if self.notify:
                 self.notify(text)
         return response

@@ -4694,7 +4694,7 @@ _S_SAFE_GIT_READ_SUBCMDS = frozenset({
     "ls-files", "ls-tree", "blame", "cat-file", "merge-base", "shortlog",
     "grep",
 })
-_S_SELF_GRANT_RE = _lazy_re(r"\bswarm\s+(?:approve|reject|resume|recover|deploy|run|dispatch|stop|cancel|extend|set-limits)\b|\bbudget-grants\b|\bborg-settings\b|\bunimatrix\b[^|;&\n]*\binternet\b[^|;&\n]*(?:\bon\b|--s)|\bdrones?\s+approve\b"
+_S_SELF_GRANT_RE = _lazy_re(r"\bswarm\s+(?:approve|reject|resume|recover|deploy|run|dispatch|stop|cancel|extend|set-limits)\b|\bbudget-grants\b|\bborg-settings\b|\bunimatrix\b[^|;&\n]*\b(?:internet|claude)\b[^|;&\n]*(?:\bon\b|--s)|\bdrones?\s+approve\b"
                               r"|/drones\s+(?:approve|reject|resume|stop|cancel|retry)\b|\bswarm\s+\$"
                               # a mission verb the shell builds at run time: substitution, glob, brace, xargs
                               r"|\bbrain\b[^|;&\n]*\bswarm\s+[^\s|;&]*[`$*?\[{]|\bxargs\b[^|;&\n]*\bswarm\b", re.I)
@@ -5867,7 +5867,7 @@ _BORG_DEFAULTS = {"autonomy": True, "maxConcurrency": 3, "maxDispatches": 12, "m
                   "queenMaxCostUsdPerDay": None, "queenMaxTokensPerDay": None,
                   "queenWarnCostUsdPerDay": None, "queenWarnTokensPerDay": 500_000,
                   "allowUnmeteredDrones": False, "allowHarnessSource": False, "allowRepositories": False,
-                  "internetAccess": False, "searxngUrl": None,
+                  "internetAccess": False, "searxngUrl": None, "claudeMode": False, "claudeSession": None,
                   "subscriptionProviders": ["opencode-go"], "tokenPrices": {}}
 # What each whole-number setting may be, in the settings and for one mission.
 # Same table as BORG_RANGES in omp-extension/borg/router.ts.
@@ -5968,6 +5968,11 @@ def borg_settings(store=None):
     # Operator opt-in: read-only web tools (harness/internet.py).
     out["internetAccess"] = raw.get("internetAccess") is True
     out["searxngUrl"] = raw["searxngUrl"] if _search_url_ok(raw.get("searxngUrl")) else None
+    # Operator opt-in: Claude beside the Queen (harness/claude_mode.py), in
+    # one conversation or, without one, in all.
+    v = raw.get("claudeSession")
+    out["claudeMode"] = raw.get("claudeMode") is True and (v is None or isinstance(v, str))
+    out["claudeSession"] = v if out["claudeMode"] else None
     # Operator opt-in: self-assessment missions may read (never write) the
     # harness source through the drones' file tools (harness/source_access.py).
     out["allowHarnessSource"] = raw.get("allowHarnessSource") is True
@@ -6308,7 +6313,9 @@ def _ledger_scan(store, since=None, sid=None, apart=()):
            "unknownCostTokens": 0, "maxCallCostUsd": 0.0, "open": {},
            "queenCalls": 0, "queenPromptTokens": 0, "queenCompletionTokens": 0, "queenCostUsd": 0.0,
            "queenEstimatedCostUsd": 0.0, "queenSubscriptionTokens": 0, "queenUnknownCostTokens": 0,
-           "queenMaxCallCostUsd": 0.0, "queenOpen": {}}
+           "queenMaxCallCostUsd": 0.0, "queenOpen": {}, "cachedTokens": 0, "queenCachedTokens": 0,
+           "claudeRuns": 0, "claudePromptTokens": 0, "claudeCachedTokens": 0, "claudeCompletionTokens": 0,
+           "claudeEstimateUsd": 0.0}
     head = '{"at": "'
     granted = set()  # calls reserved under a grant in `apart`
     try:
@@ -6328,6 +6335,12 @@ def _ledger_scan(store, since=None, sid=None, apart=()):
                 kind = e.get("kind")
                 if str(kind).startswith("queen"):
                     _queen_ledger_row(out, kind, e)
+                    continue
+                if kind == "claude":  # the user's Claude plan: shown, in no pool
+                    out["claudeRuns"] += 1
+                    for k in ("claudePromptTokens", "claudeCachedTokens", "claudeCompletionTokens"):
+                        out[k] += _ledger_num(e.get(k))
+                    out["claudeEstimateUsd"] += _ledger_num(e.get("claudeEstimateUsd"), float)
                     continue
                 # A call belongs where it was reserved, whenever it ends.
                 rid = str(e.get("id"))
@@ -6354,6 +6367,7 @@ def _ledger_scan(store, since=None, sid=None, apart=()):
                 cost = _ledger_num(e.get("costUsd"), float) + _ledger_num(e.get("estimatedCostUsd"), float)
                 out["promptTokens"] += p
                 out["completionTokens"] += c
+                out["cachedTokens"] += _ledger_num(e.get("cachedTokens"))
                 out["costUsd"] += _ledger_num(e.get("costUsd"), float)
                 out["estimatedCostUsd"] += _ledger_num(e.get("estimatedCostUsd"), float)
                 if kind == "call":
@@ -6365,7 +6379,7 @@ def _ledger_scan(store, since=None, sid=None, apart=()):
                     out["unknownCostTokens"] += p + c
     except OSError:
         pass
-    for k in ("costUsd", "estimatedCostUsd", "queenCostUsd", "queenEstimatedCostUsd"):
+    for k in ("costUsd", "estimatedCostUsd", "queenCostUsd", "queenEstimatedCostUsd", "claudeEstimateUsd"):
         out[k] = round(out[k], 6)
     return out
 
@@ -6384,6 +6398,7 @@ def _queen_ledger_row(out, kind, e):
     out["queenCalls"] += 1
     out["queenPromptTokens"] += p
     out["queenCompletionTokens"] += c
+    out["queenCachedTokens"] += _ledger_num(e.get("queenCachedTokens"))
     out["queenCostUsd"] += actual
     out["queenEstimatedCostUsd"] += est
     out["queenMaxCallCostUsd"] = max(out["queenMaxCallCostUsd"], actual + est)
@@ -6484,6 +6499,28 @@ def internet_set(store, changes):
     return no(why) if why else (0, {"ok": True, "internetAccess": st["internetAccess"], "searxngUrl": st["searxngUrl"]})
 
 
+def claude_set(store, on, session=None):
+    """HUMAN-ONLY: Claude mode on or off, for one conversation or for all.
+    Callers: `unimatrix claude` in a terminal and the web settings."""
+    if type(on) is not bool or not (session is None or isinstance(session, str)
+                                    and re.fullmatch(r"[a-z0-9-]{1,64}", session)):
+        return 2, {"ok": False, "reason": "Claude mode is on or off, for all conversations or for one session id"}
+    why = _borg_settings_change(store, {"claudeMode": on, "claudeSession": session if on else None})
+    return (2, {"ok": False, "reason": why}) if why else (0, {"ok": True})
+
+
+def claude_commit(store, what, used, swarm=None, task=None, session=None):
+    """Record one run of the claude program (plan, review or work). It is
+    drawn from the user's Claude plan, so no pool and no limit counts it; the
+    dollar figure is the program's own estimate and was not billed."""
+    _ledger_write(store, {"kind": "claude", "id": os.urandom(8).hex(), "what": what, "swarm": swarm, "task": task,
+                          "session": session, "model": str(used.get("model") or "")[:120] or None,
+                          "claudePromptTokens": _ledger_num(used.get("prompt")),
+                          "claudeCachedTokens": _ledger_num(used.get("cached")),
+                          "claudeCompletionTokens": _ledger_num(used.get("output")),
+                          "claudeEstimateUsd": round(_ledger_num(used.get("estimate"), float), 6)})
+
+
 def _borg_settings_change(store, changes):
     """Writes some settings; why it was not possible, or None."""
     store = Path(store)
@@ -6569,7 +6606,8 @@ def queen_chat_reserve(store, prompt_tokens, completion_tokens, provider=None, m
         return no(f"usage accounting unavailable: {e}")
 
 
-def queen_chat_commit(store, rid, prompt=None, completion=None, cost=None, provider=None, model=None, released=False):
+def queen_chat_commit(store, rid, prompt=None, completion=None, cost=None, provider=None, model=None, released=False,
+                      cached=None):
     """Record one call of the conversational Queen and close its reserve.
     `released`: the call never ran. A call without figures records nothing,
     so its reserve, if any, keeps counting. Returns the notices this call
@@ -6586,7 +6624,8 @@ def queen_chat_commit(store, rid, prompt=None, completion=None, cost=None, provi
         money = {"actual": {"queenCostUsd": round(actual, 8)},
                  "estimated": {"queenEstimatedCostUsd": round(est, 8)}}.get(basis, {})
         _ledger_write(store, {"kind": "queen", "id": rid or os.urandom(8).hex(), "model": str(model or "")[:120] or None,
-                              "queenPromptTokens": p, "queenCompletionTokens": c, "costBasis": basis, **money})
+                              "queenPromptTokens": p, "queenCompletionTokens": c, "costBasis": basis, **money,
+                              **({} if cached is None else {"queenCachedTokens": _ledger_num(cached)})})
     if not (st["queenWarnTokensPerDay"] or st["queenWarnCostUsdPerDay"]):
         return []
     scan = _ledger_scan(store)
@@ -6868,9 +6907,10 @@ def queen_meter_reserve(store, sid, task_id, attempt, prompt_tokens, completion_
 
 
 def queen_meter_commit(store, sid, task_id, rid, prompt=None, completion=None, cost=None, provider=None,
-                       model=None, released=False):
+                       model=None, released=False, cached=None):
     """Close a reserve with what the provider reported. `released`: the call
-    never ran. With neither, the reserve stays open and keeps counting."""
+    never ran. With neither, the reserve stays open and keeps counting.
+    `cached`: how many of the prompt tokens came from the provider's cache."""
     store = Path(store)
     if prompt is None and not released:
         return
@@ -6884,7 +6924,8 @@ def queen_meter_commit(store, sid, task_id, rid, prompt=None, completion=None, c
             sw = _load_swarm(store, sid)
             _w, task = _find_task(sw, task_id) if sw else (None, None)
             call = {"kind": "call", "id": rid, "swarm": sid, "task": task_id, "promptTokens": p,
-                    "completionTokens": c, "model": str(model or "")[:120] or None, **_cost_fields(basis, actual, est)}
+                    "completionTokens": c, "model": str(model or "")[:120] or None, **_cost_fields(basis, actual, est),
+                    **({} if cached is None else {"cachedTokens": _ledger_num(cached)})}
             if task is None:
                 _ledger_write(store, call)
                 return
@@ -8018,6 +8059,10 @@ def _queen_plan_waves(plan, goal):
                     raise ValueError(f"task {tid!r} reviews {', '.join(unknown)}: not a task of an earlier wave")
             if t.get("requiresApproval") is True:
                 task["requiresApproval"] = True
+            if t.get("engine") not in (None, "drone"):
+                if t["engine"] != "claude" or role not in ("builder", "mechanic"):
+                    raise ValueError(f"task {tid!r}: engine is \"claude\", for a builder or mechanic, or left out")
+                task["engine"] = "claude"
             tasks.append(_queen_gate_task(task, goal))
         if len(tasks) > _WAVE_TASKS:
             raise ValueError(f"plan wave {wi} has {len(tasks)} tasks; max {_WAVE_TASKS} per wave")
@@ -8025,6 +8070,14 @@ def _queen_plan_waves(plan, goal):
     if not waves:
         raise ValueError("plan has no waves")
     return waves
+
+
+def _queen_single_drone(waves):
+    """What a mission without a review may be: one task that only reads."""
+    tasks = [t for w in waves for t in w["tasks"]]
+    if len(tasks) != 1 or tasks[0]["role"] not in ("gatherer", "analyst"):
+        raise ValueError("a single drone gets one task as gatherer or analyst; anything else needs a mission "
+                         "with an independent review")
 
 
 def _queen_require_audit(waves, goal, budget):
@@ -8095,8 +8148,11 @@ def queen_deploy(store, goal, cwd=None, plan=None, new=False, budget=None, concu
                  failures=None, reserve=None, retries=None, max_cost_usd=None, max_tokens=None,
                  origin="brain-cli", executor=None, sources=None, rehearsal=False, repositories=None):
     """Create (or resume) a mission. Returns (exit_code, payload). Limits not
-    given come from borg-settings.json, never from the caller's absence."""
+    given come from borg-settings.json, never from the caller's absence.
+    Origin "queen" is the Queen's own plan and always ends in a review;
+    "queen-drone" is one reading job of hers, without one."""
     store = Path(store)
+    single = origin == "queen-drone"
     st = borg_settings(store)
     cwd = str(cwd or os.getcwd())
     rehearsal = bool(rehearsal) or _offline()
@@ -8117,6 +8173,9 @@ def queen_deploy(store, goal, cwd=None, plan=None, new=False, budget=None, concu
         waves = _queen_plan_waves(plan, goal) if plan is not None else _queen_default_waves(goal, cap)
         if origin == "queen":
             _queen_require_audit(waves, goal, budget)
+        if single:
+            _queen_single_drone(waves)
+            reserve = 0  # no reviewer to keep a start for
         missing = _queen_unreviewed(waves)
         if missing:
             raise ValueError(f"no final reviewer is given {', '.join(missing)}")
@@ -8139,6 +8198,12 @@ def queen_deploy(store, goal, cwd=None, plan=None, new=False, budget=None, concu
             repositories = _repositories(repositories)
         except (ValueError, TypeError, OSError) as e:
             return 2, {"ok": False, "reason": str(e)}
+    if any(t.get("engine") for w in waves for t in w["tasks"]):
+        if not st["claudeMode"]:
+            return 2, {"ok": False, "reason": "Claude mode is off, so no task can have engine \"claude\"; only a person "
+                                              "can switch it on (`unimatrix claude on`, or the web settings)"}
+        if (executor or _queen_executor({}, store)) != "unimatrix" and not os.environ.get("BORG_DRONE_CMD"):
+            return 2, {"ok": False, "reason": "only drones of the unimatrix executor can work with Claude"}
     if len(waves) > st["maxWaves"]:
         return 2, {"ok": False, "reason": f"plan has {len(waves)} waves; max {st['maxWaves']}"}
     if max_cost_usd is None:
@@ -8154,7 +8219,7 @@ def queen_deploy(store, goal, cwd=None, plan=None, new=False, budget=None, concu
         if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0:
             return 2, {"ok": False, "reason": "max_tokens must be a positive integer"}
     with _SwarmLock(store):
-        if origin == "queen":
+        if origin == "queen" or single:
             # The Queen (a model) may start new work, but never displace a
             # mission a human stopped or that halted on its limits: resuming
             # or clearing that is the operator's call.
@@ -8164,7 +8229,8 @@ def queen_deploy(store, goal, cwd=None, plan=None, new=False, budget=None, concu
                 except (OSError, ValueError):
                     continue
                 if isinstance(old, dict) and old.get("cwd") == cwd and (old.get("halted") or old.get("stopRequested")) \
-                        and (old.get("active") or old.get("halted")):
+                        and (old.get("active") or old.get("halted")) \
+                        and (old.get("origin") != "queen-drone" or old.get("stopRequested")):
                     return 2, {"ok": False, "reason": f"mission {old.get('id')} in this workspace is stopped or halted; "
                                                       "an operator must resume or clear it before a new one"}
         if not new:
@@ -8174,7 +8240,8 @@ def queen_deploy(store, goal, cwd=None, plan=None, new=False, budget=None, concu
                     old = json.loads(p.read_text())
                 except (OSError, ValueError):
                     continue
-                if isinstance(old, dict) and old.get("cwd") == cwd and old.get("active") and old.get("id"):
+                if isinstance(old, dict) and old.get("cwd") == cwd and old.get("active") and old.get("id") \
+                        and old.get("origin") != "queen-drone":
                     if rehearsal != bool(old.get("rehearsal")):
                         return 2, {"ok": False, "reason": f"mission {old['id']} is active in this workspace and is "
                                                           f"{'not ' if rehearsal else ''}a rehearsal; finish or stop it, "
@@ -8204,16 +8271,16 @@ def queen_deploy(store, goal, cwd=None, plan=None, new=False, budget=None, concu
             sw["lastCheckpoint"] = _grant_wait(sw)
         if rehearsal:
             sw["rehearsal"] = True
-        if origin == "queen":
+        if origin == "queen" or single:
             # Too small a limit is a planning error: say so before spending.
             limits = [s["limit"] - s["used"] - s["held"] for s in _token_scopes(sw, store, st)]
             need = _MIN_DRONE_TOKENS * sum(len(w["tasks"]) for w in waves)
             if limits and min(limits) < need:
                 return 2, {"ok": False, "reason": f"only {max(0, min(limits))} tokens are left under the configured "
-                                                  f"limits; {need // _MIN_DRONE_TOKENS} tasks including independent "
-                                                  f"review need at least {need}. Plan fewer tasks or wait for the limit "
+                                                  f"limits; {need // _MIN_DRONE_TOKENS} task(s), any independent "
+                                                  f"review included, need at least {need}. Plan fewer tasks or wait for the limit "
                                                   "to reset; the operator can extend it"}
-        for p in store.glob("*.json"):
+        for p in store.glob("*.json") if not single else []:  # a reading job displaces nothing
             try:
                 old = json.loads(p.read_text())
             except (OSError, ValueError):

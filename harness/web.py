@@ -278,7 +278,8 @@ class WebApp:
         ``again`` takes up the session's open turn: ``retry`` (the steps it
         has left), ``resume`` (a fresh grant) or ``restart`` (the same
         request as a new turn)."""
-        from .agent import AgentError, StepBudgetExhausted, record_turn_error, run_agent, turn_state
+        from .agent import (AgentError, StepBudgetExhausted, prompt_texts, record_turn_error, run_agent,
+                            turn_state)
         from .preferences import chat_max_steps
         from .provider import ProviderError
         from .tools import ToolRegistry
@@ -332,12 +333,15 @@ class WebApp:
 
         provider.session_header = _conversation_id(self.root, session_id)
         registry = ToolRegistry()
-        register_collective_tools(registry, self.memory_client())
+        live = lambda: prompt_texts(store.load(session_id))  # noqa: E731
+        register_collective_tools(registry, self.memory_client(), live=live)
+        from .compaction import register_history_tool
         from .missions import QUEEN_DIRECTIVE, register_mission_tools
         from .internet import register_internet_tools
         from .metering import RecordingProvider
         hub = self.mission_hub()
-        register_mission_tools(registry, hub)
+        register_mission_tools(registry, hub, live=live, session_id=session_id, cancel=cancel)
+        register_history_tool(registry, lambda: store.load(session_id))
         register_internet_tools(registry, hub.brain, hub.store, lambda: store.load(session_id))
         recall_fn = _brain_recall_fn(self.root, None, vault=self.vault, db=self.db)
         context_fn = _brain_context_fn(self.root, None, vault=self.vault, db=self.db)
@@ -887,6 +891,7 @@ class WebApp:
                 "roles": data.get("roles") or {}, "error": error,
                 "env_configured": env_present, "env_model": model,
                 "provider_timeout_seconds": timeout_seconds, "timeouts": limits, "internet": self._internet(),
+                "claude": self._claude(),
                 "timeouts_env": os.environ.get("UNIMATRIX_PROVIDER_TIMEOUT") is not None,
                 "chat_max_steps": data.get(
                     "chat_max_steps", preferences.CHAT_MAX_STEPS_DEFAULT)}
@@ -894,6 +899,10 @@ class WebApp:
     def _internet(self) -> dict:
         st = self.mission_hub().settings()
         return {k: st[k] for k in ("internetAccess", "searxngUrl")}
+
+    def _claude(self) -> dict:
+        st = self.mission_hub().settings()
+        return {k: st[k] for k in ("claudeMode", "claudeSession")}
 
     def save_settings(self, body: dict) -> dict:
         from . import preferences
@@ -938,15 +947,21 @@ class WebApp:
                 "chat_max_steps": steps_value}
         if "timeouts" in previous:
             data["timeouts"] = previous["timeouts"]
-        if not isinstance(body.get("timeouts", {}), dict) or not isinstance(body.get("internet", {}), dict):
-            raise ApiError(400, "timeouts and internet must be objects")
+        if not all(isinstance(body.get(k, {}), dict) for k in ("timeouts", "internet", "claude")):
+            raise ApiError(400, "timeouts, internet and claude must be objects")
         try:
             data = preferences.with_timeouts(data, body.get("timeouts", {}))
             preferences.save(data, previous)
-            if body.get("internet"):  # the other file: both change, or neither
+            if body.get("internet") or body.get("claude"):  # the other file: all change, or nothing
+                hub = self.mission_hub()
+                before = self._internet()
                 try:
-                    hub = self.mission_hub()
-                    code, out = hub.brain.internet_set(hub.store, body["internet"])
+                    code, out = hub.brain.internet_set(hub.store, body["internet"]) if body.get("internet") else (0, {})
+                    if not code and body.get("claude"):
+                        code, out = hub.brain.claude_set(hub.store, body["claude"].get("claudeMode"),
+                                                         body["claude"].get("claudeSession"))
+                        if code and body.get("internet"):
+                            hub.brain.internet_set(hub.store, before)
                     if code:
                         raise ApiError(400, out["reason"])
                 except Exception:

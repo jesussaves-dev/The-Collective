@@ -725,7 +725,7 @@ def test_run_agent_default_max_steps_is_24(monkeypatch, tmp_path):
 
 
 def test_step_budget_reserve_forces_final_report(web):
-    """With max_steps=4 the last 2 calls run tool-free so the provider
+    """With max_steps=4 the last 2 calls dispatch nothing, so the provider
     must produce its final report; progress tracks every step."""
     from harness.agent import run_agent
 
@@ -739,7 +739,9 @@ def test_step_budget_reserve_forces_final_report(web):
                       max_steps=4, log=None, on_progress=seen.append)
     assert final == "final report"
     assert len(provider.calls) == 3
-    assert not provider.calls[2]["tools"]  # reserve call: tools disabled
+    # The definitions stay (the provider's cache starts with them); nothing runs.
+    assert provider.calls[2]["tools"] == provider.calls[0]["tools"]
+    assert "no tool call will be executed" in provider.calls[2]["messages"][-1]["content"]
     assert [name for name, _ in registry.dispatched] == ["noop", "noop"]
 
     raw = store.load(sid)
@@ -766,14 +768,16 @@ def test_step_budget_exhaustion_continues_without_repeating(web):
     store = web["app"].session_store()
     sid = _budget_session(web)
     provider = ScriptedProvider(
-        [_tool_resp("c1"), _tool_resp("c2"), _tool_resp("c3"),
+        [_tool_resp("c1"), _tool_resp("c2"), _tool_resp("c3"), _tool_resp("c4"),
          _final_resp("continued report")])
     registry = FakeRegistry()
     with pytest.raises(StepBudgetExhausted) as excinfo:
         run_agent(store, sid, "assimilate evidence", provider, registry,
                   max_steps=4, log=None)
-    assert excinfo.value.steps_used == 3
+    assert excinfo.value.steps_used == 4
     assert excinfo.value.max_steps == 4
+    # c3 was refused with the reason, once; c4 ended the turn.
+    assert "tools are closed" in json.dumps(provider.calls[3]["messages"])
     assert [name for name, _ in registry.dispatched] == ["noop", "noop"]
 
     raw = store.load(sid)
@@ -784,9 +788,9 @@ def test_step_budget_exhaustion_continues_without_repeating(web):
     final = run_agent(store, sid, "assimilate evidence", provider, registry,
                       max_steps=4, append_user=False, log=None)
     assert final == "continued report"
-    # Nothing dispatched twice; the undispatched c3 was never run either.
+    # Nothing dispatched twice; the refused c3 and c4 were never run either.
     assert [name for name, _ in registry.dispatched] == ["noop", "noop"]
-    resume_messages = provider.calls[3]["messages"]
+    resume_messages = provider.calls[4]["messages"]
     joined = "\n".join(str(m.get("content") or "") for m in resume_messages)
     assert "do not repeat" in joined
     assert "noop" in joined
@@ -871,7 +875,7 @@ def test_chat_step_budget_continue_flow(web, monkeypatch):
     continuable terminal event (not an error), and Continue resumes
     the same user turn exactly once."""
     provider = ScriptedProvider(
-        [_tool_resp(f"c{i}") for i in range(1, 8)]
+        [_tool_resp(f"c{i}") for i in range(1, 9)]
         + [_final_resp("continued report")])
     monkeypatch.setattr(
         WebApp, "_provider_for",
@@ -887,14 +891,14 @@ def test_chat_step_budget_continue_flow(web, monkeypatch):
     assert status == 200, body
     events = [json.loads(line) for line in body.splitlines() if line.strip()]
     progress = [e for e in events if e["type"] == "progress"]
-    assert progress and progress[-1]["step"] == 7
+    assert progress and progress[-1]["step"] == 8
     assert progress[-1]["max_steps"] == 8
-    assert progress[-1]["remaining"] == 1
+    assert progress[-1]["remaining"] == 0
     assert events[-1]["type"] == "budget"
     assert events[-1]["continuable"] is True
-    assert events[-1]["steps_used"] == 7 and events[-1]["max_steps"] == 8
+    assert events[-1]["steps_used"] == 8 and events[-1]["max_steps"] == 8
     assert not any(e["type"] == "error" for e in events)
-    assert len(provider.calls) == 7
+    assert len(provider.calls) == 8
 
     status, body = _request(web["base"], "/api/chat", token=web["token"],
                             method="POST",
@@ -904,7 +908,7 @@ def test_chat_step_budget_continue_flow(web, monkeypatch):
     events = [json.loads(line) for line in body.splitlines() if line.strip()]
     assert events[-1]["type"] == "done"
     assert events[-1]["final"] == "continued report"
-    assert len(provider.calls) == 8
+    assert len(provider.calls) == 9
 
     raw = store.load(sid)
     assert [e["content"] for e in raw if e["type"] == "user"] == [
@@ -917,7 +921,7 @@ def test_chat_step_budget_continue_flow(web, monkeypatch):
                             body={"session_id": sid, "text": "",
                                   "continue": True})
     assert status == 400, body
-    assert len(provider.calls) == 8
+    assert len(provider.calls) == 9
 
     # Invalid per-request overrides are refused before any provider call.
     for bad in (7, "8"):
@@ -926,4 +930,4 @@ def test_chat_step_budget_continue_flow(web, monkeypatch):
                                 body={"session_id": sid, "text": "again",
                                       "max_steps": bad})
         assert status == 400, (bad, body)
-    assert len(provider.calls) == 8
+    assert len(provider.calls) == 9

@@ -625,8 +625,8 @@ function renderTopbar() {
     const daily = [];
     if ("reservedTokens" in gu) daily.push("Daily reserved: " + fmtNum(gu.reservedTokens) + " tok reserved");
     if ("queenPromptTokens" in gu || "queenCompletionTokens" in gu) {
-      daily.push("Queen: " + fmtNum(gu.queenPromptTokens) + " in / " + fmtNum(gu.queenCompletionTokens) +
-        " out · " + queenPoolText(t.global_limits));
+      daily.push("Queen: " + fmtNum(gu.queenPromptTokens) + " in" + cachedText(gu.queenCachedTokens, gu.queenPromptTokens) +
+        " / " + fmtNum(gu.queenCompletionTokens) + " out · " + queenPoolText(t.global_limits));
     }
     if ("totalTokens" in gu) daily.push("Drones and Queen together: " + fmtNum(gu.totalTokens) + " tok today");
     costEl.title += " " + daily.join(" · ") + ".";
@@ -936,7 +936,8 @@ function renderLimits() {
       rows.push(["Daily reserved", fmtNum(gu.reservedTokens) + " tok reserved", Number(gu.reservedTokens) > 0 ? "amber" : "dim"]);
     }
     if ("queenPromptTokens" in gu || "queenCompletionTokens" in gu) {
-      rows.push(["Queen", fmtNum(gu.queenPromptTokens) + " in / " + fmtNum(gu.queenCompletionTokens) + " out",
+      rows.push(["Queen", fmtNum(gu.queenPromptTokens) + " in" + cachedText(gu.queenCachedTokens, gu.queenPromptTokens) +
+        " / " + fmtNum(gu.queenCompletionTokens) + " out",
         (gu.queenWarnings || []).length ? "amber" : "dim",
         queenPoolText(STATE.telemetry.global_limits)]);
     }
@@ -946,6 +947,10 @@ function renderLimits() {
     if (day.globalMaxCostUsdPerDay != null) drones.push(fmtUsd(day.globalMaxCostUsdPerDay));
     rows.push(["Drones, daily limit", drones.join(" / ") || "off", drones.length ? "" : "amber"]);
     if ("totalTokens" in gu) rows.push(["Drones + Queen today", fmtNum(gu.totalTokens) + " tok", "dim"]);
+    if (gu.claudeRuns) {
+      rows.push(["Claude plan today", fmtNum(gu.claudePromptTokens) + " in" + cachedText(gu.claudeCachedTokens, gu.claudePromptTokens) +
+        " / " + fmtNum(gu.claudeCompletionTokens) + " out", "dim", gu.claudeRuns + " runs, not billed"]);
+    }
     for (const g of gu.grants || []) {
       rows.push(["Budget extension " + g.id,
         [g.tokens != null ? "+" + fmtNum(g.tokens) + " tok" : "", g.usd != null ? "+" + fmtUsd(g.usd) : ""].filter(Boolean).join(" / "),
@@ -955,6 +960,10 @@ function renderLimits() {
   for (const [k, v, cls, sub] of rows) box.appendChild(kv(k, v === undefined || v === null ? "—" : String(v), cls, sub));
   $("#deploy-limits").textContent = "Ceilings: ≤ " + st.maxDispatches + " dispatches, ≤ " + st.maxConcurrency +
     " concurrent" + (st.maxCostUsd != null ? ", ≤ " + fmtUsd(st.maxCostUsd) : "") + ". Larger requests are clamped by the engine.";
+}
+
+function cachedText(cached, sent) {
+  return cached && sent ? " (" + Math.round(100 * cached / sent) + "% cached)" : "";
 }
 
 function queenPoolText(limits) {
@@ -2368,7 +2377,7 @@ async function refreshSettings() {
   steps.value = String(s.chat_max_steps == null ? 24 : s.chat_max_steps);
   sL.appendChild(steps);
   g4.appendChild(sL);
-  g4.appendChild(el("p", "muted tiny", "Provider calls per Queen turn. The last two run tool-free to force a final report; an exhausted turn checkpoints and can be continued."));
+  g4.appendChild(el("p", "muted tiny", "Provider calls per Queen turn. The last two are kept for the final report; an exhausted turn checkpoints and can be continued."));
   body.appendChild(g4);
 
   const g6 = el("div", "settings-group");
@@ -2391,6 +2400,19 @@ async function refreshSettings() {
   g6.appendChild(el("p", "muted tiny", "Pages, GitHub, arXiv and Wikipedia work without a search service. Web content is " +
     "treated as untrusted; no credential is ever sent."));
   body.appendChild(g6);
+
+  const g7 = el("div", "settings-group");
+  g7.appendChild(el("h3", "sub-title", "Claude mode"));
+  const cL = el("label", null, "Claude plans, writes hard changes and reviews");
+  const claude = el("select");
+  claude.name = "claude-mode";
+  for (const [value, text] of claudeChoices(s.claude)) claude.appendChild(el("option", null, text)).value = value;
+  claude.value = claudeChoice(s.claude);
+  cL.appendChild(claude);
+  g7.appendChild(cL);
+  g7.appendChild(el("p", "muted tiny", "Runs the installed claude program with your own sign-in and your Claude plan. An API key is never " +
+    "used; when the plan's limit is reached the drones do the work and the report says so. `unimatrix claude status` checks the sign-in."));
+  body.appendChild(g7);
 
   const g5 = el("div", "settings-group");
   g5.appendChild(el("h3", "sub-title", "Limits"));
@@ -2445,6 +2467,20 @@ function changedBudgets(f) {
   return out;
 }
 
+// "off", "all", or the id of the one conversation Claude mode is on for.
+function claudeChoice(c) {
+  return !c || !c.claudeMode ? "off" : c.claudeSession || "all";
+}
+
+function claudeChoices(c) {
+  const now = claudeChoice(c), here = STATE.currentSession;
+  const out = [["off", "off"]];
+  if (here) out.push([here, "on in this conversation"]);
+  if (now !== "off" && now !== "all" && now !== here) out.push([now, "on in conversation " + now]);
+  out.push(["all", "on in all conversations"]);
+  return out;
+}
+
 $("#settings-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const f = e.target;
@@ -2464,10 +2500,13 @@ $("#settings-form").addEventListener("submit", async (e) => {
     const access = f.elements["internet-access"].value === "on", url = f.elements["internet-search-url"].value.trim() || null;
     if (access !== !!net.internetAccess) internet.internetAccess = access;
     if (url !== (net.searxngUrl || null)) internet.searxngUrl = url;
+    const mode = f.elements["claude-mode"].value;
+    const claude = mode === claudeChoice(s.claude) ? {}
+      : { claudeMode: mode !== "off", claudeSession: mode === "off" || mode === "all" ? null : mode };
     if (Object.keys(budgets).length) STATE.limits = await post("/api/limits", budgets);
     return post("/api/settings", {
       active: f.elements.active ? (f.elements.active.value || null) : s.active,
-      profiles, roles, timeouts, internet,
+      profiles, roles, timeouts, internet, claude,
       chat_max_steps: Number.isFinite(parsed) ? parsed : (s.chat_max_steps == null ? 24 : s.chat_max_steps),
     });
   });

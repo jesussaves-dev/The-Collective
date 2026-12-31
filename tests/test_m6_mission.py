@@ -19,7 +19,8 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from harness import router as R  # noqa: E402
-from harness.agent import _apply_recall, build_messages  # noqa: E402
+from harness.agent import build_messages  # noqa: E402
+from harness.context import apply_recall  # noqa: E402
 from harness.gather import build_view, render_frame  # noqa: E402
 from harness.memory import load_brain_module  # noqa: E402
 from harness.recall import compact_session, wrap_recall  # noqa: E402
@@ -87,7 +88,7 @@ def test_live_mission_strict_go_compaction_recovery(tmp_path, monkeypatch):
         swarm_line=f"dispatches {sw['dispatchesUsed']}/{sw['maxDispatches']}")
     assert marker["preserveData"]["unimatrix.objective"] == "projects/m6/objective.md"
     emitted = []
-    _apply_recall(sessions, "m1",
+    apply_recall(sessions, "m1",
                   lambda budget=1500, held=None, objective=None: vault_obj.read_text(encoding="utf-8"),
                   1500, "projects/m6/objective.md", emitted.append)
     joined = "\n".join(m.get("content", "") for m in build_messages(sessions.load("m1")))

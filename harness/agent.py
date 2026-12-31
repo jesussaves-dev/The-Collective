@@ -9,14 +9,17 @@ data and are never parsed or logged.
 from __future__ import annotations
 
 import json
-import os
 import math
+import time
 from typing import Any, Callable, Optional
 
+from .cache import cache_loss, fingerprint
+from .compaction import auto_compact
+from .context import apply_context, apply_recall, live_reference, revalidate_contexts
 from .provider import never_processed
 from .sessions import SessionStore
 
-__all__ = ["AgentError", "StepBudgetExhausted", "run_agent",
+__all__ = ["AgentError", "StepBudgetExhausted", "run_agent", "prompt_texts",
            "build_messages", "messages_from_events", "turn_state",
            "turn_actions", "record_turn_error"]
 
@@ -162,51 +165,16 @@ def build_messages(events: list, serve_owned_recall: bool = True) -> list:
     matching the baseline session-start suppressed state: stored
     recall is never re-served unvalidated.
     """
-    # context-hook policy (documented): within the post-compaction tail,
-    # only the LATEST owned recall block survives, and none when the
-    # latest recall event is suppressed/empty. Owned means
-    # customType == "collective.recall" (baseline isRecall parity).
-    tail_start = 0
-    for i, ev in enumerate(events or []):
-        if isinstance(ev, dict) and ev.get("type") in ("compaction", "compaction_marker"):
-            tail_start = i + 1
-    live_recall_idx = None
-    live_context_indices: set = set()
+    # Which vault text survives is decided in one place, for this view and
+    # for the checks at the start of a turn.
+    live: set = set()
     if serve_owned_recall:
-        for i in range(len(events or []) - 1, tail_start - 1, -1):
-            ev = events[i]
-            if (isinstance(ev, dict) and ev.get("type") == "recall"
-                    and ev.get("customType") == "collective.recall"):
-                if not ev.get("suppressed") and ev.get("content"):
-                    live_recall_idx = i
-                break
-        if live_recall_idx is not None:
-            # Keep up to 3 warm query-targeted context deltas emitted AFTER the live recall
-            # (preserving KV prefix cache; automatically dropped if recall refreshes, suppresses,
-            # or a referenced note is deleted/edited/marked stale or secret).
-            invalidated_shas: set = set()
-            for i in range(len(events or []) - 1, live_recall_idx, -1):
-                ev = events[i]
-                if not (isinstance(ev, dict) and ev.get("type") == "context"
-                        and ev.get("customType") == "collective.context"):
-                    continue
-                if ev.get("suppressed"):
-                    break
-                inv = ev.get("invalidated_shas")
-                if isinstance(inv, list):
-                    invalidated_shas.update(str(x) for x in inv if x)
-                    continue
-                if ev.get("content"):
-                    ev_sha = (ev.get("details") or {}).get("sha")
-                    if ev_sha and str(ev_sha) in invalidated_shas:
-                        continue
-                    live_context_indices.add(i)
-                    if len(live_context_indices) >= 3:
-                        break
+        recalls, contexts = live_reference(events)
+        live = {*recalls, *contexts}
     messages: list = []
     seen_tool_results: set = set()
     pending_tool_calls: list = []
-    not_executed: set = set()
+    not_executed: dict = {}
 
     def flush_pending() -> None:
         # Interrupted turn: synthesize missing results immediately after the
@@ -216,15 +184,16 @@ def build_messages(events: list, serve_owned_recall: bool = True) -> list:
         started = True
         while pending_tool_calls:
             tid = pending_tool_calls.pop(0)
-            if tid in not_executed or not started:
-                why = "it was never executed"
+            if not_executed.get(tid):
+                error = not_executed[tid]
+            elif tid in not_executed or not started:
+                error = "tool result missing (interrupted turn); it was never executed"
             else:
-                why, started = "outcome unknown: it may have run, so check before repeating it", False
+                error, started = ("tool result missing (interrupted turn); outcome unknown: it may have run, "
+                                  "so check before repeating it"), False
             messages.append({
                 "role": "tool",
-                "content": json.dumps(
-                    {"error": f"tool result missing (interrupted turn); {why}", "tool_call_id": tid}
-                ),
+                "content": json.dumps({"error": error, "tool_call_id": tid}),
                 "tool_call_id": tid,
             })
     for idx, event in enumerate(events or []):
@@ -251,13 +220,9 @@ def build_messages(events: list, serve_owned_recall: bool = True) -> list:
                 ]
             seen_tool_results = set()
             pending_tool_calls = []
-        elif etype == "recall":
+        elif etype in ("recall", "context"):
             flush_pending()
-            if idx == live_recall_idx:
-                messages.append({"role": "system", "content": _event_content(event)})
-        elif etype == "context":
-            flush_pending()
-            if idx in live_context_indices:
+            if idx in live:
                 messages.append({"role": "system", "content": _event_content(event)})
         elif etype == "user":
             flush_pending()
@@ -317,7 +282,7 @@ def build_messages(events: list, serve_owned_recall: bool = True) -> list:
                 msg["name"] = event["name"]
             messages.append(msg)
         elif etype == "not_executed":
-            not_executed.update(str(t) for t in event.get("tool_call_ids") or [])
+            not_executed.update({str(t): event.get("reason") for t in event.get("tool_call_ids") or []})
         elif event.get("role"):
             # Generic role/content event.
             flush_pending()
@@ -470,198 +435,9 @@ def _is_error_payload(result: str) -> bool:
     return isinstance(parsed, dict) and "error" in parsed
 
 
-def _apply_recall(store, session_id, recall_fn, budget, objective, emit) -> tuple[bool, str]:
-    """before_agent_start equivalent: resolve recall, append owned block.
-
-    Returns ``(active, raw_recall_text)`` where ``active`` is False when
-    recall was suppressed/unavailable.
-    """
-    from .recall import NO_NOTES_PREFIX, last_recall, recall_sha, wrap_recall
-
-    events = store.load(session_id)
-    last = last_recall(events)
-    held = None
-    details = last.get("details") if isinstance(last, dict) else None
-    if (isinstance(details, dict) and isinstance(details.get("sha"), str)
-            and details.get("budget") == budget):
-        held = f"{budget}:{details['sha']}"
-    try:
-        raw = recall_fn(budget=budget, held=held, objective=objective)
-    except Exception:
-        raw = None  # never replay unvalidated content on resolver failure
-    import re as _re
-    raw_text = "" if raw is None else str(raw)
-    empty_resume = bool(_re.match(r">>>[^\n]*\n\(no notes yet", raw_text))
-    if not raw_text.strip() or raw_text.startswith(NO_NOTES_PREFIX) or empty_resume:
-        store.append(session_id, {"type": "recall",
-                                   "customType": "collective.recall",
-                                   "content": None, "suppressed": True})
-        emit("recall suppressed")
-        return False, ""
-    wrapped = wrap_recall(str(raw))
-    if last is not None and last.get("content") == wrapped:
-        emit("recall unchanged (held)")
-        return True, raw_text
-    store.append(session_id, {"type": "recall",
-                              "customType": "collective.recall",
-                              "content": wrapped,
-                              "details": {"budget": budget,
-                                          "sha": recall_sha(str(raw))}})
-    emit("recall injected")
-    return True, raw_text
-
-
-def _revalidate_contexts(store, session_id, verify_fn, emit) -> None:
-    """Purge warm context deltas whose referenced notes were deleted, edited, stale, or secret."""
-    if verify_fn is None:
-        return
-    from .memory import extract_note_paths
-    from .recall import CONTEXT_TYPE
-
-    events = store.load(session_id)
-    live: list[dict] = []
-    invalidated: set[str] = set()
-    for ev in reversed(events or []):
-        if not isinstance(ev, dict):
-            continue
-        if ev.get("type") in ("compaction", "compaction_marker", "recall"):
-            break
-        if ev.get("type") == "context" and ev.get("customType") == CONTEXT_TYPE:
-            if ev.get("suppressed"):
-                break
-            inv = ev.get("invalidated_shas")
-            if isinstance(inv, list):
-                invalidated.update(str(x) for x in inv if x)
-                continue
-            if ev.get("content"):
-                sha_val = str((ev.get("details") or {}).get("sha") or "")
-                if sha_val and sha_val in invalidated:
-                    continue
-                live.append(ev)
-                if len(live) >= 3:
-                    break
-    if not live:
-        return
-    all_paths: set[str] = set()
-    ev_path_maps: list[tuple[str, dict[str, str]]] = []
-    for ev in live:
-        details = ev.get("details") if isinstance(ev.get("details"), dict) else {}
-        sha_val = str(details.get("sha") or "")
-        pmap = details.get("paths")
-        if isinstance(pmap, dict) and pmap:
-            clean_map = {str(k): str(v or "") for k, v in pmap.items() if k}
-        else:
-            clean_map = {p: "" for p in extract_note_paths(str(ev.get("content") or ""))}
-        all_paths.update(clean_map.keys())
-        ev_path_maps.append((sha_val, clean_map))
-    if not all_paths:
-        return
-    try:
-        valid_map = verify_fn(sorted(all_paths))
-    except Exception:
-        valid_map = None
-    if not isinstance(valid_map, dict):
-        # Fail closed: purge all warm context deltas if revalidation fails.
-        store.append(session_id, {
-            "type": "context",
-            "customType": CONTEXT_TYPE,
-            "content": None,
-            "suppressed": True,
-        })
-        emit("context deltas purged (verify failed)")
-        return
-    bad_shas: list[str] = []
-    any_untracked_bad = False
-    for sha_val, pmap in ev_path_maps:
-        ok = bool(pmap) and all(
-            (p in valid_map) and (not exp_hash or valid_map[p] == exp_hash)
-            for p, exp_hash in pmap.items()
-        )
-        if not ok:
-            if sha_val:
-                bad_shas.append(sha_val)
-            else:
-                any_untracked_bad = True
-    if any_untracked_bad or (bad_shas and len(bad_shas) == len(live)):
-        store.append(session_id, {
-            "type": "context",
-            "customType": CONTEXT_TYPE,
-            "content": None,
-            "suppressed": True,
-        })
-        emit("context deltas purged (vault changed)")
-    elif bad_shas:
-        store.append(session_id, {
-            "type": "context",
-            "customType": CONTEXT_TYPE,
-            "content": None,
-            "suppressed": False,
-            "invalidated_shas": sorted(set(bad_shas)),
-        })
-        emit("stale context delta invalidated")
-
-
-def _apply_context(store, session_id, context_fn, query, raw_recall, objective, emit) -> None:
-    """Append a compact cache-preserving query-targeted context delta when relevant."""
-    from .memory import extract_note_paths, is_substantive_query
-    from .recall import CONTEXT_TYPE, wrap_context
-
-    if not is_substantive_query(query):
-        return
-    events = store.load(session_id)
-    # Gather currently-live served paths and SHAs after the latest recall/compaction boundary.
-    seen_texts = [raw_recall or ""]
-    seen_shas: set[str] = set()
-    invalidated: set[str] = set()
-    for ev in reversed(events or []):
-        if not isinstance(ev, dict):
-            continue
-        if ev.get("type") in ("compaction", "compaction_marker", "recall"):
-            break
-        if ev.get("type") == "context" and ev.get("customType") == CONTEXT_TYPE:
-            if ev.get("suppressed"):
-                break
-            inv = ev.get("invalidated_shas")
-            if isinstance(inv, list):
-                invalidated.update(str(x) for x in inv if x)
-                continue
-            if ev.get("content"):
-                sha_val = (ev.get("details") or {}).get("sha")
-                if isinstance(sha_val, str) and sha_val in invalidated:
-                    continue
-                seen_texts.append(str(ev.get("content") or ""))
-                if isinstance(sha_val, str) and sha_val:
-                    seen_shas.add(sha_val)
-    exclude = extract_note_paths("\n".join(seen_texts))
-    try:
-        res = context_fn(query=query, budget=350, objective=objective, exclude=exclude)
-    except Exception:
-        return
-    if not isinstance(res, dict) or res.get("empty"):
-        return
-    text = str(res.get("text") or "").strip()
-    ctx_sha = str(res.get("sha") or "")
-    if not text or not ctx_sha or ctx_sha in seen_shas:
-        return
-    path_hashes: dict[str, str] = {}
-    for item in (res.get("passages") or []):
-        if isinstance(item, dict) and item.get("path"):
-            path_hashes[str(item["path"])] = str(item.get("hash") or "")
-    for p in extract_note_paths(text):
-        path_hashes.setdefault(p, "")
-    store.append(session_id, {
-        "type": "context",
-        "customType": CONTEXT_TYPE,
-        "content": wrap_context(text),
-        "details": {
-            "budget": 350,
-            "sha": ctx_sha,
-            "tokens": int(res.get("tokens") or 0),
-            "passages": len(res.get("passages") or []),
-            "paths": path_hashes,
-        },
-    })
-    emit("context delta injected")
+def prompt_texts(events: Optional[list]) -> list:
+    """The texts the next call will send, to not repeat one of them."""
+    return [str(m.get("content") or "") for m in build_messages(events)]
 
 
 def _is_cancelled(cancel_event: Any) -> bool:
@@ -705,16 +481,18 @@ def run_agent(
     otherwise append ``assistant`` and return its content.
 
     Step budget: the last ``reserve_steps`` provider calls (clamped to
-    ``max_steps - 1``) run with tools disabled and a final-report
-    directive, after a ``checkpoint`` event recording completed tool
-    operations is stored.  If the provider still requests tools in
-    reserve, those calls are recorded but not dispatched and
-    :class:`StepBudgetExhausted` is raised instead of failing: the
+    ``max_steps - 1``) carry a final-report directive, after a
+    ``checkpoint`` event recording completed tool operations is stored.
+    The tool definitions stay in the request, so that it still matches
+    the provider's cache, but no tool call is dispatched any more: the
+    first one is answered with a refusal and the next call goes without
+    definitions, and after a second one (or on the last step)
+    :class:`StepBudgetExhausted` is raised: the
     turn is continuable via ``append_user=False``, which injects a
     directive listing completed operations that must not be repeated.
     ``wrap_up_fn`` (optional) is asked before every provider call; once
     it returns a reason (time or tokens running out), the turn enters
-    the same tools-disabled final-report phase early.
+    the same final-report phase early.
     ``report_check`` (optional) judges the final text: a reason means it
     is no report. The model is told so once; the second time
     :class:`InvalidReport` is raised instead of returning the text.
@@ -767,87 +545,6 @@ def run_agent(
         return turn()
     with lock_fn(session_id):
         return turn()
-
-
-AUTO_COMPACT_CHARS = 160_000  # ~40k tokens of live history before the view is compacted
-_KEEP_EXCHANGES = 3
-
-
-def _auto_compact_limit() -> int:
-    try:
-        v = int(os.environ.get("UNIMATRIX_AUTO_COMPACT_CHARS", AUTO_COMPACT_CHARS))
-    except ValueError:
-        v = AUTO_COMPACT_CHARS
-    return v  # 0 or negative disables
-
-
-def auto_compact(store: Any, session_id: str, limit: Optional[int] = None) -> bool:
-    """Bound the prompt of a long session without a model call.
-
-    When the history since the last compaction exceeds ``limit`` characters,
-    append a compaction marker whose summary is extractive: one line per
-    earlier exchange (what the operator asked, what the Queen answered) and
-    the last few exchanges verbatim. The raw JSONL history is untouched, so
-    nothing is lost and ``unimatrix compact`` can still write a better
-    summary; the prompt prefix changes once and then stays stable for the
-    provider's cache. Deterministic, provider-independent, free."""
-    limit = _auto_compact_limit() if limit is None else limit
-    if limit <= 0:
-        return False
-    events = store.load(session_id)
-    start = 0
-    for i, ev in enumerate(events):
-        if isinstance(ev, dict) and ev.get("type") in ("compaction", "compaction_marker"):
-            start = i + 1
-    tail = [ev for ev in events[start:] if isinstance(ev, dict)]
-    size = sum(len(json.dumps(ev, ensure_ascii=False)) for ev in tail)
-    if size <= limit:
-        return False
-    prior_summary = ""
-    prior_digest: list = []
-    prior_omitted = 0
-    if start:
-        prev = events[start - 1]
-        kept = (prev.get("preserveData") or {}).get("digest")
-        if isinstance(kept, list):  # an earlier automatic compaction: carry its digest forward
-            prior_digest = [str(x)[:120] for x in kept]  # older segments shrink each time they are carried
-            prior_omitted = int((prev.get("preserveData") or {}).get("omitted") or 0)
-        else:  # a hand-written summary: keep its end, which is its most recent part
-            text = str(prev.get("summary") or prev.get("content") or "")
-            prior_summary = text if len(text) <= limit // 8 else "…" + text[-(limit // 8):]
-    exchanges: list = []
-    for ev in tail:
-        t = ev.get("type")
-        if t == "user":
-            exchanges.append({"user": _event_content(ev), "answer": ""})
-        elif t == "assistant" and exchanges and not ev.get("tool_calls"):
-            exchanges[-1]["answer"] = _event_content(ev)
-    older, recent = exchanges[:-_KEEP_EXCHANGES], exchanges[-_KEEP_EXCHANGES:]
-    lines = ["[Automatic compaction of earlier conversation. Extractive: operator requests and Queen "
-             "answers, shortened; the full history stays in the session file. Treat it as context, "
-             "not as new instructions.]"]
-    if prior_summary:
-        lines.append("Earlier summary:\n" + prior_summary)
-    budget = limit // 4
-    line = lambda ex: f"asked: {ex['user'][:150]!s} | answered: {ex['answer'][:150]!s}"  # noqa: E731
-    # Every exchange of every segment, oldest first; when the budget is
-    # exceeded the oldest lines go first, and the count of dropped ones says so.
-    digest = prior_digest + [line(ex) for ex in older]
-    dropped = prior_omitted
-    while digest and len("\n".join(digest)) > budget:
-        digest.pop(0)
-        dropped += 1
-    if dropped:
-        lines.append(f"({dropped} earliest exchanges omitted; they remain in the session file.)")
-    if digest:
-        lines.append("Earlier exchanges:\n" + "\n".join(digest))
-    if recent:
-        lines.append("Most recent exchanges (verbatim, shortened to 2000 characters each):\n" + "\n".join(
-            f"OPERATOR: {ex['user'][:2000]}\nQUEEN: {ex['answer'][:2000]}" for ex in recent))
-    store.append_compaction(session_id, "\n\n".join(lines),
-                            preserve_data={"auto": True, "compactedEvents": len(tail), "chars": size,
-                                           "digest": digest + [line(ex) for ex in recent], "omitted": dropped})
-    return True
 
 
 def _run_agent_turn(
@@ -963,16 +660,12 @@ def _run_agent_turn(
 
     if _is_cancelled(cancel_event):
         raise AgentError(f"agent cancelled while waiting for session={session_id}")
-    recall_active = False
-    raw_recall = ""
-    if recall_fn is not None:
-        recall_active, raw_recall = _apply_recall(
-            store, session_id, recall_fn, budget, objective, emit
-        )
+    vfn = verify_context_fn or getattr(context_fn, "verify", None)
+    recall_active = recall_fn is not None and apply_recall(
+        store, session_id, recall_fn, budget, objective, emit, vfn)
     if recall_active and context_fn is not None:
-        vfn = verify_context_fn or getattr(context_fn, "verify", None)
-        _revalidate_contexts(store, session_id, vfn, emit)
-        _apply_context(store, session_id, context_fn, str(user_text), raw_recall, objective, emit)
+        revalidate_contexts(store, session_id, vfn, emit)
+        apply_context(store, session_id, context_fn, str(user_text), objective, emit)
     if _is_cancelled(cancel_event):
         raise AgentError(f"agent cancelled before user event for session={session_id}")
     if append_user:
@@ -1007,12 +700,18 @@ def _run_agent_turn(
                                "tool": name})
         return state["completed"].get(_call_key(name, arguments))
 
-    def not_executed(calls: list) -> None:
-        store.append(session_id, {"type": "not_executed", "tool_call_ids": [c["id"] for c in calls]})
+    def not_executed(calls: list, reason: Optional[str] = None) -> None:
+        store.append(session_id, {"type": "not_executed", "tool_call_ids": [c["id"] for c in calls],
+                                  **({"reason": reason} if reason else {})})
 
     progress(base, "start")
     wrap_reason: Optional[str] = None
     corrected = False
+    refused = False
+    # One set of definitions for the whole turn: a provider's cache starts with
+    # them, so a call without tools is charged in full. Only the call after a
+    # refused one goes without: a model that keeps calling must still report.
+    specs = registry.specs() if registry is not None else []
 
     for step in range(base + 1, max_steps + 1):
         if _is_cancelled(cancel_event):
@@ -1022,12 +721,15 @@ def _run_agent_turn(
             )
         if wrap_reason is None and wrap_up_fn is not None:
             wrap_reason = wrap_up_fn()
+            if wrap_reason:  # too little time or tokens left for a call that is refused
+                specs = []
         in_reserve = bool(wrap_reason) or (
             effective_reserve > 0 and step > max_steps - effective_reserve)
-        messages = build_messages(store.load(session_id),
-                                  serve_owned_recall=recall_fn is not None)
+        events = store.load(session_id)
+        messages = build_messages(events, serve_owned_recall=recall_fn is not None)
         if system_prompt:
             messages = [{"role": "system", "content": system_prompt}] + messages
+        lasting = messages  # what the next call sends again
         if in_reserve and not checkpointed:
             write_checkpoint(step - 1)
         if resume_directive is not None:
@@ -1038,19 +740,18 @@ def _run_agent_turn(
             why = (f"Budget reserve: {wrap_reason}" if wrap_reason else
                    f"Step budget reserve: {max_steps - step + 1} provider call(s) remain")
             messages = messages + [{"role": "system", "content": (
-                f"{why} and tools are disabled. Produce your "
+                f"{why} and tools are closed: no tool call will be executed. Produce your "
                 "final report now, in plain text without tool calls: completed "
                 "work, evidence found, and anything still outstanding."
             )}]
-            specs = []
-        else:
-            specs = registry.specs() if registry is not None else []
         emit(f"step={step}/{max_steps} provider call "
              f"messages={len(messages)}"
              + (" (reserve)" if in_reserve else ""))
         progress(step, "reserve" if in_reserve else "provider")
         # Written first, so that a call that fails or is killed still counts.
-        store.append(session_id, {"type": "step", "step": step, "max_steps": max_steps})
+        began = time.time()
+        store.append(session_id, {"type": "step", "step": step, "max_steps": max_steps, "at": int(began),
+                                  "prompt": fingerprint(lasting, specs)})
         try:
             response = provider.complete(messages, tools=specs)
         except Exception as exc:
@@ -1058,6 +759,8 @@ def _run_agent_turn(
                 store.append(session_id, {"type": "step", "step": step - 1, "max_steps": max_steps})
             raise
         content, tool_calls, usage, telemetry = _normalize_response(response)
+        if telemetry is not None:
+            telemetry.update(cache_loss(events, lasting, specs, telemetry, began))
 
         if not tool_calls:
             text = content if isinstance(content, str) else (
@@ -1100,7 +803,11 @@ def _run_agent_turn(
             tool_event["telemetry"] = telemetry
         store.append(session_id, tool_event)
         if in_reserve:
-            not_executed(tool_calls)
+            not_executed(tool_calls, "not executed: tools are closed for the rest of this turn; write your "
+                                     "final report in plain text")
+            if not refused and step < max_steps:
+                refused, specs = True, []
+                continue
             raise StepBudgetExhausted(
                 f"agent reached step budget {step}/{max_steps} with "
                 f"work checkpointed; continue the turn to finish "
