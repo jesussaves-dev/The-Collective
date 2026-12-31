@@ -107,7 +107,7 @@ found, the legacy mission survives and a new one runs, and that rollback
 restores the old code's view exactly. It never reads your real install.
 
 New settings after migration (all optional): `globalMaxCostUsdPerDay`,
-`globalMaxTokensPerDay`, `allowUnmeteredDrones`, `autoResumeMissions`,
+`globalMaxTokensPerDay`, `queenMaxCostUsdPerDay`, `queenMaxTokensPerDay`, `allowUnmeteredDrones`, `autoResumeMissions`,
 `allowHarnessSource`, `subscriptionProviders`, `tokenPrices` (see ARCHITECTURE.md). `brain swarm recover [--run]` lists or continues
 missions whose runner ended.
 

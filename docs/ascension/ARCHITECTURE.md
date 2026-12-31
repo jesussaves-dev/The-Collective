@@ -65,6 +65,17 @@ prompts) and never instructions.
     its mission and task in `BORG_SWARM_ID`/`BORG_TASK_ID`), gated by the
     extension's own `tool_call` boundary, which routes every drone bash
     call through the same contained executor (below).
+    It is started with `--untrusted-project`: MCP servers, extensions,
+    instructions (`AGENTS.md`) and settings found in the workspace are ignored, because
+    an earlier drone may have written them. Put what a drone must know in its
+    brief. Language servers are refused to drones, as they run project code
+    outside the sandbox. Needs an OMP that has this option (tested: 19.8.15).
+    Of each path argument, every part a tool could take for a path is checked
+    after following links as the kernel does; what cannot be checked is
+    refused, including OMP's patch-style `edit` (use `write`). The check comes before
+    the tool opens the file, so a shell call running in parallel could still
+    swap a link in between. Drones that OMP's own `task` tool starts inside a
+    session run with that session's configuration, not with this option.
 
   `droneExecutor` in `borg-settings.json` (or per mission) picks one; the
   default is `omp` when the `omp` binary is on PATH, else `unimatrix`.
@@ -85,8 +96,9 @@ to defaults, never to "unlimited"):
 | `droneExecutor` | auto | `omp` or `unimatrix` |
 | `droneTimeoutSeconds` | 1800 | 30–14400 |
 | `droneSandbox` | `auto` | `auto` or `off` (operator opt-out; see below) |
-| `globalMaxCostUsdPerDay`, `globalMaxTokensPerDay` | none | daily limits across every mission and interface (UTC day) |
-| `allowUnmeteredDrones` | false | let executors that report no usage run while a limit is set (their usage is not counted), and calls of unknown cost under a cost limit |
+| `globalMaxCostUsdPerDay`, `globalMaxTokensPerDay` | none | daily limits of all drones, across every mission and interface (UTC day) |
+| `queenMaxCostUsdPerDay`, `queenMaxTokensPerDay` | none | daily limits of the Queen's own chat, independent of the drones' |
+| `allowUnmeteredDrones` | false | let executors that do not account for each call run while a limit is set, and calls of unknown cost under a cost limit |
 | `allowHarnessSource` | false | let missions deployed with `sources: ["harness"]` and the Queen read this install's source |
 | `subscriptionProviders` | `["opencode-go"]` | providers without a per-token charge |
 | `tokenPrices` | none | `{"model": {"input": x, "output": y}}`, USD per million tokens, to estimate a cost the provider does not report |
@@ -112,10 +124,19 @@ calls in flight is all a token limit can still be passed by. Cost limits judge
 a call by `tokenPrices`, else by the dearest call of the day; without either,
 one call runs at a time until its cost is known, and may pass the limit.
 
-Two kinds of drones report only at their end: OMP drones, for which OMP
-refuses to dispatch while a limit is set, and `BORG_DRONE_CMD` templates,
-which are only checked before a dispatch. The Queen's own chat is recorded
-as `queen` rows and shown, but is outside the drone limits.
+Two kinds of drones report only at their end: OMP drones and
+`BORG_DRONE_CMD` templates. Both are refused while a limit is set, unless
+`allowUnmeteredDrones`. What an OMP drone's event stream shows is counted when it
+ends, also if it was killed, but OMP makes auxiliary model calls that are
+not in the stream, so the figure is a lower bound.
+
+The Queen's own chat (`unimatrix` CLI and Mission Control) has a separate
+pool. Her calls are `queen-reserve`, `queen` and `queen-release` rows in the same
+ledger, checked against `queenMaxTokensPerDay` and `queenMaxCostUsdPerDay` only: she
+cannot use up the drones' allowance nor they hers. When it is used up her
+next call is refused with the reason; missions go on. `global_usage` shows
+both pools and their sum (`totalTokens`). An OMP session acting as the Queen, and
+OMP's own `task` agents, are accounted for by OMP and not in this ledger.
 
 Money is never guessed silently: `costUsd` is what a provider reported,
 `estimatedCostUsd` comes from `tokenPrices`, `subscriptionTokens` were
@@ -134,10 +155,16 @@ other drones settle does not halt; the runner waits.
 
 `verification` says whether the work was independently verified: `verified`
 only if every reviewer of the last wave has recorded tool use and its report
-ends with the line `VERDICT: PASS` (OMP drones report no tool use, so their
-reviews never count as verified); `rejected` after a `FAIL`; otherwise `unverified`. For
+ends with the line `VERDICT: PASS`; `rejected` after a `FAIL`; otherwise `unverified`. For
 missions the Queen deploys the state is then `REJECTED` or `UNVERIFIED`
 instead of `COMPLETE`.
+
+For an OMP drone, tool use is read from the event stream OMP writes with
+`--mode json` to a pipe held by the runner, never from the drone's text. Only
+inspection calls that succeeded count. The whole report counts for nothing if the
+stream is incomplete or inconsistent, the drone did not end normally, the
+sandbox is off, or a call succeeded that could have run code outside
+the sandbox.
 
 ### Reading the harness's own source
 
