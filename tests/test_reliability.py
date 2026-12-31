@@ -2,12 +2,14 @@
 SIMULATION: loopback servers and scripted providers, no real model."""
 import json
 import os
+import socket
 import subprocess
 import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -17,7 +19,7 @@ from test_op03_web import ScriptedProvider, _budget_session, _final_resp, _reque
 
 from harness import preferences
 from harness.agent import AgentError, StepBudgetExhausted, run_agent, turn_actions, turn_state
-from harness.metering import RecordingProvider
+from harness.metering import BudgetRefused, MeteredProvider, RecordingProvider
 from harness.provider import Provider, ProviderConfigError, ProviderError, ProviderResponse, ToolCall
 from harness.sessions import SessionStore
 from harness.tools import ToolRegistry
@@ -130,6 +132,34 @@ def test_a_name_lookup_that_hangs_is_bounded(endpoint, monkeypatch, limits, canc
     finally:
         free.set()
     assert exc.value.kind == kind and time.monotonic() - start < 4 and tried and not endpoint.requests
+
+
+def test_every_address_of_a_name_gets_its_turn(endpoint, monkeypatch):
+    port = endpoint.server_address[1]
+    dead = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (f"192.0.2.{n}", port)) for n in (1, 2, 3)]
+    live = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+    monkeypatch.setattr("socket.getaddrinfo", lambda *a, **k: dead + live)
+
+    class Slow(socket.socket):
+        def connect(self, address):
+            if address[0].startswith("192.0.2."):
+                time.sleep(self.gettimeout())
+                raise TimeoutError
+            return super().connect(address)
+    monkeypatch.setattr("socket.socket", Slow)
+    endpoint.parts = [(0, chunk("reached")), (0, DONE)]
+    p = endpoint.provider(timeout=5)
+    p.connect_timeout = 0.2
+    assert p.complete(MSG).content == "reached" and len(endpoint.requests) == 1
+
+
+def test_a_drone_whose_time_is_up_makes_no_call():
+    asked = []
+    drone = MeteredProvider(SimpleNamespace(complete=lambda *a, **k: asked.append(1)), None, None, None, None, 1, "x", 0.01)
+    time.sleep(0.05)
+    with pytest.raises(BudgetRefused, match="time of this drone"):
+        drone.complete(MSG)
+    assert not asked
 
 
 def test_a_cancellation_ends_a_silent_request(endpoint):

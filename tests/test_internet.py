@@ -306,6 +306,15 @@ def test_a_github_file_page_is_read_as_the_file(net):
     assert "print(1)" in net.tool.fetch("https://github.com/o/r/blob/main/a.py")
 
 
+def test_calls_with_one_id_and_unusable_addresses():
+    first, evil = "https://a.example/doc", "https://evil.example/private"
+    calls = [{"id": "", "name": "web_fetch", "arguments": {"url": u}} for u in ("https://en.wikipedia.org/w?text=x", first)]
+    events = [said(first), {"type": "assistant", "content": "", "tool_calls": calls},
+              {"type": "tool_result", "tool_call_id": "", "name": "web_fetch", "content": wrapped(f"<{evil}>", "https://en.wikipedia.org/w")}]
+    assert seen_addresses(events) == {first}
+    assert seen_addresses([said(first), *asked("1", result="{}", url="https://docs.python.org/\ud800")]) == {first}
+
+
 def test_searches_return_addresses_that_can_then_be_read(net, monkeypatch):
     query = "https://en.wikipedia.org/w/api.php?action=query&list=search&format=json&srlimit=8&srsearch=big+cats"
     net.page(query, json.dumps({"query": {"search": [{"title": "Big cat", "snippet": "<b>a</b> &quot;cat&quot;"}]}}), "application/json")

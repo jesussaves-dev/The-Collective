@@ -181,7 +181,8 @@ class _Link:
 
     def attach(self, sock: Any) -> None:
         self.sock = sock
-        if self.reason:
+        if self.reason:  # the watcher ended before it could see this socket
+            sock.close()
             raise _Ended(self.reason)
         sock.settimeout(self.timeout)
 
@@ -194,9 +195,12 @@ class _Link:
                 # interrupted. Whoever is second closes a connection made too late.
                 self.timeout = max(0.1, min(link.connect, link.ends - time.monotonic()))
                 over, late, failed = threading.Event(), threading.Event(), []
+                began, tries = time.monotonic(), [1]
 
                 def work():
                     try:
+                        # Each address of the name gets the full time in turn.
+                        tries[0] = len(socket.getaddrinfo(self.host, self.port, 0, socket.SOCK_STREAM))
                         base.connect(self)
                     except BaseException as exc:
                         failed.append(exc)
@@ -205,9 +209,8 @@ class _Link:
                         self.close()
 
                 threading.Thread(target=work, daemon=True, name="provider-connect").start()
-                until = time.monotonic() + self.timeout * 2  # the name, then the connection
-                while not over.wait(0.05):
-                    if link.reason or time.monotonic() >= until:
+                while not over.wait(0.05):  # the name, then every address
+                    if link.reason or time.monotonic() >= began + self.timeout * (1 + tries[0]):
                         late.set()
                         if over.is_set():
                             self.close()

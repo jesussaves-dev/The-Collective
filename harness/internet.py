@@ -345,7 +345,7 @@ def _links(text: str) -> set:
 def _normal(url: str) -> Optional[str]:
     try:
         return _ascii_url(*_split(url.strip().partition("#")[0]))
-    except InternetError:
+    except ValueError:  # an InternetError, or a character no address can hold
         return None
 
 
@@ -390,18 +390,21 @@ def seen_addresses(events: list, operator: bool = True) -> set:
         if kind == "user" and operator:
             add(_links(str(ev.get("content") or "")))
         elif kind == "assistant":
+            calls = {}
             for call in ev.get("tool_calls") or []:
                 if isinstance(call, dict) and call.get("name") in ("web_fetch", "web_search"):
                     args = call.get("arguments")
                     args = args if isinstance(args, dict) else {}
-                    calls[call.get("id")] = (call["name"], _normal(str(args.get("url") or "")) in normal)
+                    # A provider may give two calls one id: then both must qualify.
+                    key = (call.get("id"), call["name"])
+                    calls[key] = _normal(str(args.get("url") or "")) in normal and calls.get(key, True)
                     if args.get("query"):
                         queries.append(_spellings(str(args["query"])))
-        elif kind == "tool_result" and ev.get("tool_call_id") in calls:
-            tool, given = calls[ev["tool_call_id"]]
+        elif kind == "tool_result" and (ev.get("tool_call_id"), ev.get("name")) in calls:
+            tool, given = ev["name"], calls[ev.get("tool_call_id"), ev["name"]]
             # Only what _wrap() returned: an error may repeat the model's arguments.
             head, _, body = str(ev.get("content") or "").partition("\n")
-            if ev.get("name") != tool or not head.startswith(MARK):
+            if not head.startswith(MARK):
                 continue
             if tool == "web_search":
                 add({u for u in _RESULT.findall(body) if not own(u)})

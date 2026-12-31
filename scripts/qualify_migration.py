@@ -16,12 +16,15 @@ move new missions aside) and check that the old code sees exactly what it
 saw before. Restoring index/ from the backup is checked too.
 
 Everything is synthetic and local (HOME and XDG in temp dirs, a scripted
-drone). It never reads or writes a real ~/collective.
+drone). It never reads or writes a real ~/collective, except with
+`--data INSTALL`: then vault/, index/ and sessions/ of that install are copied
+(it is only read), and the report names counts, never titles or note paths.
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
+import re
 import io
 import json
 import os
@@ -85,8 +88,22 @@ def fingerprint(install: Path, env: dict) -> dict:
     history = install / "vault" / ".brain" / "history.git"
     head = run(["git", "--git-dir", str(history), "rev-parse", "HEAD"], env, install, check=False).stdout.strip() \
         if history.exists() else None
+    listed = json.loads(run([*brain, "swarm", "list"], env, install).stdout)["swarms"]
     return {"vault": vault_hashes(install), "searches": searches, "noteCount": len(notes.splitlines()),
-            "doctorHead": doctor.splitlines()[:3], "historyHead": head}
+            "doctorHead": doctor.splitlines()[:3], "historyHead": head,
+            "missions": {m["id"]: (m["state"], m["wave"], (m.get("verification") or {}).get("status")) for m in listed}}
+
+
+def sample_queries(vault: Path, n: int = 40) -> list:
+    """Titles of notes spread over the vault: each has an answer."""
+    notes = [p for p in sorted(vault.rglob("*.md")) if ".brain" not in p.parts and "_meta" not in p.parts]
+    out = []
+    for p in notes[::max(1, len(notes) // n)]:
+        m = re.search(r"^title:\s*(.+)$", p.read_text(encoding="utf-8", errors="replace"), re.M)
+        words = re.findall(r"[A-Za-z0-9]{3,}", m.group(1)) if m else []
+        if len(words) >= 2:
+            out.append(" ".join(words[:6]))
+    return out
 
 
 def same_hits(a: dict, b: dict) -> bool:
@@ -100,6 +117,7 @@ def main() -> int:
     ap.add_argument("--from", dest="old", default="main")
     ap.add_argument("--to", dest="new", default="HEAD")
     ap.add_argument("--autonomy", default="origin/candidate/borg-autonomy-repair")
+    ap.add_argument("--data", type=Path, help="rehearse on a copy of this install's data")
     ap.add_argument("--json")
     a = ap.parse_args()
     checks: list = []
@@ -121,17 +139,26 @@ def main() -> int:
 
         # 1. A representative install at the old revision, with its own data.
         old_files = extract(a.old, install)
-        shutil.copytree(REPO / "fixtures" / "vault-synthetic", install / "vault", dirs_exist_ok=True)
         brain = ["sh", str(install / "bin" / "brain")]
-        run([*brain, "index", "--full"], env, install)
-        for i, title in enumerate(["Synthetic migration marker", "Drone sandbox decision", "Unimatrix rollout note"]):
-            run([*brain, "remember", "--title", title, "--type", "decision", "--status", "verified",
-                 "--project", "unimatrix", "--body", f"Synthetic note {i} for the migration rehearsal.",
-                 "--source", "qualify_migration"], env, install)
-        auto_brain = tmp / "autonomy_brain.py"
-        auto_brain.write_bytes(git("show", f"{a.autonomy}:brain/brain.py"))
-        run([sys.executable, str(auto_brain), "swarm", "deploy", "legacy autonomy mission", "--cwd",
-             str(tmp / "ws-legacy"), "--new"], env, install)
+        if a.data:
+            for part in ("vault", "index", "sessions"):
+                if (a.data / part).is_dir():
+                    shutil.copytree(a.data / part, install / part, dirs_exist_ok=True, symlinks=True)
+            QUERIES[:] = sample_queries(install / "vault")
+            run([*brain, "index"], env, install)
+        else:
+            shutil.copytree(REPO / "fixtures" / "vault-synthetic", install / "vault", dirs_exist_ok=True)
+            run([*brain, "index", "--full"], env, install)
+            for i, title in enumerate(["Synthetic migration marker", "Drone sandbox decision", "Unimatrix rollout note"]):
+                run([*brain, "remember", "--title", title, "--type", "decision", "--status", "verified",
+                     "--project", "unimatrix", "--body", f"Synthetic note {i} for the migration rehearsal.",
+                     "--source", "qualify_migration"], env, install)
+            auto_brain = tmp / "autonomy_brain.py"
+            auto_brain.write_bytes(git("show", f"{a.autonomy}:brain/brain.py"))
+            run([sys.executable, str(auto_brain), "swarm", "deploy", "legacy autonomy mission", "--cwd",
+                 str(tmp / "ws-legacy"), "--new"], env, install)
+        settings = install / "index" / "borg-settings.json"
+        settings_bytes = settings.read_bytes() if settings.exists() else None
         legacy = sorted((install / "index" / "swarms").glob("*.json"))
         check("representative install seeded (notes, index, history, legacy mission)",
               legacy and (install / "index" / "brain.db").exists(), [p.name for p in legacy])
@@ -153,8 +180,8 @@ def main() -> int:
         check("the rehearsal searches are not vacuous", all(f0["searches"].values()), f0["searches"])
         check("search finds the same top notes without a rebuild", same_hits(f1["searches"], f0["searches"]),
               json.dumps({"before": f0["searches"], "after": f1["searches"]}))
-        listing = json.loads(run([*brain, "swarm", "list"], env, install).stdout)
-        ids = {s["id"] for s in listing["swarms"]}
+        check("every mission keeps its state and verdict", f1["missions"] == f0["missions"], f1["missions"])
+        ids = set(f1["missions"])
         check("the legacy mission is visible to the new Queen",
               {json.loads(b)["id"] for b in legacy_bytes.values()} <= ids, sorted(ids))
         fake = tmp / "drone.py"
@@ -166,6 +193,8 @@ def main() -> int:
                               "--cwd", str(tmp / "ws-new"), "--new"], env_run, install).stdout)
         run([*brain, "swarm", "run", dep["id"]], env_run, install)
         new_sw = json.loads((install / "index" / "swarms" / f"{dep['id']}.json").read_text())
+        check("the operator's settings file is untouched",
+              (settings.read_bytes() if settings.exists() else None) == settings_bytes)
         check("a new mission runs to completion after migration, unverified as nobody reviewed it",
               new_sw.get("lastCheckpoint") == "All waves complete; unverified: no independent review was planned",
               new_sw.get("lastCheckpoint"))
@@ -188,6 +217,7 @@ def main() -> int:
         check("after rollback the same notes and search results",
               f2["noteCount"] == f0["noteCount"] and same_hits(f2["searches"], f0["searches"]),
               json.dumps({"before": f0["searches"], "after": f2["searches"]}))
+        check("after rollback every mission has its earlier state", f2["missions"] == f0["missions"])
         check("legacy mission file preserved byte-for-byte through migration and rollback",
               all((install / "index" / "swarms" / n).read_bytes() == b for n, b in legacy_bytes.items()))
         leftovers = [rel for rel in only_new if (install / rel).exists()]
@@ -205,6 +235,11 @@ def main() -> int:
         shutil.rmtree(tmp, ignore_errors=True)
     report = {"from": a.old, "to": a.new, "checks": checks, "ok": all(c["ok"] for c in checks),
               "searches": searches_by_phase}
+    if a.data:
+        report["checks"] = [{"name": c["name"], "ok": c["ok"]} for c in checks]
+        report["searches"] = {k: sum(map(bool, v.values())) for k, v in searches_by_phase.items()}
+        report["data"] = {"files": len(f0["vault"]), "notes": f0["noteCount"], "missions": len(f0["missions"]),
+                          "queries": len(QUERIES)}
     print(json.dumps(report, indent=2))
     if a.json:
         Path(a.json).write_text(json.dumps(report, indent=2) + "\n")

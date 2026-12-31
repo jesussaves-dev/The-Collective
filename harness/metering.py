@@ -141,6 +141,9 @@ class MeteredProvider(_PromptEstimate):
             time.sleep(0.25)
 
     def complete(self, messages: list, tools: Optional[list] = None):
+        left = self.seconds_left()
+        if left is not None and left <= 0:
+            raise BudgetRefused("time", "drone", "the time of this drone is used up", False)
         size = len(json.dumps([messages, tools or []]).encode("utf-8"))
         prompt = self._estimate(size)
         grant = self._reserve(prompt) if self.brain is not None else None
