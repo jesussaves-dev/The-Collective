@@ -174,10 +174,15 @@ def test_command_output(brain, work):
     for line in ('EVIDENCE: $ test => "3 passed in 0.1s"', 'EVIDENCE: $ => "3 passed in 0.1s"'):
         assert one(brain, line, work, commands=ran)["authentic"] is None
     for line in ('echo "2 warnings; make lint"', 'echo "2 warnings" # ; make lint', 'echo "2 warnings" || make lint',
-                 "echo 2 warnings; make lint", 'make lint; echo "2 warnings"', "cd `echo 2 warnings` && make lint"):
+                 "echo 2 warnings; make lint", 'make lint; echo "2 warnings"', "cd `echo 2 warnings` && make lint",
+                 'make lint | tail -5\necho "2 warnings"', "make lint | tail -n 9 notes.txt", 'make lint | grep "" old.log',
+                 "make lint | head.sh", "timeout --help make lint"):
         r = one(brain, 'EVIDENCE: $ make lint => "2 warnings"', work, commands=[(line, 0, "2 warnings\n")])
         assert r["authentic"] is None, line
     longer = [("cd src && make test 2>&1", 1, "2 failed\n"), ("node -e 'x => 1'", 0, "it is one\n")]
+    for line in ("make test 2>&1 | tail -20", "CI=1 timeout 60 make test | grep -i 'failed'"):
+        r = one(brain, 'EVIDENCE: $ make test => "2 failed"', work, commands=[(line, 0, "2 failed\n")])
+        assert r["authentic"] is True and "exit" not in r, line
     part = one(brain, 'EVIDENCE: $ make test => "2 failed"', work, commands=longer)
     assert part["authentic"] is True and part["exit"] == 1 and "longer command" in part["why"]
     assert one(brain, 'EVIDENCE: $ node -e \'x => 1\' => "it is one"', work, commands=longer)["authentic"] is True
@@ -324,9 +329,10 @@ def test_a_receipt_from_elsewhere_opens_nothing_private(brain, work, tmp_path, m
         assert brain._recheck_receipt({**r, "root": root, "file": file})[0] == "unchecked"
     git(home / ".config/app", "init", "-q")
     assert brain._recheck_receipt({**r, "root": str(home / ".config/app"), "file": "notes.txt"})[0] == "unchecked"
-    (home / "secrets").mkdir()
-    (home / "secrets/prod.txt").write_text("private words of someone\n")
-    assert brain._recheck_receipt({**r, "root": str(home / "secrets"), "file": "prod.txt"})[0] == "unchecked"
+    (home / "secrets/prod").mkdir(parents=True)
+    (home / "secrets/prod/db.txt").write_text("private words of someone\n")
+    for root, file in (("secrets", "prod/db.txt"), ("secrets/prod", "db.txt")):
+        assert brain._recheck_receipt({**r, "root": str(home / root), "file": file})[0] == "unchecked"
     # A worktree may lie in a hidden directory; its `.git` is a file.
     shutil.rmtree(home / ".config/app/.git")
     (home / ".config/app/.git").write_text("gitdir: elsewhere\n")
@@ -369,8 +375,10 @@ def test_properties_closed_in_another_way_are_not_edited(brain):
 def test_every_evidence_number_a_reviewer_names_counts(brain):
     sw = {"waves": [{"tasks": [{"id": "T1"}, {"id": "T2"}]}]}
     review = {"status": "done", "result": "UNSUPPORTED: T1#1, #2 and T2#1: they show the limit, not its use\nUNSUPPORTED: T1#3 weak"}
-    ranges = {"status": "done", "result": "UNSUPPORTED: T1#1, 2: no\nUNSUPPORTED: T2#1-3 no\nUNSUPPORTED: T1#5, 3 tests are missing"}
-    assert set(brain._unsupported(sw, ranges)) == {("T1", 1), ("T1", 2), ("T2", 1), ("T2", 2), ("T2", 3), ("T1", 5)}
+    ranges = {"status": "done", "result": "UNSUPPORTED: T1#1, 2: no\nUNSUPPORTED: T2#1-3 no\nUNSUPPORTED: T1#5, 3 tests are missing"
+              "\nUNSUPPORTED: T1#7 - 1 test is skipped\nUNSUPPORTED: T1#9-8 no"}
+    assert set(brain._unsupported(sw, ranges)) == {("T1", 1), ("T1", 2), ("T2", 1), ("T2", 2), ("T2", 3), ("T1", 5),
+                                                   ("T1", 7), ("T1", 9)}
     got = brain._unsupported(sw, review)
     assert set(got) == {("T1", 1), ("T1", 2), ("T2", 1), ("T1", 3)} and got["T1", 3] == "weak"
 

@@ -2393,13 +2393,14 @@ def _check_command(r, commands):
     # Run by a shell line that does more, where nothing else can have printed
     # the words: after `cd x &&`, before `2>&1` or a pipe that shows less.
     word = r"[^\s;&|#<>\"'`$()]+"
-    part = re.compile(rf"(?:(?:cd|export) {word}\s*(?:&&|;)\s*)*(?:\w+=(?:{word})?\s+)*(?:time\s+|timeout {word}\s+)?"
-                      + re.escape(r["command"])
-                      + r"(?:\s*2>&1)?(?:\s*\|\s*(?:tail|head|grep)\b[^;&|`$()<>]*)*(?:\s*\|\|\s*true)?")
+    less = rf"(?:(?:tail|head)(?: -n)?(?: -?\d+)?|grep(?: -[inEFvwc]+)*(?: {word}| '[^']*'| \"[^\"`$]*\"))"
+    part = re.compile(rf"(?:(?:cd|export) {word}\s*(?:&&|;)\s*)*(?:\w+=(?:{word})?\s+)*(?:time\s+|timeout \d+\w?\s+)?"
+                      + re.escape(r["command"]) + rf"(?:\s*2>&1)?(?:\s*\|\s*{less})*(?:\s*\|\|\s*true)?")
     ran, longer, others = [], [], []
     for command, code, output in reversed(commands):
         flat = " ".join(command.split())
-        (ran if flat == r["command"] else longer if part.fullmatch(flat) else others).append((flat, code, output))
+        alone = "\n" not in command.strip() and part.fullmatch(flat)
+        (ran if flat == r["command"] else longer if alone else others).append((flat, code, output))
     unsure = None
     for flat, code, output in [*ran, *longer, *others]:
         ok, _line, why = _find_quote(_Quotable(output.encode("utf-8", "replace")), r["quote"])
@@ -2613,10 +2614,11 @@ def _open_to_recheck(root, real):
     home = Path(os.path.realpath(Path.home()))
     if root == home or root in home.parents or not real.is_relative_to(root):
         return False
+    shown = real.relative_to(home) if real.is_relative_to(home) else real
     hidden = root.is_relative_to(home) and any(p.startswith(".") for p in root.relative_to(home).parts)
     if hidden and not (root / ".git").is_file():  # a worktree may lie in a hidden directory
         return False
-    return not _CREDENTIAL_NAME.search(f"{root.name}/{real.relative_to(root).as_posix()}")
+    return not _CREDENTIAL_NAME.search(shown.as_posix())
 
 
 def _still_holds(r):
@@ -7052,7 +7054,7 @@ def _queen_unreviewed(waves):
 
 
 _UNSUPPORTED = _lazy_re(r"[\s*_#`-]{0,12}UNSUPPORTED\s{0,4}:[\s*_`]{0,8}(?=[\w.-]{1,120}#\d)", re.I)
-_RECEIPT_REF = _lazy_re(r"(?:([\w.-]{0,120})#|(?=\d{1,4}\s?(?:[,:;)]|$)))(\d{1,4})\b(?:\s?[-\u2013]\s?#?(\d{1,4})\b)?"
+_RECEIPT_REF = _lazy_re(r"(?:([\w.-]{0,120})#|(?=\d{1,4}\s?(?:[,:;)]|$)))(\d{1,4})\b(?:[-\u2013]#?(\d{1,4})\b)?"
                         r"[^\w#]{0,8}(?:(?:and|or)[^\w#]{1,4}(?=[\w.-]{0,120}#\d|\d{1,4}\s?(?:[,:;)]|$)))?")
 
 
@@ -7080,7 +7082,8 @@ def _unsupported(sw, task):
         named, last, at = [], "", m.end() if m else 0
         while m and (ref := _RECEIPT_REF.match(line, at)):  # `T1#1, #2 and T2#1-3: why`
             last, at, first = ref[1] or last, ref.end(), int(ref[2])
-            named.extend((last, n) for n in range(first, min(int(ref[3] or first), first + _RECEIPTS_MAX) + 1))
+            to = min(max(first, int(ref[3] or first)), first + _RECEIPTS_MAX)
+            named.extend((last, n) for n in range(first, to + 1))
         out.update({key: line[at:].strip()[:200] for key in named if key[0] in ids})
     return out
 
