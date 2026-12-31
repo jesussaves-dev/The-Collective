@@ -49,7 +49,7 @@ from typing import Optional
 
 from . import router
 from . import sandbox
-from .agent import AgentError, StepBudgetExhausted, run_agent
+from .agent import AgentError, InvalidReport, StepBudgetExhausted, run_agent
 from .memory import SharedMemoryClient, load_brain_module, register_collective_tools, resolve_memory_paths
 from .metering import BudgetRefused, MeteredProvider, billing_name
 from .provider import ProviderConfigError, ProviderError
@@ -87,7 +87,8 @@ def limits_text(steps: int, timeout_seconds: Optional[float], tokens: Optional[i
     if timeout_seconds:
         parts.append(f"{int(timeout_seconds)} s in total, commands included")
     if tokens:
-        parts.append(f"{tokens} tokens; every call resends the whole conversation, so read narrow ranges")
+        parts.append(f"{tokens} tokens; every call resends the whole conversation, so ask for everything "
+                     "you need next in one message (several tool calls) and read narrow ranges; long results are cut")
     return ("\nYour limits: " + "; ".join(parts) + ". Search before you read, answer the question you were given, and "
             "report before a limit stops you: a partial report with its gaps named is useful, no report is a failure.")
 
@@ -261,7 +262,14 @@ def register_drone_tools(registry: ToolRegistry, ctx: DroneContext) -> None:
         if any(_in_private_key(lines)[offset:offset + limit]):
             return f"[contents of {path} withheld: part of a private key]"
         chunk = "\n".join(f"{i + 1}: {line}" for i, line in enumerate(lines[offset:offset + limit], start=offset))
-        cut = f"\n[cut at {cap} characters; read a smaller range]" if len(chunk) > cap else ""
+        cut = ""
+        if len(chunk) > cap:
+            whole = chunk.rfind("\n", 0, cap + 1)  # end with a whole line, and say where to go on
+            if whole > 0:
+                chunk = chunk[:whole]
+                cut = f"\n[cut to save tokens; continue with offset={offset + chunk.count(chr(10)) + 1}]"
+            else:
+                cut = f"\n[cut at {cap} characters]"
         return ctx.scrub(chunk[:cap], f"contents of {path}") + cut + (
             f"\n[{len(lines) - offset - limit} more lines]" if len(lines) > offset + limit else "") + partial
 
@@ -341,7 +349,7 @@ def register_drone_tools(registry: ToolRegistry, ctx: DroneContext) -> None:
         out = ctx.scrub(out, "command output")  # before the cut, which could split a credential
         if len(out) > cap:
             out = out[: cap // 2] + "\n[... truncated ...]\n" + out[-(cap // 2):]
-        return json.dumps({"exit": proc.returncode, "output": out})
+        return json.dumps({"exit": proc.returncode, "output": out}, ensure_ascii=False)
 
     tool("list_dir", "List a directory inside the workspace.",
          {"path": {"type": "string"}}, [], list_dir)
@@ -386,6 +394,29 @@ def register_drone_tools(registry: ToolRegistry, ctx: DroneContext) -> None:
     tool("replace_in_file", "Replace one exact, unique snippet in a file.",
          {"path": {"type": "string"}, "old": {"type": "string"}, "new": {"type": "string"}},
          ["path", "old", "new"], replace_in_file)
+
+
+class DroneRegistry(ToolRegistry):
+    """Holds every tool result to the drone's token budget, whichever tool
+    made it, and tells the meter what went into the conversation."""
+
+    def __init__(self, ctx: DroneContext):
+        super().__init__()
+        self.ctx = ctx
+
+    def drop(self, *names: str) -> None:
+        for name in names:
+            self._tools.pop(name, None)
+
+    def dispatch(self, name, args) -> str:
+        cap = self.ctx.output_limit(MAX_READ)
+        out = super().dispatch(name, args)
+        if len(out) > cap * 5 // 4 + 200:  # room for JSON escapes and a tool's own notes
+            whole = out.rfind("\n", 0, cap)
+            out = out[:whole if whole > cap // 2 else cap] + "\n[cut to save tokens; narrow the request]"
+        if self.ctx.meter:
+            self.ctx.meter.note_output(out)
+        return out
 
 
 def usage_from_events(events) -> dict:
@@ -501,13 +532,15 @@ def run_drone(prompt_text: str, role: str, cwd: Path, *, store: Optional[Path] =
     # Both must agree, checked again now: the operator may have withdrawn it.
     if settings.get("allowHarnessSource") is True and "harness" in (record.get("sources") or []):
         ctx.source = HarnessSource(brain)
-    registry = ToolRegistry()
+    registry = DroneRegistry(ctx)
     register_drone_tools(registry, ctx)
     if vault.is_dir():
         try:
             register_collective_tools(registry, SharedMemoryClient(root=mem_root, vault=ex_vault, db=ex_db))
         except Exception:  # memory is optional for a drone; file tools still work
             pass
+        if not ctx.writer:  # read only; and every specification is resent with every call
+            registry.drop("collective_capture", "collective_checkpoint")
     if provider is None:
         try:
             provider, label = select_provider(role, transport=transport)
@@ -550,12 +583,14 @@ def run_drone(prompt_text: str, role: str, cwd: Path, *, store: Optional[Path] =
     try:
         final = run_agent(sess, sid, prompt_text, metered, registry, max_steps=steps, log=lambda _m: None,
                           cancel_event=ctx.cancel, system_prompt=system_prompt(role, str(ctx.cwd), extra),
-                          wrap_up_fn=metered.wrap_up)
+                          wrap_up_fn=metered.wrap_up, report_check=brain.unresolved_tool_call)
         if not (final or "").strip():
             final, status = partial("the model returned an empty report"), EXIT_FAILED
     except StepBudgetExhausted as exc:
         final = partial(f"step budget exhausted ({exc.steps_used}/{exc.max_steps})")
         status = EXIT_FAILED
+    except InvalidReport as exc:
+        final, status = partial(str(exc)), EXIT_FAILED
     except BudgetRefused as exc:
         final, status = partial(str(exc)), EXIT_FAILED
         if exc.kind == "stopped":

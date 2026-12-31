@@ -35,6 +35,8 @@ def decide(request):
             {"name": "Recon", "tasks": [{"id": "g1", "role": "gatherer", "title": "list files"}]},
             {"name": "Build", "tasks": [{"id": "b1", "role": "builder", "title": "WRITE hello.txt"}]}],
             "start": True})
+    if "VERDICT: PASS" in user and "read_file" in tools:  # its brief quotes the work it reviews
+        return _call("read_file", {"path": "hello.txt"})
     if "WRITE" in user and "write_file" in tools:
         return _call("write_file", {"path": "hello.txt", "content": "assimilated\n"})
     if "PUSH" in user and "run_command" in tools:

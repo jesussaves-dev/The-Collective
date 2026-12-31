@@ -24,6 +24,9 @@ from .provider import DEFAULT_BASE_URL, ProviderError
 
 MAX_COMPLETION = 8192
 REPORT_TOKENS = 1536        # kept free for the final report
+STEP_TOKENS = 512           # what a model writes to call its next tools
+PLANNED_CALLS = 4           # calls one round of tool results must leave affordable
+MIN_OUTPUT = 1500           # characters of results one round always gets
 WAIT_FOR_ROOM = 30.0        # seconds to wait for calls of other drones to settle
 
 
@@ -80,6 +83,9 @@ class MeteredProvider(_PromptEstimate):
         self.left: Optional[int] = None      # tokens this drone may still use
         self.budget: Optional[int] = None
         self._slowest = 0.0
+        self._written = 0                    # tokens of the last answer, resent from now on
+        self._results = 0                    # bytes of tool results since the last call
+        self._open_calls = 1                 # tool calls of the last answer still to run
 
     def __getattr__(self, name):
         return getattr(self.provider, name)
@@ -94,15 +100,33 @@ class MeteredProvider(_PromptEstimate):
         left = self.seconds_left()
         if left is not None and left < max(self.timeout_seconds * 0.25, self._slowest * 1.5 + 5):
             return f"about {max(0, int(left))} s remain before this drone is stopped"
-        if self.left is not None and self._last_prompt and self.left < 2 * self._last_prompt + 2 * REPORT_TOKENS:
+        # One more round of tools costs this call and, with its results, the
+        # report call after it: both resend the whole conversation.
+        if self.left is not None and self._last_prompt and self.left < (
+                2 * self._next_prompt() + 2 * STEP_TOKENS + MIN_OUTPUT // 3 + REPORT_TOKENS):
             return f"about {self.left} tokens of this drone's budget remain"
         return None
 
+    def _next_prompt(self) -> int:
+        return self._last_prompt + self._written + self._results // 3
+
     def tool_output_chars(self, default: int) -> int:
-        """Largest tool output that still leaves room to report on it."""
+        """Largest output for the next tool call. A result is paid for again
+        by every later call, so what one round of calls may return is sized
+        for PLANNED_CALLS more of them that each return as much, and is shared
+        by the calls of the round."""
         if self.left is None:
             return default
-        return max(1500, min(default, self.left - 2 * self._last_prompt - REPORT_TOKENS))
+        k = PLANNED_CALLS
+        base = self._last_prompt + self._written + STEP_TOKENS
+        round_tokens = (self.left - REPORT_TOKENS - k * base) / (k * (k + 1) / 2)
+        room = max(MIN_OUTPUT, int(3 * round_tokens)) - self._results
+        return min(default, max(MIN_OUTPUT // 5, room // max(1, self._open_calls)))
+
+    def note_output(self, text: str) -> None:
+        """A tool result went into the conversation."""
+        self._results += len(text.encode("utf-8", "replace"))
+        self._open_calls = max(1, self._open_calls - 1)
 
     def _reserve(self, prompt: int) -> dict:
         """Room held by other drones' calls is worth waiting for, and never a
@@ -139,6 +163,8 @@ class MeteredProvider(_PromptEstimate):
         p, c, cost, model = _figures(response)
         if p is not None:
             self._last_prompt, self._last_bytes = p, size
+        self._written, self._results = c or 0, 0
+        self._open_calls = max(1, len(_normalize_response(response)[1]))
         if grant:
             if p is not None or c is not None:
                 # A figure the provider left out counts at its reserved size.

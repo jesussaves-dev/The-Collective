@@ -44,7 +44,9 @@ paths yourself first (inspect_source, memory tools) and put them in the task.
 - Pick roles deliberately: gatherer (find), analyst (design), builder/mechanic (change), \
 auditor (independent review), sentinel (security review). Task text is \
 self-contained and short (under about 1500 characters): question or change, paths, \
-what to return, acceptance check. Point to files instead of quoting them.
+what to return. Put what the report must show in "acceptance" (short checkable \
+statements): reviewers get the question, these criteria, the report and its cited \
+evidence automatically. With several reviewers give each its own tasks in "reviews". Point to files instead of quoting them.
 - To find out why a mission failed, use inspect_mission before redeploying. Do not \
 repeat a failed task unchanged: make it smaller or fix the cause.
 - A mission with a review ends verified, rejected or unverified. Report that word. \
@@ -151,7 +153,7 @@ class MissionHub:
                 for t in w.get("tasks") or []:
                     tasks.append({k: t.get(k) for k in (
                         "id", "role", "title", "status", "attempts", "note", "model", "executor",
-                        "usage", "result", "requiresApproval", "approvalReasons", "approved",
+                        "usage", "result", "acceptance", "reviews", "requiresApproval", "approvalReasons", "approved",
                         "approvedConsumed", "approvedBy", "rejected", "held", "startedAt", "finishedAt",
                         "ownerSession") if t.get(k) is not None})
                 waves.append({"index": w.get("index"), "name": w.get("name"), "tasks": tasks})
@@ -474,7 +476,11 @@ def register_mission_tools(registry: Any, hub: MissionHub) -> None:
         "id": {"type": "string"}, "role": {"type": "string",
                                            "enum": ["gatherer", "analyst", "builder", "mechanic", "auditor", "sentinel"]},
         "title": {"type": "string"}, "prompt": {"type": "string"},
-        "files": {"type": "array", "items": {"type": "string"}}}, "required": ["role", "title"]}
+        "files": {"type": "array", "items": {"type": "string"}},
+        "acceptance": {"type": "array", "items": {"type": "string"}, "description": "what the report must show"},
+        "reviews": {"type": "array", "items": {"type": "string"},
+                    "description": "auditor/sentinel only: ids of the tasks it reviews (default: all)"}},
+        "required": ["role", "title"]}
     registry.register("mission_deploy",
                       "Deploy (and by default start) a drone mission for multi-step work. Waves run in order; "
                       "tasks in a wave run in parallel (max 4). End with an independent auditor.",

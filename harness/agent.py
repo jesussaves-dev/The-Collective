@@ -37,6 +37,10 @@ class StepBudgetExhausted(AgentError):
         self.max_steps = max_steps
 
 
+class InvalidReport(AgentError):
+    """The final message is not a report (``report_check``), twice."""
+
+
 def _event_content(event: dict) -> str:
     content = event.get("content")
     if content is None:
@@ -578,6 +582,7 @@ def run_agent(
     on_progress: Optional[Callable[[dict], None]] = None,
     system_prompt: Optional[str] = None,
     wrap_up_fn: Optional[Callable[[], Optional[str]]] = None,
+    report_check: Optional[Callable[[str], Optional[str]]] = None,
 ) -> str:
     """Run one user turn to completion; return the final assistant text.
 
@@ -602,6 +607,9 @@ def run_agent(
     ``wrap_up_fn`` (optional) is asked before every provider call; once
     it returns a reason (time or tokens running out), the turn enters
     the same tools-disabled final-report phase early.
+    ``report_check`` (optional) judges the final text: a reason means it
+    is no report. The model is told so once; the second time
+    :class:`InvalidReport` is raised instead of returning the text.
     ``on_progress`` (optional) receives
     ``{"step", "max_steps", "phase"}`` dicts (start/provider/reserve/
     checkpoint/done) for live budget display.
@@ -640,6 +648,7 @@ def run_agent(
             verify_context_fn=verify_context_fn, append_user=append_user,
             reserve_steps=reserve_steps, on_progress=on_progress,
             system_prompt=system_prompt, wrap_up_fn=wrap_up_fn,
+            report_check=report_check,
         )
 
     lock_fn = getattr(store, "turn_lock", None)
@@ -750,6 +759,7 @@ def _run_agent_turn(
     on_progress: Optional[Callable[[dict], None]] = None,
     system_prompt: Optional[str] = None,
     wrap_up_fn: Optional[Callable[[], Optional[str]]] = None,
+    report_check: Optional[Callable[[str], Optional[str]]] = None,
 ) -> str:
     """Turn body; see ``run_agent`` for the public contract."""
     if max_steps < 1:
@@ -861,6 +871,7 @@ def _run_agent_turn(
             )
     progress(0, "start")
     wrap_reason: Optional[str] = None
+    corrected = False
 
     for step in range(1, max_steps + 1):
         if _is_cancelled(cancel_event):
@@ -887,8 +898,8 @@ def _run_agent_turn(
                    f"Step budget reserve: {max_steps - step + 1} provider call(s) remain")
             messages = messages + [{"role": "system", "content": (
                 f"{why} and tools are disabled. Produce your "
-                "final report now: completed work, evidence found, "
-                "and anything still outstanding."
+                "final report now, in plain text without tool calls: completed "
+                "work, evidence found, and anything still outstanding."
             )}]
             specs = []
         else:
@@ -912,6 +923,17 @@ def _run_agent_turn(
             if telemetry is not None:
                 final_event["telemetry"] = telemetry
             store.append(session_id, final_event)
+            wrong = report_check(text) if report_check is not None else None
+            if wrong:
+                emit(f"step={step} final message refused: {wrong}")
+                if corrected or step == max_steps:
+                    raise InvalidReport(f"the final message was not a report: {wrong}")
+                corrected = True
+                store.append(session_id, {"type": "correction", "role": "system", "content": (
+                    f"Your last message was not accepted as a report: {wrong}. Nothing in it was executed. "
+                    "Write the report in plain text from what you have already seen, and state what you "
+                    "could not check. Put code or markup you quote in backticks.")})
+                continue
             emit(f"step={step} done")
             progress(step, "done")
             return text

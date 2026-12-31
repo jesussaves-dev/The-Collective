@@ -112,7 +112,7 @@ AUTO_SESSION_ID_RE = re.compile(r"chat-\d{8}-\d{6}-[0-9a-f]{12}")
 
 EVENT_TYPES = frozenset(
     {"user", "assistant", "tool_result", "compaction", "compaction_marker",
-     "tool_error", "recall", "context", "usage", "error", "checkpoint"}
+     "tool_error", "correction", "recall", "context", "usage", "error", "checkpoint"}
 )
 
 PathLike = Union[str, Path]
