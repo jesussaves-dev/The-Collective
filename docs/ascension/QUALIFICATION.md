@@ -135,6 +135,16 @@ Drift, `bench_evidence.py`, five runs over the history of three local repositori
   regression test; the last review, of `f8cb381`, is READY.
 - Not run: a comparison with a single agent at equal token use, which needs real models.
 
+First live run, December 31, real models on a throwaway root and a synthetic workspace:
+
+- Internet: `internet.check` read a web page, a documentation page and a GitHub file, and searched GitHub, arXiv, Wikipedia and a
+  local SearXNG server; 7 of 7. The switch itself refused a caller without a terminal. No model has used the web tools yet.
+- One mission, three questions and an auditor: `verified` in 91 seconds with 96,826 of 100,000 tokens, half of them the auditor's.
+  The answers were right. Of 52 quotations 34 were confirmed, none called false, and 18 had no verdict, mostly several quotations
+  in one line or a command that ran inside a longer one.
+- A question whose answer is not in the files was reported as such and labelled `ANSWERED`, which the rule allows for "the answer
+  is no". The task had asked for exactly that, so this run does not show how a model labels a real obstacle.
+
 Limits of the evidence check:
 
 - It shows that words are in a file or an output, not that they support the claim. That stays with the reviewer.
