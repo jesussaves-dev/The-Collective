@@ -487,8 +487,13 @@ def run_drone(prompt_text: str, role: str, cwd: Path, *, store: Optional[Path] =
         except Exception:  # settings are advisory; "auto" is the safe default
             sandbox_setting = None
         record = (brain._load_swarm(Path(store), swarm) if swarm else None) or {}
+    protected = [vault, db.parent]
+    if store:  # settings and budget grants lie beside the store
+        beside, ws = Path(store).resolve().parent, Path(cwd).resolve()
+        protected += [beside / "borg-settings.json", beside / "budget-grants.jsonl"] \
+            if beside == ws or beside in ws.parents else [beside]
     ctx = DroneContext(brain, Path(cwd), role, Path(store) if store else None, swarm,
-                       protected_roots=[vault, db.parent], task=task, sandbox_setting=sandbox_setting)
+                       protected_roots=protected, task=task, sandbox_setting=sandbox_setting)
     # Both must agree, checked again now: the operator may have withdrawn it.
     if settings.get("allowHarnessSource") is True and "harness" in (record.get("sources") or []):
         ctx.source = HarnessSource(brain)

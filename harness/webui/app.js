@@ -921,6 +921,11 @@ function renderLimits() {
         queenPoolText(STATE.telemetry.global_limits)]);
     }
     if ("totalTokens" in gu) rows.push(["Drones + Queen today", fmtNum(gu.totalTokens) + " tok", "dim"]);
+    for (const g of gu.grants || []) {
+      rows.push(["Budget extension " + g.id,
+        [g.tokens != null ? "+" + fmtNum(g.tokens) + " tok" : "", g.usd != null ? "+" + fmtUsd(g.usd) : ""].filter(Boolean).join(" / "),
+        "amber", (g.mission || (g.pool === "queen" ? "Queen" : "all drones")) + " until " + g.until.slice(0, 16) + " UTC"]);
+    }
   }
   for (const [k, v, cls, sub] of rows) box.appendChild(kv(k, v === undefined || v === null ? "—" : String(v), cls, sub));
   $("#deploy-limits").textContent = "Ceilings: ≤ " + st.maxDispatches + " dispatches, ≤ " + st.maxConcurrency +

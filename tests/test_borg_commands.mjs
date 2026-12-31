@@ -1139,6 +1139,46 @@ test('every drone tool is classified: other command runners refused, every path 
     await allowed('collective_capture', { source: 'log: see https://example.invalid/build.log', path: undefined });
     await allowed('fetch', { url: 'https://example.invalid/docs' });
     await allowed('ast_edit', { path: 'src/ok.ts', edits: [] });
+    // One slash makes an internal URL too; other spaces are other names.
+    await blocked('grep', { pattern: 'x', path: 'history:/Main' });
+    await blocked('read', { path: 'vault:/Collective/x.md' });
+    await blocked('write', { path: `vault:${cwd}/x`, content: 'x' });
+    await blocked('read', { path: 'a\u00a0b' });
+    // Budget extensions are a human act: for drones, and for a session with no mission.
+    await blocked('write', { path: join(t.indexDir, 'budget-grants.jsonl'), content: '{}' });
+    const idle = t.makeCtx({ sessionId: 'idle' });
+    const main = async (toolName, input) => (await t.emit('tool_call', { toolCallId: `m-${Math.random()}`, toolName, input }, idle))?.block;
+    assert.equal(await main('write', { path: join(t.indexDir, 'budget-grants.jsonl'), content: '{}' }), true);
+    assert.equal(await main('edit', { input: `@@:open ${t.indexDir}/budget-grants.jsonl\n@@:find\na` }), true);
+    assert.equal(await main('write', { path: 'docs/x.md', content: 'see budget-grants.jsonl' }), undefined);
+    // Ordinary names and texts are not paths of their own.
+    await allowed('glob', { path: '{src,test}/**/*.ts' });
+    await allowed('write', { path: 'app/(auth)/page.tsx', content: 'x' });
+    await allowed('write', { path: 'app/(..)photo/page.tsx', content: 'x' });
+    await allowed('ast_edit', { path: 'src/ok.ts', ops: [{ pat: 'log($$$ARGS)', out: 'info($$$ARGS)' }] });
+    await allowed('grep', { pattern: '// TODO', path: 'src' });
+    await allowed('read', { path: 'skill://x/ref.md:5-16' });
+    await allowed('read', { path: 'local://dir/notes.md' });
+    await blocked('read', { path: 'local://../notes.md' });
+    // The Collective's data inside the workspace stays hidden, also from searches above it.
+    const subR = t.makeCtx({ cwd: t.root, agent: { kind: 'subagent', name: 'task' } });
+    const inRoot = async (toolName, input) => (await t.emit('tool_call', { toolCallId: `r-${Math.random()}`, toolName, input }, subR))?.block;
+    assert.equal(await inRoot('read', { path: 'vault/x.md' }), true);
+    assert.equal(await inRoot('read', { path: 'index/brain.db:t' }), true);
+    assert.equal(await inRoot('grep', { pattern: 'x' }), true);
+    assert.equal(await inRoot('grep', { pattern: 'x', path: '.' }), true);
+    assert.equal(await inRoot('ast_edit', { paths: ['.'], ops: [] }), true);
+    assert.equal(await inRoot('ast_edit', { paths: ['ind?x/borg-settings.json'], ops: [] }), true);
+    assert.equal(await inRoot('ast_edit', { paths: ['src'], ops: [] }), undefined);
+    assert.equal(await inRoot('grep', { pattern: 'x', path: 'src' }), undefined);
+    assert.equal(await inRoot('read', { path: 'src/a.txt' }), undefined);
+    // The host may open another file than the one named: checked afterwards.
+    const result = details => t.emit('tool_result', { toolCallId: 'q', toolName: 'read', details, content: [{ type: 'text', text: 'KEY' }] }, sub);
+    symlinkSync(join(home, '.ssh'), join(cwd, 'qq7'));
+    const hidden = await result({ resolvedPath: join(cwd, 'qq7', 'id') });
+    assert.equal(hidden.isError, true);
+    assert.doesNotMatch(JSON.stringify(hidden), /KEY/);
+    assert.equal(await result({ resolvedPath: join(cwd, 'src', 'a.txt') }), undefined);
     // Verification round: more routes.
     await blocked('browser', { action: 'evaluate', expression: '1' });
     await blocked('notebook', { action: 'execute', cell: 'import os' });

@@ -138,6 +138,22 @@ next call is refused with the reason; missions go on. `global_usage` shows
 both pools and their sum (`totalTokens`). An OMP session acting as the Queen, and
 OMP's own `task` agents, are accounted for by OMP and not in this ledger.
 
+**Budget extensions.** A daily limit can be extended once, by a person:
+`brain swarm extend --tokens N --reason TEXT` asks for the number to be typed
+in an interactive terminal. It is not a tool of the Queen or of drones, and
+Sentinel refuses them the command and the file. Each extension is a row in
+`index/budget-grants.jsonl` with time, amount, reason, who gave it and the
+usage at that moment; the settings and the usage ledger do not change.
+
+- For all drones, or with `--pool queen` for the Queen's chat: N more than was
+  used so far (or than the limit, if that is not reached), until 00:00 UTC.
+- With `--mission ID`: an allowance of its own for that mission, for
+  `--hours` (24). It does not draw on the daily limit nor count against it.
+  Its usage is still in the ledger and in the day's totals, and the
+  mission's own limits still apply. Deploy first, extend, then run.
+
+`--revoke ID` ends one. Rows that do not parse grant nothing.
+
 Money is never guessed silently: `costUsd` is what a provider reported,
 `estimatedCostUsd` comes from `tokenPrices`, `subscriptionTokens` were
 covered by a flat plan, and `unknownCostTokens` have no known cost. A cost

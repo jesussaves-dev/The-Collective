@@ -108,7 +108,8 @@ restores the old code's view exactly. It never reads your real install.
 
 New settings after migration (all optional): `globalMaxCostUsdPerDay`,
 `globalMaxTokensPerDay`, `queenMaxCostUsdPerDay`, `queenMaxTokensPerDay`, `allowUnmeteredDrones`, `autoResumeMissions`,
-`allowHarnessSource`, `subscriptionProviders`, `tokenPrices` (see ARCHITECTURE.md). `brain swarm recover [--run]` lists or continues
+`allowHarnessSource`, `subscriptionProviders`, `tokenPrices` (see ARCHITECTURE.md). `brain swarm extend` allows more
+than a daily limit once (a person, in a terminal). `brain swarm recover [--run]` lists or continues
 missions whose runner ended.
 
 ## Rollback

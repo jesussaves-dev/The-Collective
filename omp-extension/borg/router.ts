@@ -1284,7 +1284,7 @@ export const SELF_GRANT_LABEL = "approval self-grant (human only)";
 // Approving is a human act; mission control (deploy/run/dispatch/stop/
 // resume/reject/cancel) from inside a session shell would let a drone steer
 // its own mission or start a competing Queen, so it is human-only too.
-const SELF_GRANT_RE = /\bswarm\s+(?:approve|reject|resume|recover|deploy|run|dispatch|stop|cancel)\b|\bdrones?\s+approve\b|\/drones\s+(?:approve|reject|resume|stop|cancel|retry)\b|\bswarm\s+\$|\bbrain\b[^|;&\n]*\bswarm\s+[^\s|;&]*[`$*?[{]|\bxargs\b[^|;&\n]*\bswarm\b/i;
+const SELF_GRANT_RE = /\bswarm\s+(?:approve|reject|resume|recover|deploy|run|dispatch|stop|cancel|extend)\b|\bbudget-grants\b|\bdrones?\s+approve\b|\/drones\s+(?:approve|reject|resume|stop|cancel|retry)\b|\bswarm\s+\$|\bbrain\b[^|;&\n]*\bswarm\s+[^\s|;&]*[`$*?[{]|\bxargs\b[^|;&\n]*\bswarm\b/i;
 /** Mission control in a command, also when quoting hides the verb. Mirrors brain.py _s_self_grant. */
 function selfGrant(text: string): boolean {
   return SELF_GRANT_RE.test(text) || SELF_GRANT_RE.test(text.replace(/["'\\]/g, ""));
@@ -1635,8 +1635,11 @@ export function dronePathCandidates(path: string): string[] | null {
     if (cuts.length > 40) return null;
     for (let i = 0; i < cuts.length; i++) for (let j = i + 1; j < cuts.length; j++) {
       const piece = f.slice(cuts[i] + 1, cuts[j]);
-      // What follows a character class continues that name: `[slug]/page.tsx`.
-      if (piece && !(piece.startsWith("/") && f[cuts[i]] === "]")) out.add(piece);
+      // What follows a closing bracket continues that name: `[slug]/page.tsx`,
+      // `(auth)/page.tsx`, `{a,b}/x.ts` (its expansions are checked whole).
+      if (!piece || (piece.startsWith("/") && /[\])}]/.test(f[cuts[i]] ?? ""))) continue;
+      if (piece === ".." && f[cuts[i]] === "(" && f[cuts[j]] === ")") continue; // `(..)photo`, a route name
+      out.add(piece);
     }
   }
   return [...out];
@@ -1651,7 +1654,10 @@ export function droneGlobBase(path: string): string {
 /** A path the host may expand in ways the boundary cannot see. */
 export function droneOpaquePath(p: string): string | null {
   if (p.startsWith("~")) return "use a plain path, not ~";
-  if (/[a-z][a-z0-9+.-]*:\/\//i.test(p) || /^file:/i.test(p)) return "use a plain path, not a URL";
+  // One slash is enough: hosts take `vault:/x` for `vault://x`.
+  if (/[a-z][a-z0-9+.-]*:\//i.test(p) || /^file:/i.test(p)) return "use a plain path, not a URL";
+  // Hosts may read these as a plain space, which is another name.
+  if (/[\u0085\u00a0\u1680\u2000-\u200b\u2028\u2029\u202f\u205f\u3000\ufeff]/.test(p)) return "use plain spaces in paths";
   if (/\\|\$\{|\$[A-Z_]{2,}/.test(p)) return "use a plain path without escapes or variables";
   if (p.includes("\0")) return "path must not contain NUL";
   return null;
@@ -1660,8 +1666,9 @@ export function droneOpaquePath(p: string): string | null {
 /** Why a drone may not read `path` (null when it may): the operator's home
  * outside the workspace, process environments, and the Collective's own
  * store, index and vault are as invisible to the file tools as they are to
- * the sandboxed shell. */
-export function droneReadRefusal(path: string, cwd: string, hiddenRoots: readonly string[]): string | null {
+ * the sandboxed shell, inside the workspace too. `search`: the tool walks
+ * down from `path`. */
+export function droneReadRefusal(path: string, cwd: string, hiddenRoots: readonly string[], search = false): string | null {
   const norm = (p: string) => {
     const parts: string[] = [];
     for (const seg of p.split("/")) {
@@ -1673,7 +1680,14 @@ export function droneReadRefusal(path: string, cwd: string, hiddenRoots: readonl
   };
   const root = norm(cwd);
   const abs = norm(path.startsWith("/") ? path : `${root}/${path}`);
-  if (abs === root || abs.startsWith(`${root}/`)) return null;
+  if (abs === root || abs.startsWith(root === "/" ? "/" : `${root}/`)) {
+    for (const h of hiddenRoots.map(norm)) {
+      if (h === root || !h.startsWith(root === "/" ? "/" : `${root}/`)) continue; // only those below the workspace
+      if (abs === h || abs.startsWith(`${h}/`)) return `drones cannot read ${h}`;
+      if (search && h.startsWith(abs === "/" ? "/" : `${abs}/`)) return `a search from ${abs} would enter ${h}: name the directories to search`;
+    }
+    return null;
+  }
   const under = (p: string) => abs === p || abs.startsWith(`${p}/`);
   if (under("/proc") || under("/sys") || under("/dev")) return "process and device information is not readable by drones";
   // What the sandboxed shell cannot see either: shared temp and runtime

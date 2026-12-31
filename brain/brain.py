@@ -12,7 +12,7 @@ project-registry.json at the configured root when present.
 """
 import argparse, concurrent.futures, hashlib, io, json, math, os, posixpath, re, shutil, signal, sqlite3, subprocess, sys, tempfile, threading, time
 from contextlib import contextmanager
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from itertools import islice
 from pathlib import Path
 
@@ -3852,7 +3852,7 @@ _S_SAFE_GIT_READ_SUBCMDS = frozenset({
     "ls-files", "ls-tree", "blame", "cat-file", "merge-base", "shortlog",
     "grep",
 })
-_S_SELF_GRANT_RE = _lazy_re(r"\bswarm\s+(?:approve|reject|resume|recover|deploy|run|dispatch|stop|cancel)\b|\bdrones?\s+approve\b"
+_S_SELF_GRANT_RE = _lazy_re(r"\bswarm\s+(?:approve|reject|resume|recover|deploy|run|dispatch|stop|cancel|extend)\b|\bbudget-grants\b|\bdrones?\s+approve\b"
                               r"|/drones\s+(?:approve|reject|resume|stop|cancel|retry)\b|\bswarm\s+\$"
                               # a mission verb the shell builds at run time: substitution, glob, brace, xargs
                               r"|\bbrain\b[^|;&\n]*\bswarm\s+[^\s|;&]*[`$*?\[{]|\bxargs\b[^|;&\n]*\bswarm\b", re.I)
@@ -5109,6 +5109,16 @@ def borg_settings(store=None):
 # before a dispatch.
 
 _LEDGER = "usage-ledger.jsonl"
+# <store>/../budget-grants.jsonl, append-only, beside borg-settings.json: what a
+# human allowed beyond the daily limits. The usage ledger and the settings are
+# never changed by it. A grant without a mission extends a pool until the UTC
+# day ends, counted from what was already used when it was given. A grant for
+# one mission is a pool of its own: that mission no longer draws on the day's
+# limit, nor counts against it. Written only by queen_budget_extend/_revoke.
+_GRANTS = "budget-grants.jsonl"
+_GRANT_MAX_TOKENS = 20_000_000
+_GRANT_MAX_USD = 10_000
+_GRANT_MAX_HOURS = 168
 _MIN_DRONE_TOKENS = 4000    # below this a drone cannot read a file and report
 _MIN_COMPLETION = 256       # below this an answer is not worth its prompt
 _REVIEW_TOKEN_SHARE = 0.25  # of every token limit, kept while a review is pending
@@ -5230,9 +5240,166 @@ def _ledger_append(store, sid, task, result):
     _ledger_write(store, entry)
 
 
-def _ledger_scan(store, since=None, sid=None):
+def _budget_grants(store):
+    """Valid grants, oldest first, each with `from`/`until` (ISO, UTC) as
+    revocations leave them. A row that does not parse grants nothing."""
+    out = {}
+
+    def when(v):
+        ts = _parse_iso(v)
+        return None if ts is None else datetime.fromtimestamp(ts, timezone.utc).isoformat()
+
+    try:
+        text = (Path(store).parent / _GRANTS).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    for line in text.splitlines():
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(e, dict) or not isinstance(e.get("id"), str):
+            continue
+        at = when(e.get("at"))
+        if e.get("kind") == "revoke" and e["id"] in out:
+            g = out[e["id"]]
+            g["until"] = min(g["until"], at or g["from"])
+            continue
+        until, tokens, usd, mission = when(e.get("until")), e.get("tokens"), e.get("usd"), e.get("mission")
+        if (e.get("kind") != "grant" or e["id"] in out or e.get("pool") not in ("global", "queen") or not at or not until
+                or not (mission is None or (isinstance(mission, str) and mission and e["pool"] == "global"))
+                or not (tokens is None or (type(tokens) is int and 0 < tokens <= _GRANT_MAX_TOKENS))
+                or not (usd is None or (type(usd) in (int, float) and 0 < usd <= _GRANT_MAX_USD))):
+            continue
+        if mission is None:
+            until = min(until, _next_utc_day(at))
+        out[e["id"]] = {"id": e["id"], "pool": e["pool"], "mission": mission, "from": at, "until": until,
+                        "tokens": tokens, "usd": usd, "usedTokens": _ledger_num(e.get("usedTokens")),
+                        "usedUsd": _ledger_num(e.get("usedUsd"), float)}
+    return list(out.values())
+
+
+def _next_utc_day(iso):
+    day = datetime.fromisoformat(iso).astimezone(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    return (day + timedelta(days=1)).isoformat()
+
+
+def _day_limits(store, st, sid=None, pool="global"):
+    """The daily limits of a pool as they apply now to mission `sid`, with
+    what a human granted. `scan`: the usage they are checked against. `base`:
+    the part of `tokens` that was already gone when the last grant was given.
+    `own`: they are this mission's own allowance. `apart`: missions with one."""
+    grants, now = _budget_grants(store), _iso_now()
+    active = [g for g in grants if g["pool"] == pool and g["from"] <= now < g["until"]]
+    tokens, usd = st[f"{pool}MaxTokensPerDay"], st[f"{pool}MaxCostUsdPerDay"]
+    out = {"tokens": tokens, "usd": usd, "base": 0, "own": False,
+           "apart": {g["mission"] for g in active if g["mission"]}}
+    mine = [g for g in active if g["mission"] and g["mission"] == sid]
+    if mine:  # a configured limit the grant does not mention allows nothing
+        out.update(own=True, tokens=None if tokens is None else sum(g["tokens"] or 0 for g in mine),
+                   usd=None if usd is None else sum(g["usd"] or 0 for g in mine),
+                   scan=_ledger_scan(store, mine[0]["from"], sid))
+        return out
+    for g in active:
+        if g["mission"]:
+            continue
+        if tokens is not None and g["tokens"]:
+            if g["usedTokens"] > tokens:
+                out["base"] = tokens = g["usedTokens"]
+            tokens += g["tokens"]
+        if usd is not None and g["usd"]:
+            usd = max(usd, g["usedUsd"]) + g["usd"]
+    out.update(tokens=tokens, usd=usd, scan=_ledger_scan(store, apart=[g for g in grants if g["mission"]]))
+    return out
+
+
+def _tokens_used(scan, pool="global"):
+    if pool == "queen":
+        return (scan["queenPromptTokens"] + scan["queenCompletionTokens"]
+                + sum(r["tokens"] for r in scan["queenOpen"].values()))
+    return scan["promptTokens"] + scan["completionTokens"] + sum(r["tokens"] for r in scan["open"].values())
+
+
+def queen_budget_extend(store, reason, tokens=None, usd=None, pool="global", mission=None, hours=24, by="terminal"):
+    """HUMAN-ONLY: allow more than the daily limits, once. Caller: `brain
+    swarm extend` (typed confirmation in a terminal). Never exposed as a tool;
+    the Queen and drones are refused it (SENTINEL_SELF_GRANT)."""
+    store = Path(store)
+    no = lambda why: (2, {"ok": False, "reason": why})  # noqa: E731
+    reason = " ".join(str(reason or "").split())[:500]
+    if not reason:
+        return no("say why: the reason is kept with the grant")
+    if tokens is None and usd is None:
+        return no("give tokens, usd or both")
+    if tokens is not None and not (type(tokens) is int and 0 < tokens <= _GRANT_MAX_TOKENS):
+        return no(f"tokens must be a whole number from 1 to {_GRANT_MAX_TOKENS}")
+    if usd is not None and not (type(usd) in (int, float) and 0 < usd <= _GRANT_MAX_USD):
+        return no(f"usd must be a number above 0 and at most {_GRANT_MAX_USD}")
+    if pool not in ("global", "queen") or (mission and pool != "global"):
+        return no("a mission allowance is for drones; the pools are drones and queen")
+    if not (type(hours) in (int, float) and math.isfinite(hours) and 0 < hours <= _GRANT_MAX_HOURS):
+        return no(f"hours must be above 0 and at most {_GRANT_MAX_HOURS}")
+    st = borg_settings(store)
+    limits = {"tokens": st[f"{pool}MaxTokensPerDay"], "usd": st[f"{pool}MaxCostUsdPerDay"]}
+    given = {"tokens": tokens, "usd": usd}
+    for k, v in given.items():
+        if v is not None and limits[k] is None:
+            return no(f"no daily limit in {k} is set for this pool: there is nothing to extend")
+        if mission and v is None and limits[k] is not None:
+            return no(f"a daily limit in {k} is set: an allowance of its own must say how much {k} it includes")
+    try:
+        with _SwarmLock(store):
+            sw = _load_swarm(store, mission) if mission else None
+            if mission and sw is None:
+                return no(f"no swarm '{mission}'")
+            # Calls in flight were admitted by the daily limit: they must not
+            # end up on an allowance that did not exist yet.
+            if sw and _live_running_count(sw):
+                return no("drones of this mission are running; stop it or wait for them, then extend")
+            now = _iso_now()
+            scan = _day_limits(store, st, None, pool)["scan"]
+            spent = _spent_usd(scan) if pool == "global" else scan["queenCostUsd"] + scan["queenEstimatedCostUsd"]
+            until = (datetime.now(timezone.utc) + timedelta(hours=hours)).isoformat() if mission else _next_utc_day(now)
+            row = {"at": now, "kind": "grant", "id": os.urandom(4).hex(), "pool": pool, "mission": mission or None,
+                   **{k: v for k, v in given.items() if v is not None}, "until": until, "reason": reason,
+                   "by": str(by)[:120], "usedTokens": _tokens_used(scan, pool), "usedUsd": round(spent, 6)}
+            _grant_write(store, row)
+            return 0, {"ok": True, **row}
+    except _QueenLockUnavailable as e:
+        return 3, {"ok": False, "refused": True, "reason": str(e)}
+    except OSError as e:
+        return 3, {"ok": False, "reason": f"the grant could not be recorded: {e}"}
+
+
+def queen_budget_revoke(store, gid, by="terminal"):
+    """End a grant now. What it already covered stays covered."""
+    store = Path(store)
+    try:
+        with _SwarmLock(store):
+            now = _iso_now()
+            if not any(g["id"] == gid and now < g["until"] for g in _budget_grants(store)):
+                return 2, {"ok": False, "reason": f"no grant '{gid}' in force"}
+            _grant_write(store, {"at": now, "kind": "revoke", "id": gid, "by": str(by)[:120]})
+            return 0, {"ok": True, "id": gid, "revoked": True}
+    except _QueenLockUnavailable as e:
+        return 3, {"ok": False, "refused": True, "reason": str(e)}
+    except OSError as e:
+        return 3, {"ok": False, "reason": f"the revocation could not be recorded: {e}"}
+
+
+def _grant_write(store, row):
+    fd = os.open(store.parent / _GRANTS, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with open(fd, "a", encoding="utf-8") as f:
+        # A line cut off by a crash must not swallow this one.
+        f.write("\n" + json.dumps(row, sort_keys=True) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def _ledger_scan(store, since=None, sid=None, apart=()):
     """Totals and open reserves since `since` (ISO time; default: today UTC),
-    for one mission when `sid` is given."""
+    for one mission when `sid` is given. `apart`: mission grants whose usage
+    is left out, as it has an allowance of its own."""
     since = since or datetime.now(timezone.utc).strftime("%Y-%m-%dT00:00:00")
     # A row from the future (clock skew, a planted line) is still counted:
     # skipping it could only hide spending.
@@ -5243,6 +5410,7 @@ def _ledger_scan(store, since=None, sid=None):
            "queenEstimatedCostUsd": 0.0, "queenSubscriptionTokens": 0, "queenUnknownCostTokens": 0,
            "queenMaxCallCostUsd": 0.0, "queenOpen": {}}
     head = '{"at": "'
+    granted = set()  # calls reserved under a grant in `apart`
     try:
         with open(Path(store) / _LEDGER, encoding="utf-8", errors="replace") as f:
             for line in f:
@@ -5260,6 +5428,13 @@ def _ledger_scan(store, since=None, sid=None):
                 kind = e.get("kind")
                 if str(kind).startswith("queen"):
                     _queen_ledger_row(out, kind, e)
+                    continue
+                # A call belongs where it was reserved, whenever it ends.
+                rid = str(e.get("id"))
+                if rid in granted or (rid not in out["open"] and any(
+                        g["mission"] == e.get("swarm") and g["from"] <= str(e["at"]) < g["until"] for g in apart)):
+                    if kind == "reserve":
+                        granted.add(rid)
                     continue
                 if kind == "reserve":
                     out["open"][str(e.get("id"))] = {
@@ -5321,7 +5496,9 @@ def _queen_ledger_row(out, kind, e):
 def global_usage(store, since=None):
     """Totals over the ledger since `since` (ISO time; default: today UTC).
     `reservedTokens`: calls in flight or never accounted for. Plain names are
-    the drones' pool, `queen...` the Queen's, `totalTokens` both together."""
+    the drones' pool, `queen...` the Queen's, `totalTokens` both together.
+    `grants`: the budget extensions in force; `tokensLeftToday`: for missions
+    without an allowance of their own, None without a limit."""
     out = _ledger_scan(store, since)
     out["reservedTokens"] = sum(r["tokens"] for r in out.pop("open").values())
     out["queenReservedTokens"] = sum(r["tokens"] for r in out.pop("queenOpen").values())
@@ -5330,6 +5507,10 @@ def global_usage(store, since=None):
     out["totalTokens"] = sum(out[k] for k in ("promptTokens", "completionTokens", "reservedTokens", "queenPromptTokens",
                                               "queenCompletionTokens", "queenReservedTokens"))
     out["costKnown"] = not out["unknownCostTokens"] and not out["unreported"]
+    now, day = _iso_now(), _day_limits(store, borg_settings(store))
+    out["grants"] = [{k: g[k] for k in ("id", "pool", "mission", "tokens", "usd", "until")}
+                     for g in _budget_grants(store) if g["from"] <= now < g["until"]]
+    out["tokensLeftToday"] = None if day["tokens"] is None else max(0, day["tokens"] - _tokens_used(day["scan"]))
     return out
 
 
@@ -5346,14 +5527,15 @@ def queen_chat_reserve(store, prompt_tokens, completion_tokens, provider=None, m
     prompt, grant = max(1, int(prompt_tokens)), max(_MIN_COMPLETION, int(completion_tokens))
     try:
         with _SwarmLock(store):
-            scan = _ledger_scan(store)
+            day = _day_limits(store, st, pool="queen")
+            max_tokens, max_cost, scan = day["tokens"], day["usd"], day["scan"]
             opened = scan["queenOpen"].values()
             if max_tokens is not None:
-                used = scan["queenPromptTokens"] + scan["queenCompletionTokens"] + sum(r["tokens"] for r in opened)
+                used = _tokens_used(scan, "queen")
                 if max_tokens - used < prompt + _MIN_COMPLETION:
                     return no(f"the Queen's daily token limit is reached ({used}/{max_tokens} used, the next call needs "
                               f"about {prompt + _MIN_COMPLETION}). Drones have their own limit and are not affected. The "
-                              "operator can raise queenMaxTokensPerDay in borg-settings.json; it renews at 00:00 UTC.")
+                              "operator can extend queenMaxTokensPerDay once with `brain swarm extend --pool queen`; it renews at 00:00 UTC.")
                 grant = min(grant, max_tokens - used - prompt)
             basis, _actual, est = _cost_basis(st, provider, model, prompt, grant, None)
             worst = est if basis in ("subscription", "estimated") else scan["queenMaxCallCostUsd"] or None
@@ -5437,15 +5619,16 @@ def _token_scopes(sw, store, st):
     held: what the drones still running may yet spend of their budgets."""
     scopes = []
     live = None
-    for name, limit in (("daily", st["globalMaxTokensPerDay"]), ("mission", sw.get("maxTokens"))):
+    day = _day_limits(store, st, sw.get("id")) if st["globalMaxTokensPerDay"] is not None else {"tokens": None}
+    for name, limit in (("daily", day["tokens"]), ("mission", sw.get("maxTokens"))):
         if not isinstance(limit, int) or isinstance(limit, bool):
             continue
         if live is None:
             live = list(_live_drones(store, sw))
         if name == "daily":
-            scan = _ledger_scan(store)
+            scan = day["scan"]
             used = scan["promptTokens"] + scan["completionTokens"]
-            mine = live
+            mine = [(sid, t) for sid, t in live if (sid == sw.get("id") if day["own"] else sid not in day["apart"])]
         else:
             # Usage of a mission lives in its record; only its open reserves
             # come from the ledger, across day boundaries.
@@ -5470,17 +5653,20 @@ def _token_scopes(sw, store, st):
             else:
                 unknown += 1
         scopes.append({"name": name, "limit": limit, "used": used + sum(opened.values()), "held": held,
-                       "running": len(mine), "unknown": unknown})
+                       "running": len(mine), "unknown": unknown, "base": day["base"] if name == "daily" else 0,
+                       "own": name == "daily" and day["own"]})
     return scopes
 
 
 def _scope_limit_text(s):
+    if s.get("own"):
+        return f"The token allowance granted to this mission is reached ({s['used']}/{s['limit']})."
     return (f"Daily token limit reached across all missions ({s['used']}/{s['limit']})." if s["name"] == "daily"
             else f"Swarm token limit reached ({s['used']}/{s['limit']}).")
 
 
 def _token_room(s, sw, role):
-    keep = int(s["limit"] * _REVIEW_TOKEN_SHARE) if role not in _QUEEN_REVIEW_ROLES and _review_pending(sw) else 0
+    keep = int((s["limit"] - s["base"]) * _REVIEW_TOKEN_SHARE) if role not in _QUEEN_REVIEW_ROLES and _review_pending(sw) else 0
     return s["limit"] - s["used"] - s["held"] - keep, keep
 
 
@@ -5526,7 +5712,8 @@ def _global_refusal(sw, store, role="builder"):
         return None
     # A limit the ledger already proves spent is the reported reason,
     # whatever executor would run the next drone.
-    g = _ledger_scan(store) if day_cost is not None else None
+    day = _day_limits(store, st, sw.get("id")) if day_cost is not None else {"own": False, "apart": ()}
+    day_cost, g = day.get("usd"), day.get("scan")
     if g is not None and _spent_usd(g) >= day_cost:
         return _refuse("cost", f"Daily spending limit reached across all missions (${_spent_usd(g):.4f} of ${day_cost:.4f}).")
     why = _token_refusal(sw, role, store, st)
@@ -5545,7 +5732,8 @@ def _global_refusal(sw, store, role="builder"):
     # Drones already in flight have not reported yet: reserve for each the
     # day's average so far. Before any drone has reported there is nothing to
     # average, so only one runs at a time until the first one does.
-    running = sum(1 for _ in _live_drones(store, sw))
+    running = sum(1 for sid, _t in _live_drones(store, sw)
+                  if (sid == sw.get("id") if day["own"] else sid not in day["apart"]))
     if running:
         if not g["reported"]:
             return _refuse("cost", "A daily limit is set and the drone already running has not reported its usage "
@@ -5580,12 +5768,14 @@ def queen_meter_reserve(store, sid, task_id, attempt, prompt_tokens, completion_
                 return no("stopped", "drone", "stopped by operator")
             st = borg_settings(store)
             m = _meter_of(task)
-            scan = _ledger_scan(store)
+            scan, day = _ledger_scan(store), _day_limits(store, st, sid)
+            pool = day["scan"]
             need = prompt + _MIN_COMPLETION
             rooms = []
             # Only a drone still running can give a reserve back. One left by
             # a killed drone or a failed call is spent, not in the way.
-            live = {(s, t.get("id"), t.get("attempts")) for s, t in _live_drones(store, sw)} if scan["open"] else set()
+            live = {(s, t.get("id"), t.get("attempts")) for s, t in _live_drones(store, sw)} \
+                if scan["open"] or pool["open"] else set()
             alive = lambda r: (r["swarm"], r["task"], r["attempt"]) in live  # noqa: E731
             if isinstance(task.get("tokenBudget"), int):
                 spent = _ledger_num(m.get("promptTokens")) + _ledger_num(m.get("completionTokens"))
@@ -5599,7 +5789,7 @@ def queen_meter_reserve(store, sid, task_id, attempt, prompt_tokens, completion_
             u = _usage_totals(sw)
             mission = _ledger_scan(store, str(sw.get("createdAt") or "0"), sid) if sw.get("maxTokens") else None
             for name, limit, used, opened in (
-                    ("daily", st["globalMaxTokensPerDay"], scan["promptTokens"] + scan["completionTokens"], scan["open"]),
+                    ("daily", day["tokens"], pool["promptTokens"] + pool["completionTokens"], pool["open"]),
                     ("mission", sw.get("maxTokens"), u["promptTokens"] + u["completionTokens"],
                      (mission or {}).get("open") or {})):
                 if limit is None:
@@ -5608,7 +5798,8 @@ def queen_meter_reserve(store, sid, task_id, attempt, prompt_tokens, completion_
                 lost = sum(r["tokens"] for r in opened.values() if not alive(r))
                 room = limit - used - in_flight
                 if room < need:
-                    return no("tokens", name, _scope_limit_text({"name": name, "used": used + in_flight, "limit": limit}),
+                    return no("tokens", name, _scope_limit_text({"name": name, "used": used + in_flight, "limit": limit,
+                                                                  "own": name == "daily" and day["own"]}),
                               limit - used - lost >= need)
                 rooms.append(room)
             grant = min([max(_MIN_COMPLETION, int(completion_tokens)), *(r - prompt for r in rooms)])
@@ -5617,7 +5808,7 @@ def queen_meter_reserve(store, sid, task_id, attempt, prompt_tokens, completion_
             # call of the day, else unknown (0.0 only for a flat plan).
             worst = est if basis in ("subscription", "estimated") else scan["maxCallCostUsd"] or None
             for name, limit, spent, unknown, opened in (
-                    ("daily", st["globalMaxCostUsdPerDay"], _spent_usd(scan), scan["unknownCostTokens"], scan["open"]),
+                    ("daily", day["usd"], _spent_usd(pool), pool["unknownCostTokens"], pool["open"]),
                     ("mission", sw.get("maxCostUsd"), _spent_usd(u), u["unknownCostTokens"],
                      {k: r for k, r in scan["open"].items() if r["swarm"] == sid})):
                 if limit is None or worst == 0:
@@ -6070,7 +6261,7 @@ class _OmpReport:
             if name == "bash":  # with a name or pty it is a service: started is not succeeded
                 ok = (isinstance(command, str) and bool(self.sandbox.match(command.strip()))
                       and set(args) <= {"command", "i", "timeout", "cwd"})
-            looked = name in _OMP_INSPECT and not (isinstance(args, dict) and re.search(r"://|\bwww\.", str(args.get("path"))))
+            looked = name in _OMP_INSPECT and not (isinstance(args, dict) and re.search(r":/|(?i:(^|[;,\s])www\.)", str(args.get("path"))))
             self.started[call] = (name, ok, looked)
         elif kind == "tool_execution_end":
             name, ok, looked = self.started.pop(call, (None, False, False))
@@ -6548,7 +6739,7 @@ def queen_deploy(store, goal, cwd=None, plan=None, new=False, budget=None, concu
                 return 2, {"ok": False, "reason": f"only {max(0, min(limits))} tokens are left under the configured "
                                                   f"limits; {need // _MIN_DRONE_TOKENS} tasks including independent "
                                                   f"review need at least {need}. Plan fewer tasks or wait for the limit "
-                                                  "to reset"}
+                                                  "to reset; the operator can extend it"}
         for p in store.glob("*.json"):
             try:
                 old = json.loads(p.read_text())
@@ -7021,6 +7212,35 @@ def _cli_layout():
     return {"root": str(ROOT), "vault": str(VAULT), "db": str(DB)}
 
 
+def _extend_command(a, store):
+    """`brain swarm extend`: a human act, like approve."""
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print(json.dumps({"ok": False, "refused": True,
+                          "reason": "extending a budget is a human act: run `brain swarm extend` in an interactive terminal"}))
+        return 3
+    if a.revoke:
+        rc, out = queen_budget_revoke(store, a.revoke)
+        print(json.dumps(out))
+        return rc
+    pool, amount = "queen" if a.pool == "queen" else "global", a.tokens if a.tokens is not None else a.usd
+    u = global_usage(store)
+    used = u["queenPromptTokens"] + u["queenCompletionTokens"] + u["queenReservedTokens"] if pool == "queen" \
+        else u["promptTokens"] + u["completionTokens"] + u["reservedTokens"]
+    print(f"Used today (UTC), {a.pool}: {used} tokens. Daily limit in the settings: "
+          f"{borg_settings(store)[pool + 'MaxTokensPerDay'] or 'none'}.", file=sys.stderr)
+    print("Allow " + " and ".join([f"{a.tokens} more tokens"] * (a.tokens is not None) + [f"${a.usd} more"] * (a.usd is not None))
+          + (f" for mission {a.mission} only, for {a.hours:g} hours" if a.mission else f" for {a.pool} until 00:00 UTC")
+          + f". Reason: {a.reason}", file=sys.stderr)
+    if input(f"Type {amount} to allow it: ").strip() != str(amount):
+        print(json.dumps({"ok": False, "refused": True, "reason": "confirmation did not match"}))
+        return 3
+    rc, out = queen_budget_extend(store, a.reason, a.tokens, a.usd, pool, a.mission, a.hours)
+    print(json.dumps(out))
+    if rc == 0 and a.mission and (_load_swarm(store, a.mission) or {}).get("halted"):
+        print(f"The mission is halted; continue it with: brain swarm resume {a.mission}", file=sys.stderr)
+    return rc
+
+
 def _queen_command(a, store):
     if a.sw_cmd == "deploy":
         plan = None
@@ -7052,6 +7272,8 @@ def _queen_command(a, store):
         if a.run:
             out["runs"] = {sid: queen_run(store, sid, layout=_cli_layout())[1] for sid in sids}
         rc = 0
+    elif a.sw_cmd == "extend":
+        return _extend_command(a, store)
     elif a.sw_cmd == "approve":
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
             print(json.dumps({"ok": False, "refused": True,
@@ -7079,13 +7301,13 @@ def _queen_command(a, store):
 def _swarm_command(a):
     """Shared Borg swarm state: same JSON store the OMP extension writes."""
     store = swarm_store_dir()
-    if a.sw_cmd in ("deploy", "dispatch", "run", "cancel", "stop", "resume", "approve", "reject", "recover") \
+    if a.sw_cmd in ("deploy", "dispatch", "run", "cancel", "stop", "resume", "approve", "reject", "recover", "extend") \
             and os.environ.get("BORG_DRONE") == "1":
         # Defence in depth behind the sandbox and the SELF_GRANT verdict: a
         # drone never steers missions (its own or another's).
         print("brain swarm: mission control is refused inside a drone (BORG_DRONE=1)", file=sys.stderr)
         return 2
-    if a.sw_cmd in ("deploy", "dispatch", "run", "cancel", "stop", "resume", "approve", "recover"):
+    if a.sw_cmd in ("deploy", "dispatch", "run", "cancel", "stop", "resume", "approve", "recover", "extend"):
         return _queen_command(a, store)
     settings_path = store.parent / "borg-settings.json"
     settings = None
@@ -7305,6 +7527,13 @@ def main(argv=None):
     p.add_argument("id"); p.add_argument("--reset-failures", action="store_true", help="clear a tripped circuit breaker")
     p = sw_sub.add_parser("approve", help="approve one gated task (interactive terminal only; human act)")
     p.add_argument("id"); p.add_argument("task_id")
+    p = sw_sub.add_parser("extend", help="allow more than a daily limit, once (interactive terminal only; human act)")
+    p.add_argument("--tokens", type=int); p.add_argument("--usd", type=float)
+    p.add_argument("--reason", default="", help="kept with the grant")
+    p.add_argument("--pool", choices=("drones", "queen"), default="drones")
+    p.add_argument("--mission", help="give this mission an allowance of its own, outside the daily limit")
+    p.add_argument("--hours", type=float, default=24, help="how long a mission's allowance is valid (default 24)")
+    p.add_argument("--revoke", metavar="ID", help="end a grant now")
     p = sw_sub.add_parser("recover", help="continue missions whose runner ended (crash, shutdown, reboot)")
     p.add_argument("--run", action="store_true", help="drive the recovered missions in this process")
 

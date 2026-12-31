@@ -530,3 +530,155 @@ def test_long_briefs_are_refused_and_long_reports_marked_not_silently_cut(lab):
     assert code == 2 and "9000 characters" in out["reason"]
     text = lab.brain._clip("a" * 20000 + "VERDICT: FAIL", 12000)
     assert len(text) <= 12000 and "characters cut" in text and text.endswith("VERDICT: FAIL")
+
+
+# -- budget extensions: a human act, recorded apart from the usage ------------
+def spend(lab, tokens, swarm="other", at=None):
+    lab.hub.store.mkdir(parents=True, exist_ok=True)
+    with open(lab.hub.store / "usage-ledger.jsonl", "a") as f:
+        f.write(json.dumps({"at": at or lab.brain._iso_now(), "swarm": swarm, "reported": True,
+                            "promptTokens": tokens, "completionTokens": 0}) + "\n")
+
+
+def grants_file(lab):
+    return lab.root / "index" / "budget-grants.jsonl"
+
+
+def test_a_mission_allowance_runs_on_an_exhausted_day_and_only_that_mission(lab):
+    lab.settings(globalMaxTokensPerDay=60000)
+    lab.provider(reviewer(PASS))
+    spend(lab, 200000)
+    ledger = lab.hub.store / "usage-ledger.jsonl"
+    before = ledger.read_text()
+    _, a = lab.deploy([("g1", "gatherer", "read")], AUDIT, origin="cli", new=True)
+    code, g = lab.brain.queen_budget_extend(lab.hub.store, "second mission", tokens=60000, mission=a["id"], by="test")
+    assert code == 0 and g["usedTokens"] == 200000 and g["by"] == "test"
+    assert ledger.read_text() == before  # history is not touched
+    assert lab.run(a["id"])[1]["state"] == "COMPLETE"
+    today = lab.hub.global_usage()
+    assert ledger.read_text().startswith(before) and today["promptTokens"] > 200000  # still counted for the day
+    assert today["tokensLeftToday"] == 0 and [x["mission"] for x in today["grants"]] == [a["id"]]
+    _, b = lab.deploy([("g1", "gatherer", "read")], AUDIT, origin="cli", new=True)
+    _, view = lab.run(b["id"])
+    assert view["state"] == "HALTED" and "200000/60000" in view["haltReason"]
+
+
+def test_a_mission_allowance_is_a_limit_and_does_not_use_up_the_day(lab):
+    lab.settings(globalMaxTokensPerDay=60000)
+    _, a = lab.deploy([("g1", "gatherer", "read")], AUDIT, origin="cli")
+    assert lab.brain.queen_budget_extend(lab.hub.store, "x", tokens=5000, mission=a["id"])[0] == 0
+    spend(lab, 6000, a["id"])
+    assert lab.hub.global_usage()["tokensLeftToday"] == 60000
+    _, view = lab.run(a["id"])
+    assert view["state"] == "HALTED" and "granted to this mission" in view["haltReason"]
+    # Ending the grant does not move what it covered onto the day.
+    gid = lab.hub.global_usage()["grants"][0]["id"]
+    assert lab.brain.queen_budget_revoke(lab.hub.store, gid)[0] == 0
+    assert lab.hub.global_usage()["grants"] == [] and lab.hub.global_usage()["tokensLeftToday"] == 60000
+    assert lab.brain.queen_budget_revoke(lab.hub.store, gid)[0] == 2
+
+
+def test_a_call_stays_in_the_pool_it_was_reserved_from(lab):
+    lab.settings(globalMaxTokensPerDay=60000)
+    b, store = lab.brain, lab.hub.store
+    _, a = lab.deploy([("g1", "gatherer", "read")], AUDIT, origin="cli")
+    sw = lab.record(a["id"])
+    sw["waves"][0]["tasks"][0].update(status="running", attempts=1, ownerPid=os.getpid(), heartbeatAt=time.time() * 1000)
+    b._save_swarm(store, sw)
+    left = lambda: lab.hub.global_usage()["tokensLeftToday"]  # noqa: E731
+    row = lambda kind, rid, **kw: b._ledger_write(store, {"kind": kind, "id": rid, "swarm": a["id"], "task": "g1", **kw})  # noqa: E731
+    row("reserve", "early", reservedTokens=9000)
+    code, out = b.queen_budget_extend(store, "x", tokens=20000, mission=a["id"])
+    assert code == 2 and "running" in out["reason"]
+    sw["waves"][0]["tasks"][0]["status"] = "pending"
+    b._save_swarm(store, sw)
+    gid = b.queen_budget_extend(store, "x", tokens=20000, mission=a["id"])[1]["id"]
+    assert left() == 51000
+    row("call", "early", promptTokens=8000, completionTokens=0)
+    assert left() == 52000  # the day admitted it, the day pays for it
+    row("reserve", "late", reservedTokens=5000)
+    b.queen_budget_revoke(store, gid)
+    row("call", "late", promptTokens=5000, completionTokens=0)
+    assert left() == 52000 and lab.hub.global_usage()["promptTokens"] == 13000
+
+
+def test_a_torn_line_does_not_swallow_a_revocation(lab):
+    lab.settings(globalMaxTokensPerDay=60000)
+    lab.hub.store.mkdir(parents=True, exist_ok=True)
+    gid = lab.brain.queen_budget_extend(lab.hub.store, "x", tokens=5)[1]["id"]
+    with open(grants_file(lab), "a") as f:
+        f.write('{"at": "20')
+    lab.brain.queen_budget_revoke(lab.hub.store, gid)
+    assert lab.hub.global_usage()["grants"] == []
+
+
+def test_a_day_extension_adds_to_what_was_used_when_it_was_given(lab):
+    lab.settings(globalMaxTokensPerDay=60000)
+    spend(lab, 200000)
+    lab.brain.queen_budget_extend(lab.hub.store, "x", tokens=30000)
+    assert lab.hub.global_usage()["tokensLeftToday"] == 30000
+    spend(lab, 10000)
+    assert lab.hub.global_usage()["tokensLeftToday"] == 20000
+    assert lab.brain.borg_settings(lab.hub.store)["globalMaxTokensPerDay"] == 60000
+
+
+def test_the_queen_pool_and_the_drone_pool_are_extended_apart(lab):
+    lab.settings(globalMaxTokensPerDay=60000, queenMaxTokensPerDay=1000)
+    b, store, st = lab.brain, lab.hub.store, lab.brain.borg_settings(lab.hub.store)
+    b.queen_budget_extend(store, "x", tokens=500, pool="queen")
+    assert b._day_limits(store, st, pool="queen")["tokens"] == 1500 and b._day_limits(store, st)["tokens"] == 60000
+
+
+@pytest.mark.parametrize("row", [
+    "not json", "[]", {"tokens": -5}, {"tokens": True}, {"tokens": 1e9}, {"tokens": "9"}, {"usd": float("nan")}, {"usd": 10 ** 400},
+    {"until": "2020-01-01T00:00:00+00:00"}, {"at": "2099-01-01T00:00:00+00:00"}, {"at": None}, {"pool": "all"},
+    {"kind": "gift"}, {"mission": ["x"]}, {"at": "2020-01-01T00:00:00+00:00"}])
+def test_a_damaged_expired_or_future_grant_allows_nothing(lab, row):
+    lab.settings(globalMaxTokensPerDay=60000)
+    spend(lab, 60000)
+    good = {"at": lab.brain._iso_now(), "kind": "grant", "id": "a", "pool": "global", "mission": None, "tokens": 100,
+            "until": "2098-01-01T00:00:00+00:00"}
+    grants_file(lab).write_text((row if isinstance(row, str) else json.dumps({**good, **row})) + "\n")
+    assert lab.hub.global_usage()["tokensLeftToday"] == 0
+    grants_file(lab).write_text(json.dumps(good) + "\n")
+    assert lab.hub.global_usage()["tokensLeftToday"] == 100
+
+
+@pytest.mark.parametrize("kw", [{}, {"tokens": 0}, {"tokens": True}, {"tokens": 10 ** 9}, {"usd": 1.0},
+                                {"tokens": 5, "mission": "swarm-none"}, {"tokens": 5, "hours": 1000},
+                                {"tokens": 5, "reason": " "}, {"tokens": 5, "pool": "queen"}])
+def test_extensions_that_make_no_sense_are_refused(lab, kw):
+    lab.settings(globalMaxTokensPerDay=60000)
+    lab.hub.store.mkdir(parents=True, exist_ok=True)
+    assert lab.brain.queen_budget_extend(lab.hub.store, **{"reason": "x", **kw})[0] == 2
+    assert not grants_file(lab).exists()
+
+
+def extend_cli(lab, env=None, typed=None):
+    import pty
+    import subprocess
+    args = [sys.executable, str(REPO / "brain" / "brain.py"), "swarm", "extend", "--tokens", "777", "--reason", "x"]
+    env = {**os.environ, "UNIMATRIX_ROOT": str(lab.root), **(env or {})}
+    if typed is None:
+        return subprocess.run(args, env=env, input="777\n", capture_output=True, text=True).returncode
+    parent, child = pty.openpty()
+    os.write(parent, (typed + "\n").encode())
+    try:
+        return subprocess.run(args, env=env, stdin=child, stdout=child, stderr=child, timeout=30).returncode
+    finally:
+        os.close(parent)
+        os.close(child)
+
+
+def test_only_a_person_at_a_terminal_can_extend(lab):
+    lab.settings(globalMaxTokensPerDay=60000)
+    lab.hub.store.mkdir(parents=True, exist_ok=True)
+    assert extend_cli(lab) == 3
+    assert extend_cli(lab, typed="yes") == 3
+    assert extend_cli(lab, {"BORG_DRONE": "1"}, typed="777") != 0
+    assert not grants_file(lab).exists()
+    assert extend_cli(lab, typed="777") == 0
+    assert json.loads(grants_file(lab).read_text().strip())["tokens"] == 777
+    reg = ToolRegistry()
+    register_mission_tools(reg, lab.hub)
+    assert not [n for n in map(str, reg.names() if hasattr(reg, "names") else reg._tools) if "extend" in n or "budget" in n]

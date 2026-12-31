@@ -324,3 +324,30 @@ test('an OMP write keeps the newer metering of a Python drone, and estimates cou
   const row = JSON.stringify({ kind: 'call', id: 'x', at: '2026-12-30T12:00:00Z', estimatedCostUsd: 0.5 });
   assert.equal(ledgerToday(row, new Date('2026-12-30T13:00:00Z')).costUsd, 0.5);
 });
+
+test('budget grants: a mission allowance is its own, a day extension adds to what was used, damage grants nothing', async () => {
+  const { budgetGrants, withGrants } = await import('../omp-extension/borg/drones.ts');
+  const now = new Date('2026-12-31T05:00:00Z');
+  const row = (at, swarm, n) => JSON.stringify({ at, swarm, promptTokens: n, completionTokens: 0 });
+  const ledger = [row('2026-12-31T01:00:00.000000+00:00', 'other', 200), row('2026-12-31T04:00:00.000000+00:00', 'm', 30)].join('\n');
+  const grant = o => JSON.stringify({ kind: 'grant', id: 'a', pool: 'global', at: '2026-12-31T03:00:00.000000+00:00',
+    until: '2027-01-01T03:00:00.000000+00:00', tokens: 100, usedTokens: 200, ...o });
+  const limits = { globalMaxTokensPerDay: 60 };
+  const eff = (text, mission) => {
+    const l = withGrants(limits, budgetGrants(text), ledger, mission, now);
+    return [l.globalMaxTokensPerDay, l.today.promptTokens];
+  };
+  assert.deepEqual(eff('', 'm'), [60, 230]);
+  assert.deepEqual(eff(grant({ mission: 'm' }), 'm'), [100, 30]);
+  assert.deepEqual(eff(grant({ mission: 'm' }), 'x'), [60, 200]);
+  assert.deepEqual(eff(grant({ mission: null }), 'x'), [300, 230]);
+  const revoke = JSON.stringify({ kind: 'revoke', id: 'a', at: '2026-12-31T04:30:00.000000+00:00' });
+  assert.deepEqual(eff(`${grant({ mission: null })}\n${revoke}`, 'x'), [60, 230]);
+  // A call stays in the pool it was reserved from.
+  const kind = (at, k, id, o) => JSON.stringify({ at: `2026-12-31T${at}:00.000000+00:00`, kind: k, id, swarm: 'm', ...o });
+  const calls = [kind('02:00', 'reserve', 'e', { reservedTokens: 9 }), kind('03:30', 'call', 'e', { promptTokens: 8 }),
+    kind('04:00', 'reserve', 'l', { reservedTokens: 5 }), kind('04:40', 'call', 'l', { promptTokens: 5 })].join('\n');
+  assert.equal(withGrants(limits, budgetGrants(`${grant({ mission: 'm' })}\n${revoke}`), calls, 'x', now).today.promptTokens, 8);
+  for (const bad of [{ tokens: -1 }, { tokens: 1.5 }, { tokens: 1e9 }, { tokens: '9' }, { at: 'x' }, { pool: 'queen' }, { mission: 5 },
+    { until: '2026-12-31T04:00:00.000000+00:00' }]) assert.deepEqual(eff(grant({ mission: null, ...bad }), 'x'), [60, 230], JSON.stringify(bad));
+});

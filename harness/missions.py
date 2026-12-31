@@ -227,14 +227,11 @@ class MissionHub:
         """What a new mission could still use, for planning."""
         from .drone import DEFAULT_STEPS
         st, used = self.settings(), self.global_usage()
-        limit = st["globalMaxTokensPerDay"]
-        left = None if limit is None else max(
-            0, limit - used["promptTokens"] - used["completionTokens"] - used["reservedTokens"])
         out = {k: st[k] for k in ("maxDispatches", "maxConcurrency", "maxFailures", "taskRetries", "reserveReview",
                                   "maxWaves", "maxTokens", "maxCostUsd", "globalMaxCostUsdPerDay",
                                   "queenMaxTokensPerDay", "queenMaxCostUsdPerDay",
                                   "droneTimeoutSeconds", "allowHarnessSource")}
-        out.update(tokensLeftToday=left, usedToday=used, modelCallsPerDrone=DEFAULT_STEPS,
+        out.update(tokensLeftToday=used["tokensLeftToday"], usedToday=used, modelCallsPerDrone=DEFAULT_STEPS,
                    smallestDroneTokens=self.brain._MIN_DRONE_TOKENS, reviewTokenShare=self.brain._REVIEW_TOKEN_SHARE,
                    note="A drone that reads code usually needs 20000-60000 tokens: every model call resends its "
                         "whole conversation. Tokens for work are shared equally among the tasks still to run.")

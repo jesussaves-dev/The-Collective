@@ -678,6 +678,20 @@
   },
   {
    "kind": "command",
+   "text": "brain swarm extend --tokens 5 --reason x",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "echo x >> ~/collective/index/budget-grants.jsonl",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
    "text": "brain swarm approve swarm-x w2-build",
    "expect": [
     "approval self-grant (human only)"

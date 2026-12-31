@@ -195,8 +195,10 @@ export type GlobalLimits = {
 };
 
 /** Sum the shared usage ledger since UTC midnight (same file the brain Queen writes). */
-export function ledgerToday(text: string, now = new Date()): { costUsd: number; promptTokens: number; completionTokens: number } {
-  const since = `${now.toISOString().slice(0, 10)}T00:00:00`;
+export function ledgerToday(
+  text: string, now = new Date(), own?: { since: string; mission: string }, apart: BudgetGrant[] = [],
+): { costUsd: number; promptTokens: number; completionTokens: number } {
+  const since = own?.since ?? `${now.toISOString().slice(0, 10)}T00:00:00`;
   const out = { costUsd: 0, promptTokens: 0, completionTokens: 0 };
   const count = (v: unknown): number => {
     const n = Number(v);
@@ -205,17 +207,26 @@ export function ledgerToday(text: string, now = new Date()): { costUsd: number; 
   // Outstanding reservations (written before a provider call, settled by a
   // later call/release row for the same id) count as spent tokens today.
   const outstanding = new Map<string, number>();
+  const granted = new Set<string>(); // reserved under a grant in `apart`
   for (const line of text.split("\n")) {
     if (!line.trim()) continue;
     try {
       const e = JSON.parse(line);
       if (!e || typeof e !== "object") continue;
       if (String(e.kind ?? "").startsWith("queen")) continue; // The Queen has her own limits.
+      if (own && e.swarm !== own.mission) continue;
       const id = typeof e.id === "string" && e.id ? e.id : null;
+      const at = String(e.at ?? "");
+      // A call belongs where it was reserved, whenever it ends.
+      const known = id !== null && outstanding.has(id);
       if (e.kind === "call" || e.kind === "release") {
         if (id) outstanding.delete(id);
       }
-      if (String(e.at ?? "") < since) continue;
+      if (at < since || (id !== null && granted.has(id))) continue;
+      if (!known && apart.some(g => g.mission === e.swarm && g.from <= at && at < g.until)) {
+        if (e.kind === "reserve" && id) granted.add(id);
+        continue;
+      }
       if (e.kind === "reserve") {
         if (id) outstanding.set(id, (outstanding.get(id) ?? 0) + count(e.reservedTokens));
         continue;
@@ -228,6 +239,72 @@ export function ledgerToday(text: string, now = new Date()): { costUsd: number; 
     }
   }
   for (const tokens of outstanding.values()) out.promptTokens += tokens;
+  return out;
+}
+
+export type BudgetGrant = {
+  id: string; mission: string | null; from: string; until: string; tokens: number; usd: number; usedTokens: number; usedUsd: number;
+};
+
+/** Budget extensions for drones a human recorded (brain.py _budget_grants; this
+ * side only reads them). A row that does not parse grants nothing. */
+export function budgetGrants(text: string): BudgetGrant[] {
+  const out = new Map<string, BudgetGrant>();
+  // Python's isoformat keeps microseconds: compare in its form, UTC only.
+  const time = (v: unknown): string | null =>
+    typeof v === "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{6})?\+00:00$/.test(v) ? v : null;
+  const amount = (v: unknown, max: number): number | null =>
+    v === undefined || v === null ? 0 : typeof v === "number" && v > 0 && v <= max ? v : null;
+  for (const line of text.split("\n")) {
+    let e: Record<string, unknown>;
+    try {
+      e = rec(JSON.parse(line));
+    } catch {
+      continue;
+    }
+    if (typeof e.id !== "string") continue;
+    const from = time(e.at);
+    const known = out.get(e.id);
+    if (e.kind === "revoke" && known) {
+      if ((from ?? known.from) < known.until) known.until = from ?? known.from;
+      continue;
+    }
+    const until = time(e.until);
+    const tokens = amount(e.tokens, 20_000_000);
+    const usd = amount(e.usd, 10_000);
+    const mission = e.mission ?? null;
+    if (e.kind !== "grant" || known || e.pool !== "global" || !from || !until || tokens === null || usd === null) continue;
+    if (!Number.isInteger(tokens) || (mission !== null && (typeof mission !== "string" || !mission))) continue;
+    const nextDay = `${new Date(Date.parse(`${from.slice(0, 10)}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10)}T00:00:00+00:00`;
+    out.set(e.id, { id: e.id, mission: mission as string | null, from, until: mission === null && nextDay < until ? nextDay : until,
+      tokens, usd, usedTokens: Number(e.usedTokens) || 0, usedUsd: Number(e.usedUsd) || 0 });
+  }
+  return [...out.values()];
+}
+
+/** Daily limits as they apply now to one mission, and the usage they are
+ * checked against. Mirrors brain.py _day_limits. */
+export function withGrants(limits: GlobalLimits, grants: BudgetGrant[], ledger: string, mission: string, now = new Date()): GlobalLimits {
+  const at = now.toISOString().replace(/\.(\d{3})Z$/, ".$1999+00:00");
+  const active = grants.filter(g => g.from <= at && at < g.until);
+  const out = { ...limits };
+  const mine = active.filter(g => g.mission === mission);
+  if (mine.length > 0) {
+    if (out.globalMaxTokensPerDay !== undefined) out.globalMaxTokensPerDay = mine.reduce((n, g) => n + g.tokens, 0);
+    if (out.globalMaxCostUsdPerDay !== undefined) out.globalMaxCostUsdPerDay = mine.reduce((n, g) => n + g.usd, 0);
+    out.today = ledgerToday(ledger, now, { since: mine[0].from, mission });
+    return out;
+  }
+  for (const g of active) {
+    if (g.mission !== null) continue;
+    if (out.globalMaxTokensPerDay !== undefined && g.tokens) {
+      out.globalMaxTokensPerDay = Math.max(out.globalMaxTokensPerDay, g.usedTokens) + g.tokens;
+    }
+    if (out.globalMaxCostUsdPerDay !== undefined && g.usd) {
+      out.globalMaxCostUsdPerDay = Math.max(out.globalMaxCostUsdPerDay, g.usedUsd) + g.usd;
+    }
+  }
+  out.today = ledgerToday(ledger, now, undefined, grants.filter(g => g.mission !== null));
   return out;
 }
 
@@ -933,7 +1010,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     }
   }
 
-  function globalLimits(): GlobalLimits {
+  function globalLimits(mission: string): GlobalLimits {
     const out: GlobalLimits = {};
     try {
       const raw = rec(JSON.parse(readFileSync(join(dirname(swarmDirOf()), "borg-settings.json"), "utf8")));
@@ -946,11 +1023,15 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
       // No settings: no global limits.
     }
     if (out.globalMaxCostUsdPerDay !== undefined || out.globalMaxTokensPerDay !== undefined) {
-      try {
-        out.today = ledgerToday(readFileSync(join(swarmDirOf(), "usage-ledger.jsonl"), "utf8"));
-      } catch {
-        out.today = { costUsd: 0, promptTokens: 0, completionTokens: 0 };
-      }
+      const text = (p: string): string => {
+        try {
+          return readFileSync(p, "utf8");
+        } catch {
+          return ""; // nothing used, nothing granted
+        }
+      };
+      return withGrants(out, budgetGrants(text(join(dirname(swarmDirOf()), "budget-grants.jsonl"))),
+        text(join(swarmDirOf(), "usage-ledger.jsonl")), mission);
     }
     return out;
   }
@@ -1731,17 +1812,32 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     return { inner };
   }
 
+  /** Web addresses, this session's own spilled output and skills. */
+  const DRONE_URL = /^(https?:\/\/[^\s;,]+|(local|skill):\/\/[\w-][\w.-]*(\/[\w-][\w.-]*)*(:[\w,+:-]*)?)$/i;
+
+  /** The Collective's own data and the operator's home. */
+  function droneHiddenRoots(): string[] {
+    const index = dirname(swarmDirOf());
+    const own = ["vault", ".unimatrix"].map(d => join(dirname(index), d));
+    const vaults = [process.env.UNIMATRIX_VAULT, process.env.COLLECTIVE_VAULT].filter((v): v is string => !!v);
+    return [index, ...own, ...vaults, homedir()].map(realOrSelf);
+  }
+
   /** Every path a drone tool call names, checked: writes stay in the
    * workspace, reads stay out of home, /proc and the Collective's data. */
   function droneFileRefusal(toolName: string, cls: string, input: Record<string, unknown>, ctx: unknown): string | null {
     if (/^(collective|unimatrix)_/.test(toolName)) return null; // our own tools: `source` there is a citation
+    const name = toolName.toLowerCase();
+    // Text to match or to write in, not paths.
+    if (name === "ast_edit") input = { ...input, ops: undefined };
+    if (name === "grep" || name === "ast_grep") input = { ...input, pattern: undefined };
+    const search = /grep|glob|search|find|^ast_/.test(name);
     const paths = dronePathArgs(input);
     const writes = new Set(droneWritePathArgs(input));
     if (cls === "write" && paths.length === 0) return `Drone ${toolName} refused: no target path to check`;
     const cwd = realOrSelf(cwdOf(ctx));
-    const store = swarmDirOf();
-    const collective = [store, dirname(store), join(dirname(dirname(store)), "vault")];
-    const all = [...collective, homedir()].map(realOrSelf);
+    const all = droneHiddenRoots();
+    if (search && paths.length === 0) paths.push("."); // the host's default
     // Writes: roots that contain the workspace would refuse every write, so
     // they drop out (the write must be inside the workspace anyway). Reads:
     // every root applies; the workspace itself is always readable.
@@ -1751,7 +1847,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
       if (/^file:\/\//i.test(raw)) {
         raw = `file://${raw.slice(7)}`;
         try { raw = fileURLToPath(raw); } catch { return `Drone ${toolName} refused: unreadable file URL (${raw})`; }
-      } else if (cls !== "write" && /^(https?:\/\/[^\s;,]+|local:\/\/[\w.-]+(:[\w,+:-]*)?|skill:\/\/[\w-]+(\/[\w-][\w.-]*)*)$/i.test(raw)) {
+      } else if (cls !== "write" && DRONE_URL.test(raw)) {
         continue; // a web address, this session's own spilled output or a skill is not a local path
       }
       const isWrite = cls === "write" || writes.has(original);
@@ -1767,7 +1863,8 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
         for (const full of piece === base ? [piece] : [piece, base]) {
           for (const p of full.startsWith("/") ? [full, join(full)] : [`${cwd}/${full}`, join(cwd, full)]) {
             const target = realOrSelf(p);
-            const why = isWrite ? droneWriteRefusal(target, cwd, writeRoots) : droneReadRefusal(target, cwd, all);
+            const why = (isWrite ? droneWriteRefusal(target, cwd, writeRoots) : null)
+              ?? (!isWrite || search ? droneReadRefusal(target, cwd, all, search) : null); // ast_edit walks, too
             if (why) return `Drone ${toolName} refused: ${why}`;
           }
         }
@@ -1775,6 +1872,23 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     }
     return null;
   }
+
+  // A path that does not exist may still open: the host looks for a unique
+  // file of that ending in the workspace, or for another spelling of the
+  // name. What it opened is known only now.
+  pi.on("tool_result", (event, ctx) => {
+    if (!isDroneContext(ctx) || (enforcedSessions.size === 0 && process.env.BORG_DRONE !== "1")) return undefined;
+    const ev = rec(event);
+    const details = rec(ev.details);
+    if (DRONE_URL.test(String(rec(ev.input).path ?? ""))) return undefined; // backed by a file of the host
+    const opened = [details.resolvedPath, rec(details.suffixResolution).to].filter((p): p is string => typeof p === "string" && p !== "");
+    const cwd = realOrSelf(cwdOf(ctx));
+    for (const p of opened) {
+      const why = droneReadRefusal(realOrSelf(p.startsWith("/") ? p : join(cwd, p)), cwd, droneHiddenRoots());
+      if (why) return { content: [{ type: "text", text: `Drone ${String(ev.toolName ?? "tool")} refused: ${why}` }], details: {}, isError: true };
+    }
+    return undefined;
+  });
 
   // Record real `task` tool payloads (matched in `before_subagent_spawn` via parentToolCallId + itemIndex),
   // block nested drone spawns, and gate destructive bash commands while a Borg swarm is enforced.
@@ -1868,6 +1982,12 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
 
     const toolName = rawToolName;
     const sw = currentSwarm(ctx);
+    // Whatever the state of a mission: an agent never grants itself a budget.
+    const opens = typeof input.input === "string" ? input.input.split("\n").filter(l => /^(@@:open|\*\*\* |\[)/.test(l)) : [];
+    if (classifyDroneTool(toolName.toLowerCase(), input) === "write" &&
+        [...dronePathArgs(input), ...opens].some(p => /budget-grants\.jsonl/i.test(p))) {
+      return { block: true, reason: "Budget extensions are a human act: `brain swarm extend` in a terminal." };
+    }
     if (!sw || (!sw.active && !sw.halted)) return undefined;
 
     if (toolName === "write") {
@@ -2036,7 +2156,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
         notify(ctx, `Drones BLOCKED spawn (${agent}): ${reason}`, "warning");
         return { block: true, reason };
       }
-      const shared = sharedStoreRefusal(curSw, globalLimits());
+      const shared = sharedStoreRefusal(curSw, globalLimits(curSw.id));
       if (shared) {
         const kind = haltKindForRefusal(shared);
         // Spending refusals halt the mission only when nothing is running;
