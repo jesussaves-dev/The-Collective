@@ -2383,6 +2383,10 @@ def _check_file(r, files):
         r["line"] = line
 
 
+_DRONE_TOOL = _lazy_re(r"(?:list_dir|read_file|search_text|run_command|write_file|replace_in_file"
+                       r"|(?:web|memory|collective|unimatrix)_\w+)(?![\w./-])")
+
+
 def _check_command(r, commands):
     if commands is None or r["command"] == "command":  # the instruction repeated
         raise _NotRead(None, "the commands of this drone are not on record")
@@ -2390,6 +2394,8 @@ def _check_command(r, commands):
         raise _NotRead(None, "nothing is quoted")
     if not r["command"]:
         raise _NotRead(None, "no command is named")
+    if _DRONE_TOOL.match(r["command"]):  # only shell output is on record
+        raise _NotRead(None, "a tool of the drone, not a shell command; its output is not on record")
     # Of the shell lines that do more, only these few forms count, in which
     # nothing else prints. For any other the drone names the whole line.
     part = re.compile(r"(?:cd [\w./~][\w./~-]* && )?" + re.escape(r["command"])
@@ -7496,6 +7502,7 @@ OUTCOME_RULE = ("The last line of your reply says how it ended. \"OUTCOME: ANSWE
                 "or refused, so the task is still open. Being blocked is a useful result; do not guess instead.")
 EVIDENCE_RULE = ("Prove what you report. Below each statement that rests on a file or a command put a line of its own: "
                  "EVIDENCE: path:line \"exact words of that line\", or EVIDENCE: $ command => \"exact words of its output\". "
+                 "One quotation per line. The command is the whole shell line you ran, never a tool such as read_file. "
                  "A program compares the words with the source, so copy them; ... may stand for words you leave out.")
 
 

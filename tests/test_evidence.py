@@ -168,6 +168,11 @@ def test_command_output(brain, work):
     ran = [("make test", 0, "collected 3\n3 passed in 0.1s\n"), ("ls", 0, "src\n")]
     yes = one(brain, 'EVIDENCE: $ make  test => "3 passed"', work, commands=ran)
     assert yes["authentic"] is True and yes["exit"] == 0
+    # Real drones cite their own tools this way; that is no false quotation.
+    for tool in ("read_file docs/x.md", "list_dir .", "web_fetch https://example.org", "read_file"):
+        cited = one(brain, f'EVIDENCE: $ {tool} => "No such file or directory"', work, commands=ran)
+        assert cited["authentic"] is None and "tool" in cited["why"], tool
+    assert one(brain, 'EVIDENCE: $ ./read_file.sh => "No such file or directory"', work, commands=ran)["authentic"] is False
     # Words of another command do not show what the named one printed.
     other = one(brain, 'EVIDENCE: $ make check => "3 passed in 0.1s"', work, commands=ran)
     assert other["authentic"] is None and "make test" in other["why"] and "exit" not in other

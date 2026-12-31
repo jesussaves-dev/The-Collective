@@ -145,6 +145,14 @@ First live run, December 31, real models on a throwaway root and a synthetic wor
 - A question whose answer is not in the files was reported as such and labelled `ANSWERED`, which the rule allows for "the answer
   is no". The task had asked for exactly that, so this run does not show how a model labels a real obstacle.
 
+Second live run, in production after the merge, 40 seconds, 70,231 tokens:
+
+- A drone answered a question from the web with the right answer, and said that the decisive sentence lay outside the parts of the
+  page it had read.
+- A task whose file does not exist ended `BLOCKED`; the mission halted, was not counted as a success, and its auditor never started.
+- Two honest receipts were called false because the drone cited its own tools (`$ read_file ...`) as commands. Such a citation now
+  gives no verdict, and the instruction excludes it. A regression test covers it; no live run has used the corrected version.
+
 Limits of the evidence check:
 
 - It shows that words are in a file or an output, not that they support the claim. That stays with the reviewer.
