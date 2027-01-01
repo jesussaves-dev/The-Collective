@@ -61,3 +61,31 @@ test('R2-1: a drone named by its host job id spends its own approval', { skip: !
     t.cleanup();
   }
 });
+
+test('R2-2: /tree to a point where the branch names an earlier, ended mission keeps the engaged one and its guard', async () => {
+  const t = setupEnv();
+  try {
+    const ctx = t.makeCtx();
+    await t.emit('session_start', {}, ctx);
+    await t.commands.drones.handler('deploy "first mission"', ctx);
+    await t.commands.drones.handler('stop', ctx); // M1 ends (no drone at work: released)
+    const mid = t.entries.length; // the branch here names M1, stopped
+    await sleep(5); // no two deploys in one millisecond
+    await t.commands.drones.handler('deploy --new "second mission"', ctx);
+    const early = t.makeCtx({ sessionManager: { getBranch: () => t.entries.slice(0, mid), getSessionId: () => 'sess-main', getEntries: () => t.entries } });
+    await t.emit('session_before_tree', {}, ctx);
+    await t.emit('session_tree', {}, early);
+    const push = id => ({ toolCallId: id, toolName: 'bash', input: { command: 'git push --force origin main' } });
+    assert.equal((await t.emit('tool_call', push('m1'), early))?.block, true, 'the main session stays under the approval gate');
+    assert.equal((await t.emit('before_subagent_spawn', { agent: 'task', patterns: ['x/y'] }, early))?.block, true, 'an unrecorded spawn is refused');
+    const sub = t.makeCtx({ agent: { kind: 'subagent', name: 'task' } });
+    assert.equal((await t.emit('tool_call', { toolCallId: 's1', toolName: 'bash', input: { command: 'rm -rf ~/.ssh' } }, sub))?.block, true, 'subagents stay guarded');
+    // Once the operator stops M2 as well, the same /tree leaves nothing engaged: no lock-out.
+    await t.commands.drones.handler('stop', early);
+    await t.emit('session_before_tree', {}, early);
+    await t.emit('session_tree', {}, early);
+    assert.equal(await t.emit('tool_call', push('m2'), early), undefined);
+  } finally {
+    t.cleanup();
+  }
+});

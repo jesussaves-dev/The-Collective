@@ -1884,7 +1884,9 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
    * `fromEvent`: a session event (start, switch, branch, tree, a mode or
    * model change) asks, not the per-tool-call hot path. A branch that names
    * no mission then always consults the store: moving to a point before the
-   * deploy does not end a mission that is still engaged in this workspace.
+   * deploy does not end a mission that is still engaged in this workspace,
+   * nor does one to a point where the branch names an earlier mission that
+   * has ended.
    */
   function loadSwarmFromBranch(ctx: unknown, resetInFlight: boolean, fromEvent = true): SwarmState | null {
     const key = sessionKey(ctx);
@@ -1923,10 +1925,15 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     // the ACTIVE swarm for this cwd. On every session event, and once per
     // session on the hot path, so non-swarm sessions do not re-scan the store
     // on each tool call. Explicit clears/reset boundaries win.
-    if (!found && !sawReset && !sawCleared && (fromEvent || !diskFallbackAttempted.has(key))) {
+    // A mission the branch names that is not engaged (any more, as the
+    // store says) does not hide one that is: a /tree to a point after an
+    // earlier, ended mission but before the current deploy keeps the current
+    // one and its guard (R2-2).
+    const ended = !!found && fromEvent && !engaged(loadDiskSwarmById(found.id) ?? found);
+    if ((!found || ended) && !sawReset && !sawCleared && (fromEvent || !diskFallbackAttempted.has(key))) {
       diskFallbackAttempted.add(key);
       const kept = prev && prev.cwd === cwd ? loadDiskSwarmById(prev.id) : null;
-      found = (kept && engaged(kept) ? kept : null) ?? loadDiskSwarmForCwd(cwd);
+      found = (kept && engaged(kept) ? kept : null) ?? loadDiskSwarmForCwd(cwd) ?? found;
     }
     swarms.set(key, found);
     syncEnforced(key, found);
