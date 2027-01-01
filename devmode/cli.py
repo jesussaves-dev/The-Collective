@@ -412,7 +412,8 @@ def _plan_lines(host, contract):
         info = C.classify(task)
         row = {"id": task["id"], "kind": task["kind"], "class": info["class"],
                "reasons": info["reasons"], "model": None, "tier": None,
-               "refusal": None, "estimateUsd": None}
+               "refusal": None, "estimateUsd": None, "reviewer": None,
+               "reviewerRefusal": None}
         if registry_missing:
             row["refusal"] = "no-model"
             row["note"] = _missing_registry_message(path if path is not None else "<registry_path>")
@@ -426,6 +427,19 @@ def _plan_lines(host, contract):
             row["refusal"] = decision["refusal"]
             row["estimateUsd"] = decision["estimateUsd"]
             row["considered"] = decision["considered"]
+            if decision["model"] is not None:
+                implementer = decision["model"]
+                independence = (contract.get("review") or {}).get("independence", "family")
+                reviewer_decision = M.select(
+                    registry, "reviewer", info["class"],
+                    needed_tokens=DEFAULT_RESERVE_TOKENS,
+                    max_usd=contract["budget"].get("maxUsd"),
+                    exclude_models=(implementer["id"],),
+                    exclude_families=((implementer["family"],)
+                                      if independence == "family" else ()))
+                row["reviewer"] = (reviewer_decision["model"]["id"]
+                                   if reviewer_decision["model"] else None)
+                row["reviewerRefusal"] = reviewer_decision["refusal"]
         rows.append(row)
     lines = [f"contract: {contract['id']} - {_clean(contract['title'])}",
              f"digest: {C.digest(contract)}"]
@@ -434,8 +448,10 @@ def _plan_lines(host, contract):
             lines.append(f"{row['id']}: class={row['class']} no model configured "
                          f"(create a registry at {path})")
         elif row["model"]:
+            suffix = (f" reviewer={row['reviewer']}" if row["reviewer"]
+                      else f" reviewer=none ({row['reviewerRefusal']})")
             lines.append(f"{row['id']}: class={row['class']} model={row['model']} "
-                         f"tier={row['tier']}")
+                         f"tier={row['tier']}{suffix}")
         else:
             lines.append(f"{row['id']}: class={row['class']} no model ({row['refusal']})")
     return rows, lines

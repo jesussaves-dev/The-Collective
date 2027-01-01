@@ -1012,3 +1012,122 @@ def test_status_shows_every_review(capsys, tmp_path, host):
     assert all(len(line) <= 200 for line in finding_lines)
     for line in finding_lines:
         assert all(ord(ch) >= 32 and not (127 <= ord(ch) < 160) for ch in line)
+
+
+def test_plan_reviewer_family_independence_excludes_implementer_family(capsys, tmp_path):
+    repo, base = make_repo(tmp_path)
+    # eco-a2 (fam-a) is cheaper than eco-b (fam-b): with model-only
+    # exclusion it would be the reviewer, so only family exclusion
+    # of fam-a explains picking eco-b.
+    models = [model("fake/eco-a", "fam-a", price=(1.0, 2.0)),
+              model("fake/eco-a2", "fam-a", price=(1.2, 2.4)),
+              model("fake/eco-b", "fam-b", price=(1.5, 3.0))]
+    host = FakeHost(tmp_path, models)
+    path = write_contract(tmp_path, single_contract(repo, base))
+    rc, plan, err = run_json(capsys, host, "plan", str(path))
+    assert rc == 0, err
+    row = plan["tasks"][0]
+    assert row["model"] == "fake/eco-a"
+    assert row["reviewer"] == "fake/eco-b"
+    assert row["reviewerRefusal"] is None
+    rc, out, err = run_cli(capsys, host, "plan", str(path))
+    assert rc == 0, err
+    line = next(text for text in out.splitlines() if text.startswith("t1:"))
+    assert line.endswith(" reviewer=fake/eco-b")
+
+
+def test_plan_reviewer_model_independence_allows_same_family_different_model(capsys, tmp_path):
+    repo, base = make_repo(tmp_path)
+    models = [model("fake/eco-a", "fam-a", price=(1.0, 2.0)),
+              model("fake/eco-a2", "fam-a", price=(1.2, 2.4)),
+              model("fake/eco-b", "fam-b", price=(1.5, 3.0))]
+    host = FakeHost(tmp_path, models)
+    contract = single_contract(repo, base)
+    contract["review"]["independence"] = "model"
+    path = write_contract(tmp_path, contract)
+    rc, plan, err = run_json(capsys, host, "plan", str(path))
+    assert rc == 0, err
+    row = plan["tasks"][0]
+    assert row["model"] == "fake/eco-a"
+    assert row["reviewer"] == "fake/eco-a2"
+    assert row["reviewerRefusal"] is None
+    rc, out, err = run_cli(capsys, host, "plan", str(path))
+    assert rc == 0, err
+    line = next(text for text in out.splitlines() if text.startswith("t1:"))
+    assert line.endswith(" reviewer=fake/eco-a2")
+
+
+def test_plan_reviewer_no_eligible_reviewer(capsys, tmp_path):
+    repo, base = make_repo(tmp_path)
+    host = FakeHost(tmp_path, [model("fake/eco-a", "fam-a", price=(1.0, 2.0))])
+    path = write_contract(tmp_path, single_contract(repo, base))
+    rc, plan, err = run_json(capsys, host, "plan", str(path))
+    assert rc == 0, err
+    row = plan["tasks"][0]
+    assert row["model"] == "fake/eco-a"
+    assert row["reviewer"] is None
+    assert row["reviewerRefusal"] == "no-model"
+    rc, out, err = run_cli(capsys, host, "plan", str(path))
+    assert rc == 0, err
+    line = next(text for text in out.splitlines() if text.startswith("t1:"))
+    assert line.endswith(" reviewer=none (no-model)")
+
+
+def test_plan_reviewer_no_implementer_missing_registry(capsys, tmp_path):
+    repo, base = make_repo(tmp_path)
+    bare = FakeHost(tmp_path, models=None)
+    path = write_contract(tmp_path, single_contract(repo, base))
+    before = {str(p) for p in tmp_path.rglob("*")}
+    rc, plan, err = run_json(capsys, bare, "plan", str(path))
+    assert rc == 0, err
+    row = plan["tasks"][0]
+    assert row["model"] is None
+    assert row["reviewer"] is None
+    assert row["reviewerRefusal"] is None
+    rc, out, err = run_cli(capsys, bare, "plan", str(path))
+    assert rc == 0, err
+    assert "reviewer=" not in out
+    assert {str(p) for p in tmp_path.rglob("*")} == before
+
+
+def test_plan_reviewer_no_implementer_no_model(capsys, tmp_path):
+    repo, base = make_repo(tmp_path)
+    review_only = model("fake/review-only", "fam-a", price=(1.0, 2.0))
+    review_only["capabilities"] = ["review"]
+    host = FakeHost(tmp_path, [review_only])
+    path = write_contract(tmp_path, single_contract(repo, base))
+    rc, plan, err = run_json(capsys, host, "plan", str(path))
+    assert rc == 0, err
+    row = plan["tasks"][0]
+    assert row["model"] is None
+    assert row["refusal"] == "no-model"
+    assert row["reviewer"] is None
+    assert row["reviewerRefusal"] is None
+    rc, out, err = run_cli(capsys, host, "plan", str(path))
+    assert rc == 0, err
+    assert "reviewer=" not in out
+    assert "t1: class=routine no model (no-model)" in out.splitlines()
+
+
+def test_plan_reviewer_no_implementer_needs_premium_approval(capsys, tmp_path):
+    repo, base = make_repo(tmp_path)
+    host = FakeHost(tmp_path, [model("fake/prem-c", "fam-c", tier="premium", price=(5.0, 10.0))])
+    path = write_contract(tmp_path, single_contract(repo, base))
+    rc, plan, err = run_json(capsys, host, "plan", str(path))
+    assert rc == 0, err
+    row = plan["tasks"][0]
+    assert row["model"] is None
+    assert row["refusal"] == "needs-premium-approval"
+    assert row["reviewer"] is None
+    assert row["reviewerRefusal"] is None
+    rc, out, err = run_cli(capsys, host, "plan", str(path))
+    assert rc == 0, err
+    assert "reviewer=" not in out
+    assert "t1: class=routine no model (needs-premium-approval)" in out.splitlines()
+
+
+def test_plan_reviewer_docs_row():
+    docs = Path(__file__).resolve().parent.parent / "docs" / "DEVMODE.md"
+    row = next(line for line in docs.read_text(encoding="utf-8").splitlines()
+               if line.startswith("| `plan FILE`"))
+    assert "shows the reviewer that would be chosen" in row
