@@ -581,17 +581,22 @@ export const DEFAULT_BORG_SETTINGS: BorgSettings = {
   requireApprovalBroker: false,
 };
 
-function approvalTicketInLedger(sha: unknown): boolean {
-  if (typeof sha !== "string" || !sha) return false;
+/** The issued-ticket ledger is trusted only as a root-owned, not
+ * group/world-writable regular file outside the swarm store. No env
+ * switch disables this (the OMP process env is attacker-controlled);
+ * simulated tests patch nothing here because broker mode is off there. */
+function approvalLedgerTrusted(p: string, storeDir: string): boolean {
   try {
-    const p = process.env.BORG_APPROVAL_LEDGER || "/var/lib/borg/approval-tickets.jsonl";
-    for (const line of readFileSync(p, "utf8").split("\n")) {
-      if (!line.trim()) continue;
-      const e = rec(JSON.parse(line));
-      if (e.ticketSha256 === sha) return true;
-    }
-  } catch { /* unreadable ledger: fail closed under broker mode */ }
-  return false;
+    const real = realpathSync(p);
+    const storeReal = realpathSync(storeDir);
+    if (real === storeReal || real.startsWith(storeReal + "/")) return false;
+    const st = lstatSync(p);
+    if (!st.isFile() || st.uid !== 0 || (st.mode & 0o022) !== 0) return false;
+    const pst = lstatSync(dirname(p));
+    return pst.uid === 0 && (pst.mode & 0o022) === 0;
+  } catch {
+    return false;
+  }
 }
 
 export type DronesController = {
@@ -1980,6 +1985,27 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     peek?: boolean;
   };
 
+  function approvalTicketBound(sw: SwarmState, t: WaveTask): boolean {
+    const sha = t.approvalTicketSha;
+    if (typeof sha !== "string" || !sha) return false;
+    const p = process.env.BORG_APPROVAL_LEDGER || "/var/lib/borg/approval-tickets.jsonl";
+    if (!approvalLedgerTrusted(p, swarmDirOf())) return false;
+    const digest = typeof t.blockedCommandDigest === "string" && t.blockedCommandDigest
+      ? t.blockedCommandDigest
+      : "label:" + [...(t.approvalReasons ?? [])].sort().join(",");
+    try {
+      const now = Math.floor(Date.now() / 1000);
+      for (const line of readFileSync(p, "utf8").split("\n")) {
+        if (!line.trim()) continue;
+        const e = rec(JSON.parse(line));
+        if (e.ticketSha256 === sha && e.action === "approve" && e.swarm === sw.id
+            && e.task === t.id && e.digest === digest
+            && typeof e.exp === "number" && e.exp >= now) return true;
+      }
+    } catch { /* unreadable ledger: fail closed under broker mode */ }
+    return false;
+  }
+
   function consumeMatchingApproval(sw: SwarmState, reasons: readonly string[], q: ApprovalQuery = {}): WaveTask | null {
     // A self-grant verdict (a drone trying to approve its own work) can never
     // be satisfied by an approval.
@@ -1995,11 +2021,10 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
       if (q.peek) return t;
       if (!approvalCovers(t, q.command)) continue;
       // Broker mode: a store-flag approval with no broker-issued ticket
-      // recorded in the trusted ledger is a same-uid store edit. Mirrors
-      // queen_consume_approval. swarmDirOf may throw in bare unit contexts.
-      let broker = false;
-      try { broker = brokerRequired(); } catch { broker = false; }
-      if (broker && !approvalTicketInLedger(t.approvalTicketSha)) continue;
+      // bound to (approve, swarm, task, digest) and unexpired in the
+      // trusted ledger is a same-uid store edit. Mirrors
+      // queen_consume_approval's _approval_ticket_bound.
+      if (brokerRequired() && !approvalTicketBound(sw, t)) continue;
       t.approvedConsumed = true;
       return t;
     }

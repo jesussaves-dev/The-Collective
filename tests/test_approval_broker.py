@@ -54,7 +54,13 @@ def broker_env(tmp_path, monkeypatch):
     monkeypatch.setenv("BORG_APPROVAL_TEST_STDIN", "1")
     monkeypatch.setenv("BORG_APPROVAL_LEDGER", str(ledger))
     monkeypatch.setenv("BORG_REQUIRE_APPROVAL_BROKER", "1")
-    return {"key": key, "store": store, "ledger": ledger, "tmp": tmp_path}
+    # Simulated ledger: tmp files cannot be root-owned, and production
+    # code has no env switch for this (the caller controls its env).
+    # Tests patch the trust check explicitly; the untrusted-ledger test
+    # restores the original to prove the real check refuses.
+    orig_trusted = B._approval_ledger_trusted
+    monkeypatch.setattr(B, "_approval_ledger_trusted", lambda store: (True, ""))
+    return {"key": key, "store": store, "ledger": ledger, "tmp": tmp_path, "orig_trusted": orig_trusted}
 
 
 def issue(env, action="approve", swarm="m1", task="t1", digest="sha256:abc", passphrase=PASSPHRASE,
@@ -188,15 +194,39 @@ def test_claude_on_requires_a_ticket_but_off_does_not(broker_env, tmp_path):
 
 
 def test_a_ledger_inside_the_store_is_not_trusted(broker_env, monkeypatch):
-    # Outside simulated test mode, an attacker-written ledger inside the
-    # operator-writable store proves nothing (the A-3 trust root).
+    # The real trust check (fixture patch removed): an attacker-written
+    # ledger inside the operator-writable store proves nothing, and no
+    # env var (BORG_APPROVAL_TEST_STDIN=1 from the caller) disables it.
     store = broker_env["store"]
     ticket = ticket_from(issue(broker_env))
-    monkeypatch.delenv("BORG_APPROVAL_TEST_STDIN")
+    monkeypatch.setattr(B, "_approval_ledger_trusted", broker_env["orig_trusted"])
     monkeypatch.setenv("BORG_APPROVAL_LEDGER", str(store / "approval-tickets.jsonl"))
     (store / "approval-tickets.jsonl").write_text(broker_env["ledger"].read_text())
     ok, why = B.verify_approval_ticket(ticket, "approve", "m1", "t1", "sha256:abc", store)
     assert not ok and "store" in why, why
+
+
+def test_a_ticket_sha_copied_to_another_task_spends_nothing(broker_env):
+    # Broker mode at the execution boundary: task B carrying task A's
+    # approvalTicketSha (read from the store/ledger) must not spend.
+    store = broker_env["store"]
+    digest = "label:destructive file/disk removal"
+    ticket = ticket_from(issue(broker_env, digest=digest))
+    sw = {"id": "m1", "currentWave": 1, "waves": [{"tasks": [
+        {"id": "t1", "role": "builder", "title": "rm", "status": "pending",
+         "requiresApproval": True, "approvalReasons": ["destructive file/disk removal"]},
+        {"id": "t2", "role": "builder", "title": "rm2", "status": "pending",
+         "requiresApproval": True, "approvalReasons": ["destructive file/disk removal"],
+         "approvalScope": "pre-run", "approved": True}]}]}
+    (store / "m1.json").write_text(json.dumps(sw))
+    rc, out = B.queen_approve(store, "m1", "t1", actor="operator", pre_run=True, ticket=ticket)
+    assert rc == 0, out
+    sw = json.loads((store / "m1.json").read_text())
+    sha = sw["waves"][0]["tasks"][0]["approvalTicketSha"]
+    sw["waves"][0]["tasks"][1]["approvalTicketSha"] = sha  # the copy attack
+    (store / "m1.json").write_text(json.dumps(sw))
+    assert B.queen_consume_approval(store, "m1", ["destructive file/disk removal"], "t2") is None
+    assert B.queen_consume_approval(store, "m1", ["destructive file/disk removal"], "t1") == "t1"
 
 
 def test_the_broker_ignores_a_caller_supplied_ledger_path(broker_env, tmp_path):

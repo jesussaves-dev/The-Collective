@@ -7196,9 +7196,10 @@ def _approval_ledger_path(store):
 def _approval_ledger_trusted(store):
     """(ok, reason): the issued-ticket ledger is the trust root. Outside
     simulated test mode it must exist, be root-owned, not group/world-
-    writable, and not live inside the operator-writable swarm store."""
-    if os.environ.get("BORG_APPROVAL_TEST_STDIN"):
-        return True, ""
+    writable, and not live inside the operator-writable swarm store.
+    No env switch disables this: brain.py runs as the unprivileged
+    caller, whose environment the same-uid attacker controls. Simulated
+    tests patch this function explicitly instead."""
     ledger = _approval_ledger_path(store)
     try:
         store_resolved = Path(store).resolve()
@@ -7223,8 +7224,11 @@ def _approval_spent_path(store):
     return Path(store) / "approval-tickets-spent.jsonl"
 
 
-def _approval_ticket_in_ledger(store, sha):
-    """True when a broker-issued ticket with this sha is in the trusted ledger."""
+def _approval_ticket_bound(store, sha, swarm, task_id, digest):
+    """True when the trusted ledger holds an unexpired broker entry for
+    exactly this ticket sha bound to (approve, swarm, task, digest).
+    A bare sha copied from another task's approval therefore spends
+    nothing here."""
     if not sha or not isinstance(sha, str):
         return False
     trusted, _why = _approval_ledger_trusted(store)
@@ -7239,9 +7243,12 @@ def _approval_ticket_in_ledger(store, sha):
                 entry = json.loads(line)
             except ValueError:
                 continue
-            if entry.get("ticketSha256") == sha:
+            if (entry.get("ticketSha256") == sha and entry.get("action") == "approve"
+                    and entry.get("swarm") == swarm and entry.get("task") == task_id
+                    and entry.get("digest") == (digest or "")
+                    and int(entry.get("exp") or 0) >= int(time.time())):
                 return True
-    except OSError:
+    except (OSError, ValueError, TypeError):
         return False
     return False
 
@@ -11050,11 +11057,13 @@ def queen_consume_approval(store, sid, reasons, task_id=None, command=None):
                 return None
             t = sentinel_consume_approval(sw, list(reasons), task_id, command)
             if t is not None:
-                if _approval_broker_required(store) and not _approval_ticket_in_ledger(store, t.get("approvalTicketSha")):
-                    # Broker mode: a store-flag approval with no broker-issued
-                    # ticket recorded is a same-uid store edit, not a human act.
-                    t["approvedConsumed"] = False
-                    return None
+                if _approval_broker_required(store):
+                    bound_digest = t.get("blockedCommandDigest") or ("label:" + ",".join(sorted(t.get("approvalReasons") or [])))
+                    if not _approval_ticket_bound(store, t.get("approvalTicketSha"), sid, t.get("id"), bound_digest):
+                        # Broker mode: a store-flag approval with no matching
+                        # broker ticket is a same-uid store edit, not a human act.
+                        t["approvedConsumed"] = False
+                        return None
                 _save_swarm(store, sw)
                 return t.get("id")
             return None

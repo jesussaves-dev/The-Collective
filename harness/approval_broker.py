@@ -154,6 +154,7 @@ def make_ticket(payload, key, nonce=None, now=None):
 def append_ledger(ledger_path, ticket):
     entry = {"nonce": ticket["nonce"], "ticketSha256": hashlib.sha256(_canonical(ticket)).hexdigest(),
              "action": ticket["action"], "swarm": ticket["swarm"], "task": ticket["task"],
+             "digest": ticket["digest"], "exp": ticket["exp"],
              "issuedAt": datetime.now(timezone.utc).isoformat()}
     path = Path(ledger_path)
     if _test_mode():

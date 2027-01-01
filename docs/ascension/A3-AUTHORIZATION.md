@@ -48,10 +48,11 @@ legacy TTY behavior; `BORG_REQUIRE_APPROVAL_BROKER=1` also enables):
   `repo:` read grants are gated the same way, bound to `repo:<name>`);
   on success the task records `approvalTicketSha`, and the execution
   boundary (`queen_consume_approval` / OMP `consumeMatchingApproval`)
-  only spends a broker-mode approval whose ticket sha is in the trusted
-  ledger — a same-uid store edit that sets `approved:true` spends
-  nothing. OMP `/drones approve` and `/drones recover` refuse outright
-  in broker mode (CLI/broker only);
+  only spends a broker-mode approval whose ledger entry matches that
+  sha bound to (approve, swarm, task, digest) and is unexpired — a
+  same-uid store edit that sets `approved:true`, or copies another
+  task's ticket sha, spends nothing. OMP `/drones approve` and
+  `/drones recover` refuse outright in broker mode (CLI/broker only);
 - `queen_resume` (action `resume`, bound to `reset-failures:0|1` so a
   plain-resume ticket cannot clear a tripped breaker);
 - CLI `recover --run` (action `recover-run`, spent per mission);
@@ -65,12 +66,20 @@ ticket on stdout.
 
 Residuals, honestly: the spent-nonce ledger is operator-writable, so a
 same-uid attacker who truncates it could replay a ticket inside its
-120 s life. Forgery is closed (ledger + key are outside operator
-reach); replay is bounded by expiry. Fully closing replay needs the
-broker (root daemon) to also own consumption. Broker test hooks
-(stdin prompts, env passphrase hash, fixed nonce) are refused when
-the broker runs as root, and the HMAC key must be a broker-owned
-0600 regular file.
+120 s life; and within that life, resetting a consumed task's
+`approvedConsumed` flag in the store re-spends the same bound approval
+for the same task/digest. Forgery and cross-task/cross-action reuse
+are closed (ledger + key are outside operator reach; the boundary
+checks the binding, not a bare hash); replay is bounded by expiry.
+Fully closing replay needs the broker (root daemon) to also own
+consumption. Broker test hooks (stdin prompts, env passphrase hash,
+fixed nonce) are refused when the broker runs as root, the HMAC key
+must be a broker-owned 0600 regular file, and no environment variable
+disables the ledger trust checks in the (unprivileged) verifier.
+Note the remaining settings caveat: `borg-settings.json` is
+operator-writable, so a same-uid attacker can write
+`requireApprovalBroker: false`; pin `BORG_REQUIRE_APPROVAL_BROKER=1`
+in the launcher environment (or root-owned config) for live use.
 
 ## Approval scope tightening (same change set)
 
