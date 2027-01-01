@@ -5841,13 +5841,51 @@ def sentinel_check(text, kind=None):
     return sentinel_staging_reasons(text, kind)
 
 
-def sentinel_consume_approval(sw, reasons, task_id=None):
+_S_DIGEST_RE = _lazy_re(r"^sha256:[0-9a-f]{64}$")
+_BLOCKED_COMMAND_MAX = 500
+
+
+def sentinel_normalize_command(command):
+    """A command as compared with the one a human approved: line endings made
+    \\n, runs of spaces and tabs collapsed. Mirrors router.ts
+    normalizeApprovedCommand."""
+    s = str(command or "").replace("\r\n", "\n").replace("\r", "\n")
+    s = re.sub(r"[ \t\f\v]+", " ", s)
+    s = re.sub(r" ?\n ?", "\n", s)
+    return s.strip(" \n")
+
+
+def sentinel_command_digest(command):
+    """sha256 of the normalized command (UTF-8, a lone surrogate as U+FFFD,
+    as Node encodes it). Mirrors drones.ts approvedCommandDigest."""
+    norm = sentinel_normalize_command(command)
+    data = norm.encode("utf-16", "surrogatepass").decode("utf-16", "replace").encode("utf-8")
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+def sentinel_approval_covers(task, command):
+    """A task blocked at the execution boundary records the command the human
+    is shown (blockedCommand, and its digest): its approval covers exactly
+    that command. A task approved before it ran has none: label match only."""
+    digest = task.get("blockedCommandDigest")
+    shown = task.get("blockedCommand")
+    if not digest and not shown:
+        return True
+    if command is None:
+        return False
+    if digest:
+        return sentinel_command_digest(command) == digest
+    return sentinel_normalize_command(command) == sentinel_normalize_command(shown)
+
+
+def sentinel_consume_approval(sw, reasons, task_id=None, command=None):
     """Spend one matching single-use human approval in the current wave.
     Mirrors drones.ts consumeMatchingApproval; a self-grant verdict can never
     be satisfied. When task_id is given (a drone executor knows which task it
     runs) only that task's approval can be spent, so one approved task never
-    unlocks another drone's command. Returns the task or None. Caller holds
-    the store lock."""
+    unlocks another drone's command. An approval given for a blocked command
+    is spent only on that command (sentinel_approval_covers). Returns the task
+    or None. Caller holds the store lock."""
     if not reasons or SENTINEL_SELF_GRANT in reasons:
         return None
     waves = sw.get("waves") or []
@@ -5860,7 +5898,7 @@ def sentinel_consume_approval(sw, reasons, task_id=None):
         if task_id is not None and t.get("id") != task_id:
             continue
         allowed = t.get("approvalReasons") or []
-        if all(r in allowed for r in reasons):
+        if all(r in allowed for r in reasons) and sentinel_approval_covers(t, command):
             t["approvedConsumed"] = True
             return t
     return None
@@ -7678,6 +7716,10 @@ def _read_drone_result(path, native=False):
         out["usage"] = clean
     if isinstance(data.get("blocked"), list):
         out["blocked"] = [str(x)[:200] for x in data["blocked"][:10]]
+    if isinstance(data.get("blockedCommand"), str) and data["blockedCommand"]:
+        out["blockedCommand"] = data["blockedCommand"][:_BLOCKED_COMMAND_MAX + 1]
+        if isinstance(data.get("blockedCommandDigest"), str) and _S_DIGEST_RE.match(data["blockedCommandDigest"]):
+            out["blockedCommandDigest"] = data["blockedCommandDigest"]
     if data.get("haltKind") in ("tokens", "cost", "unmetered"):
         out["haltKind"] = data["haltKind"]
     return out
@@ -7696,8 +7738,17 @@ def _queen_record_result(sw, task, result, st):
         task["blocked"] = result["blocked"]
     if isinstance(result.get("blockedCommand"), str) and result["blockedCommand"]:
         # Shown to the human deciding the approval; the drone already
-        # scrubbed it. It is data, never re-executed from here.
-        task["blockedCommand"] = result["blockedCommand"][:500]
+        # scrubbed it. It is data, never re-executed from here. The approval
+        # then covers this command only: its digest is taken from the text
+        # shown when that is whole, else from the executor's digest of it.
+        shown = result["blockedCommand"]
+        task["blockedCommand"] = shown[:_BLOCKED_COMMAND_MAX]
+        whole = len(shown) < _BLOCKED_COMMAND_MAX and not shown.startswith("[blocked command withheld")
+        digest = sentinel_command_digest(shown) if whole else result.get("blockedCommandDigest")
+        if isinstance(digest, str) and _S_DIGEST_RE.match(digest):
+            task["blockedCommandDigest"] = digest
+        else:
+            task.pop("blockedCommandDigest", None)
     m = _meter_of(task)
     calls = _ledger_num(m.get("calls"))
     part = _unmetered_part(st, task, result)
@@ -8688,6 +8739,13 @@ def queen_dispatch(store, sid, agent="task", task_text="", timeout=None, run_sto
             gate = sentinel_staging_reasons(task_text, "subagent")
             task = next((t for t in wave.get("tasks") or []
                          if t.get("status") == "pending" and not t.get("held") and t.get("role") == role), None)
+            if (task is not None and task.get("requiresApproval") and (task_text or "").strip()
+                    and task_text.strip() != str(task.get("prompt") or task.get("title") or task["id"]).strip()):
+                # The human approved this task's own brief: a new one would
+                # carry that approval to work no one has seen.
+                return 3, {"ok": False, "refused": True,
+                           "reason": f"task {task['id']} was approved for its own brief; dispatch it without --task, "
+                                     "or plan the new work as a task of its own for a human to approve"}
             if task is None:
                 if gate:
                     return 3, {"ok": False, "refused": True,
@@ -9099,9 +9157,10 @@ def queen_reject(store, sid, task_id, reason="", actor="operator"):
         return 3, {"ok": False, "refused": True, "reason": str(e)}
 
 
-def queen_consume_approval(store, sid, reasons, task_id=None):
+def queen_consume_approval(store, sid, reasons, task_id=None, command=None):
     """Execution-boundary helper for drone executors: spend one matching
-    single-use approval (bound to task_id when given) under the store lock.
+    single-use approval (bound to task_id when given, and to the command a
+    human approved when the task recorded one) under the store lock.
     Fail closed."""
     store = Path(store)
     try:
@@ -9109,7 +9168,7 @@ def queen_consume_approval(store, sid, reasons, task_id=None):
             sw = _load_swarm(store, sid)
             if sw is None:
                 return None
-            t = sentinel_consume_approval(sw, list(reasons), task_id)
+            t = sentinel_consume_approval(sw, list(reasons), task_id, command)
             if t is not None:
                 _save_swarm(store, sw)
                 return t.get("id")

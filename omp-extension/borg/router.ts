@@ -879,6 +879,10 @@ export type WaveTask = {
   approvalReasons?: string[];
   approved?: boolean;
   approvedConsumed?: boolean;
+  /** The command a drone was blocked on, as shown to the human (written by
+   * the Python Queen); its approval then covers that command only. */
+  blockedCommand?: string;
+  blockedCommandDigest?: string;
   /** "blocked": the drone ended and said it could not answer. */
   status: "pending" | "running" | "done" | "failed" | "blocked" | "blocked-approval";
   outcome?: "answered" | "blocked" | "failed" | "cancelled" | "unstated";
@@ -1716,6 +1720,14 @@ export function authorizeCommand(raw: string, depth = 0): CommandVerdict {
   }
   if (opaque) for (const [re, label] of OPAQUE_FALLBACK_RULES) if (re.test(s)) push(label);
   return { reasons };
+}
+
+/** A command as compared with the one a human approved: line endings made
+ * \n, runs of spaces and tabs collapsed. Mirrors brain.py
+ * sentinel_normalize_command. */
+export function normalizeApprovedCommand(command: string): string {
+  return String(command ?? "").replace(/\r\n?/g, "\n").replace(/[ \t\f\v]+/g, " ").replace(/ ?\n ?/g, "\n")
+    .replace(/^[ \n]+|[ \n]+$/g, "");
 }
 
 /** AUTHORITATIVE verdict for eval JS at the tool-execution boundary. */
