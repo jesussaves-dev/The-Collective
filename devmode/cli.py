@@ -14,7 +14,7 @@ from . import models as M
 from . import usage as U
 from . import workflow as WF
 from . import workspace as WS
-from .run import RunStore, decision_digest, next_steps as run_next_steps
+from .run import RunStore, decision_digest, grant_tokens_left, next_steps as run_next_steps
 
 __all__ = ["main", "call"]
 
@@ -416,39 +416,39 @@ def _gated_models(registry):
     return {m["id"] for m in registry["models"] if m["tier"] == "premium" or m["family"] in disabled}
 
 
-def _grant_outlook(registry, contract, task_class, grant, *, implementer=None):
-    """(who would work and review under the grant, warning or None); picks, not promises."""
-    gated = _gated_models(registry)
-    done = implementer is not None
-    if not done:
-        implementer = M.select(registry, "implementer", task_class, grant=grant,
-                               needed_tokens=DEFAULT_RESERVE_TOKENS, max_usd=contract["budget"].get("maxUsd"),
-                               exclude_models=[m["id"] for m in registry["models"] if m["id"] not in gated])["model"]
-    if implementer is None:
+def _grant_outlook(registry, worker, reviewer, left, *, done=False):
+    """(who works and who reviews, warning or None)."""
+    if worker is None:
         return "no model could do the work", "this grant pays for no configured model that fits"
-    reviewer = _plan_reviewer(registry, contract, task_class, implementer, grant)["model"]
-    picks = f"work={implementer['id']} review={reviewer['id'] if reviewer else 'none'}"
+    picks = f"work={worker['id']} review={reviewer['id'] if reviewer else 'none'}"
     if reviewer is None:
         return picks, "a premium grant would pay for work that no configured model could review independently"
-    paid = (not done) + (reviewer["id"] in gated)
-    if paid * DEFAULT_RESERVE_TOKENS > grant["maxTokens"]:
-        return picks, (f"work and review under the grant reserve {paid * DEFAULT_RESERVE_TOKENS} tokens, "
-                       f"more than the {grant['maxTokens']} available")
+    gated = _gated_models(registry)
+    need = DEFAULT_RESERVE_TOKENS * ((not done and worker["id"] in gated) + (reviewer["id"] in gated))
+    if need > left:
+        return picks, f"work and review under the grant reserve {need} tokens, more than the {max(0, left)} available"
     return picks, None
 
 
-def _grant_lines(host, state, grant):
+def _grant_lines(store, registry, state, grant):
     """What the typed grant would buy each open task, shown before the person confirms it."""
-    registry, lines = _load_registry(host), []
+    lines, left = [], grant_tokens_left({**state, "grant": grant})
     for task in state["contract"]["tasks"]:
         status = _task_state(state, task["id"])["status"]
         if status == "approved":
             continue
         work = [a for a in _task_attempts(state, task["id"]) if a["role"] in ("implementer", "corrector")]
-        submitted = bool(work) and status in ("submitted", "verified")
-        picks, warning = _grant_outlook(
-            registry, state["contract"], C.classify(task)["class"], grant,
-            implementer={"id": work[-1]["model"], "family": work[-1]["family"]} if submitted else None)
+        done = bool(work) and (status in ("submitted", "verified") or work[-1]["status"] == "open")
+
+        def pick(role):
+            return _choose(store, registry, state, task, role, DEFAULT_RESERVE_TOKENS, grant)["model"]
+        if done:
+            worker, reviewer = {"id": work[-1]["model"], "family": work[-1]["family"]}, pick("reviewer")
+        else:
+            worker = pick("corrector" if status in ("correcting", "blocked") else "implementer")
+            reviewer = worker and _plan_reviewer(registry, state["contract"], C.classify(task)["class"],
+                                                 worker, grant)["model"]
+        picks, warning = _grant_outlook(registry, worker, reviewer, left, done=done)
         lines.append(f"{task['id']}: {picks}" + (f"\n{task['id']}: WARNING: {warning}" if warning else ""))
     return lines
 
@@ -480,9 +480,14 @@ def _plan_lines(host, contract):
             if decision["refusal"] == "needs-premium-approval":
                 # What a grant for every family that needs one would buy; the grant itself stays the human's.
                 gated = _gated_models(registry)
-                row["note"] = _grant_outlook(registry, contract, info["class"], {
-                    "families": sorted({m["family"] for m in registry["models"] if m["id"] in gated}),
-                    "maxTokens": contract["budget"]["maxTokens"] or sys.maxsize, "maxUsd": None})[1]
+                left = contract["budget"]["maxTokens"] or sys.maxsize
+                grant = {"families": sorted({m["family"] for m in registry["models"] if m["id"] in gated}),
+                         "maxTokens": left, "maxUsd": None}
+                worker = M.select(registry, "implementer", info["class"], grant=grant,
+                                  needed_tokens=DEFAULT_RESERVE_TOKENS,
+                                  max_usd=contract["budget"].get("maxUsd"))["model"]
+                reviewer = worker and _plan_reviewer(registry, contract, info["class"], worker, grant)["model"]
+                row["note"] = _grant_outlook(registry, worker, reviewer, left)[1]
             if decision["model"] is not None:
                 reviewer_decision = _plan_reviewer(registry, contract, info["class"], decision["model"])
                 row["reviewer"] = (reviewer_decision["model"]["id"]
@@ -573,6 +578,54 @@ def _cmd_next(host, args):
     return ({"run": state["id"], "steps": steps}, lines, True)
 
 
+def _choose(store, registry, state, task, role, needed, grant, model=None):
+    """The model ``role`` would get now under ``grant``; ``start`` and the grant preview share it."""
+    task_id, task_class = task["id"], C.classify(task)["class"]
+    task_state = _task_state(state, task_id)
+    max_usd = _remaining_usd(state)
+    outcomes = _outcomes(store, role)
+    exclude_models, exclude_families = set(), set()
+    if role == "reviewer":
+        independence = (state["contract"].get("review") or {}).get("independence", "family")
+        for attempt in _task_attempts(state, task_id):
+            if attempt["role"] in ("implementer", "corrector"):
+                exclude_models.add(attempt["model"])
+                if independence == "family" and attempt.get("family"):
+                    exclude_families.add(attempt["family"])
+    if model is not None:
+        ids = [m["id"] for m in registry["models"]]
+        if model not in ids:
+            _fail("model", f"unknown model {model!r}")
+        exclude_models.update(m for m in ids if m != model)
+    task_attempts = _task_attempts(state, task_id)
+    same_role = [a for a in task_attempts if a["role"] == role]
+    last_same = same_role[-1] if same_role else None
+    transport = None
+    interrupted = bool(last_same and last_same.get("status") == "failed"
+                       and last_same.get("failure") == "interrupted")
+    if last_same and last_same.get("status") == "failed" \
+            and last_same.get("failure") in ("transport", "quota"):
+        transport = last_same["failure"]
+        exclude_models.update(a["model"] for a in task_attempts
+                              if a.get("failure") in ("transport", "quota"))
+    kwargs = {"needed_tokens": needed, "max_usd": max_usd, "exclude_models": exclude_models,
+              "exclude_families": exclude_families, "grant": grant, "outcomes": outcomes}
+    reached = _reached_tier(state, task_id, role)
+    if interrupted:
+        return M.select(registry, role, task_class, min_tier=reached, **kwargs)
+    elif transport:
+        return M.escalate(registry, role, task_class, transport, last_same["model"], **kwargs)
+    elif role == "corrector" and (task_state.get("corrections") or 0) >= 2:
+        impl = [a for a in task_attempts if a["role"] in ("implementer", "corrector")]
+        if impl:
+            return M.escalate(registry, role, task_class, "quality", impl[-1]["model"],
+                              min_tier=reached, **kwargs)
+        else:
+            return M.select(registry, role, task_class, min_tier=reached, **kwargs)
+    else:
+        return M.select(registry, role, task_class, min_tier=reached, **kwargs)
+
+
 def _cmd_start(host, args):
     _require_writable(host)
     store = _store(host)
@@ -587,56 +640,18 @@ def _cmd_start(host, args):
     task_class = C.classify(task)["class"]
     registry = _load_registry(host)
     needed = _needed_tokens(store, role, args.reserve)
-    max_usd = _remaining_usd(state)
     grant = _grant_without_identity(state)
-    outcomes = _outcomes(store, role)
-    exclude_models, exclude_families = set(), set()
-    if role == "reviewer":
-        independence = (state["contract"].get("review") or {}).get("independence", "family")
-        for attempt in _task_attempts(state, args.task):
-            if attempt["role"] in ("implementer", "corrector"):
-                exclude_models.add(attempt["model"])
-                if independence == "family" and attempt.get("family"):
-                    exclude_families.add(attempt["family"])
-    if args.model is not None:
-        ids = [m["id"] for m in registry["models"]]
-        if args.model not in ids:
-            _fail("model", f"unknown model {args.model!r}")
-        exclude_models.update(m for m in ids if m != args.model)
-    task_attempts = _task_attempts(state, args.task)
-    same_role = [a for a in task_attempts if a["role"] == role]
-    last_same = same_role[-1] if same_role else None
-    transport = None
-    interrupted = bool(last_same and last_same.get("status") == "failed"
-                       and last_same.get("failure") == "interrupted")
-    if last_same and last_same.get("status") == "failed" \
-            and last_same.get("failure") in ("transport", "quota"):
-        transport = last_same["failure"]
-        exclude_models.update(a["model"] for a in task_attempts
-                              if a.get("failure") in ("transport", "quota"))
-    kwargs = {"needed_tokens": needed, "max_usd": max_usd, "exclude_models": exclude_models,
-              "exclude_families": exclude_families, "grant": grant, "outcomes": outcomes}
-    reached = _reached_tier(state, args.task, role)
-    if interrupted:
-        decision = M.select(registry, role, task_class, min_tier=reached, **kwargs)
-    elif transport:
-        decision = M.escalate(registry, role, task_class, transport, last_same["model"], **kwargs)
-    elif role == "corrector" and (task_state.get("corrections") or 0) >= 2:
-        impl = [a for a in task_attempts if a["role"] in ("implementer", "corrector")]
-        if impl:
-            decision = M.escalate(registry, role, task_class, "quality", impl[-1]["model"],
-                                  min_tier=reached, **kwargs)
-        else:
-            decision = M.select(registry, role, task_class, min_tier=reached, **kwargs)
-    else:
-        decision = M.select(registry, role, task_class, min_tier=reached, **kwargs)
+    decision = _choose(store, registry, state, task, role, needed, grant, args.model)
+    if decision["needsGrant"] and needed < DEFAULT_RESERVE_TOKENS:
+        # The reservation is the least an attempt is charged; a grant must not be stretched by naming less.
+        if args.reserve is not None:
+            _fail("budget", f"an attempt under a grant reserves at least {DEFAULT_RESERVE_TOKENS} tokens")
+        needed = DEFAULT_RESERVE_TOKENS
+        decision = _choose(store, registry, state, task, role, needed, grant, args.model)
     if decision.get("model") is None:
         _fail(decision.get("refusal") or "no-model",
               f"no model selected for {role} on task {args.task}",
               considered=decision.get("considered") or [], refusal=decision.get("refusal"))
-    if decision["needsGrant"] and needed < DEFAULT_RESERVE_TOKENS:
-        # The reservation is the least an attempt is charged; a grant must not be stretched by naming less.
-        _fail("budget", f"an attempt under a grant reserves at least {DEFAULT_RESERVE_TOKENS} tokens")
     attempt = store.start_attempt(args.run, args.task, role, decision, needed)
     payload = {"attempt": attempt, "decision": decision, "role": role,
                "task": args.task, "taskClass": task_class, "neededTokens": needed}
@@ -916,7 +931,7 @@ def _cmd_decide(host, args):
         digest = decision_digest(state, "premium", grant)
         print(f"decide premium: run={args.run} families={','.join(families)} "
               f"maxTokens={grant['maxTokens']} maxUsd={grant['maxUsd']} digest={digest}",
-              *_grant_lines(host, state, grant), sep="\n", file=sys.stderr)
+              *_grant_lines(store, _load_registry(host), state, grant), sep="\n", file=sys.stderr)
     elif decision == "accept":
         digest = decision_digest(state, "accept")
         integration = state.get("integration") or {}

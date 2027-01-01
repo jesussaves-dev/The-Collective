@@ -428,14 +428,31 @@ def test_the_person_sees_what_a_grant_buys_before_confirming(capsys, tmp_path):
                                  "--max-tokens", tokens)
         assert rc == 0, err
         return err
-    assert "t1: work=fake/prem-a review=fake/eco" in shown("fam-c", "60000")
-    assert "WARNING" not in shown("fam-c", "60000")
-    assert "pays for no configured model" in shown("fam-e", "60000")
+    out = shown("fam-c", "60000")  # the cheap model still works; the grant is for the review
+    assert "t1: work=fake/eco review=fake/prem-a" in out and "WARNING" not in out
     gated.write_registry([model("fake/prem-a", "fam-c", tier="premium"),
                           model("fake/prem-b", "fam-d", tier="premium")])
+    assert "pays for no configured model" in shown("fam-e", "60000")
     assert "could review independently" in shown("fam-c", "200000")
     assert "reserve 120000 tokens, more than the 100000" in shown("fam-c,fam-d", "100000")
     assert "WARNING" not in shown("fam-c,fam-d", "120000")
+    attempt = start(capsys, gated, run_id, "t1")["attempt"]
+    assert "WARNING" not in shown("fam-c,fam-d", "120000")  # only the review is still to pay
+    rc, _out, err = run_json(capsys, gated, "submit", run_id, attempt["id"], "--failed", "quality")
+    assert rc == 0, err
+    # a new grant is charged what the first attempt took
+    assert "reserve 120000 tokens, more than the 60000" in shown("fam-c,fam-d", "120000")
+
+
+def test_a_low_forecast_does_not_refuse_a_start_under_a_grant(capsys, tmp_path, monkeypatch):
+    repo, base = make_repo(tmp_path)
+    gated = FakeHost(tmp_path, [model("fake/prem", "fam-c", tier="premium")])
+    run_id = create_run(capsys, tmp_path, gated, single_contract(repo, base))
+    rc, _out, err = run_json(capsys, gated, "decide", run_id, "premium", "--families", "fam-c",
+                             "--max-tokens", "100000")
+    assert rc == 0, err
+    monkeypatch.setattr("devmode.usage.forecast", lambda attempts, roles: {"tokens": 20_000})
+    assert start(capsys, gated, run_id, "t1")["attempt"]["reservedTokens"] == 60_000
 
 
 def test_drone_refuses_writing_commands(capsys, tmp_path, host):

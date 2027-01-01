@@ -141,6 +141,8 @@ class _Driver:
                                        or by_id[e["id"]]["family"] in gated)))
         budget = state["contract"]["budget"]
         max_tokens = self._remaining_tokens(state) or budget["maxTokens"] or DEFAULT_RESERVE_TOKENS
+        # A new grant replaces the old one and is charged what premium attempts already took.
+        max_tokens -= grant_tokens_left({**state, "grant": {"maxTokens": 0}})
         command = (f"brain dev decide {self.run_id} premium --families {','.join(families)} "
                    f"--max-tokens {int(max_tokens)}")
         if budget["maxUsd"] is not None:
