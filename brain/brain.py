@@ -4682,7 +4682,7 @@ def authority_config():
         out[key] = v
     if set(out["humanUids"]) & set(out["agentUids"]) or (out["agentUids"] and not out["humanUids"]):
         return {"invalid": "humanUids and agentUids are inconsistent"}
-    q = cfg.get("stopQueue")
+    q = cfg.get("stopQueue", "/var/lib/collective-stops")   # authority.py DEFAULT_STOP_QUEUE
     if q is not None and not (isinstance(q, str) and q.startswith("/") and "\0" not in q and len(q) <= 200):
         return {"invalid": "stopQueue must be an absolute path"}
     out["stopQueue"] = q and os.path.normpath(q)

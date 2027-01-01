@@ -62,6 +62,7 @@ import unicodedata
 
 CONFIG_PATH = "/etc/collective/authority.json"
 DEFAULT_STATE_DIR = "/var/lib/collective-auth"
+DEFAULT_STOP_QUEUE = "/var/lib/collective-stops"   # used only while it is a root-owned sticky directory
 MAX_LINE = 64 * 1024          # one request or answer
 MAX_PENDING = 200             # pending requests kept at once
 PER_UID_PENDING = 20          # ... of which one uid may have filed
@@ -323,7 +324,7 @@ def validate_config(cfg):
         return None, "a uid cannot be both human and agent"
     if out["agentUids"] and not out["humanUids"]:
         return None, "agentUids needs humanUids (level 2 names who decides)"
-    q = cfg.get("stopQueue")
+    q = cfg.get("stopQueue", DEFAULT_STOP_QUEUE)   # an older configuration: where setup.sh makes it
     if q is not None and not (isinstance(q, str) and q.startswith("/") and "\0" not in q and len(q) <= 200):
         return None, "stopQueue must be an absolute path"
     out["stopQueue"] = q and os.path.normpath(q)
