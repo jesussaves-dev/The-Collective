@@ -131,6 +131,29 @@ def _calls(root: Path, before: set) -> list:
     return out
 
 
+def _environment(base: Path) -> dict:
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("UNIMATRIX_", "COLLECTIVE_", "BORG_", "BRAIN_")) and k != "PYTHONPATH"}
+    env.update(UNIMATRIX_ROOT=str(base / "root"), UNIMATRIX_DRONE_EXECUTOR="unimatrix",
+               UNIMATRIX_WORKSPACE=str(base / "work"), XDG_CONFIG_HOME=str(base / "config"), BRAIN_NO_METRICS="1",
+               PYTHONDONTWRITEBYTECODE="1")
+    return env
+
+
+def _turn(repo: Path, alone: bool, session: str, prompt: str, base: Path) -> tuple:
+    """-> (answer, trouble or None)"""
+    argv = [sys.executable, str(HERE), "agent-turn", str(repo), session, prompt] if alone else \
+        [sys.executable, str(repo / "bin" / "unimatrix"), "chat", "--session", session, "--prompt", prompt]
+    proc = subprocess.Popen(argv, cwd=base / "work", env=_environment(base), stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    try:
+        said, err = proc.communicate(timeout=TURN_SECONDS)
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        return proc.communicate()[0].strip(), "turn timed out"
+    return said.strip(), f"exit {proc.returncode}: {err.strip()[-300:]}" if proc.returncode else None
+
+
 def one(out: Path, name: str, repo: Path, alone: bool, task, run: int, warm: bool, model: str) -> dict:
     base = out / "runs" / f"{name}-{task.id}-{run}"
     root, work = base / "root", base / "work"
@@ -143,27 +166,14 @@ def one(out: Path, name: str, repo: Path, alone: bool, task, run: int, warm: boo
         _config(base / "config", model)
     _workspace(task, work)
     before = {p for p in root.rglob("*.jsonl")}
-    env = {k: v for k, v in os.environ.items()
-           if not k.startswith(("UNIMATRIX_", "COLLECTIVE_", "BORG_", "BRAIN_")) and k != "PYTHONPATH"}
-    env.update(UNIMATRIX_ROOT=str(root), UNIMATRIX_DRONE_EXECUTOR="unimatrix", UNIMATRIX_WORKSPACE=str(work),
-               XDG_CONFIG_HOME=str(base / "config"), BRAIN_NO_METRICS="1", PYTHONDONTWRITEBYTECODE="1")
     session = f"bench-{'warm' if warm else 'cold'}"
     answers, trouble = [], []
     began = time.monotonic()
     for turn in task.turns:
-        argv = [sys.executable, str(HERE), "agent-turn", str(repo), session, turn] if alone else \
-            [sys.executable, str(repo / "bin" / "unimatrix"), "chat", "--session", session, "--prompt", turn]
-        proc = subprocess.Popen(argv, cwd=work, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, text=True, start_new_session=True)
-        try:
-            said, err = proc.communicate(timeout=TURN_SECONDS)
-        except subprocess.TimeoutExpired:
-            os.killpg(proc.pid, signal.SIGKILL)
-            said, err = proc.communicate()
-            trouble.append("turn timed out")
-        if proc.returncode:
-            trouble.append(f"exit {proc.returncode}: {err.strip()[-300:]}")
-        answers.append(said.strip())
+        said, wrong = _turn(repo, alone, session, turn, base)
+        answers.append(said)
+        if wrong:
+            trouble.append(wrong)
     seconds = time.monotonic() - began
     score, why = task.check(work, answers)
     calls = _calls(root, before)

@@ -220,6 +220,19 @@ def infer_project(cwd=None, unmapped="shared"):
     p = Path(cwd or os.getcwd())
     for part in reversed(p.parts):
         if part.lower() in PROJECT_DIRS: return PROJECT_DIRS[part.lower()]
+    # A repository nobody registered is its own project: what is learned in it is recalled in it, and nowhere else.
+    for d in (p, *p.parents):
+        if d == Path.home(): break
+        mark = d / ".git"
+        if mark.is_dir(): name = d.name
+        elif mark.is_file():
+            try: m = re.match(r"gitdir: (.+)/\.git/worktrees/[^/]+\s*$", mark.read_text(encoding="utf-8"))
+            except (OSError, ValueError): m = None
+            name = Path(m.group(1)).name if m else d.name  # a linked worktree belongs to its repository
+            if name.lower() in PROJECT_DIRS: return PROJECT_DIRS[name.lower()]
+        else: continue
+        slug = slugify(name) if re.search(r"[a-z0-9]", name.lower()) else ""
+        return unmapped if slug in ("", "shared", "inbox", "all", "current") else slug
     return unmapped
 
 def inbox_hint(db, project):

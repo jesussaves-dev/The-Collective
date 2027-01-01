@@ -253,6 +253,21 @@ class Quarantine(Case):
         self.assertEqual(self.search('quux', cwd=other), [])
         self.assertEqual(self.search('quux', '--project', 'inbox')[0]['project'], 'inbox')
 
+    def test_an_unregistered_repository_is_its_own_project(self):
+        sub, tree, other = self.unmapped / 'src', self.root / 'wt', self.root / 'second-idea'
+        for d in (self.unmapped / '.git', sub, tree, other / '.git'): d.mkdir(parents=True)
+        (tree / '.git').write_text(f'gitdir: {self.unmapped}/.git/worktrees/wt\n')
+        self.assertEqual(self.save('Frobnicator lesson', 'Needs quux before baz.', cwd=sub).stderr, '')
+        self.assertTrue((self.vault / 'projects/fresh-idea/frobnicator-lesson.md').is_file())
+        for cwd in (self.unmapped, tree):
+            self.assertEqual(len(self.search('quux', cwd=cwd)), 1)
+            self.assertIn('quux', self.ok('resume', cwd=cwd).stdout)
+        for cwd in (self.mapped, other):
+            self.assertEqual(self.search('quux', cwd=cwd), [])
+        reserved = self.root / 'shared'; (reserved / '.git').mkdir(parents=True)
+        self.save('Odd name', 'Label cables.', cwd=reserved)
+        self.assertTrue((self.vault / '00-inbox/odd-name.md').is_file())
+
     def test_waiting_notes_are_announced(self):
         self.save('Frobnicator lesson', 'Needs quux before baz.', cwd=self.unmapped)
         self.assertEqual(json.loads(self.ok('doctor').stdout)['inbox'], ['00-inbox/frobnicator-lesson.md'])
