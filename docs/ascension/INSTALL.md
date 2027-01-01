@@ -37,7 +37,7 @@ doas rc-update add unimatrix-web default    # optional: start at boot
 It runs `unimatrix web --url-file ~/.config/unimatrix/web-url` as that
 user, loopback only; the access URL with its token is written to that file
 (mode 0600), never to the log. `rc-service unimatrix-web stop` sends
-SIGTERM, which parks running missions; the next start continues them.
+SIGTERM, which parks running missions until you start them again.
 Not tested under a real `openrc-run` (see REPORT.md).
 
 ## Fresh install (development / evaluation)
