@@ -4682,7 +4682,8 @@ _S_IMPERATIVE_REMOTE = _lazy_re(
 _S_SEGMENT_SPLIT = _lazy_re(r"[\n;`]+|\|\||&&|\|")
 _S_CMD_SPLIT = _lazy_re(r"&&|\|\||;|\||\r?\n")
 
-_S_LEGACY_GIT = (r"\bgit(?:\s+(?:-[Cc]\s+\S+|--git-dir(?:=\S+|\s+\S+)|--work-tree(?:=\S+|\s+\S+)|--no-pager))*")
+_S_LEGACY_GIT = (r"\bgit(?:\s+(?:-[Cc]\s+\S+|--(?:git-dir|work-tree|namespace|super-prefix|config-env)(?:=\S+|\s+\S+)"
+                 r"|--[a-z][a-z-]*(?:=\S+)?|-[pP]))*")
 _S_OPAQUE_FALLBACK = [
     (_lazy_re(_S_LEGACY_GIT + r"\s+push\b", re.I), SENTINEL_LABEL_PUSH),
     (_lazy_re(_S_LEGACY_GIT + r"\s+merge\b", re.I), SENTINEL_LABEL_MERGE),
@@ -4694,7 +4695,8 @@ _S_OPAQUE_FALLBACK = [
                 r"|\bdeploy\b|\brelease\b", re.I), SENTINEL_LABEL_PUBLICATION),
     (_lazy_re(r"\brm\b[^;|&]*(?:-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r|(?<!\S)-r(?!\S)[^;|&]*(?<!\S)-f(?!\S)|(?<!\S)-f(?!\S)"
                 r"[^;|&]*(?<!\S)-r(?!\S))|\bshred\b|\bwipefs\b|\bmkfs\b", re.I), SENTINEL_LABEL_REMOVAL),
-    (_lazy_re(r"\bsudo\b|\bdoas\b|\bdd\b[^;|&]*\b(?:if|of)=|\bflash(?:ing)?\b", re.I), SENTINEL_LABEL_PRIVILEGED),
+    (_lazy_re(r"\bsudo\b|\bdoas\b|\bpkexec\b|\brun0\b|\bdd\b[^;|&]*\b(?:if|of)=|\bflash(?:ing)?\b", re.I),
+     SENTINEL_LABEL_PRIVILEGED),
     (_lazy_re(r"\bdelete\s+(?:branch|vault|backup|repo)\b|\bdrop\s+(?:table|database)\b", re.I), SENTINEL_LABEL_DELETE),
 ]
 _S_LOADER_ENV = _lazy_re(r"^(?:LD_[A-Z_]+|DYLD_[A-Z_]+|PYTHONPATH|PYTHONSTARTUP|PYTHONHOME|NODE_OPTIONS|NODE_PATH|PERL5LIB"
@@ -5062,7 +5064,175 @@ def _s_classify_segments(raw, depth):
 _S_SENSITIVE_EXES = frozenset({"git", "hub", "gh", "rm", "npm", "pnpm", "yarn", "cargo", "poetry", "gem", "twine", "uv",
                                "mvn", "gradle", "docker", "podman", "make", "rsync", "scp", "dd", "kubectl",
                                "terraform", "tofu", "helm", "flash", "shred", "wipefs", "mkfs", "sh", "bash", "zsh",
-                               "dash", "eval", "python", "python3", "node", "perl", "ruby"})
+                               "dash", "eval", "python", "python3", "node", "perl", "ruby",
+                               "ksh", "fish", "ssh", "unlink", "rimraf", "npx", "pnpx", "bunx"})
+# Mirrors router.ts UNDERSTOOD_EXES / NON_EXEC_EXES / SHELL_EXES / WRAPPERS.
+_S_UNDERSTOOD_EXES = frozenset({"git", "hub", "gh", "npm", "pnpm", "yarn", "cargo", "poetry", "gem", "twine", "uv", "mvn",
+                                "gradle", "docker", "podman", "kubectl", "terraform", "tofu", "helm", "make", "rm", "rsync",
+                                "scp", "sftp", "shred", "wipefs", "mkfs", "dd", "flash", "delete", "deploy", "ssh", "unlink",
+                                "rimraf", "tar"})
+_S_NON_EXEC_EXES = frozenset({"echo", "printf", "which", "whereis", "man", "type", "help", "whatis", "apropos", "info"})
+_S_SHELL_EXES = frozenset({"sh", "bash", "zsh", "fish", "dash", "ksh"})
+_S_SHELL_C_FLAG = _lazy_re(r"^-[A-Za-z]*c[A-Za-z]*$")
+_S_WRAPPERS = {
+    "run": {"value": "", "noOpts": True},
+    "execute": {"value": "", "noOpts": True},
+    "please": {"value": "", "noOpts": True},
+    "sudo": {"value": "ughpCrtTUD", "long": ("--user", "--group", "--host", "--prompt", "--close-from", "--role", "--type",
+                                             "--other-user", "--chdir", "--command-timeout"),
+             "privileged": True, "assignments": True},
+    "doas": {"value": "uC", "privileged": True, "assignments": True},
+    "pkexec": {"value": "", "long": ("--user",), "privileged": True},
+    "run0": {"value": "ugD", "long": ("--user", "--group", "--chdir", "--nice", "--setenv", "--property", "--machine",
+                                      "--unit", "--description", "--slice", "--background"), "privileged": True},
+    "su": {"value": "sgGw", "long": ("--shell", "--group", "--supp-group", "--whitelist-environment"), "inner": "c",
+           "innerLong": ("--command", "--session-command"), "privileged": True, "innerOnly": True},
+    "env": {"value": "uCP", "long": ("--unset", "--chdir"), "inner": "S", "innerLong": ("--split-string",),
+            "assignments": True, "split": True},
+    "timeout": {"value": "sk", "long": ("--signal", "--kill-after"), "positional": "digit"},
+    "nice": {"value": "n", "long": ("--adjustment",)},
+    "nohup": {"value": ""},
+    "setsid": {"value": ""},
+    "command": {"value": ""},
+    "builtin": {"value": ""},
+    "busybox": {"value": ""},
+    "time": {"value": "fo", "long": ("--format", "--output")},
+    "stdbuf": {"value": "ioe", "long": ("--input", "--output", "--error")},
+    "exec": {"value": "a"},
+    "watch": {"value": "n", "long": ("--interval",), "rest": True},
+    "flock": {"value": "wE", "long": ("--wait", "--timeout", "--conflict-exit-code"), "inner": "c",
+              "innerLong": ("--command",), "positional": "one", "optsAfter": True},
+    "ionice": {"value": "cnpPu", "long": ("--class", "--classdata", "--pid", "--pgid", "--uid")},
+    "chrt": {"value": "TPD", "long": ("--sched-runtime", "--sched-period", "--sched-deadline"), "positional": "digit"},
+    "taskset": {"value": "", "positional": "one"},
+    "strace": {"value": "eopusEabIOSXPU", "long": ("--expr", "--output", "--attach", "--user", "--string-limit", "--env",
+                                                   "--columns", "--detach-on", "--interruptible", "--trace-path",
+                                                   "--signal", "--status", "--quiet", "--decode-fds")},
+    "ltrace": {"value": "eopusEanAD", "long": ("--output", "--library", "--align", "--indent")},
+    "nsenter": {"value": "tSGN", "long": ("--target", "--setuid", "--setgid", "--user-parent")},
+    "unshare": {"value": "RwSG", "long": ("--map-user", "--map-group", "--map-users", "--map-groups", "--root", "--wd",
+                                          "--setuid", "--setgid", "--propagation", "--setgroups")},
+    "script": {"value": "BIOTEm", "long": ("--log-io", "--log-in", "--log-out", "--log-timing", "--echo",
+                                           "--logging-format"),
+               "inner": "c", "innerLong": ("--command",), "innerOnly": True, "needsInner": True},
+    "npx": {"value": "pw", "long": ("--package", "--cache", "--userconfig", "--registry", "--workspace"), "inner": "c",
+            "innerLong": ("--call",)},
+    "pnpx": {"value": "pw", "long": ("--package", "--cache", "--userconfig", "--registry", "--workspace"), "inner": "c",
+             "innerLong": ("--call",)},
+    "bunx": {"value": "p", "long": ("--package",)},
+}
+
+
+def _s_peel_wrapper(tokens, i):
+    """Port of router.ts peelWrapper: (next, privileged, inner, unclassifiable,
+    escalates) for the wrapper at tokens[i], or None when it is no wrapper."""
+    name = _s_exe_base(tokens[i] if i < len(tokens) else "").lower()
+    w = _S_WRAPPERS.get(name)
+    if w is None:
+        return None
+    st = {"j": i + 1, "inner": None}
+
+    def read_opts(permute):
+        while st["j"] < len(tokens):
+            t = tokens[st["j"]]
+            if w.get("assignments") and _S_ENV_ASSIGN.match(t):
+                st["j"] += 1
+                continue
+            if t == "--":
+                st["j"] += 1
+                return
+            if t == "-" and w.get("split"):
+                st["j"] += 1
+                continue
+            if not t.startswith("-") or t == "-":
+                if not permute:
+                    return
+                st["j"] += 1
+                continue
+            st["j"] += 1
+            if t.startswith("--"):
+                eq = t.find("=")
+                opt = t[:eq] if eq >= 0 else t
+                is_inner = opt in w.get("innerLong", ())
+                val = t[eq + 1:] if eq >= 0 else None
+                if val is None and (is_inner or opt in w.get("long", ())):
+                    val = tokens[st["j"]] if st["j"] < len(tokens) else ""
+                    st["j"] += 1
+                if is_inner:
+                    st["inner"] = val if val is not None else ""
+                continue
+            for k in range(1, len(t)):
+                is_inner = bool(w.get("inner")) and t[k] in w["inner"]
+                if is_inner or t[k] in w["value"]:
+                    if k + 1 < len(t):
+                        val = t[k + 1:]
+                    else:
+                        val = tokens[st["j"]] if st["j"] < len(tokens) else ""
+                        st["j"] += 1
+                    if is_inner:
+                        st["inner"] = val
+                    break
+
+    if not w.get("noOpts"):
+        read_opts(bool(w.get("innerOnly")))
+    j = st["j"]
+    pos = w.get("positional")
+    if pos and st["inner"] is None and j < len(tokens) and (pos == "one" or re.match(r"^[0-9]", tokens[j])):
+        st["j"] += 1
+        if w.get("optsAfter"):
+            read_opts(False)
+    j, inner = st["j"], st["inner"]
+    if w.get("split") and inner is not None:
+        inner = " ".join([inner] + list(tokens[j:]))
+        j = len(tokens)
+    if w.get("rest") and inner is None and j < len(tokens):
+        inner = " ".join(tokens[j:])
+        j = len(tokens)
+    if w.get("innerOnly") or inner is not None:
+        j = len(tokens)
+    return (j, bool(w.get("privileged")), inner, bool(w.get("needsInner")) and inner is None,
+            bool(w.get("innerOnly")) and bool(w.get("privileged")))
+
+
+def _s_shell_command_operand(tokens, ci):
+    """Port of router.ts shellCommandOperand."""
+    k = ci + 1
+    while k < len(tokens) and re.match(r"^[-+].", tokens[k]) and tokens[k] != "--":
+        k += 2 if tokens[k] in ("-o", "+o", "-O", "+O") else 1
+    if k < len(tokens) and tokens[k] == "--":
+        k += 1
+    return tokens[k] if k < len(tokens) else None
+
+
+def _s_operand_indices(args, value_opts):
+    out, j = [], 0
+    while j < len(args):
+        if args[j] in value_opts:
+            j += 2
+            continue
+        if not args[j].startswith("-"):
+            out.append(j)
+        j += 1
+    return out
+
+
+_S_GIT_VALUE_OPTS = frozenset({"-c", "-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"})
+_S_PKG_VALUE_OPTS = frozenset({"--prefix", "-C", "--dir", "--cwd", "--workspace", "-w", "--filter", "--registry",
+                               "--userconfig", "--globalconfig", "--cache", "--loglevel", "--config", "--context", "-c",
+                               "-H", "--host", "--log-level", "--tlscacert", "--tlscert", "--tlskey", "--url",
+                               "--connection", "--root", "--runroot", "--storage-driver", "--directory", "--project",
+                               "--manifest-path", "-Z", "--otp", "-f", "--file", "-s", "--settings", "-pl",
+                               "--projects", "-b", "--build-file", "-p", "--project-dir"})
+_S_KUBE_VALUE_OPTS = frozenset({"--context", "--namespace", "-n", "--kubeconfig", "--cluster", "--user", "-s", "--server",
+                                "--token", "--as", "--as-group", "--request-timeout", "--certificate-authority",
+                                "--client-certificate", "--client-key", "--cache-dir", "-v", "--kube-context",
+                                "--registry-config", "--repository-config", "--repository-cache", "--kube-apiserver",
+                                "--kube-token", "--kube-as-user", "--kube-as-group", "--burst-limit"})
+_S_SSH_VALUE_FLAGS = "bceilmopBDEFIJLOQRSwW"
+_S_SSH_LOCAL_COMMAND = _lazy_re(r"^\s*(?:proxycommand|localcommand|knownhostscommand|remotecommand|permitlocalcommand)",
+                                re.I)
+_S_TAR_EXEC_OPT = _lazy_re(r"^--(?:to-command|use-compress-program|checkpoint-action|info-script|new-volume-script"
+                           r"|rsh-command|rmt-command)(?:=|$)")
 _S_RM_LONG_DANGEROUS = _lazy_re(r"^--(?:r|re|rec|recu|recur|recurs|recursi|recursiv|recursive|no-preserve-root)$")
 _S_GIT_EXEC_CONFIG = _lazy_re(r"^(?:alias\.|core\.(?:hookspath|fsmonitor|sshcommand|pager|editor|askpass|gitproxy|worktree)"
                                 r"|include\.|includeif\.|url\.|uploadpack\.|receivepack\.|protocol\.|credential\."
@@ -5085,36 +5255,12 @@ def _s_classify_tokens(tokens, depth):
     while i < len(tokens) and (tokens[i] == "$" or _S_ENV_ASSIGN.match(tokens[i])):
         i += 1
     privileged = False
+    escalates = False
+    appended = False
     while True:
-        if i >= len(tokens):
+        if i >= len(tokens) or not tokens[i]:
             break
         base = _s_exe_base(tokens[i]).lower()
-        if base in ("run", "execute", "please"):
-            i += 1
-            continue
-        if base in ("sudo", "doas"):
-            privileged = True
-            i += 1
-            while i < len(tokens) and tokens[i].startswith("-"):
-                f = tokens[i]
-                i += 1
-                if f in ("-u", "-g", "-h", "-p", "-C", "-r", "-t", "-T"):
-                    i += 1
-            continue
-        if base == "env":
-            i += 1
-            while i < len(tokens) and (tokens[i].startswith("-") or _S_ENV_ASSIGN.match(tokens[i])):
-                i += 1
-            continue
-        if base in ("timeout", "nice", "nohup", "command", "time", "stdbuf", "exec", "builtin", "busybox", "watch"):
-            i += 1
-            while i < len(tokens) and tokens[i].startswith("-"):
-                if tokens[i] in ("-n", "-k"):
-                    i += 1
-                i += 1
-            if base == "timeout" and i < len(tokens) and tokens[i][:1].isdigit():
-                i += 1
-            continue
         if base == "xargs":
             i += 1
             while i < len(tokens) and tokens[i].startswith("-"):
@@ -5127,35 +5273,82 @@ def _s_classify_tokens(tokens, depth):
                     i += 1
             # xargs appends stdin to the command: a sensitive command's
             # arguments are then invisible.
-            if i < len(tokens) and _s_exe_base(tokens[i]).lower() in _S_SENSITIVE_EXES:
+            if i < len(tokens) and tokens[i] and _s_exe_base(tokens[i]).lower() in _S_SENSITIVE_EXES:
                 push(SENTINEL_LABEL_UNCLASSIFIABLE)
+            appended = True
             continue
-        if base in ("sh", "bash", "zsh", "fish", "dash"):
-            try:
-                ci = tokens.index("-c", i + 1)
-            except ValueError:
-                ci = -1
-            inner = tokens[ci + 1] if ci >= 0 and ci + 1 < len(tokens) else None
+        if base in _S_SHELL_EXES:
+            ci = next((k for k in range(i + 1, len(tokens)) if _S_SHELL_C_FLAG.match(tokens[k])), -1)
+            inner = _s_shell_command_operand(tokens, ci) if ci >= 0 else None
             if inner:
                 for r in _s_classify_segments(inner, depth + 1):
                     push(r)
+                # Code the shell builds at run time is never seen here.
+                if "$" in inner or "`" in inner:
+                    push(SENTINEL_LABEL_UNCLASSIFIABLE)
                 if privileged:
                     push(SENTINEL_LABEL_PRIVILEGED)
                 return reasons
             break
         if base == "eval":
-            for r in _s_classify_segments(" ".join(tokens[i + 1:]), depth + 1):
+            rest = tokens[i + 1:]
+            for r in _s_classify_segments(" ".join(rest), depth + 1):
                 push(r)
+            if any("$" in t or "`" in t for t in rest):
+                push(SENTINEL_LABEL_UNCLASSIFIABLE)
             if privileged:
                 push(SENTINEL_LABEL_PRIVILEGED)
             return reasons
-        break
-    if privileged and i < len(tokens):
+        p = _s_peel_wrapper(tokens, i)
+        if p is None:
+            break
+        nxt, priv, inner, unclassifiable, esc = p
+        if priv:
+            privileged = True
+        if esc:
+            escalates = True
+        if unclassifiable:
+            push(SENTINEL_LABEL_UNCLASSIFIABLE)
+        if inner is not None:
+            for r in _s_classify_segments(inner, depth + 1):
+                push(r)
+            if "$" in inner or "`" in inner:
+                push(SENTINEL_LABEL_UNCLASSIFIABLE)
+            if privileged:
+                push(SENTINEL_LABEL_PRIVILEGED)
+            return reasons
+        i = nxt
+    if privileged and ((i < len(tokens) and tokens[i]) or escalates):
         push(SENTINEL_LABEL_PRIVILEGED)
     exe = _s_exe_base(tokens[i] if i < len(tokens) else "").lower()
     args = tokens[i + 1:]
     if not exe:
         return reasons
+    if appended and exe in _S_SENSITIVE_EXES:
+        push(SENTINEL_LABEL_UNCLASSIFIABLE)
+    # An executable without rules of its own may still run a sensitive one
+    # from its arguments: classify every such tail, apply the keyword rules.
+    if (exe not in _S_UNDERSTOOD_EXES and not exe.startswith("mkfs.") and not exe.endswith("deploy.sh")
+            and exe not in _S_NON_EXEC_EXES and exe not in _S_SAFE_READ_ONLY_CMDS):
+        hit = False
+        for j in range(i + 1, len(tokens)):
+            if _s_exe_base(tokens[j]).lower() not in _S_SENSITIVE_EXES:
+                continue
+            hit = True
+            for r in _s_classify_tokens(tokens[j:], depth + 1):
+                push(r)
+        if hit:
+            text = " ".join(tokens)
+            for rx, label in _S_OPAQUE_FALLBACK:
+                if rx.search(text):
+                    push(label)
+            if exe == "parallel":
+                push(SENTINEL_LABEL_UNCLASSIFIABLE)  # its ::: arguments complete the command
+        if exe == "parallel":
+            for a in args:
+                if re.search(r"[ \t\n\r\f\v]", a):
+                    for r in _s_classify_segments(a, depth + 1):
+                        push(r)
     for j, t in enumerate(tokens):
         if t in (">", ">>") and j + 1 < len(tokens) and _S_BLOCK_DEV.match(tokens[j + 1]):
             push(SENTINEL_LABEL_PRIVILEGED)
@@ -5178,10 +5371,12 @@ def _s_classify_tokens(tokens, depth):
             break
         j += 1
     if exe in ("git", "hub"):
-        sub = first_non_flag
+        # Global options that take a separate value (`git --git-dir .git push`).
+        sub_idx = (_s_operand_indices(args, _S_GIT_VALUE_OPTS) or [-1])[0]
+        sub = args[sub_idx] if sub_idx >= 0 else ""
         if "$" in sub or "`" in sub:
             push(SENTINEL_LABEL_UNCLASSIFIABLE)
-        sub_args = args[max(0, args.index(sub) if sub in args else -1) + 1:]
+        sub_args = args[sub_idx + 1:]
         for j, a in enumerate(args):
             if a == sub:
                 break
@@ -5200,6 +5395,8 @@ def _s_classify_tokens(tokens, depth):
             push(SENTINEL_LABEL_PUSH)
         elif sub in ("filter-branch", "filter-repo"):
             push(SENTINEL_LABEL_FORCE)
+        elif sub == "rm" and "--cached" not in sub_args:
+            push(SENTINEL_LABEL_REMOVAL)  # deletes the working-tree files
         elif sub == "checkout" and any(a in (".", "-f", "--force") for a in sub_args):
             push(SENTINEL_LABEL_DESTRUCTIVE_GIT)
         elif sub == "switch" and any(a in ("--discard-changes", "-f", "--force", "-C", "--force-create") for a in sub_args):
@@ -5260,18 +5457,64 @@ def _s_classify_tokens(tokens, depth):
                 push(SENTINEL_LABEL_PUBLICATION)
         return reasons
     if exe in ("npm", "pnpm", "yarn", "cargo", "poetry", "gem", "twine", "uv", "mvn", "gradle", "docker", "podman"):
-        words = [a for a in args if not a.startswith("-")]
-        verb = words[0] if words else ""
-        if verb in ("run", "run-script", "npm", "exec") and len(words) > 1:
-            verb = words[1]
-        if re.match(r"^(?:publish|push|deploy|upload|release)(?:$|[:-])", verb):
-            push(SENTINEL_LABEL_PUBLICATION)
+        # The verb read both ways: every non-flag word, and with the values of
+        # global options skipped (`npm --prefix . publish`); either one gates.
+        for idx in (_s_operand_indices(args, frozenset()), _s_operand_indices(args, _S_PKG_VALUE_OPTS)):
+            words = [args[k] for k in idx]
+            verb = words[0] if words else ""
+            if verb in ("run", "run-script", "npm", "exec") and len(words) > 1:
+                verb = words[1]
+            if re.match(r"^(?:publish|push|deploy|upload|release)(?:$|[:-])", verb):
+                push(SENTINEL_LABEL_PUBLICATION)
+            if exe in ("npm", "pnpm", "yarn") and words and words[0] in ("exec", "x", "dlx"):
+                for r in _s_classify_tokens(["npx"] + args[idx[0] + 1:], depth + 1):
+                    push(r)
         return reasons
     if exe in ("kubectl", "terraform", "tofu", "helm"):
-        verb = next((a for a in args if not a.startswith("-")), "")
-        if re.match(r"^(?:apply|create|delete|replace|patch|rollout|scale|edit|annotate|label|drain|cordon|destroy"
-                    r"|import|taint|install|upgrade|uninstall|rollback)$", verb):
-            push(SENTINEL_LABEL_PUBLICATION)
+        for idx in (_s_operand_indices(args, frozenset()), _s_operand_indices(args, _S_KUBE_VALUE_OPTS)):
+            verb = args[idx[0]] if idx else ""
+            if re.match(r"^(?:apply|create|delete|replace|patch|rollout|scale|edit|annotate|label|drain|cordon|destroy"
+                        r"|import|taint|install|upgrade|uninstall|rollback)$", verb):
+                push(SENTINEL_LABEL_PUBLICATION)
+        return reasons
+    if exe == "ssh":
+        # A command for the remote shell is never classifiable here; neither is
+        # a local command an -o option makes ssh run.
+        host, j = -1, 0
+        while j < len(args) and host < 0:
+            a = args[j]
+            if a == "--":
+                host = j + 1
+                break
+            if not a.startswith("-") or a == "-":
+                host = j
+                break
+            j += 1
+            for k in range(1, len(a)):
+                if a[k] in _S_SSH_VALUE_FLAGS:
+                    if k + 1 < len(a):
+                        val = a[k + 1:]
+                    else:
+                        val = args[j] if j < len(args) else ""
+                        j += 1
+                    if a[k] == "o" and _S_SSH_LOCAL_COMMAND.search(val):
+                        push(SENTINEL_LABEL_UNCLASSIFIABLE)
+                    break
+        if host >= 0 and host + 1 < len(args):
+            push(SENTINEL_LABEL_UNCLASSIFIABLE)
+            for r in _s_classify_segments(" ".join(args[host + 1:]), depth + 1):
+                push(r)
+        return reasons
+    if exe in ("unlink", "rimraf"):
+        if any(not a.startswith("-") for a in args):
+            push(SENTINEL_LABEL_REMOVAL)
+        return reasons
+    if exe == "tar":
+        if any((len(a) >= 5 and "--remove-files".startswith(a)) or (len(a) >= 10 and "--recursive-unlink".startswith(a))
+               for a in args):
+            push(SENTINEL_LABEL_REMOVAL)
+        if any(_S_TAR_EXEC_OPT.match(a) or a in ("-I", "-F") for a in args):
+            push(SENTINEL_LABEL_UNCLASSIFIABLE)
         return reasons
     if exe == "make":
         if any(re.match(r"^(release|deploy|publish|upload)(-|\b|$)", a) for a in args):
@@ -5308,8 +5551,32 @@ def _s_classify_tokens(tokens, depth):
     return reasons
 
 
+def sentinel_join_continuations(raw):
+    """Port of router.ts joinContinuations: backslash-newline continuations
+    joined as the shell reads them, or None when there is none."""
+    if "\\\n" not in raw:
+        return None
+    out, i = [], 0
+    while i < len(raw):
+        if raw[i] == "\\" and i + 1 < len(raw):
+            if raw[i + 1] != "\n":
+                out.append(raw[i:i + 2])
+            i += 2
+            continue
+        out.append(raw[i])
+        i += 1
+    joined = "".join(out)
+    return None if joined == raw else joined
+
+
 def sentinel_classify_command(raw):
-    return _s_classify_segments(str(raw or ""), 0)
+    s = str(raw or "")
+    reasons = _s_classify_segments(s, 0)
+    joined = sentinel_join_continuations(s)
+    if joined is not None:
+        for r in _s_classify_segments(joined, 0):
+            _s_push(reasons, r)
+    return reasons
 
 
 def sentinel_extract_eval_commands(code):
@@ -5373,18 +5640,21 @@ def _s_segment_opacity(tokens, reasons, depth):
         if _S_LOADER_ENV.match(tokens[i]):
             opaque = True
         i += 1
-    while i < len(tokens):
-        b = _s_exe_base(tokens[i]).lower()
-        if b in ("sudo", "doas", "env", "timeout", "nice", "nohup", "command", "time", "stdbuf",
-                 "run", "execute", "please", "$", "exec", "builtin"):
+    while True:
+        if i < len(tokens) and tokens[i] == "$":
             i += 1
-            while i < len(tokens) and (tokens[i].startswith("-") or _S_ENV_ASSIGN.match(tokens[i])
-                                       or re.match(r"^\d+[smhd]?$", tokens[i])):
-                if _S_LOADER_ENV.match(tokens[i]):
-                    opaque = True
-                i += 1
             continue
-        break
+        p = _s_peel_wrapper(tokens, i)
+        if p is None:
+            break
+        for k in range(i + 1, p[0]):
+            if _S_LOADER_ENV.match(tokens[k]):
+                opaque = True
+        # A command line the wrapper runs (su -c, env -S, flock -c...) is judged whole.
+        if p[2] is not None:
+            for r in sentinel_authorize_command(p[2], depth + 1):
+                _s_push(reasons, r)
+        i = p[0]
     exe = _s_exe_base(tokens[i] if i < len(tokens) else "").lower()
     args = tokens[i + 1:]
     if not exe:
@@ -5403,6 +5673,18 @@ def _s_segment_opacity(tokens, reasons, depth):
                     _s_push(reasons, r)
     if exe in ("source", "."):
         opaque = True
+    # Code read from a process substitution is built at run time.
+    if (exe in ("source", ".") or exe in _S_SHELLS) and any(a.startswith("<(") for a in args):
+        _s_push(reasons, SENTINEL_LABEL_UNCLASSIFIABLE)
+    if exe in _S_SHELLS:
+        ci = next((j for j, a in enumerate(args) if _S_SHELL_C_FLAG.match(a)), -1)
+        inner = _s_shell_command_operand(args, ci) if ci >= 0 else None
+        if inner:
+            for r in sentinel_authorize_command(inner, depth + 1):
+                _s_push(reasons, r)
+    if exe == "eval":
+        for r in sentinel_authorize_command(" ".join(args), depth + 1):
+            _s_push(reasons, r)
     if exe == "find":
         if "-delete" in args:
             _s_push(reasons, SENTINEL_LABEL_REMOVAL)
@@ -5413,6 +5695,8 @@ def _s_segment_opacity(tokens, reasons, depth):
                     if args[k] in (";", "\\;", "+"):
                         break
                     rest.append(args[k])
+                if rest and _s_exe_base(rest[0]).lower() in ("rm", "unlink", "rimraf"):
+                    _s_push(reasons, SENTINEL_LABEL_REMOVAL)
                 for r in sentinel_authorize_command(" ".join(rest), depth + 1):
                     _s_push(reasons, r)
                 opaque = True
@@ -5431,7 +5715,7 @@ def _s_segment_opacity(tokens, reasons, depth):
                 for r in sentinel_authorize_command(m.group(2), depth + 1):
                     _s_push(reasons, r)
             opaque = True
-    if exe in _S_SHELLS and "-c" not in args and any(not a.startswith("-") for a in args):
+    if exe in _S_SHELLS and not any(_S_SHELL_C_FLAG.match(a) for a in args) and any(not a.startswith("-") for a in args):
         opaque = True
     if exe in _S_SAFE_READ_ONLY_CMDS and _s_dangerous_ro_flag(exe, args):
         opaque = True
@@ -5439,7 +5723,7 @@ def _s_segment_opacity(tokens, reasons, depth):
 
 
 _S_RECURSIVE_DELETE_API = _lazy_re(
-    r"\bshutil\.rmtree\b|\brmtree\s*\(|\b(?:rm|rmdir)(?:Sync)?\s*\([^)]*recursive|\brimraf\b"
+    r"(?<![\w.$:>])unlink\b|\bshutil\.rmtree\b|\brmtree\s*\(|\b(?:rm|rmdir)(?:Sync)?\s*\([^)]*recursive|\brimraf\b"
     r"|\bremove_tree\b|\bFileUtils\.(?:rm_r|rm_rf|remove_dir|remove_entry)\b|\bDeno\.remove\s*\([^)]*recursive")
 _S_SPAWN_API = _lazy_re(
     r"\bos\.(?:system|popen|exec\w*|spawn\w*|posix_spawn\w*)\s*\(|\bsubprocess\b|\bpty\.spawn\b|\bchild_process\b"
@@ -5473,6 +5757,11 @@ def sentinel_authorize_command(raw, depth=0):
     reasons = list(sentinel_classify_command(s))
     if _s_self_grant(s):
         _s_push(reasons, SENTINEL_SELF_GRANT)
+    # Judged both as written and as the shell joins its continuation lines.
+    joined = sentinel_join_continuations(s)
+    if joined is not None:
+        for r in sentinel_authorize_command(joined, depth):
+            _s_push(reasons, r)
     if depth > 3:
         for rx, label in _S_OPAQUE_FALLBACK:
             if rx.search(s):

@@ -1057,7 +1057,172 @@ export function normalizeSegment(tokens: string[]): string[] {
  * arguments arrive from stdin (xargs) or an expansion, nothing is classifiable. */
 const SENSITIVE_EXES = new Set(["git", "hub", "gh", "rm", "npm", "pnpm", "yarn", "cargo", "poetry", "gem", "twine", "uv",
   "mvn", "gradle", "docker", "podman", "make", "rsync", "scp", "dd", "kubectl", "terraform", "tofu", "helm", "flash",
-  "shred", "wipefs", "mkfs", "sh", "bash", "zsh", "dash", "eval", "python", "python3", "node", "perl", "ruby"]);
+  "shred", "wipefs", "mkfs", "sh", "bash", "zsh", "dash", "eval", "python", "python3", "node", "perl", "ruby",
+  "ksh", "fish", "ssh", "unlink", "rimraf", "npx", "pnpx", "bunx"]);
+/** Executables the argv classifier has rules for. Any other executable may
+ * still run one of SENSITIVE_EXES from its arguments (`setsid git push`,
+ * `parallel git push ::: a`): those tails are classified too (fail closed). */
+const UNDERSTOOD_EXES = new Set(["git", "hub", "gh", "npm", "pnpm", "yarn", "cargo", "poetry", "gem", "twine", "uv", "mvn",
+  "gradle", "docker", "podman", "kubectl", "terraform", "tofu", "helm", "make", "rm", "rsync", "scp", "sftp", "shred",
+  "wipefs", "mkfs", "dd", "flash", "delete", "deploy", "ssh", "unlink", "rimraf", "tar"]);
+/** Commands that only print their arguments or look things up. */
+const NON_EXEC_EXES = new Set(["echo", "printf", "which", "whereis", "man", "type", "help", "whatis", "apropos", "info"]);
+const SHELL_EXES = new Set(["sh", "bash", "zsh", "fish", "dash", "ksh"]);
+/** `-c` alone or among combined short flags (`-ec`, `-xc`, `-lc`). */
+const SHELL_C_FLAG = /^-[A-Za-z]*c[A-Za-z]*$/;
+const ENV_ASSIGN = /^[A-Za-z_][A-Za-z0-9_]*=/;
+
+/** Command wrappers: they run the command that follows their own options.
+ * value/long: options that take a separate value; inner/innerLong: options
+ * whose value is a command line (`su -c`, `env -S`, `flock -c`). */
+type Wrapper = {
+  value: string;
+  long?: readonly string[];
+  inner?: string;
+  innerLong?: readonly string[];
+  privileged?: boolean;
+  assignments?: boolean;     // NAME=value words among the options (env, sudo)
+  noOpts?: boolean;          // run/execute/please: the next word is the command
+  positional?: "digit" | "one"; // an operand before the command (timeout 5, taskset MASK, flock FILE)
+  optsAfter?: boolean;       // options again after that operand (flock FILE -c CMD)
+  innerOnly?: boolean;       // the command comes only from -c (su, script)
+  needsInner?: boolean;      // without -c it reads commands from stdin (script)
+  split?: boolean;           // env -S STRING ARGS...: the string and the rest
+  rest?: boolean;            // watch: the rest of the words is a command line
+};
+const WRAPPERS: Record<string, Wrapper> = {
+  run: { value: "", noOpts: true },
+  execute: { value: "", noOpts: true },
+  please: { value: "", noOpts: true },
+  sudo: { value: "ughpCrtTUD", long: ["--user", "--group", "--host", "--prompt", "--close-from", "--role", "--type",
+    "--other-user", "--chdir", "--command-timeout"], privileged: true, assignments: true },
+  doas: { value: "uC", privileged: true, assignments: true },
+  pkexec: { value: "", long: ["--user"], privileged: true },
+  run0: { value: "ugD", long: ["--user", "--group", "--chdir", "--nice", "--setenv", "--property", "--machine", "--unit",
+    "--description", "--slice", "--background"], privileged: true },
+  su: { value: "sgGw", long: ["--shell", "--group", "--supp-group", "--whitelist-environment"], inner: "c",
+    innerLong: ["--command", "--session-command"], privileged: true, innerOnly: true },
+  env: { value: "uCP", long: ["--unset", "--chdir"], inner: "S", innerLong: ["--split-string"], assignments: true, split: true },
+  timeout: { value: "sk", long: ["--signal", "--kill-after"], positional: "digit" },
+  nice: { value: "n", long: ["--adjustment"] },
+  nohup: { value: "" },
+  setsid: { value: "" },
+  command: { value: "" },
+  builtin: { value: "" },
+  busybox: { value: "" },
+  time: { value: "fo", long: ["--format", "--output"] },
+  stdbuf: { value: "ioe", long: ["--input", "--output", "--error"] },
+  exec: { value: "a" },
+  watch: { value: "n", long: ["--interval"], rest: true },
+  flock: { value: "wE", long: ["--wait", "--timeout", "--conflict-exit-code"], inner: "c", innerLong: ["--command"],
+    positional: "one", optsAfter: true },
+  ionice: { value: "cnpPu", long: ["--class", "--classdata", "--pid", "--pgid", "--uid"] },
+  chrt: { value: "TPD", long: ["--sched-runtime", "--sched-period", "--sched-deadline"], positional: "digit" },
+  taskset: { value: "", positional: "one" },
+  strace: { value: "eopusEabIOSXPU", long: ["--expr", "--output", "--attach", "--user", "--string-limit", "--env",
+    "--columns", "--detach-on", "--interruptible", "--trace-path", "--signal", "--status", "--quiet", "--decode-fds"] },
+  ltrace: { value: "eopusEanAD", long: ["--output", "--library", "--align", "--indent"] },
+  nsenter: { value: "tSGN", long: ["--target", "--setuid", "--setgid", "--user-parent"] },
+  unshare: { value: "RwSG", long: ["--map-user", "--map-group", "--map-users", "--map-groups", "--root", "--wd",
+    "--setuid", "--setgid", "--propagation", "--setgroups"] },
+  script: { value: "BIOTEm", long: ["--log-io", "--log-in", "--log-out", "--log-timing", "--echo", "--logging-format"],
+    inner: "c", innerLong: ["--command"], innerOnly: true, needsInner: true },
+  npx: { value: "pw", long: ["--package", "--cache", "--userconfig", "--registry", "--workspace"], inner: "c", innerLong: ["--call"] },
+  pnpx: { value: "pw", long: ["--package", "--cache", "--userconfig", "--registry", "--workspace"], inner: "c", innerLong: ["--call"] },
+  bunx: { value: "p", long: ["--package"] },
+};
+type Peeled = { next: number; privileged: boolean; inner: string | null; unclassifiable: boolean; escalates: boolean };
+
+/** Peel the wrapper at tokens[i]: where its command starts, or the command
+ * line it runs (-c / -S), or null when tokens[i] is no wrapper. */
+function peelWrapper(tokens: readonly string[], i: number): Peeled | null {
+  const name = exeBase(tokens[i] ?? "").toLowerCase();
+  if (!Object.hasOwn(WRAPPERS, name)) return null;
+  const w = WRAPPERS[name];
+  let j = i + 1;
+  let inner: string | null = null;
+  const readOpts = (permute: boolean): void => {
+    while (j < tokens.length) {
+      const t = tokens[j];
+      if (w.assignments && ENV_ASSIGN.test(t)) { j++; continue; }
+      if (t === "--") { j++; return; }
+      if (t === "-" && w.split) { j++; continue; } // env -: an empty environment
+      if (!t.startsWith("-") || t === "-") {
+        if (!permute) return;
+        j++;
+        continue;
+      }
+      j++;
+      if (t.startsWith("--")) {
+        const eq = t.indexOf("=");
+        const opt = eq >= 0 ? t.slice(0, eq) : t;
+        const isInner = (w.innerLong ?? []).includes(opt);
+        let val: string | null = eq >= 0 ? t.slice(eq + 1) : null;
+        if (val === null && (isInner || (w.long ?? []).includes(opt))) val = tokens[j++] ?? "";
+        if (isInner) inner = val ?? "";
+        continue;
+      }
+      for (let k = 1; k < t.length; k++) {
+        const isInner = !!w.inner && w.inner.includes(t[k]);
+        if (isInner || w.value.includes(t[k])) {
+          const val = k + 1 < t.length ? t.slice(k + 1) : (tokens[j++] ?? "");
+          if (isInner) inner = val;
+          break;
+        }
+      }
+    }
+  };
+  if (!w.noOpts) readOpts(!!w.innerOnly);
+  if (w.positional && inner === null && j < tokens.length && (w.positional === "one" || /^[0-9]/.test(tokens[j]))) {
+    j++;
+    if (w.optsAfter) readOpts(false);
+  }
+  if (w.split && inner !== null) {
+    inner = [inner, ...tokens.slice(j)].join(" ");
+    j = tokens.length;
+  }
+  if (w.rest && inner === null && j < tokens.length) {
+    inner = tokens.slice(j).join(" ");
+    j = tokens.length;
+  }
+  if (w.innerOnly || inner !== null) j = tokens.length;
+  return { next: j, privileged: !!w.privileged, inner, unclassifiable: !!w.needsInner && inner === null,
+    escalates: !!w.innerOnly && !!w.privileged };
+}
+
+/** Index of the command operand after a shell's -c flag at `ci` (options
+ * may follow -c: `bash -c -e CMD`, `bash -c -o pipefail CMD`). */
+function shellCommandOperand(tokens: readonly string[], ci: number): string | undefined {
+  let k = ci + 1;
+  while (k < tokens.length && /^[-+]./.test(tokens[k]) && tokens[k] !== "--") {
+    k += ["-o", "+o", "-O", "+O"].includes(tokens[k]) ? 2 : 1;
+  }
+  if (tokens[k] === "--") k++;
+  return tokens[k];
+}
+
+/** Non-flag words of args, the values of `valueOpts` skipped, with their indices. */
+function operandIndices(args: readonly string[], valueOpts: ReadonlySet<string>): number[] {
+  const out: number[] = [];
+  for (let j = 0; j < args.length; j++) {
+    if (valueOpts.has(args[j])) { j++; continue; }
+    if (!args[j].startsWith("-")) out.push(j);
+  }
+  return out;
+}
+const GIT_VALUE_OPTS = new Set(["-c", "-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"]);
+const PKG_VALUE_OPTS = new Set(["--prefix", "-C", "--dir", "--cwd", "--workspace", "-w", "--filter", "--registry",
+  "--userconfig", "--globalconfig", "--cache", "--loglevel", "--config", "--context", "-c", "-H", "--host", "--log-level",
+  "--tlscacert", "--tlscert", "--tlskey", "--url", "--connection", "--root", "--runroot", "--storage-driver",
+  "--directory", "--project", "--manifest-path", "-Z", "--otp", "-f", "--file", "-s", "--settings", "-pl", "--projects",
+  "-b", "--build-file", "-p", "--project-dir"]);
+const KUBE_VALUE_OPTS = new Set(["--context", "--namespace", "-n", "--kubeconfig", "--cluster", "--user", "-s", "--server",
+  "--token", "--as", "--as-group", "--request-timeout", "--certificate-authority", "--client-certificate", "--client-key",
+  "--cache-dir", "-v", "--kube-context", "--registry-config", "--repository-config", "--repository-cache",
+  "--kube-apiserver", "--kube-token", "--kube-as-user", "--kube-as-group", "--burst-limit"]);
+const SSH_VALUE_FLAGS = "bceilmopBDEFIJLOQRSwW";
+const SSH_LOCAL_COMMAND = /^\s*(?:proxycommand|localcommand|knownhostscommand|remotecommand|permitlocalcommand)/i;
+const TAR_EXEC_OPT = /^--(?:to-command|use-compress-program|checkpoint-action|info-script|new-volume-script|rsh-command|rmt-command)(?:=|$)/;
 const RM_LONG_DANGEROUS = /^--(?:r|re|rec|recu|recur|recurs|recursi|recursiv|recursive|no-preserve-root)$/;
 const GIT_EXEC_CONFIG = /^(?:alias\.|core\.(?:hookspath|fsmonitor|sshcommand|pager|editor|askpass|gitproxy|worktree)|include\.|includeif\.|url\.|uploadpack\.|receivepack\.|protocol\.|credential\.|sequence\.editor|gpg\.program|filter\.|diff\.[^.=]+\.(?:textconv|command)|merge\.[^.=]+\.driver|[^=]*\.(?:helper|command|cmd)(?:=|$))/i;
 const GH_MUTATING_HOSTS = new Set(["pr", "issue", "release", "repo", "label", "secret", "variable", "workflow", "run", "gist", "cache", "ruleset", "project", "codespace", "ssh-key", "gpg-key", "extension"]);
@@ -1071,41 +1236,14 @@ function classifyTokens(tokens: string[], depth: number): string[] {
   if (tokens.length === 0 || depth > 3) return reasons;
   let i = 0;
   // Leading env assignments and $ prompt marker are not the executable.
-  while (i < tokens.length && (tokens[i] === "$" || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i]))) i++;
+  while (i < tokens.length && (tokens[i] === "$" || ENV_ASSIGN.test(tokens[i]))) i++;
   let privileged = false;
+  let escalates = false;
+  let appended = false;
   for (;;) {
     const tok = tokens[i];
     if (!tok) break;
     const base = exeBase(tok).toLowerCase();
-    if (base === "run" || base === "execute" || base === "please") {
-      i++;
-      continue;
-    }
-    if (base === "sudo" || base === "doas") {
-      privileged = true;
-      i++;
-      while (i < tokens.length && tokens[i].startsWith("-")) {
-        const f = tokens[i];
-        i++;
-        if (f === "-u" || f === "-g" || f === "-h" || f === "-p" || f === "-C" || f === "-r" || f === "-t" || f === "-T") i++;
-      }
-      continue;
-    }
-    if (base === "env") {
-      i++;
-      while (i < tokens.length && (tokens[i].startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i]))) i++;
-      continue;
-    }
-    if (base === "timeout" || base === "nice" || base === "nohup" || base === "command" || base === "time" || base === "stdbuf" || base === "exec" || base === "builtin" || base === "busybox" || base === "watch") {
-      i++;
-      // Skip wrapper flags and (timeout) duration / (nice) -n level operands.
-      while (i < tokens.length && tokens[i].startsWith("-")) {
-        if (tokens[i] === "-n" || tokens[i] === "-k") i++;
-        i++;
-      }
-      if (base === "timeout" && i < tokens.length && /^\d/.test(tokens[i])) i++;
-      continue;
-    }
     if (base === "xargs") {
       // xargs appends stdin to the command: a sensitive command's arguments
       // are then invisible. Classify what is visible and mark the rest.
@@ -1120,30 +1258,65 @@ function classifyTokens(tokens: string[], depth: number): string[] {
              "--max-args", "--replace", "--max-procs", "--max-chars", "--arg-file", "--delimiter"].includes(f)) i++;
       }
       if (tokens[i] && SENSITIVE_EXES.has(exeBase(tokens[i]).toLowerCase())) push(LABEL_UNCLASSIFIABLE);
+      appended = true;
       continue;
     }
-    if (base === "sh" || base === "bash" || base === "zsh" || base === "fish" || base === "dash") {
-      const ci = tokens.indexOf("-c", i + 1);
-      const inner = ci >= 0 ? tokens[ci + 1] : undefined;
+    if (SHELL_EXES.has(base)) {
+      const ci = tokens.findIndex((t, k) => k > i && SHELL_C_FLAG.test(t));
+      const inner = ci >= 0 ? shellCommandOperand(tokens, ci) : undefined;
       if (inner) {
         for (const r of classifySegments(inner, depth + 1)) push(r);
+        // Code the shell builds at run time is never seen here.
+        if (/[$`]/.test(inner)) push(LABEL_UNCLASSIFIABLE);
         if (privileged) push(LABEL_PRIVILEGED);
         return reasons;
       }
       break;
     }
     if (base === "eval") {
-      const inner = tokens.slice(i + 1).join(" ");
-      for (const r of classifySegments(inner, depth + 1)) push(r);
+      const rest = tokens.slice(i + 1);
+      for (const r of classifySegments(rest.join(" "), depth + 1)) push(r);
+      if (rest.some(t => /[$`]/.test(t))) push(LABEL_UNCLASSIFIABLE);
       if (privileged) push(LABEL_PRIVILEGED);
       return reasons;
     }
-    break;
+    const p = peelWrapper(tokens, i);
+    if (!p) break;
+    if (p.privileged) privileged = true;
+    if (p.escalates) escalates = true;
+    if (p.unclassifiable) push(LABEL_UNCLASSIFIABLE);
+    if (p.inner !== null) {
+      for (const r of classifySegments(p.inner, depth + 1)) push(r);
+      if (/[$`]/.test(p.inner)) push(LABEL_UNCLASSIFIABLE);
+      if (privileged) push(LABEL_PRIVILEGED);
+      return reasons;
+    }
+    i = p.next;
   }
-  if (privileged && tokens[i]) push(LABEL_PRIVILEGED);
+  if (privileged && (tokens[i] || escalates)) push(LABEL_PRIVILEGED);
   const exe = exeBase(tokens[i] ?? "").toLowerCase();
   const args = tokens.slice(i + 1);
   if (!exe) return reasons;
+  if (appended && SENSITIVE_EXES.has(exe)) push(LABEL_UNCLASSIFIABLE);
+
+  // An executable without rules of its own may still run a sensitive one
+  // from its arguments (setsid, strace, parallel, an unknown wrapper):
+  // classify every such tail and apply the conservative keyword rules.
+  if (!UNDERSTOOD_EXES.has(exe) && !exe.startsWith("mkfs.") && !exe.endsWith("deploy.sh") &&
+      !NON_EXEC_EXES.has(exe) && !Object.hasOwn(SAFE_READ_ONLY_CMDS, exe)) {
+    let hit = false;
+    for (let j = i + 1; j < tokens.length; j++) {
+      if (!SENSITIVE_EXES.has(exeBase(tokens[j]).toLowerCase())) continue;
+      hit = true;
+      for (const r of classifyTokens(tokens.slice(j), depth + 1)) push(r);
+    }
+    if (hit) {
+      const text = tokens.join(" ");
+      for (const [re, label] of OPAQUE_FALLBACK_RULES) if (re.test(text)) push(label);
+      if (exe === "parallel") push(LABEL_UNCLASSIFIABLE); // its ::: arguments complete the command
+    }
+    if (exe === "parallel") for (const a of args) if (/[ \t\n\r\f\v]/.test(a)) for (const r of classifySegments(a, depth + 1)) push(r);
+  }
 
   // Redirects / tee / cp / mv onto a block device, anywhere in argv.
   for (let j = 0; j < tokens.length; j++) {
@@ -1165,9 +1338,11 @@ function classifyTokens(tokens: string[], depth: number): string[] {
   })();
 
   if (exe === "git" || exe === "hub") {
-    const sub = firstNonFlag;
+    // Global options that take a separate value (`git --git-dir .git push`).
+    const subIdx = operandIndices(args, GIT_VALUE_OPTS)[0] ?? -1;
+    const sub = subIdx >= 0 ? args[subIdx] : "";
     if (sub.includes("$") || sub.includes("`")) push(LABEL_UNCLASSIFIABLE);
-    const subArgs = args.slice(Math.max(0, args.indexOf(sub)) + 1);
+    const subArgs = args.slice(subIdx + 1);
     // Config that makes git run programs (aliases, hooks, ssh, pagers, helpers).
     for (let j = 0; j < args.length && args[j] !== sub; j++) {
       if (args[j] === "-c" && args[j + 1] && GIT_EXEC_CONFIG.test(args[j + 1])) push(LABEL_UNCLASSIFIABLE);
@@ -1180,6 +1355,7 @@ function classifyTokens(tokens: string[], depth: number): string[] {
           hasFlag(/^-d$/) || subArgs.some(a => !a.startsWith("-") && (a.startsWith("+") || a.startsWith(":")))) push(LABEL_FORCE);
     } else if ((sub === "subtree" && subArgs.includes("push")) || sub === "send-pack") push("remote git push");
     else if (sub === "filter-branch" || sub === "filter-repo") push(LABEL_FORCE);
+    else if (sub === "rm" && !subArgs.includes("--cached")) push(LABEL_REMOVAL); // deletes the working-tree files
     else if (sub === "checkout" && subArgs.some(a => a === "." || a === "-f" || a === "--force")) push(LABEL_DESTRUCTIVE_GIT);
     else if (sub === "switch" && subArgs.some(a => a === "--discard-changes" || a === "-f" || a === "--force" || a === "-C" || a === "--force-create")) push(LABEL_DESTRUCTIVE_GIT);
     else if (sub === "update-ref" && subArgs.some(a => a === "-d" || a === "--stdin")) push(LABEL_DESTRUCTIVE_GIT);
@@ -1215,15 +1391,56 @@ function classifyTokens(tokens: string[], depth: number): string[] {
     return reasons;
   }
   if (["npm", "pnpm", "yarn", "cargo", "poetry", "gem", "twine", "uv", "mvn", "gradle", "docker", "podman"].includes(exe)) {
-    const words = args.filter(a => !a.startsWith("-"));
-    let verb = words[0] ?? "";
-    if ((verb === "run" || verb === "run-script" || verb === "npm" || verb === "exec") && words[1]) verb = words[1];
-    if (/^(?:publish|push|deploy|upload|release)(?:$|[:-])/.test(verb)) push(LABEL_PUBLICATION);
+    // The verb read both ways: every non-flag word, and with the values of
+    // global options skipped (`npm --prefix . publish`); either one gates.
+    for (const idx of [operandIndices(args, new Set()), operandIndices(args, PKG_VALUE_OPTS)]) {
+      const words = idx.map(k => args[k]);
+      let verb = words[0] ?? "";
+      if ((verb === "run" || verb === "run-script" || verb === "npm" || verb === "exec") && words[1]) verb = words[1];
+      if (/^(?:publish|push|deploy|upload|release)(?:$|[:-])/.test(verb)) push(LABEL_PUBLICATION);
+      if (["npm", "pnpm", "yarn"].includes(exe) && ["exec", "x", "dlx"].includes(words[0] ?? "")) {
+        for (const r of classifyTokens(["npx", ...args.slice(idx[0] + 1)], depth + 1)) push(r);
+      }
+    }
     return reasons;
   }
   if (exe === "kubectl" || exe === "terraform" || exe === "tofu" || exe === "helm") {
-    const verb = args.find(a => !a.startsWith("-")) ?? "";
-    if (/^(?:apply|create|delete|replace|patch|rollout|scale|edit|annotate|label|drain|cordon|destroy|import|taint|install|upgrade|uninstall|rollback)$/.test(verb)) push(LABEL_PUBLICATION);
+    for (const idx of [operandIndices(args, new Set()), operandIndices(args, KUBE_VALUE_OPTS)]) {
+      const verb = idx.length ? args[idx[0]] : "";
+      if (/^(?:apply|create|delete|replace|patch|rollout|scale|edit|annotate|label|drain|cordon|destroy|import|taint|install|upgrade|uninstall|rollback)$/.test(verb)) push(LABEL_PUBLICATION);
+    }
+    return reasons;
+  }
+  if (exe === "ssh") {
+    // A command for the remote shell is never classifiable here; neither is
+    // a local command an -o option makes ssh run.
+    let host = -1;
+    for (let j = 0; j < args.length && host < 0;) {
+      const a = args[j];
+      if (a === "--") { host = j + 1; break; }
+      if (!a.startsWith("-") || a === "-") { host = j; break; }
+      j++;
+      for (let k = 1; k < a.length; k++) {
+        if (SSH_VALUE_FLAGS.includes(a[k])) {
+          const val = k + 1 < a.length ? a.slice(k + 1) : (args[j++] ?? "");
+          if (a[k] === "o" && SSH_LOCAL_COMMAND.test(val)) push(LABEL_UNCLASSIFIABLE);
+          break;
+        }
+      }
+    }
+    if (host >= 0 && host + 1 < args.length) {
+      push(LABEL_UNCLASSIFIABLE);
+      for (const r of classifySegments(args.slice(host + 1).join(" "), depth + 1)) push(r);
+    }
+    return reasons;
+  }
+  if (exe === "unlink" || exe === "rimraf") {
+    if (args.some(a => !a.startsWith("-"))) push(LABEL_REMOVAL);
+    return reasons;
+  }
+  if (exe === "tar") {
+    if (args.some(a => (a.length >= 5 && "--remove-files".startsWith(a)) || (a.length >= 10 && "--recursive-unlink".startsWith(a)))) push(LABEL_REMOVAL);
+    if (args.some(a => TAR_EXEC_OPT.test(a) || a === "-I" || a === "-F")) push(LABEL_UNCLASSIFIABLE);
     return reasons;
   }
   if (exe === "make") {
@@ -1254,9 +1471,28 @@ function classifyTokens(tokens: string[], depth: number): string[] {
   return reasons;
 }
 
+/** The command with backslash-newline continuations joined, as the shell
+ * reads them (`git pu\<newline>sh`); null when there is none. An escaped
+ * backslash before a newline (`a\\<newline>`) is no continuation. */
+export function joinContinuations(raw: string): string | null {
+  if (!raw.includes("\\\n")) return null;
+  let out = "";
+  for (let i = 0; i < raw.length; i++) {
+    if (raw[i] === "\\" && i + 1 < raw.length) {
+      if (raw[i + 1] !== "\n") out += raw[i] + raw[i + 1];
+      i++;
+    } else out += raw[i];
+  }
+  return out === raw ? null : out;
+}
+
 /** Classify a shell command string at the execution boundary (compound-aware). */
 export function classifyCommand(raw: string): CommandVerdict {
-  return { reasons: classifySegments(String(raw ?? ""), 0) };
+  const s = String(raw ?? "");
+  const reasons = classifySegments(s, 0);
+  const joined = joinContinuations(s);
+  if (joined !== null) for (const r of classifySegments(joined, 0)) if (!reasons.includes(r)) reasons.push(r);
+  return { reasons };
 }
 
 /** Extract candidate command strings from eval JS: template literals and
@@ -1307,7 +1543,7 @@ export function classifyEval(code: string): CommandVerdict {
 //      programs, pipes into interpreters, non-literal exec in eval) fall back
 //      to the conservative legacy keyword rules over the raw text.
 
-const LEGACY_GIT_PREFIX = String.raw`\bgit(?:\s+(?:-[Cc]\s+\S+|--git-dir(?:=\S+|\s+\S+)|--work-tree(?:=\S+|\s+\S+)|--no-pager))*`;
+const LEGACY_GIT_PREFIX = String.raw`\bgit(?:\s+(?:-[Cc]\s+\S+|--(?:git-dir|work-tree|namespace|super-prefix|config-env)(?:=\S+|\s+\S+)|--[a-z][a-z-]*(?:=\S+)?|-[pP]))*`;
 const OPAQUE_FALLBACK_RULES: readonly [RegExp, string][] = [
   [new RegExp(`${LEGACY_GIT_PREFIX}\\s+push\\b`, "i"), "remote git push"],
   [new RegExp(`${LEGACY_GIT_PREFIX}\\s+merge\\b`, "i"), "branch merge"],
@@ -1324,7 +1560,7 @@ const OPAQUE_FALLBACK_RULES: readonly [RegExp, string][] = [
     /\brm\b[^;|&]*(?:-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r|(?<!\S)-r(?!\S)[^;|&]*(?<!\S)-f(?!\S)|(?<!\S)-f(?!\S)[^;|&]*(?<!\S)-r(?!\S))|\bshred\b|\bwipefs\b|\bmkfs\b/i,
     LABEL_REMOVAL,
   ],
-  [/\bsudo\b|\bdoas\b|\bdd\b[^;|&]*\b(?:if|of)=|\bflash(?:ing)?\b/i, LABEL_PRIVILEGED],
+  [/\bsudo\b|\bdoas\b|\bpkexec\b|\brun0\b|\bdd\b[^;|&]*\b(?:if|of)=|\bflash(?:ing)?\b/i, LABEL_PRIVILEGED],
   [/\bdelete\s+(?:branch|vault|backup|repo)\b|\bdrop\s+(?:table|database)\b/i, LABEL_DELETE],
 ];
 
@@ -1378,16 +1614,13 @@ function segmentOpacity(tokens: string[], push: (r: string) => void, depth: numb
   }
   // Peel the same wrappers the argv classifier peels, to find the executable.
   for (;;) {
-    const b = exeBase(tokens[i] ?? "").toLowerCase();
-    if (["sudo", "doas", "env", "timeout", "nice", "nohup", "command", "time", "stdbuf", "run", "execute", "please", "$", "exec", "builtin"].includes(b)) {
-      i++;
-      while (i < tokens.length && (tokens[i].startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i]) || /^\d+[smhd]?$/.test(tokens[i]))) {
-        if (LOADER_ENV.test(tokens[i])) opaque = true;
-        i++;
-      }
-      continue;
-    }
-    break;
+    if (tokens[i] === "$") { i++; continue; }
+    const p = peelWrapper(tokens, i);
+    if (!p) break;
+    for (let k = i + 1; k < p.next; k++) if (LOADER_ENV.test(tokens[k])) opaque = true;
+    // A command line the wrapper runs (su -c, env -S, flock -c…) is judged whole.
+    if (p.inner !== null) for (const r of authorizeCommand(p.inner, depth + 1).reasons) push(r);
+    i = p.next;
   }
   const exe = exeBase(tokens[i] ?? "").toLowerCase();
   const args = tokens.slice(i + 1);
@@ -1400,12 +1633,21 @@ function segmentOpacity(tokens: string[], push: (r: string) => void, depth: numb
     for (const a of args) for (const m of a.matchAll(/(["'])((?:(?!\1)[^\\]|\\.)*)\1/g)) for (const r of authorizeCommand(m[2], depth + 1).reasons) push(r);
   }
   if (exe === "source" || exe === ".") opaque = true; // runs a script file in this shell
+  // Code read from a process substitution is built at run time.
+  if ((exe === "source" || exe === "." || SHELLS.has(exe)) && args.some(a => a.startsWith("<("))) push(LABEL_UNCLASSIFIABLE);
+  if (SHELLS.has(exe)) {
+    const ci = args.findIndex(a => SHELL_C_FLAG.test(a));
+    const inner = ci >= 0 ? shellCommandOperand(args, ci) : undefined;
+    if (inner) for (const r of authorizeCommand(inner, depth + 1).reasons) push(r);
+  }
+  if (exe === "eval") for (const r of authorizeCommand(args.join(" "), depth + 1).reasons) push(r);
   if (exe === "find") {
     if (args.includes("-delete")) push(LABEL_REMOVAL);
     for (let j = 0; j < args.length; j++) {
       if (["-exec", "-execdir", "-ok", "-okdir"].includes(args[j])) {
         const rest: string[] = [];
         for (let k = j + 1; k < args.length && args[k] !== ";" && args[k] !== "\\;" && args[k] !== "+"; k++) rest.push(args[k]);
+        if (rest.length && ["rm", "unlink", "rimraf"].includes(exeBase(rest[0]).toLowerCase())) push(LABEL_REMOVAL);
         for (const r of authorizeCommand(rest.join(" "), depth + 1).reasons) push(r);
         opaque = true;
       }
@@ -1425,12 +1667,12 @@ function segmentOpacity(tokens: string[], push: (r: string) => void, depth: numb
       opaque = true;
     }
   }
-  if (SHELLS.has(exe) && !args.includes("-c") && args.some(a => !a.startsWith("-"))) opaque = true; // runs a script file
+  if (SHELLS.has(exe) && !args.some(a => SHELL_C_FLAG.test(a)) && args.some(a => !a.startsWith("-"))) opaque = true; // runs a script file
   if (Object.hasOwn(SAFE_READ_ONLY_CMDS, exe) && hasDangerousReadOnlyCmdFlag(exe, args)) opaque = true;
   return opaque;
 }
 
-const RECURSIVE_DELETE_API = /\bshutil\.rmtree\b|\brmtree\s*\(|\b(?:rm|rmdir)(?:Sync)?\s*\([^)]*recursive|\brimraf\b|\bremove_tree\b|\bFileUtils\.(?:rm_r|rm_rf|remove_dir|remove_entry)\b|\bDeno\.remove\s*\([^)]*recursive/;
+const RECURSIVE_DELETE_API = /(?<![\w.$:>])unlink\b|\bshutil\.rmtree\b|\brmtree\s*\(|\b(?:rm|rmdir)(?:Sync)?\s*\([^)]*recursive|\brimraf\b|\bremove_tree\b|\bFileUtils\.(?:rm_r|rm_rf|remove_dir|remove_entry)\b|\bDeno\.remove\s*\([^)]*recursive/;
 const SPAWN_API = /\bos\.(?:system|popen|exec\w*|spawn\w*|posix_spawn\w*)\s*\(|\bsubprocess\b|\bpty\.spawn\b|\bchild_process\b|\bBun\.(?:spawn|spawnSync|\$)|\bDeno\.(?:run|Command)\b|\b(?:system|exec|qx|popen|spawn|execSync|spawnSync|execFile|execFileSync)\s*\(|`/;
 const NONLITERAL_ARG = /(?:\bos\.(?:system|popen|exec\w*|spawn\w*)|\bsubprocess\.\w+|\bpty\.spawn|\bBun\.spawn(?:Sync)?|\bDeno\.run|\bDeno\.Command|\bsystem|\bexec(?:Sync|File(?:Sync)?)?|\bspawn(?:Sync)?|\bpopen)\s*\(\s*\[?\s*(?![\s"'`\]{]|f["'])|["']\s*\+|\+\s*["']|\bf["']|%\s*[(\w]|\.format\s*\(|\$\{|\bjoin\s*\(|\bchr\s*\(|\bbase64\b|\bdecode\s*\(|\bfromCharCode\b|\batob\s*\(|\breversed?\s*\(|\[\s*::\s*-1\s*\]/;
 
@@ -1454,6 +1696,9 @@ export function authorizeCommand(raw: string, depth = 0): CommandVerdict {
     if (!reasons.includes(r)) reasons.push(r);
   };
   if (selfGrant(s)) push(SELF_GRANT_LABEL);
+  // Judged both as written and as the shell joins its continuation lines.
+  const joined = joinContinuations(s);
+  if (joined !== null) for (const r of authorizeCommand(joined, depth).reasons) push(r);
   if (depth > 3) {
     for (const [re, label] of OPAQUE_FALLBACK_RULES) if (re.test(s)) push(label);
     return { reasons };
