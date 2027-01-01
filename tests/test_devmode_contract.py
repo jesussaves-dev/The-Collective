@@ -325,8 +325,7 @@ def test_brief_reviewer_contents():
     assert "make no edits" in text.lower()
     # Reviewer must be told where the change is and how to see it.
     assert "workspace already contains the change" in text
-    assert "`brain dev patch RUN --task TASK` prints it" in text
-    assert "`brain dev patch demo --task impl`" in text
+    assert "`brain dev patch RUN --task impl` prints it" in text
     assert "each acceptance criterion separately" in text
     assert "tests that would pass without the change" in text
 
@@ -335,7 +334,7 @@ def test_brief_implementer_and_corrector_keep_edit_rule():
     for role in ("implementer", "corrector"):
         text = brief(contract(), "impl", role)
         assert "Edit only owned paths; do not edit any other path." in text
-        assert "`brain dev patch RUN --task TASK`" not in text
+        assert "brain dev patch" not in text
         assert "workspace already contains the change" not in text
         assert "each acceptance criterion separately" not in text
         assert "tests that would pass without the change" not in text

@@ -559,8 +559,7 @@ def brief(contract, task_id, role, *, findings=None, digest=None):
     if role == "reviewer":
         lines.extend([
             f"change digest: {change_digest}",
-            "The workspace already contains the change; "
-            f"`brain dev patch RUN --task TASK` prints it (for this brief: `brain dev patch {normalized['id']} --task {task['id']}`).",
+            f"The workspace already contains the change; `brain dev patch RUN --task {task['id']}` prints it.",
             "Review the change with the digest above against the contract acceptance criteria listed in this brief.",
             "Check each acceptance criterion separately.",
             "Look for tests that would pass without the change.",

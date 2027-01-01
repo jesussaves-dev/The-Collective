@@ -26,7 +26,7 @@ Each model:
 - `family` (required): a slug of lowercase letters, digits, `_` or `-`, starting with a letter or digit, at most 64 characters; input is lowercased.
 - `tier`: `economy`, `standard` or `premium`. Optional — see missing tiers below.
 - `capabilities`: optional list of strings, default `[]`.
-- `contextTokens` (required): a positive integer. A model whose context is smaller than the tokens an attempt needs is excluded.
+- `contextTokens` (required): a positive integer. It excludes a model only for a role whose policy sets a larger `minContextTokens`; the tokens reserved for an attempt are spending, not context.
 - `price`: USD per million tokens, or `null`. An object must have both `input` and `output` keys; `cachedInput` is optional. Each value is a finite non-negative number or `null`. See null prices below.
 - `billing`: `metered` (default) or `subscription`. A subscription model's estimated marginal cost is 0, whatever its price says.
 - `trainsOnData`: must be explicitly `false`. `true`, `null` or omitting it all exclude the model, always.

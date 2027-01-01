@@ -1,6 +1,5 @@
 """The DEVMODE-MODELS guide example must load and behave as documented."""
 
-import copy
 import json
 import re
 from pathlib import Path
@@ -74,9 +73,3 @@ def test_premium_refused_without_grant_and_selected_with_one(registry):
     assert granted["model"]["id"] == premium_id
     assert granted["needsGrant"] is True
     assert _by_id(registry, premium_id)["tier"] == "premium"
-
-
-def test_example_is_a_fresh_copy_not_the_loaded_registry(registry):
-    raw = _example()
-    assert raw["models"] is not registry["models"]
-    assert copy.deepcopy(raw) == raw

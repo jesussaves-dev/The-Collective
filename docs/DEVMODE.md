@@ -81,7 +81,7 @@ Operator-owned registry, `dev-models.json` beside `borg-settings.json`; no regis
   `minContextTokens`; other roles are unaffected. `needed_tokens` is spending over the whole attempt, not a
   context size, so it never excludes a model for having a smaller `contextTokens`.
 - `load_registry(raw) -> registry` validates. `select(registry, role, task_class, *, needed_tokens, max_usd=None,
-  exclude_models=(), exclude_families=(), min_tier=None, grant=None, outcomes=None, min_context_tokens=None) -> {"model": entry|None,
+  exclude_models=(), exclude_families=(), min_tier=None, grant=None, outcomes=None) -> {"model": entry|None,
   "refusal": code|None, "estimateUsd": n|None, "needsGrant": bool, "considered": [{"id", "verdict", "reason"}]}`.
   `needsGrant` is true when the model was eligible only because of the grant.
   Roles: `implementer`, `corrector`, `reviewer`. Class → starting tier: routine, moderate: economy; complex, sensitive:

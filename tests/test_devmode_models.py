@@ -391,10 +391,6 @@ def test_malformed_registries_refused(mutator):
     {"needed_tokens": 10_000, "grant": {"maxTokens": 10, "maxUsd": None}},
     {"needed_tokens": 10_000, "outcomes": {"p/a": {"attempts": 2, "accepted": 3}}},
     {"needed_tokens": 10_000, "exclude_models": "p/a"},
-    {"needed_tokens": 10_000, "min_context_tokens": 0},
-    {"needed_tokens": 10_000, "min_context_tokens": -1},
-    {"needed_tokens": 10_000, "min_context_tokens": True},
-    {"needed_tokens": 10_000, "min_context_tokens": "100000"},
 ])
 def test_malformed_select_arguments_refused(kwargs):
     reg = registry([model("p/a")])
