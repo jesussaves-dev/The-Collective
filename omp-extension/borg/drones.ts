@@ -1495,6 +1495,10 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
       } else {
         const stated = outcome === "done" ? reportOutcome(report, task.role) : null;
         task.status = stated?.outcome === "blocked" ? "blocked" : outcome;
+        // The approval was the bound drone's to spend on its command. Once it
+        // has reported, spent or not, nobody else may use it (R2-3); a new
+        // run of the task needs a new approval.
+        if (task.requiresApproval && task.approved) task.approvedConsumed = true;
         task.outcome = stated ? stated.outcome : "failed";
         task.finishedAt = new Date().toISOString();
         // The reason is the drone's own text: this record only says where to look.
@@ -2502,8 +2506,9 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
         let matched: WaveTask | null;
         try {
           const fresh = reloadSwarmFromDisk(sessionKey(ctx), sw);
-          // The operator's own session: never the approval of a task a drone works on.
-          matched = consumeMatchingApproval(fresh, gate.reasons, { command: payload, eligible: t => !taskHasDrone(t) });
+          // The operator's own session: only the approval of a task still to
+          // do, never of one a drone works on or one that has ended (R2-3).
+          matched = consumeMatchingApproval(fresh, gate.reasons, { command: payload, eligible: t => t.status === "pending" && !taskHasDrone(t) });
           if (matched) persistSwarm(ctx, fresh);
         } finally {
           releaseStoreLock();

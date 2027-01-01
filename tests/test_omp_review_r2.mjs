@@ -3,11 +3,13 @@
 // the events are the ones second-brain.ts and drones.ts listen to.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { readdirSync, readFileSync } from 'node:fs';
+import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setupEnv, SANDBOX_BIN, SANDBOX_AVAILABLE } from './fixtures/borg_env.mjs';
 
 const disk = t => JSON.parse(readFileSync(join(t.swarmDir, readdirSync(t.swarmDir).find(n => n.endsWith('.json'))), 'utf8'));
+const diskFile = t => join(t.swarmDir, readdirSync(t.swarmDir).find(n => n.endsWith('.json')));
+const writeDisk = (t, sw) => writeFileSync(diskFile(t), JSON.stringify(sw, null, 2));
 const task = (t, id) => disk(t).waves.flatMap(w => w.tasks).find(x => x.id === id);
 const contained = c => `${SANDBOX_BIN} -c '${c}'`;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -85,6 +87,55 @@ test('R2-2: /tree to a point where the branch names an earlier, ended mission ke
     await t.emit('session_before_tree', {}, early);
     await t.emit('session_tree', {}, early);
     assert.equal(await t.emit('tool_call', push('m2'), early), undefined);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test('R2-3: an approval the bound drone never spent is void once it reports; the main session cannot use it', async () => {
+  const t = setupEnv();
+  try {
+    const ctx = t.makeCtx();
+    await t.emit('session_start', {}, ctx);
+    await t.commands.drones.handler('deploy --concurrency 4 "leftover probe"', ctx);
+    await t.commands.drones.handler('wave add task "rm -rf build" --files build', ctx); // w1-t3 gated, approved at plan time
+    await t.commands.drones.handler('approve w1-t3', ctx);
+    assert.equal((await spawnDrone(t, ctx, 'tc-1', 'w1-t3', 'rm -rf build'))?.block, undefined);
+    const rm = id => ({ toolCallId: id, toolName: 'bash', input: { command: 'rm -rf /home/victim/data' } });
+    assert.equal((await t.emit('tool_call', rm('m1'), ctx))?.block, true, 'a drone works on the task');
+    // The drone reports without ever running the gated command.
+    await t.emit('tool_execution_end', { toolCallId: 'tc-1', toolName: 'task', isError: false,
+      result: { details: { results: [{ index: 0, id: 'job-1', status: 'completed', output: 'OUTCOME: ANSWERED nothing to delete' }] } } }, ctx);
+    assert.equal(task(t, 'w1-t3').status, 'done');
+    assert.equal(task(t, 'w1-t3').approvedConsumed, true, 'the unspent approval is void');
+    assert.equal((await t.emit('tool_call', rm('m2'), ctx))?.block, true, 'the main session cannot spend it on another command');
+  } finally {
+    t.cleanup();
+  }
+});
+
+test('R2-3: the main session spends only approvals of tasks still to do', async () => {
+  const t = setupEnv();
+  try {
+    const ctx = t.makeCtx();
+    await t.emit('session_start', {}, ctx);
+    await t.commands.drones.handler('deploy --concurrency 4 "ended task probe"', ctx);
+    await t.commands.drones.handler('wave add task "rm -rf build" --files build', ctx); // w1-t3 gated
+    await t.commands.drones.handler('approve w1-t3', ctx);
+    // An ended task whose approval no one spent (a record written before this fix, or by another writer).
+    for (const status of ['done', 'failed', 'blocked']) {
+      const sw = disk(t);
+      Object.assign(sw.waves[0].tasks.find(x => x.id === 'w1-t3'), { status, approved: true, approvedConsumed: false });
+      writeDisk(t, sw);
+      const r = await t.emit('tool_call', { toolCallId: `m-${status}`, toolName: 'bash', input: { command: 'rm -rf build' } }, ctx);
+      assert.equal(r?.block, true, `a ${status} task's approval is not the main session's`);
+    }
+    // A pending one, with no drone on it, still is (the design: the operator approved it for whoever does it).
+    const sw = disk(t);
+    Object.assign(sw.waves[0].tasks.find(x => x.id === 'w1-t3'), { status: 'pending', approved: true, approvedConsumed: false });
+    writeDisk(t, sw);
+    assert.equal(await t.emit('tool_call', { toolCallId: 'm-pending', toolName: 'bash', input: { command: 'rm -rf build' } }, ctx), undefined);
+    assert.equal(task(t, 'w1-t3').approvedConsumed, true);
   } finally {
     t.cleanup();
   }
