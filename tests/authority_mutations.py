@@ -2,7 +2,7 @@
 check, runs the test that should catch it, and restores the file. Run as
 root from a clean tree: python3 tests/authority_mutations.py [name filter...].
 A selector that matches no test counts as SURVIVED (pytest exits 5)."""
-import subprocess, sys, pathlib
+import os, subprocess, sys, pathlib
 R = pathlib.Path(__file__).resolve().parents[1]
 M = [
  ("daemon: any well-formed code accepted", "authority/authority.py", "        step = match_code(key, code, t)\n", "        step = int(t // STEP)\n", "py", "forged_decide"),
@@ -130,6 +130,19 @@ M = [
  ("ts: consume without the words", "omp-extension/borg/drones.ts", "    if (command !== undefined) args.push(\"--digest\", approvedCommandDigest(command), `--command=${command}`);\n", "    if (command !== undefined) args.push(\"--digest\", approvedCommandDigest(command));\n", "node", "approve needs the code"),
  ("ts: spawn peek ignores the binding", "omp-extension/borg/drones.ts", "    if (typeof t?.blockedCommandDigest === \"string\" && t.blockedCommandDigest) args.push(\"--digest\", t.blockedCommandDigest);\n", "", "node", "a spawn peeks"),
 ]
+
+
+def _no_stale_bytecode(path):
+    """Two mutations that remove the same text leave files of the same size;
+    written within one second they also share an mtime, and Python would run
+    the first one's cached bytecode for the second (the S3 review saw "run
+    loop ignores daemon stop" survive once for that reason). Remove the
+    cached bytecode and write none while mutating."""
+    for pyc in path.parent.glob(f"__pycache__/{path.stem}.*.pyc"):
+        pyc.unlink()
+
+
+os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
 only = sys.argv[1:]
 res = []
 for name, f, old, new, kind, sel in M:
@@ -142,6 +155,7 @@ for name, f, old, new, kind, sel in M:
     mode = p.stat().st_mode
     p.write_text(orig.replace(old, new))
     p.chmod(mode)
+    _no_stale_bytecode(p)
     try:
         if kind in ("py", "pyr", "pyr2"):
             target = {"py": "tests/test_authority.py", "pyr": "tests/test_authority_review.py",
@@ -159,6 +173,7 @@ for name, f, old, new, kind, sel in M:
         res.append((name, ("CAUGHT" if failed else "SURVIVED") + f"  [{sel}] {last}"))
     finally:
         p.write_text(orig)
+        _no_stale_bytecode(p)
 for n, s in res:
     print(f"{n:50s} {s}")
 print(f"{sum(s.startswith('CAUGHT') for _n, s in res)} caught of {len(res)}")

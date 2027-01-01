@@ -356,8 +356,11 @@ def test_consume_is_bound_to_mission_task_digest_and_labels_and_single_use(env, 
     for kw in ({"mission": "other"}, {"task": "b2"}, {"digest": B.sentinel_command_digest("git push origin HEAD:main")},
                {"labels": [PUSH, B.SENTINEL_LABEL_FORCE]}, {"labels": []}, {"digest": None}):
         args = {"kind": "approve", "mission": sid, "task": "b1", "digest": dig, "labels": [PUSH],
-                "workspace": B._workspace(ws), **kw}   # only the field under test differs
+                "workspace": B._workspace(ws), "command": SHOWN, **kw}   # only the field under test differs
         assert B.authority_consume(**args)[0] is False, kw
+    # The approved words themselves (review 2, S4-2): other words with the same digest do not spend it.
+    assert B.authority_consume("approve", mission=sid, task="b1", digest=dig, labels=[PUSH], workspace=B._workspace(ws),
+                               command="git  push origin feature")[0] is False
     # The same through the store: another command, another task.
     assert B.queen_consume_approval(store, sid, [PUSH], "b1", "git push origin HEAD:main") is None
     assert B.queen_consume_approval(store, sid, [PUSH], "b1", SHOWN) == "b1"

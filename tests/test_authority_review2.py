@@ -430,6 +430,13 @@ def test_s3_3_the_log_rotates_with_the_chain_carried(tmp_path, monkeypatch):
         Path(rotated[1]).write_bytes(data.replace(b'"m', b'"M', 1))
         assert not A.verify_all(x.a.audit_path, x.a.s)[0]
         Path(rotated[1]).write_bytes(data)
+        # The last row of a rotated file edited: only the next file's first row (its link) shows it.
+        data0 = Path(rotated[0]).read_bytes()
+        lines = data0.rstrip(b"\n").split(b"\n")
+        lines[-1] = lines[-1].replace(b'"m', b'"M', 1)
+        Path(rotated[0]).write_bytes(b"\n".join(lines) + b"\n")
+        assert A.scan_chain(rotated[0])[0] and not A.verify_all(x.a.audit_path, x.a.s)[0]
+        Path(rotated[0]).write_bytes(data0)
         # A restart continues the chain.
         os.close(x.a._instance)
         x.a = A.Authority(A.load_config(str(x.cfg_path))[0], str(x.cfg_path))
