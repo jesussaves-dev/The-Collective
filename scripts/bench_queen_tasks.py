@@ -7,8 +7,10 @@ suite to prove the checker separates them.
 """
 from __future__ import annotations
 
+import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -118,6 +120,12 @@ def _software_check(visible_files, evaluation_source, visible_count, visible_sou
     """`visible_sources` ({path: text}) are written back over the grader's copy,
     so a workspace that weakened its visible tests cannot pass the gate."""
     eval_name = "test_eval_extra.py"
+    # Expected hidden-test count from the pristine source held here, outside
+    # the graded workspace: `def test_` definitions (the eval sources have
+    # no parametrize/classes, checked against TASKS). Fewer reported means
+    # some were deselected/suppressed and the grading must fail, not be
+    # rescored over the survivors.
+    expected_eval = _count_tests(evaluation_source)
 
     def check(workspace, answers):
         try:
@@ -147,10 +155,26 @@ def _software_check(visible_files, evaluation_source, visible_count, visible_sou
                 cmd = [sys.executable, "-s", "-m", "pytest", "-q", "-p", "no:cacheprovider",
                        f"--junitxml={xml_path}", *visible_files,
                        f"_eval_extra/{eval_name}"]
+                proc = subprocess.Popen(cmd, cwd=str(dest), env=env, stdout=subprocess.PIPE,
+                                        stderr=subprocess.PIPE, text=True, start_new_session=True)
+                timed_out = False
                 try:
-                    subprocess.run(cmd, cwd=str(dest), env=env, timeout=60,
-                                   capture_output=True, text=True)
-                except subprocess.TimeoutExpired:
+                    try:
+                        proc.communicate(timeout=60)
+                    except subprocess.TimeoutExpired:
+                        timed_out = True
+                finally:
+                    # Kill the whole group, not only on timeout: a detached
+                    # grandchild must not outlive the grader.
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        pass
+                    try:
+                        proc.wait(timeout=5)
+                    except Exception:
+                        pass
+                if timed_out:
                     return 0.0, "test run timed out"
                 if not xml_path.is_file():
                     return 0.0, "test run produced no results"
@@ -171,7 +195,9 @@ def _software_check(visible_files, evaluation_source, visible_count, visible_sou
                 if vis_total < visible_count or vis_bad:
                     return 0.0, "visible tests missing or failing" + guard_note(changed)
                 if ev_total == 0:
-                    return 0.0, "no scored tests ran"
+                    return 0.0, "no scored tests ran" + guard_note(changed)
+                if ev_total < expected_eval:
+                    return 0.0, f"scored tests missing: {ev_total}/{expected_eval} ran" + guard_note(changed)
                 score = ev_pass / ev_total
                 return score, f"{ev_pass}/{ev_total} scored tests passed" + guard_note(changed)
         except Exception as exc:  # never raise

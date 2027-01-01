@@ -102,6 +102,23 @@ def test_untouched_scores_below_half(task, tmp_path):
     assert score < 0.5, (task.id, score, reason)
 
 
+def test_fewer_reported_hidden_tests_than_expected_fails_the_grading(tmp_path):
+    visible = "def test_visible():\n    assert True\n"
+    # Three `def test_` in the pristine eval source, only two collected.
+    evaluation = ("def test_one():\n    assert True\n\n"
+                  "def test_two():\n    assert True\n\n"
+                  "if False:\n    def test_three():\n        assert True\n")
+    check = bench._software_check(["tests/test_visible.py"], evaluation,
+                                  bench._count_tests(visible),
+                                  {"tests/test_visible.py": visible})
+    ws = tmp_path / "ws"
+    (ws / "tests").mkdir(parents=True)
+    (ws / "tests" / "test_visible.py").write_text(visible, encoding="utf-8")
+    (ws / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    score, reason = check(ws, [])
+    assert score == 0.0 and "2/3" in reason, reason
+
+
 @pytest.mark.parametrize("task", TASKS, ids=[t.id for t in TASKS])
 def test_check_never_raises_on_broken_workspace(task, tmp_path):
     score, reason = task.check(tmp_path / "does-not-exist", ["junk"])

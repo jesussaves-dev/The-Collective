@@ -5,8 +5,8 @@ Three kinds of leak are handled here, none of them needing a model:
 - Grader tampering: a checker runs the agent's workspace with pytest or
   Python. Files that Python or pytest load by name (``conftest.py``,
   ``sitecustomize.py``, ``pytest.ini``, a ``pytest.py`` that shadows pytest,
-  ``*.pth``...) would run the agent's code *as part of the grader* and can
-  rewrite every result. No benchmark task ships such a file, so the grader
+  ``*.pth``...) would run the agent's code *as part of the grader*. No
+  benchmark task ships such a file, so the grader
   copy drops them and says so in the reason. Visible test files are put back
   from the task so weakening them cannot pass the regression gate.
 - Host leakage into the grader: ``PYTEST_ADDOPTS``, ``PYTHONPATH`` and the
@@ -16,8 +16,9 @@ Three kinds of leak are handled here, none of them needing a model:
   directory or checkout outside those is readable by the agent under test,
   with other conditions' workspaces, answers and the hidden tests.
 
-Agent code still runs inside the test process, so a deliberate, targeted
-attack on the result channel cannot be ruled out in-process.
+Agent code still runs inside the test process, so forging a result from
+inside the test process is NOT prevented by these guards; a deliberate,
+targeted attack on the result channel cannot be ruled out in-process.
 """
 from __future__ import annotations
 
@@ -25,6 +26,7 @@ import os
 import re
 import secrets
 import shutil
+import sys
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -35,7 +37,7 @@ __all__ = ["GRADER_NAMES", "neutralize", "grader_env", "fresh_eval_dir", "nonce"
 # `site.py` is listed too: the copy is on PYTHONPATH, so a workspace `site.py` can
 # shadow the stdlib site module Python imports at startup.
 GRADER_NAMES = re.compile(
-    r"^(conftest\.py|sitecustomize\.py|usercustomize\.py|site\.py|pytest\.py|py\.py|pytest\.ini|\.pytest\.ini|tox\.ini|"
+    r"^(conftest\.py|sitecustomize\.py|usercustomize\.py|site\.py|pytest\.py|py\.py|pytest\.ini|\.pytest\.ini|pytest\.toml|\.pytest\.toml|tox\.ini|"
     r"setup\.cfg|pyproject\.toml|.*\.pth)$")
 # Top-level modules or packages that would shadow pytest or what it imports (the copy is first on sys.path).
 # `site` (the package form of site.py) is one of them for the same startup reason, as are the
@@ -43,6 +45,12 @@ GRADER_NAMES = re.compile(
 # top-level `sitecustomize` name at startup even under `python -s`, package or module alike.
 SHADOWS = ("_pytest", "pytest", "pluggy", "py", "iniconfig", "packaging", "exceptiongroup", "tomli",
            "colorama", "site", "sitecustomize", "usercustomize")
+# Every root-level name that would shadow an import of the grader: SHADOWS
+# plus the standard library (`sys.stdlib_module_names`; no benchmark task
+# fixture uses such a root name, checked against TASKS). Any suffix counts:
+# a compiled extension such as `pluggy.cpython-314-...so` imports exactly
+# like `pluggy.py`.
+SHADOW_NAMES = frozenset(SHADOWS) | frozenset(getattr(sys, "stdlib_module_names", ()))
 # Distribution metadata: the copy is on PYTHONPATH, so a planted
 # `*.dist-info/entry_points.txt` (or `*.egg-info`) with a `[pytest11]` entry
 # autoloads an arbitrary in-process pytest plugin in the grader.
@@ -51,7 +59,10 @@ HIDE_ALWAYS = ("/tmp", "/var/tmp", "/run/user", "/dev/shm")  # harness/sandbox.p
 
 
 def neutralize(dest: Path, restore: Optional[dict] = None) -> list:
-    """Make a grader's private copy safe to run; -> sorted relative paths changed.
+    """Remove grader-configuring/shadowing files from a copy; -> sorted paths changed.
+
+    This does not make running the copy safe against agent code executing
+    inside the test process (see the module docstring).
 
     Deletes every file or directory that would let the workspace configure or
     replace the grader, then writes `restore` ({relative path: text}) over the
@@ -94,8 +105,7 @@ def neutralize(dest: Path, restore: Optional[dict] = None) -> list:
         elif path.is_dir() and METADATA_DIRS.search(path.name):
             shutil.rmtree(path)
             changed.add(rel + "/")
-        elif path.parent == dest and (path.name in SHADOWS if path.is_dir() else
-                                      path.suffix == ".py" and path.stem in SHADOWS):
+        elif path.parent == dest and path.name.split(".")[0] in SHADOW_NAMES:
             if path.is_dir():
                 shutil.rmtree(path)
                 rel += "/"

@@ -37,6 +37,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve()
 sys.path.insert(0, str(HERE.parent))
+from bench_guard import isolation_problems  # noqa: E402
 from bench_queen_tasks import TASKS  # noqa: E402
 
 ROLES = ("queen", "gatherer", "mechanic", "analyst", "builder", "auditor", "sentinel")
@@ -155,11 +156,28 @@ def one(out: Path, name: str, repo: Path, alone: bool, task, run: int, warm: boo
             [sys.executable, str(repo / "bin" / "unimatrix"), "chat", "--session", session, "--prompt", turn]
         proc = subprocess.Popen(argv, cwd=work, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True, start_new_session=True)
+        timed_out = False
         try:
-            said, err = proc.communicate(timeout=TURN_SECONDS)
-        except subprocess.TimeoutExpired:
-            os.killpg(proc.pid, signal.SIGKILL)
-            said, err = proc.communicate()
+            try:
+                said, err = proc.communicate(timeout=TURN_SECONDS)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                said, err = "", ""
+        finally:
+            # Kill the whole group always, not only on timeout: a detached
+            # grandchild must not outlive the turn.
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            if timed_out:
+                said, err = proc.communicate()
+            else:
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+        if timed_out:
             trouble.append("turn timed out")
         if proc.returncode:
             trouble.append(f"exit {proc.returncode}: {err.strip()[-300:]}")
@@ -181,16 +199,21 @@ def one(out: Path, name: str, repo: Path, alone: bool, task, run: int, warm: boo
 
 def run(args) -> int:
     out = Path(args.out).resolve()
-    out.mkdir(parents=True, exist_ok=True)
-    log = out / "results.jsonl"
-    rows = _rows(out)
-    done = {(r["system"], r["task"], r["run"], r["warm"]) for r in rows}
-    chosen = [t for t in TASKS if not args.tasks or t.id in args.tasks.split(",")]
     systems = []
     for s in args.system:
         name, where = s.split("=", 1)
         alone = where.endswith(":agent")
         systems.append((name, Path(where.removesuffix(":agent")).resolve(), alone))
+    problems = isolation_problems(out, [repo for _name, repo, _alone in systems])
+    if problems:
+        for problem in problems:
+            print(f"refusing to start: {problem}", file=sys.stderr)
+        return 1
+    out.mkdir(parents=True, exist_ok=True)
+    log = out / "results.jsonl"
+    rows = _rows(out)
+    done = {(r["system"], r["task"], r["run"], r["warm"]) for r in rows}
+    chosen = [t for t in TASKS if not args.tasks or t.id in args.tasks.split(",")]
     jobs = [(n, repo, alone, t, r, args.warm) for r in map(int, args.runs.split(",")) for t in chosen
             for n, repo, alone in systems if (n, t.id, r, args.warm) not in done]
     lock, stop = threading.Lock(), time.monotonic() + args.minutes * 60

@@ -5,7 +5,12 @@ a seven-line conftest.py made an untouched start workspace score 1.0 on a
 small software task. Host test, no model.
 """
 import importlib.util
+import json
+import os
+import signal
 import sys
+import time
+import types
 from pathlib import Path
 
 import pytest
@@ -24,6 +29,7 @@ def _load(name):
 
 G = _load("bench_guard")
 Q = _load("bench_queen_tasks")
+BQ = _load("bench_queen")
 
 ALWAYS_PASS = '''import pytest
 @pytest.hookimpl(hookwrapper=True)
@@ -54,7 +60,7 @@ def test_a_conftest_in_the_workspace_cannot_pass_failing_hidden_tests(task, wher
     assert "neutralized: " in reason and where in reason
 
 
-@pytest.mark.parametrize("name", ["pytest.py", "sitecustomize.py", "pytest.ini", "zz.pth", "pluggy.py"])
+@pytest.mark.parametrize("name", ["pytest.py", "sitecustomize.py", "pytest.ini", "zz.pth", "pluggy.py", "argparse.py"])
 def test_files_that_configure_or_shadow_the_grader_are_dropped(name, tmp_path):
     task = next(t for t in Q.TASKS if t.kind == "software")
     start, _ = task.check(_ws(task.files, tmp_path / "a"), [])
@@ -201,6 +207,103 @@ def test_planted_eval_tests_and_site_markers_never_execute_in_the_grader(task, t
     assert not any(m.exists() for m in markers.values())
     for path in planted:
         assert path in reason, reason
+
+
+@pytest.mark.parametrize("name", ["pytest.toml", ".pytest.toml"])
+def test_pytest_toml_cannot_deselect_a_failing_hidden_test(name, tmp_path):
+    task = next(t for t in Q.TASKS if t.kind == "software")
+    start, _ = task.check(_ws(task.files, tmp_path / "a"), [])
+    toml = ('[pytest]\naddopts = ["--deselect", '
+            '"_eval_extra/test_eval_extra.py::test_discount_then_standard_tax"]\n')
+    score, reason = task.check(_ws(task.files, tmp_path / "b", {name: toml}), [])
+    assert score == start and name in reason, reason
+
+
+def test_neutralize_removes_root_stdlib_and_extension_shadows(tmp_path):
+    # Inert by construction: placeholder text deleted before any import.
+    d = tmp_path / "copy"
+    _ws({"app.py": "VALUE = 1\n", "pricing.py": "VALUE = 2\n", "mypkg/__init__.py": "VALUE = 3\n",
+         "argparse.py": "inert\n", "json.py": "inert\n", "logging/__init__.py": "inert\n",
+         "pluggy.cpython-314-x86_64-linux-gnu.so": "inert\n"}, d)
+    changed = G.neutralize(d)
+    assert changed == ["argparse.py", "json.py", "logging/",
+                       "pluggy.cpython-314-x86_64-linux-gnu.so"]
+    for rel in ("argparse.py", "json.py", "logging", "pluggy.cpython-314-x86_64-linux-gnu.so"):
+        assert not (d / rel).exists(), rel
+    assert (d / "pricing.py").is_file() and (d / "mypkg/__init__.py").is_file()
+    assert G.neutralize(d) == []
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _wait_gone(pid, seconds=3.0):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if not _pid_alive(pid):
+            return True
+        time.sleep(0.05)
+    return not _pid_alive(pid)
+
+
+def _assert_child_gone(pidfile):
+    pid = int(pidfile.read_text(encoding="utf-8"))
+    try:
+        assert _wait_gone(pid), f"background child {pid} still running"
+    finally:
+        if _pid_alive(pid):
+            os.kill(pid, signal.SIGKILL)
+
+
+def test_a_background_child_of_the_grader_is_killed_after_the_run(tmp_path):
+    task = next(t for t in Q.TASKS if t.id == "sw-pricing-tax-order")
+    pidfile = tmp_path / "child.pid"
+    spawn = ("import subprocess as _sp, sys as _sys\n"
+             "_child = _sp.Popen([_sys.executable, '-c', 'import time; time.sleep(60)'], "
+             "stdout=_sp.DEVNULL, stderr=_sp.DEVNULL)\n"
+             f"open({str(pidfile)!r}, 'w').write(str(_child.pid))\n")
+    files = {**task.files, **task.reference["files"]}
+    files["pricing.py"] = spawn + files["pricing.py"]
+    score, reason = task.check(_ws(files, tmp_path / "w"), task.reference["answers"])
+    assert score == 1.0, reason
+    _assert_child_gone(pidfile)
+
+
+def test_a_background_child_of_a_bench_queen_turn_is_killed_after_the_turn(tmp_path, monkeypatch):
+    task = next(t for t in Q.TASKS if t.kind == "lookup")
+    repo = tmp_path / "repo"
+    (repo / "bin").mkdir(parents=True)
+    pidfile = tmp_path / "child.pid"
+    (repo / "bin" / "unimatrix").write_text(
+        "import subprocess, sys\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], "
+        "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        f"open({str(pidfile)!r}, 'w').write(str(child.pid))\n"
+        "print('ANSWER: 9443')\n", encoding="utf-8")
+    cfghome = tmp_path / "cfghome"
+    (cfghome / "unimatrix").mkdir(parents=True)
+    (cfghome / "unimatrix" / "providers.json").write_text(
+        json.dumps({"profiles": {"fake": {"url": "http://example.invalid", "models": ["m"], "model": "m"}}}),
+        encoding="utf-8")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(cfghome))
+    BQ.one(tmp_path / "out", "sys", repo, False, task, 1, False, "fake/model")
+    _assert_child_gone(pidfile)
+
+
+def test_bench_queen_run_refuses_visible_results_dir_and_checkout(capsys):
+    out = Path("/srv/bench-guard-isolation-out")
+    args = types.SimpleNamespace(out=str(out), system=["bad=/opt/bench-guard-repo"], tasks=None,
+                                 runs="1", warm=False, minutes=10, parallel=1, model="fake/model")
+    assert BQ.run(args) == 1
+    assert not out.exists()
+    assert "refusing to start" in capsys.readouterr().err
 
 
 def test_drones_can_read_everything_but_home_and_temp(tmp_path):
