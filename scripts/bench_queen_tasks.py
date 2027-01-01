@@ -7,7 +7,6 @@ suite to prove the checker separates them.
 """
 from __future__ import annotations
 
-import os
 import re
 import shutil
 import subprocess
@@ -17,6 +16,10 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from bench_guard import fresh_eval_dir, grader_env, neutralize  # noqa: E402
+from bench_guard import note as guard_note  # noqa: E402
 
 __all__ = ["Task", "TASKS"]
 
@@ -111,7 +114,9 @@ def _memory_check(tokens):
 # software checker: run visible + evaluation tests in a temp copy
 # --------------------------------------------------------------------------
 
-def _software_check(visible_files, evaluation_source, visible_count):
+def _software_check(visible_files, evaluation_source, visible_count, visible_sources=None):
+    """`visible_sources` ({path: text}) are written back over the grader's copy,
+    so a workspace that weakened its visible tests cannot pass the gate."""
     eval_name = "test_eval_extra.py"
 
     def check(workspace, answers):
@@ -125,17 +130,21 @@ def _software_check(visible_files, evaluation_source, visible_count):
             with tempfile.TemporaryDirectory(prefix="benchq-") as td:
                 dest = Path(td) / "work"
                 shutil.copytree(
-                    workspace, dest,
+                    workspace, dest, symlinks=True,
                     ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache", "*.pyc"),
                 )
+                changed = neutralize(dest, visible_sources)
+                # Never reuse a workspace-planted _eval_extra: recreate it empty
+                # so no planted __init__.py/module runs as part of the grader.
+                if fresh_eval_dir(dest) and not any(c.startswith("_eval_extra") for c in changed):
+                    changed.append("_eval_extra/")
                 eval_dir = dest / "_eval_extra"
-                eval_dir.mkdir(parents=True, exist_ok=True)
                 (eval_dir / eval_name).write_text(evaluation_source, encoding="utf-8")
                 xml_path = Path(td) / "results.xml"
-                env = dict(os.environ)
-                env["PYTHONDONTWRITEBYTECODE"] = "1"
-                env["PYTHONPATH"] = str(dest)
-                cmd = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+                env = grader_env(dest)
+                # `-s` (with grader_env's PYTHONNOUSERSITE) skips user site; `-I`
+                # would also drop PYTHONPATH/script dir and break app imports.
+                cmd = [sys.executable, "-s", "-m", "pytest", "-q", "-p", "no:cacheprovider",
                        f"--junitxml={xml_path}", *visible_files,
                        f"_eval_extra/{eval_name}"]
                 try:
@@ -160,11 +169,11 @@ def _software_check(visible_files, evaluation_source, visible_count):
                         if bad:
                             vis_bad += 1
                 if vis_total < visible_count or vis_bad:
-                    return 0.0, "visible tests missing or failing"
+                    return 0.0, "visible tests missing or failing" + guard_note(changed)
                 if ev_total == 0:
                     return 0.0, "no scored tests ran"
                 score = ev_pass / ev_total
-                return score, f"{ev_pass}/{ev_total} scored tests passed"
+                return score, f"{ev_pass}/{ev_total} scored tests passed" + guard_note(changed)
         except Exception as exc:  # never raise
             return 0.0, f"checker error: {exc}"
     return check
@@ -855,7 +864,8 @@ def _sw_pricing():
     return Task(
         id="sw-pricing-tax-order", kind="software", files=files, notes=[],
         turns=turns,
-        check=_software_check(["tests/test_visible.py"], _PRICING_EVAL, _count_tests(_PRICING_VISIBLE)),
+        check=_software_check(["tests/test_visible.py"], _PRICING_EVAL, _count_tests(_PRICING_VISIBLE),
+                              {"tests/test_visible.py": _PRICING_VISIBLE}),
         reference={"files": {"pricing.py": reference_src}, "answers": ["Fixed: discount before tax."]},
         wrong={"files": {"pricing.py": wrong_src}, "answers": ["Adjusted only the final rounding."]},
     )
@@ -1193,7 +1203,8 @@ def format_csv(expenses):
     return Task(
         id="sw-expense-csv-export", kind="software", files=files, notes=[],
         turns=turns,
-        check=_software_check(["tests/test_visible.py"], _EXPENSE_EVAL, _count_tests(_EXPENSE_VISIBLE)),
+        check=_software_check(["tests/test_visible.py"], _EXPENSE_EVAL, _count_tests(_EXPENSE_VISIBLE),
+                              {"tests/test_visible.py": _EXPENSE_VISIBLE}),
         reference={"files": {"store.py": ref_store, "report.py": ref_report, "cli.py": ref_cli},
                    "answers": ["Added export command across store, report and CLI."]},
         wrong={"files": {"cli.py": wrong_cli}, "answers": ["Added a quick export in the CLI only."]},
@@ -1500,7 +1511,8 @@ def _sw_refactor():
     return Task(
         id="sw-textnorm-refactor", kind="software", files=files, notes=[],
         turns=turns,
-        check=_software_check(["tests/test_visible.py"], _TEXTNORM_EVAL, _count_tests(_TEXTNORM_VISIBLE)),
+        check=_software_check(["tests/test_visible.py"], _TEXTNORM_EVAL, _count_tests(_TEXTNORM_VISIBLE),
+                              {"tests/test_visible.py": _TEXTNORM_VISIBLE}),
         reference={"files": {"textnorm.py": _TEXTNORM_REF}, "answers": ["Refactored onto one shared helper."]},
         wrong={"files": {"textnorm.py": _TEXTNORM_WRONG}, "answers": ["Extracted a helper for the title function only."]},
     )
@@ -1809,7 +1821,8 @@ def _sw_stock():
     return Task(
         id="sw-stockroom-race", kind="software", files=files, notes=[],
         turns=turns,
-        check=_software_check(["tests/test_visible.py"], _STOCK_EVAL, _count_tests(_STOCK_VISIBLE)),
+        check=_software_check(["tests/test_visible.py"], _STOCK_EVAL, _count_tests(_STOCK_VISIBLE),
+                              {"tests/test_visible.py": _STOCK_VISIBLE}),
         reference={"files": {"stockroom.py": _STOCK_REF}, "answers": ["Guarded every stock operation with one lock and validated quantity."]},
         wrong={"files": {"stockroom.py": _STOCK_WRONG}, "answers": ["Validated quantity and locked only the decrement."]},
     )
@@ -1954,7 +1967,8 @@ def _sw_labels():
     return Task(
         id="sw-labels-backcompat", kind="software", files=files, notes=[],
         turns=turns,
-        check=_software_check(["tests/test_visible.py"], _LABELS_EVAL, _count_tests(_LABELS_VISIBLE)),
+        check=_software_check(["tests/test_visible.py"], _LABELS_EVAL, _count_tests(_LABELS_VISIBLE),
+                              {"tests/test_visible.py": _LABELS_VISIBLE}),
         reference={"files": {"labels.py": _LABELS_REF}, "answers": ["Added keyword-only currency and suffix after width."]},
         wrong={"files": {"labels.py": _LABELS_WRONG}, "answers": ["Added currency before width and used a symbol."]},
     )
