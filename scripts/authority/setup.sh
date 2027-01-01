@@ -3,22 +3,36 @@
 # Run as root by the owner, on the owner's machine, after reading it. It is
 # idempotent: running it again updates the installed daemon and keeps state.
 #
-#   sudo sh scripts/authority/setup.sh --operator USER            # level 1
-#   sudo sh scripts/authority/setup.sh --operator USER --level2   # also a separate agent user
+#   sudo sh scripts/authority/setup.sh --operator USER --expect-sha256 HEX [--expect-openrc-sha256 HEX]
+#   sudo sh scripts/authority/setup.sh ... --level2        # also a separate agent user
+#   sh scripts/authority/setup.sh ... --dry-run            # print what would be done; change nothing
 #   sudo sh scripts/authority/setup.sh --uninstall [--purge]
+#   sh scripts/authority/setup.sh --print-hashes           # sha256 of the files in THIS checkout
 #
-# Then enroll the one-time-code seed, from a terminal no agent can read (a
-# fresh login or the console, with OMP, the web UI and agents stopped):
-#   sudo -u collective-auth python3 -I /usr/local/lib/collective-authority/authority.py enroll
+# Why the hashes: this checkout is writable by you, so an agent running as
+# you could have changed authority.py. The script copies the files into a
+# root-only staging directory first, checks each copy against the sha256
+# you give (take it from the reviewed commit through a channel no agent
+# controls: the pull request page, or `git show COMMIT:authority/authority.py
+# | sha256sum` in a clone the agent cannot write), refuses on any mismatch,
+# and installs only the checked copies. Nothing installed runs as root: the
+# one check of the installed daemon runs as collective-auth, `python3 -I`,
+# from /.
+#
+# Then enroll the one-time-code seed, from a terminal no agent can reach (a
+# separate login or virtual console, with OMP, the web UI and agents stopped):
+#   sudo -u collective-auth /usr/bin/python3 -I /usr/local/lib/collective-authority/authority.py enroll
 #
 # What it creates:
 #   user/group collective-auth (system, no login, no home)
 #   /usr/local/lib/collective-authority/authority.py   root:root 0755 (agents cannot alter it)
 #   /var/lib/collective-auth                           collective-auth 0700 (state, seed, audit log)
-#   /run/collective-auth                               collective-auth 0755 (the socket)
+#   /run/collective-auth                               collective-auth 0755 (the socket, the limits snapshot)
+#   /etc/tmpfiles.d/collective-authority.conf          remakes /run/collective-auth at boot (tmpfiles)
 #   /etc/collective/authority.json                     root:root 0644 (its presence turns enforcement on)
+#   /etc/collective/setup-created                      users/groups this script made (uninstall removes them)
 #   /etc/init.d/collective-authority                   when OpenRC is present
-# --level2 also: user collective-agent, group collective-work, and the uids in the config.
+# --level2 also: user collective-agent (own home), group collective-work, and the uids in the config.
 set -eu
 
 AUTH_USER=collective-auth
@@ -29,46 +43,94 @@ STATE=/var/lib/collective-auth
 RUN=/run/collective-auth
 CONF_DIR=/etc/collective
 CONF=$CONF_DIR/authority.json
+CREATED=$CONF_DIR/setup-created
+TMPFILES=/etc/tmpfiles.d/collective-authority.conf
+PY=/usr/bin/python3
 HERE=$(cd "$(dirname "$0")/../.." && pwd)
 
 operator=""
 level2=0
 uninstall=0
 purge=0
+dry=0
+print_hashes=0
+want_auth=""
+want_rc=""
 while [ $# -gt 0 ]; do
 	case "$1" in
 		--operator) operator=$2; shift 2 ;;
 		--level2) level2=1; shift ;;
 		--uninstall) uninstall=1; shift ;;
 		--purge) purge=1; shift ;;
-		-h|--help) sed -n '2,25p' "$0"; exit 0 ;;
+		--dry-run) dry=1; shift ;;
+		--expect-sha256) want_auth=$2; shift 2 ;;
+		--expect-openrc-sha256) want_rc=$2; shift 2 ;;
+		--print-hashes) print_hashes=1; shift ;;
+		-h|--help) sed -n '2,38p' "$0"; exit 0 ;;
 		*) echo "unknown option: $1" >&2; exit 2 ;;
 	esac
 done
 
-if [ "$(id -u)" -ne 0 ]; then
-	echo "setup.sh: run as root (sudo). Nothing was changed." >&2
+have() { command -v "$1" >/dev/null 2>&1; }
+# Every change goes through run: --dry-run prints it instead.
+run() {
+	if [ "$dry" -eq 1 ]; then
+		echo "would run: $*"
+	else
+		"$@"
+	fi
+}
+sha() { sha256sum "$1" | cut -d' ' -f1; }
+
+if [ "$print_hashes" -eq 1 ]; then
+	echo "sha256 of the files in $HERE (trust them only as far as you trust this checkout):"
+	echo "  authority/authority.py              $(sha "$HERE/authority/authority.py")"
+	echo "  contrib/openrc/collective-authority $(sha "$HERE/contrib/openrc/collective-authority")"
+	exit 0
+fi
+
+if [ "$(id -u)" -ne 0 ] && [ "$dry" -eq 0 ]; then
+	echo "setup.sh: run as root (sudo), or with --dry-run. Nothing was changed." >&2
 	exit 1
 fi
 
-have() { command -v "$1" >/dev/null 2>&1; }
+# Run a command as the daemon user, from /, never as root.
+as_auth() {
+	if have runuser; then
+		run sh -c "cd / && exec runuser -u $AUTH_USER -- $*"
+	else
+		run sh -c "cd / && exec setpriv --reuid=$AUTH_USER --regid=$AUTH_USER --clear-groups -- $*"
+	fi
+}
 
 if [ "$uninstall" -eq 1 ]; then
 	if have rc-service && [ -x /etc/init.d/collective-authority ]; then
-		rc-service collective-authority stop || true
-		rc-update del collective-authority default 2>/dev/null || true
-		rm -f /etc/init.d/collective-authority
+		run rc-service collective-authority stop || true
+		run rc-update del collective-authority default 2>/dev/null || true
+		run rm -f /etc/init.d/collective-authority
 	fi
 	# Removing the configuration returns every client to level 0 (not enforced).
-	rm -f "$CONF"
-	rmdir "$CONF_DIR" 2>/dev/null || true
-	rm -rf "$LIB" "$RUN"
+	run rm -f "$CONF" "$TMPFILES"
+	run rm -rf "$LIB" "$RUN"
 	if [ "$purge" -eq 1 ]; then
-		rm -rf "$STATE"
-		userdel "$AUTH_USER" 2>/dev/null || true
-	else
-		echo "kept $STATE (audit log, seed); --purge removes it and the user"
+		run rm -rf "$STATE"
+	elif [ -d "$STATE" ]; then
+		# Kept, but owned by root: no uid left behind may own it.
+		run chown -R root:root "$STATE"
+		run chmod 0700 "$STATE"
+		echo "kept $STATE (audit log, seed; now root-owned); --purge removes it"
 	fi
+	if [ -f "$CREATED" ]; then
+		while read -r what name extra; do
+			case "$what" in
+				user) run userdel "$name" 2>/dev/null || true ;;
+				group) run groupdel "$name" 2>/dev/null || true ;;
+				member) run gpasswd -d "$extra" "$name" >/dev/null 2>&1 || true ;;
+			esac
+		done <"$CREATED"
+		run rm -f "$CREATED"
+	fi
+	run rmdir "$CONF_DIR" 2>/dev/null || true
 	echo "authorization is no longer enforced (level 0)"
 	exit 0
 fi
@@ -77,49 +139,112 @@ if [ -z "$operator" ]; then
 	echo "setup.sh: --operator USER names the person who decides (their uid goes in the config at level 2)" >&2
 	exit 2
 fi
+case "$want_auth" in
+	*[!0-9a-f]*|"") echo "setup.sh: --expect-sha256 HEX (64 lower-case hex digits: the sha256 of the reviewed authority/authority.py) is required" >&2; exit 2 ;;
+esac
+[ "${#want_auth}" -eq 64 ] || { echo "setup.sh: --expect-sha256 must be 64 hex digits" >&2; exit 2; }
 operator_uid=$(id -u "$operator")
+openrc=0
+have rc-update && openrc=1
 
-if ! id "$AUTH_USER" >/dev/null 2>&1; then
-	useradd --system --user-group --no-create-home --home-dir "$STATE" --shell /usr/sbin/nologin "$AUTH_USER"
+# 1. Copy into a staging directory only root can open, then check the copies.
+stage=$(mktemp -d "${TMPDIR_STAGE:-/var/tmp}/collective-authority-stage.XXXXXXXX")
+trap 'rm -rf "$stage"' EXIT INT TERM
+chmod 0700 "$stage"
+cp "$HERE/authority/authority.py" "$stage/authority.py"
+cp "$HERE/contrib/openrc/collective-authority" "$stage/collective-authority"
+chmod 0644 "$stage/authority.py" "$stage/collective-authority"
+got=$(sha "$stage/authority.py")
+if [ "$got" != "$want_auth" ]; then
+	echo "setup.sh: authority.py does not match the sha256 you gave (got $got); nothing was installed" >&2
+	exit 3
 fi
-install -d -o root -g root -m 0755 "$LIB"
-install -o root -g root -m 0755 "$HERE/authority/authority.py" "$LIB/authority.py"
-install -d -o "$AUTH_USER" -g "$AUTH_USER" -m 0700 "$STATE"
-install -d -o "$AUTH_USER" -g "$AUTH_USER" -m 0755 "$RUN"
-install -d -o root -g root -m 0755 "$CONF_DIR"
+if [ "$openrc" -eq 1 ]; then
+	if [ -z "$want_rc" ]; then
+		echo "setup.sh: OpenRC is present: --expect-openrc-sha256 HEX (of contrib/openrc/collective-authority) is required" >&2
+		exit 2
+	fi
+	got=$(sha "$stage/collective-authority")
+	if [ "$got" != "$want_rc" ]; then
+		echo "setup.sh: the OpenRC script does not match the sha256 you gave (got $got); nothing was installed" >&2
+		exit 3
+	fi
+fi
+echo "verified: authority.py sha256 $want_auth"
+
+# 2. Users and directories.
+record() { if [ "$dry" -eq 1 ]; then echo "would record: $*"; else echo "$*" >>"$CREATED"; fi; }
+run install -d -o root -g root -m 0755 "$CONF_DIR"
+if ! id "$AUTH_USER" >/dev/null 2>&1; then
+	run useradd --system --user-group --no-create-home --home-dir "$STATE" --shell /usr/sbin/nologin "$AUTH_USER"
+	record "user $AUTH_USER"
+	record "group $AUTH_USER"
+fi
+run install -d -o root -g root -m 0755 "$LIB"
+run install -o root -g root -m 0755 "$stage/authority.py" "$LIB/authority.py"
+run install -d -o "$AUTH_USER" -g "$AUTH_USER" -m 0700 "$STATE"
+run install -d -o "$AUTH_USER" -g "$AUTH_USER" -m 0755 "$RUN"
+# /run is a tmpfs: without OpenRC's start_pre, tmpfiles remakes the socket
+# directory at boot (systemd-tmpfiles or opentmpfiles). Without either,
+# remake it by hand before starting the daemon (docs/security/AUTHORITY.md).
+run install -d -o root -g root -m 0755 /etc/tmpfiles.d
+if [ "$dry" -eq 1 ]; then
+	echo "would write $TMPFILES: d $RUN 0755 $AUTH_USER $AUTH_USER -"
+else
+	echo "d $RUN 0755 $AUTH_USER $AUTH_USER -" >"$TMPFILES"
+	chmod 0644 "$TMPFILES"
+fi
 
 humans="[]"
 agents="[]"
 if [ "$level2" -eq 1 ]; then
-	getent group "$WORK_GROUP" >/dev/null || groupadd --system "$WORK_GROUP"
-	if ! id "$AGENT_USER" >/dev/null 2>&1; then
-		useradd --system --create-home --shell /bin/sh --gid "$WORK_GROUP" "$AGENT_USER"
+	if ! getent group "$WORK_GROUP" >/dev/null; then
+		run groupadd --system "$WORK_GROUP"
+		record "group $WORK_GROUP"
 	fi
-	usermod -a -G "$WORK_GROUP" "$operator"
+	if ! id "$AGENT_USER" >/dev/null 2>&1; then
+		run useradd --system --create-home --shell /bin/sh --gid "$WORK_GROUP" "$AGENT_USER"
+		record "user $AGENT_USER"
+	fi
+	if ! id -nG "$operator" | tr ' ' '\n' | grep -qx "$WORK_GROUP"; then
+		run usermod -a -G "$WORK_GROUP" "$operator"
+		record "member $WORK_GROUP $operator"
+	fi
 	humans="[$operator_uid]"
-	agents="[$(id -u "$AGENT_USER")]"
+	if [ "$dry" -eq 1 ] && ! id "$AGENT_USER" >/dev/null 2>&1; then
+		agents="[AGENT_UID]"
+	else
+		agents="[$(id -u "$AGENT_USER")]"
+	fi
 fi
-tmp=$(mktemp "$CONF_DIR/.authority.XXXXXX")
-cat >"$tmp" <<JSON
-{"socket": "$RUN/authority.sock", "daemonUser": "$AUTH_USER", "stateDir": "$STATE",
- "humanUids": $humans, "agentUids": $agents}
-JSON
-chown root:root "$tmp"
-chmod 0644 "$tmp"
-python3 -I "$LIB/authority.py" --help >/dev/null   # the installed copy runs
-mv -f "$tmp" "$CONF"
 
-if have rc-update; then
-	install -o root -g root -m 0755 "$HERE/contrib/openrc/collective-authority" /etc/init.d/collective-authority
-	rc-update add collective-authority default
-	rc-service collective-authority restart
+# 3. The installed copy runs (as collective-auth, isolated, from /), then the
+# configuration turns enforcement on.
+as_auth "$PY -I $LIB/authority.py --help >/dev/null"
+conf_text="{\"socket\": \"$RUN/authority.sock\", \"daemonUser\": \"$AUTH_USER\", \"stateDir\": \"$STATE\", \"humanUids\": $humans, \"agentUids\": $agents}"
+if [ "$dry" -eq 1 ]; then
+	echo "would write $CONF (root:root 0644): $conf_text"
+else
+	tmp=$(mktemp "$CONF_DIR/.authority.XXXXXX")
+	echo "$conf_text" >"$tmp"
+	chown root:root "$tmp"
+	chmod 0644 "$tmp"
+	mv -f "$tmp" "$CONF"
+fi
+
+if [ "$openrc" -eq 1 ]; then
+	run install -o root -g root -m 0755 "$stage/collective-authority" /etc/init.d/collective-authority
+	run rc-update add collective-authority default
+	run rc-service collective-authority restart
 	echo "service collective-authority started (OpenRC)"
 else
 	echo "no OpenRC here: start the daemon with your init system, or in the foreground:"
-	echo "  sudo -u $AUTH_USER python3 -I $LIB/authority.py serve"
+	echo "  sudo install -d -o $AUTH_USER -g $AUTH_USER -m 0755 $RUN   # after every boot, if tmpfiles does not run"
+	echo "  cd / && sudo -u $AUTH_USER $PY -I $LIB/authority.py serve"
 fi
 [ -f "$STATE/totp.seed" ] || {
-	echo "next: enroll the one-time-code seed (from a terminal no agent can read):"
-	echo "  sudo -u $AUTH_USER python3 -I $LIB/authority.py enroll"
+	echo "next: enroll the one-time-code seed (from a terminal no agent can reach):"
+	echo "  sudo -u $AUTH_USER $PY -I $LIB/authority.py enroll"
 }
+[ "$dry" -eq 0 ] || echo "dry run: nothing was changed"
 echo "authorization enforced (level $([ "$level2" -eq 1 ] && echo 2 || echo 1)); docs/security/AUTHORITY.md"
