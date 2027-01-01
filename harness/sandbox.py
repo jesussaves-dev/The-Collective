@@ -140,17 +140,31 @@ def unshare_argv(command: str, workspace: Path, hide: list[Path]) -> list[str]:
     to_hide = [h for h in to_hide if not any(a != h and _under(h, a) for a in to_hide)]
     inside = [h for h in hide if h.is_dir() and h != workspace and workspace in h.parents]
     inside = [h for h in inside if not any(a != h and _under(h, a) for a in inside)]
+    # Covered below anyway: a mount there that cannot be made read-only is never seen.
+    covered = "".join(f"|{q(str(h))}|{q(str(h))}/*" for h in to_hide)
     lines = [
         "set -e",
         f"mount -t tmpfs -o mode=0700 borg-stage {st}",
         f"mkdir {st}/ws",
         f"mount --bind {ws} {st}/ws",
-        # Read-only view of everything inherited (best effort per mount;
-        # pseudo filesystems and the staging tmpfs are left alone).
-        "awk '{print $5}' /proc/self/mountinfo | sort -u | while read -r mp; do",
-        f"  case \"$mp\" in {st}|{st}/*|/proc|/proc/*|/dev|/dev/*|/sys|/sys/*) continue;; esac",
-        "  mount -o remount,bind,ro \"$mp\" 2>/dev/null || true",
+        # Read-only view of everything inherited. mountinfo
+        # writes a space, tab, newline or backslash in a path as \ooo; the
+        # remount needs the real path. A mount the command could reach that
+        # cannot be made read-only stops the sandbox: it never runs with a
+        # writable host mount. Pseudo filesystems and the staging tmpfs are
+        # left alone.
+        "set -f",
+        "mapfile -t borg_mi < /proc/self/mountinfo",
+        'for borg_line in "${borg_mi[@]}"; do',
+        "  borg_f=($borg_line)",
+        "  printf -v mp '%b' \"${borg_f[4]//\\\\/\\\\0}\"",
+        f"  case \"$mp\" in {st}|{st}/*|/proc|/proc/*|/dev|/dev/*|/sys|/sys/*{covered}) continue;; esac",
+        "  mount -o remount,bind,ro \"$mp\" 2>/dev/null && continue",
+        "  if [ -e \"$mp\" ] || [ -L \"$mp\" ]; then",
+        "    printf 'borg-sandbox: cannot make the host mount %q read-only; refusing to run\\n' \"$mp\" >&2; exit 125",
+        "  fi",
         "done",
+        "set +f",
     ]
     for h in sorted(to_hide, key=lambda x: len(x.parts)):
         lines.append(f"mount -t tmpfs -o mode=0755 borg-hide {q(str(h))}")
