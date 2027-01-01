@@ -5,16 +5,18 @@ ticked only with evidence for the exact commit that will be released.
 
 ## On the final candidate
 
-- [ ] Both full suites pass on a clean clone.
-- [ ] Clean install, check, first note, search, web UI start and uninstall
+Checked on `cb7bf3d`; only this file changed afterwards.
+
+- [x] Both full suites pass on a clean clone.
+- [x] Clean install, check, first note, search, web UI start and uninstall
       work in an empty home directory, standalone and with OMP.
-- [ ] Both interfaces report the same vault, index and mission store.
-- [ ] Independent security review by a different model family; every
+- [x] Both interfaces report the same vault, index and mission store.
+- [x] Independent security review by a different model family; every
       confirmed finding fixed and reviewed again.
-- [ ] Secret and privacy scan of the tree and of every branch and tag that
+- [x] Secret and privacy scan of the tree and of every branch and tag that
       will be public, including commit messages and pull request text.
-- [ ] `NOTICE.md` matches what the code uses.
-- [ ] README, user guide and `--help` name the same options.
+- [x] `NOTICE.md` matches what the code uses.
+- [x] README, user guide and `--help` name the same options.
 
 ## Owner only
 
