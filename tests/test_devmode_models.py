@@ -21,8 +21,11 @@ def model(model_id, family="fam-a", tier="economy", price=(1.0, 4.0), caps=("cod
     return entry
 
 
-def registry(models, *, prefer=(), caps=("code", "tools"), disabled=None):
-    policy = {"roles": {"implementer": {"capabilities": list(caps), "prefer": list(prefer)}}}
+def registry(models, *, prefer=(), caps=("code", "tools"), disabled=None, min_context=None):
+    role = {"capabilities": list(caps), "prefer": list(prefer)}
+    if min_context is not None:
+        role["minContextTokens"] = min_context
+    policy = {"roles": {"implementer": role}}
     if disabled is not None:
         policy["disabledFamilies"] = disabled
     return load_registry({"version": 1, "policy": policy, "models": models})
@@ -46,7 +49,7 @@ def test_selection_table():
         # (kwargs, expected id)
         ({}, "p/cheap"),                                            # cheapest in starting tier
         ({"prefer_models": True}, "p/dear"),                        # prefer wins within tier
-        ({"needed_tokens": 300_000}, None),                         # context excludes all
+        ({"needed_tokens": 300_000}, "p/cheap"),                    # needed_tokens is spending, not context size
     ]
     for extra, expected in cases:
         prefer = ("p/dear",) if extra.pop("prefer_models", False) else ()
@@ -75,19 +78,45 @@ def test_hard_exclusions_beat_preference_and_cost():
         model("p/excluded", price=(0.01, 0.01)),
         model("p/good", family="fam-b"),
     ]
-    reg = registry(models, prefer=tuple(m["id"] for m in models))
+    reg = registry(models, prefer=tuple(m["id"] for m in models), min_context=10_000)
     result = select(reg, "implementer", "routine", needed_tokens=10_000, exclude_models=("p/excluded",))
     assert result["model"]["id"] == "p/good"
     assert_all_considered(result, models)
     reasons = {c["id"]: c["reason"] for c in result["considered"]}
     assert "trainsOnData" in reasons["p/trains"] and "trainsOnData" in reasons["p/trains-missing"]
     assert "missing capabilities" in reasons["p/nocaps"]
-    assert "contextTokens 500 < needed_tokens 10000" in reasons["p/small"]
+    assert "contextTokens 500 < minContextTokens 10000" in reasons["p/small"]
     assert "exclude_models" in reasons["p/excluded"]
     # excluded family is hard too
     result = select(reg, "implementer", "routine", needed_tokens=10_000, exclude_models=("p/excluded",),
                     exclude_families=("fam-b",))
     assert result["model"] is None and result["refusal"] == "no-model"
+
+
+def test_needed_tokens_never_excludes_on_context_size():
+    small = model("p/small", context=500, price=(0.01, 0.01))
+    result = select(registry([small]), "implementer", "routine", needed_tokens=300_000)
+    assert result["model"]["id"] == "p/small"
+    assert "contextTokens" not in considered(result, "p/small")["reason"]
+
+
+def test_min_context_tokens_excludes_for_that_role_only():
+    small = model("p/small", context=50_000, price=(0.01, 0.01))
+    big = model("p/big", family="fam-b", context=200_000, price=(2.0, 8.0))
+    raw = {"version": 1,
+           "policy": {"roles": {
+               "implementer": {"capabilities": ["code", "tools"], "minContextTokens": 100_000},
+               "reviewer": {"capabilities": ["code", "tools"]}}},
+           "models": [small, big]}
+    reg = load_registry(raw)
+    assert reg["policy"]["roles"]["implementer"]["minContextTokens"] == 100_000
+    assert "minContextTokens" not in reg["policy"]["roles"]["reviewer"]
+    assert load_registry(copy.deepcopy(reg)) == reg
+    impl = select(reg, "implementer", "routine", needed_tokens=10_000)
+    assert impl["model"]["id"] == "p/big"
+    assert "contextTokens 50000 < minContextTokens 100000" in considered(impl, "p/small")["reason"]
+    rev = select(reg, "reviewer", "routine", needed_tokens=10_000)
+    assert rev["model"]["id"] == "p/small"
 
 
 def test_escalation_recorded_in_considered_when_economy_unsuitable():
@@ -133,8 +162,8 @@ def test_premium_never_without_grant(via_prefer, min_tier):
     assert result["model"] is None and result["refusal"] == "needs-premium-approval"
     assert "premium" in considered(result, "p/prem")["reason"]
     # a premium model that could not qualify anyway is a plain no-model
-    small = model("p/prem", family="fam-p", tier="premium", context=5)
-    result = select(registry([small]), "implementer", "routine", needed_tokens=10_000)
+    nocaps = model("p/prem", family="fam-p", tier="premium", caps=("code",))
+    result = select(registry([nocaps]), "implementer", "routine", needed_tokens=10_000)
     assert result["refusal"] == "no-model"
 
 
@@ -332,6 +361,12 @@ def _bad_registry(mutator):
     lambda r: r["models"].append(dict(r["models"][0])),
     lambda r: r["policy"].update(roles={"director": {}}),
     lambda r: r["policy"]["roles"]["implementer"].update(capabilities="code"),
+    lambda r: r["policy"]["roles"]["implementer"].update(minContextTokens=0),
+    lambda r: r["policy"]["roles"]["implementer"].update(minContextTokens=-5),
+    lambda r: r["policy"]["roles"]["implementer"].update(minContextTokens=True),
+    lambda r: r["policy"]["roles"]["implementer"].update(minContextTokens="100000"),
+    lambda r: r["policy"]["roles"]["implementer"].update(minContextTokens=1.5),
+    lambda r: r["policy"]["roles"]["implementer"].update(minContextTokens=None),
 ])
 def test_malformed_registries_refused(mutator):
     with pytest.raises(DevError) as caught:
@@ -356,6 +391,10 @@ def test_malformed_registries_refused(mutator):
     {"needed_tokens": 10_000, "grant": {"maxTokens": 10, "maxUsd": None}},
     {"needed_tokens": 10_000, "outcomes": {"p/a": {"attempts": 2, "accepted": 3}}},
     {"needed_tokens": 10_000, "exclude_models": "p/a"},
+    {"needed_tokens": 10_000, "min_context_tokens": 0},
+    {"needed_tokens": 10_000, "min_context_tokens": -1},
+    {"needed_tokens": 10_000, "min_context_tokens": True},
+    {"needed_tokens": 10_000, "min_context_tokens": "100000"},
 ])
 def test_malformed_select_arguments_refused(kwargs):
     reg = registry([model("p/a")])

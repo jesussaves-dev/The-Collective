@@ -634,6 +634,40 @@ def test_usage_and_models_outputs(capsys, tmp_path, host):
     assert workflows["workflows"] == ["bugfix", "docs", "feature"]
 
 
+def test_default_reserve_status_label_and_cached_usage(capsys, tmp_path, host):
+    from devmode.cli import DEFAULT_RESERVE_TOKENS
+    assert DEFAULT_RESERVE_TOKENS == 60_000
+    repo, base = make_repo(tmp_path)
+    run_id = create_run(capsys, tmp_path, host, single_contract(repo, base))
+    data = start(capsys, host, run_id, "t1", "--reserve", "300000")
+    assert data["attempt"]["model"] == "fake/eco-a"  # contextTokens 200000 < reserve
+    assert data["neededTokens"] == 300_000
+    ws = tmp_path / "ws"
+    checkout(capsys, host, run_id, "t1", ws)
+    (ws / "src" / "a.py").write_text("good\n")
+    submit(capsys, host, run_id, data["attempt"]["id"], ws,
+           usage='{"input": 1000, "cachedInput": 400, "output": 500}')
+    rc, out, err = run_cli(capsys, host, "status", run_id)
+    assert rc == 0, err
+    assert "tokens committed:" in out and "tokens used" not in out
+    rc, out, err = run_cli(capsys, host, "usage", run_id)
+    assert rc == 0, err
+    assert "cached tokens: 400" in out
+    rc, one, err = run_json(capsys, host, "usage", run_id)
+    assert rc == 0, err
+    assert one["totals"]["cachedTokens"] == 400
+
+
+def test_refused_start_human_output_prints_excluded_once(capsys, tmp_path):
+    repo, base = make_repo(tmp_path)
+    gated = FakeHost(tmp_path, [model("fake/eco-x", "fam-x")], disabled=("fam-x",))
+    run_id = create_run(capsys, tmp_path, gated, single_contract(repo, base))
+    rc, _out, err = run_cli(capsys, gated, "start", run_id, "t1")
+    assert rc == 1
+    assert "excluded: excluded" not in err
+    assert err.count("excluded: disabled family") == 1
+
+
 def test_investigate_submits_without_patch(capsys, tmp_path, host):
     repo, base = make_repo(tmp_path)
     investigate = {"id": "look", "kind": "investigate", "goal": "look at a",

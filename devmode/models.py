@@ -146,14 +146,20 @@ def _load_policy(raw):
             _registry_fail(f"policy.roles has unknown role: {role!r}")
         if not isinstance(value, dict):
             _registry_fail(f"policy.roles.{role} must be an object")
-        unknown = set(value) - {"capabilities", "prefer"}
+        unknown = set(value) - {"capabilities", "prefer", "minContextTokens"}
         if unknown:
             _registry_fail(f"policy.roles.{role} has unknown fields: {sorted(unknown)}")
-        roles[role] = {
+        role_policy = {
             "capabilities": _string_list(value.get("capabilities", []), f"policy.roles.{role}.capabilities",
                                          _registry_fail),
             "prefer": _string_list(value.get("prefer", []), f"policy.roles.{role}.prefer", _registry_fail),
         }
+        if "minContextTokens" in value:
+            min_context = value["minContextTokens"]
+            if isinstance(min_context, bool) or not isinstance(min_context, int) or min_context <= 0:
+                _registry_fail(f"policy.roles.{role}.minContextTokens must be a positive integer")
+            role_policy["minContextTokens"] = min_context
+        roles[role] = role_policy
     return {"disabledFamilies": list(dict.fromkeys(disabled)), "roles": roles}
 
 
@@ -249,11 +255,14 @@ def _expected_cost(estimate, counts):
 
 
 def _evaluate(registry, role, floor, cap, *, needed_tokens, max_usd, excluded_models, excluded_families,
-              grant, rates):
+              grant, rates, min_context_tokens=None):
     policy = registry["policy"]
     role_policy = policy["roles"].get(role, {"capabilities": [], "prefer": []})
     required = role_policy["capabilities"]
     prefer = role_policy["prefer"]
+    min_context = role_policy.get("minContextTokens")
+    if min_context_tokens is not None:
+        min_context = min_context_tokens if min_context is None else max(min_context, min_context_tokens)
     disabled = set(policy["disabledFamilies"])
     grant_families = set(grant["families"]) if grant else set()
     evaluated = []
@@ -275,8 +284,8 @@ def _evaluate(registry, role, floor, cap, *, needed_tokens, max_usd, excluded_mo
         elif any(cap not in model["capabilities"] for cap in required):
             missing = [cap for cap in required if cap not in model["capabilities"]]
             reason = f"excluded: missing capabilities {missing}"
-        elif model["contextTokens"] < needed_tokens:
-            reason = f"excluded: contextTokens {model['contextTokens']} < needed_tokens {needed_tokens}"
+        elif min_context is not None and model["contextTokens"] < min_context:
+            reason = f"excluded: contextTokens {model['contextTokens']} < minContextTokens {min_context}"
         elif _TIER_RANK[model["tier"]] < _TIER_RANK[floor]:
             reason = f"excluded: tier '{model['tier']}' below required tier '{floor}'"
         elif _TIER_RANK[model["tier"]] > _TIER_RANK[cap]:
@@ -303,7 +312,7 @@ def _evaluate(registry, role, floor, cap, *, needed_tokens, max_usd, excluded_mo
                 model["id"] in excluded_models,
                 model["family"] in excluded_families,
                 any(cap not in model["capabilities"] for cap in required),
-                model["contextTokens"] < needed_tokens,
+                min_context is not None and model["contextTokens"] < min_context,
                 _TIER_RANK[model["tier"]] < _TIER_RANK[floor] or _TIER_RANK[model["tier"]] > _TIER_RANK[cap],
                 model["billing"] == "metered" and estimate is None and max_usd is not None,
                 estimate is not None and max_usd is not None and estimate > max_usd,
@@ -324,10 +333,10 @@ def _rank_key(entry):
 
 
 def _run_select(registry, role, floor, cap, *, needed_tokens, max_usd, excluded_models, excluded_families,
-                grant, rates):
+                grant, rates, min_context_tokens=None):
     evaluated = _evaluate(registry, role, floor, cap, needed_tokens=needed_tokens, max_usd=max_usd,
                           excluded_models=excluded_models, excluded_families=excluded_families,
-                          grant=grant, rates=rates)
+                          grant=grant, rates=rates, min_context_tokens=min_context_tokens)
     eligible = sorted((entry for entry in evaluated if entry["eligible"]), key=_rank_key)
     winner = eligible[0] if eligible else None
     considered = []
@@ -370,7 +379,7 @@ def _run_select(registry, role, floor, cap, *, needed_tokens, max_usd, excluded_
 
 
 def _prepare(registry, role, task_class, *, needed_tokens, max_usd, exclude_models, exclude_families,
-             min_tier, grant, outcomes):
+             min_tier, grant, outcomes, min_context_tokens=None):
     if role not in ROLES:
         _fail(f"role must be one of {ROLES}")
     if task_class not in TASK_CLASSES:
@@ -381,6 +390,10 @@ def _prepare(registry, role, task_class, *, needed_tokens, max_usd, exclude_mode
         _fail("max_usd must be a non-negative number or null")
     if min_tier is not None and min_tier not in TIERS:
         _fail(f"min_tier must be one of {TIERS} or null")
+    if min_context_tokens is not None and (isinstance(min_context_tokens, bool)
+                                           or not isinstance(min_context_tokens, int)
+                                           or min_context_tokens <= 0):
+        _fail("min_context_tokens must be a positive integer or null")
     floor = _START_TIER[task_class]  # a caller may raise the floor, never lower the class tier
     if min_tier is not None and _TIER_RANK[min_tier] > _TIER_RANK[floor]:
         floor = min_tier
@@ -394,20 +407,22 @@ def _prepare(registry, role, task_class, *, needed_tokens, max_usd, exclude_mode
                                                                              "exclude_families")},
         "grant": _validate_grant(grant),
         "rates": _validate_outcomes(outcomes),
+        "min_context_tokens": min_context_tokens,
     }
 
 
 def select(registry, role, task_class, *, needed_tokens, max_usd=None, exclude_models=(), exclude_families=(),
-           min_tier=None, grant=None, outcomes=None) -> dict:
+           min_tier=None, grant=None, outcomes=None, min_context_tokens=None) -> dict:
     """Cheapest suitable tier first; premium and disabled families need a naming grant."""
     prepared = _prepare(registry, role, task_class, needed_tokens=needed_tokens, max_usd=max_usd,
                         exclude_models=exclude_models, exclude_families=exclude_families,
-                        min_tier=min_tier, grant=grant, outcomes=outcomes)
+                        min_tier=min_tier, grant=grant, outcomes=outcomes,
+                        min_context_tokens=min_context_tokens)
     return _run_select(prepared["registry"], role, prepared["floor"], "premium",
                        needed_tokens=prepared["needed_tokens"], max_usd=prepared["max_usd"],
                        excluded_models=prepared["excluded_models"],
                        excluded_families=prepared["excluded_families"], grant=prepared["grant"],
-                       rates=prepared["rates"])
+                       rates=prepared["rates"], min_context_tokens=prepared["min_context_tokens"])
 
 
 def _current_id_and_tier(registry, current):
@@ -442,14 +457,15 @@ def escalate(registry, role, task_class, failure, current, **same) -> dict:
                         exclude_families=same.pop("exclude_families", ()),
                         min_tier=same.pop("min_tier", None),
                         grant=same.pop("grant", None),
-                        outcomes=same.pop("outcomes", None))
+                        outcomes=same.pop("outcomes", None),
+                        min_context_tokens=same.pop("min_context_tokens", None))
     if same:
         _fail(f"escalate has unknown arguments: {sorted(same)}")
     current_id, current_tier = _current_id_and_tier(prepared["registry"], current)
     base = {"needed_tokens": prepared["needed_tokens"], "max_usd": prepared["max_usd"],
             "excluded_models": prepared["excluded_models"] | {current_id},
             "excluded_families": prepared["excluded_families"], "grant": prepared["grant"],
-            "rates": prepared["rates"]}
+            "rates": prepared["rates"], "min_context_tokens": prepared["min_context_tokens"]}
     floor = prepared["floor"]
     if failure in ("budget", "refused"):
         considered = [{"id": model["id"], "verdict": "excluded",

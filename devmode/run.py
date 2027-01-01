@@ -201,11 +201,10 @@ def _normalize_usage(raw, code=None):
 
 
 def _effective_tokens(attempt):
+    usage_module = _usage_module()
     usage = attempt.get("usage") or {}
-    known = None
-    if usage.get("input") is not None and usage.get("output") is not None:
-        known = usage["input"] + usage["output"]
-    partial = sum(usage[f] for f in ("input", "output") if usage.get(f) is not None)
+    known = usage_module.committed_tokens(usage)
+    partial = usage_module.partial_tokens(usage)
     reserved = attempt["reservedTokens"]
     if attempt.get("status") == "open":
         return max(reserved, known if known is not None else partial)

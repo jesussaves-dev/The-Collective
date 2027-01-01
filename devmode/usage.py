@@ -139,14 +139,26 @@ def _attempts(attempts):
     return [_attempt(attempt) for attempt in attempts]
 
 
-def _known_tokens(usage):
-    if usage["input"] is None or usage["output"] is None:
+def committed_tokens(usage):
+    """Fresh tokens committed by a fully reported usage record.
+
+    Cached input is context re-read on every request, already committed
+    when first read, so it does not commit again. An unreported cached
+    split counts as zero: caching is never assumed.
+    """
+    if usage.get("input") is None or usage.get("output") is None:
         return None
-    return usage["input"] + usage["output"]
+    return usage["input"] - (usage.get("cachedInput") or 0) + usage["output"]
 
 
-def _partial_tokens(usage):
-    return sum(usage[f] for f in ("input", "output") if usage[f] is not None)
+def partial_tokens(usage):
+    """Committed tokens from the reported parts of a usage record."""
+    total = 0
+    if usage.get("input") is not None:
+        total += usage["input"] - (usage.get("cachedInput") or 0)
+    if usage.get("output") is not None:
+        total += usage["output"]
+    return total
 
 
 def _group_key(value):
@@ -155,11 +167,13 @@ def _group_key(value):
 
 def _empty_bucket():
     # Decimal keeps money sums exact; floats are only produced at the boundary.
-    return {"tokens": 0, "usd": Decimal(0), "attempts": 0, "unknownTokens": 0, "unknownUsd": 0}
+    return {"tokens": 0, "cachedTokens": 0, "usd": Decimal(0), "attempts": 0,
+            "unknownTokens": 0, "unknownUsd": 0}
 
 
 def _bucket_out(bucket):
-    return {"tokens": bucket["tokens"], "usd": float(bucket["usd"]), "attempts": bucket["attempts"],
+    return {"tokens": bucket["tokens"], "cachedTokens": bucket["cachedTokens"],
+            "usd": float(bucket["usd"]), "attempts": bucket["attempts"],
             "unknownTokens": bucket["unknownTokens"], "unknownUsd": bucket["unknownUsd"]}
 
 
@@ -174,14 +188,16 @@ def totals(attempts):
         )
         for bucket in (total,) + tuple(b.setdefault(k, _empty_bucket()) for b, k in groups):
             bucket["attempts"] += 1
-            bucket["tokens"] += _partial_tokens(attempt["usage"])
-            if _known_tokens(attempt["usage"]) is None:
+            bucket["tokens"] += partial_tokens(attempt["usage"])
+            bucket["cachedTokens"] += attempt["usage"].get("cachedInput") or 0
+            if committed_tokens(attempt["usage"]) is None:
                 bucket["unknownTokens"] += 1
             if attempt["usage"]["usd"] is None:
                 bucket["unknownUsd"] += 1
             else:
                 bucket["usd"] += _decimal(attempt["usage"]["usd"], "usd")
-    return {"tokens": total["tokens"], "usd": float(total["usd"]),
+    return {"tokens": total["tokens"], "cachedTokens": total["cachedTokens"],
+            "usd": float(total["usd"]),
             "unknownTokens": total["unknownTokens"], "unknownUsd": total["unknownUsd"],
             "byModel": {k: _bucket_out(v) for k, v in by_model.items()},
             "byRole": {k: _bucket_out(v) for k, v in by_role.items()},
@@ -209,8 +225,8 @@ def _budget(budget):
 
 def _effective_tokens(attempt):
     """Tokens already committed: open attempts hold their reservation."""
-    known = _known_tokens(attempt["usage"])
-    partial = _partial_tokens(attempt["usage"])
+    known = committed_tokens(attempt["usage"])
+    partial = partial_tokens(attempt["usage"])
     if attempt["status"] == "open" and attempt["reservedTokens"] is not None:
         return max(attempt["reservedTokens"], known if known is not None else partial), True
     if known is not None:
@@ -279,7 +295,7 @@ def forecast(attempts, remaining_steps):
 
     def samples_for(role):
         return [a for a in parsed if (role is None or a["role"] == role)
-                and _known_tokens(a["usage"]) is not None]
+                and committed_tokens(a["usage"]) is not None]
 
     if roles is None:
         groups = [(None, steps, samples_for(None))]
@@ -293,7 +309,7 @@ def forecast(attempts, remaining_steps):
     for _, count, samples in groups:
         samples_used += len(samples)
         bases.update(a["usage"]["basis"] for a in samples)
-        total_tokens += Fraction(sum(_known_tokens(a["usage"]) for a in samples), len(samples)) * count
+        total_tokens += Fraction(sum(committed_tokens(a["usage"]) for a in samples), len(samples)) * count
         if any(a["usage"]["usd"] is None for a in samples):
             usd_unknown = True
         else:
@@ -355,7 +371,7 @@ def _metrics(runs):
     aggregate = totals([{"role": a["role"], "model": a["model"], "tier": a["tier"],
                          "status": a["status"], "reservedTokens": a["reservedTokens"],
                          "usage": a["usage"]} for a in attempts])
-    premium = sum(_partial_tokens(a["usage"]) for a in attempts if a["tier"] == "premium")
+    premium = sum(partial_tokens(a["usage"]) for a in attempts if a["tier"] == "premium")
     accepted = sum(1 for t in tasks if t["state"] in ("approved", "accepted"))
     reviewed = sum(1 for t in tasks if t["state"] in _REVIEWED_STATES or t["firstReviewPassed"])
     first_passed = sum(1 for t in tasks if t["firstReviewPassed"])
@@ -364,8 +380,8 @@ def _metrics(runs):
     notes = []
     if not architect:
         notes.append("architect usage absent; premium share excludes any architect usage")
-    elif any(_known_tokens(a["usage"]) is None for a in architect):
-        unknown = sum(1 for a in architect if _known_tokens(a["usage"]) is None)
+    elif any(committed_tokens(a["usage"]) is None for a in architect):
+        unknown = sum(1 for a in architect if committed_tokens(a["usage"]) is None)
         notes.append(f"architect usage unknown for {unknown} attempt(s); premium share is incomplete")
     if aggregate["unknownTokens"]:
         notes.append(f"tokens unknown for {aggregate['unknownTokens']} attempt(s); totals are partial")
@@ -380,6 +396,7 @@ def _metrics(runs):
         "acceptedAtFirstReviewRate": first_passed / reviewed if reviewed else None,
         "corrections": sum(t["corrections"] for t in tasks),
         "tokens": aggregate["tokens"],
+        "cachedTokens": aggregate["cachedTokens"],
         "usd": aggregate["usd"],
         "unknownTokens": aggregate["unknownTokens"],
         "unknownUsd": aggregate["unknownUsd"],

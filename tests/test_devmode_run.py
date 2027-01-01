@@ -34,8 +34,8 @@ def decision(model="p/eco", family="fam-a", tier="economy", estimate=0.01, needs
             "considered": [{"id": model, "verdict": "chosen"}]}
 
 
-def usage(tokens_in=100, tokens_out=50, usd=0.01):
-    return {"input": tokens_in, "cachedInput": 0, "output": tokens_out, "usd": usd,
+def usage(tokens_in=100, tokens_out=50, usd=0.01, cached=0):
+    return {"input": tokens_in, "cachedInput": cached, "output": tokens_out, "usd": usd,
             "basis": "actual", "source": "ledger"}
 
 
@@ -302,6 +302,37 @@ def test_grant_charges_reserved_and_estimate_not_zero_report(tmp_path):
         store2.start_attempt(run_id, "t1", "implementer",
                              decision("p/prem", "fam-p", "premium", estimate=0.2), 10)
     assert caught.value.code == "budget"  # charged max(0.0 reported, 0.9 estimate)
+
+
+def test_grant_charges_committed_not_cached_tokens(tmp_path):
+    store = make_store(tmp_path)
+    state = store.create(contract(max_tokens=10000000))
+    run_id = state["id"]
+    store.decide(run_id, "premium", None, lambda a, r, d: "alice",
+                 grant={"families": ["fam-p"], "maxTokens": 100000, "maxUsd": None})
+    premium = decision("p/prem", "fam-p", "premium")
+    attempt = store.start_attempt(run_id, "t1", "implementer", premium, 1000)
+    store.finish_attempt(run_id, attempt["id"], "failed",
+                         usage(700000, 8000, 0.0, cached=640000), failure="transport")
+    # Committed 68000 of the 100000 grant: 32001 more is refused, 32000 fits exactly.
+    with pytest.raises(DevError) as caught:
+        store.start_attempt(run_id, "t1", "implementer", premium, 32001)
+    assert caught.value.code == "budget"
+    assert store.start_attempt(run_id, "t1", "implementer", premium, 32000)["status"] == "open"
+
+    store2 = RunStore(tmp_path / "null-cache-store", clock=clock())
+    state = store2.create(contract(max_tokens=10000000))
+    run_id = state["id"]
+    store2.decide(run_id, "premium", None, lambda a, r, d: "alice",
+                  grant={"families": ["fam-p"], "maxTokens": 800000, "maxUsd": None})
+    attempt = store2.start_attempt(run_id, "t1", "implementer", premium, 1000)
+    store2.finish_attempt(run_id, attempt["id"], "failed",
+                          usage(700000, 8000, 0.0, cached=None), failure="transport")
+    # Unreported caching commits all 708000 of the 800000 grant.
+    with pytest.raises(DevError) as caught:
+        store2.start_attempt(run_id, "t1", "implementer", premium, 92001)
+    assert caught.value.code == "budget"
+    assert store2.start_attempt(run_id, "t1", "implementer", premium, 92000)["status"] == "open"
 
 
 def test_reviewer_quality_failure_refused_but_transport_allowed(tmp_path):

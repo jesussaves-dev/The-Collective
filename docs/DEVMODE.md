@@ -64,8 +64,10 @@ unused parameters are refused. Built in: `feature` (implement → tests → docs
 Operator-owned registry, `dev-models.json` beside `borg-settings.json`; no registry, no selection.
 
 ```json
-{"version": 1,
- "policy": {"disabledFamilies": ["claude"], "roles": {"implementer": {"capabilities": ["code", "tools"], "prefer": []}}},
+ {"version": 1,
+ "policy": {"disabledFamilies": ["claude"],
+            "roles": {"implementer": {"capabilities": ["code", "tools"], "prefer": [],
+                                      "minContextTokens": 100000}}},
  "models": [{"id": "provider/model", "family": "slug", "tier": "economy|standard|premium",
              "capabilities": ["code", "tools", "review"], "contextTokens": 200000,
              "price": {"input": 0.1, "cachedInput": 0.01, "output": 0.4}, "billing": "metered|subscription",
@@ -74,8 +76,12 @@ Operator-owned registry, `dev-models.json` beside `borg-settings.json`; no regis
 
 - Prices are USD per million tokens or null. A missing tier is `premium`; `trainsOnData` other than `false` excludes
   the model.
+- A role policy may set `minContextTokens` (a positive integer; optional, with no default, so an absent field
+  imposes no floor). A model whose `contextTokens` is smaller is excluded for that role, with a reason naming
+  `minContextTokens`; other roles are unaffected. `needed_tokens` is spending over the whole attempt, not a
+  context size, so it never excludes a model for having a smaller `contextTokens`.
 - `load_registry(raw) -> registry` validates. `select(registry, role, task_class, *, needed_tokens, max_usd=None,
-  exclude_models=(), exclude_families=(), min_tier=None, grant=None, outcomes=None) -> {"model": entry|None,
+  exclude_models=(), exclude_families=(), min_tier=None, grant=None, outcomes=None, min_context_tokens=None) -> {"model": entry|None,
   "refusal": code|None, "estimateUsd": n|None, "needsGrant": bool, "considered": [{"id", "verdict", "reason"}]}`.
   `needsGrant` is true when the model was eligible only because of the grant.
   Roles: `implementer`, `corrector`, `reviewer`. Class → starting tier: routine, moderate: economy; complex, sensitive:
@@ -95,17 +101,24 @@ Operator-owned registry, `dev-models.json` beside `borg-settings.json`; no regis
 
 A usage record: `{"input", "cachedInput", "output"}` token counts or None, `"usd"` or None, `"basis":
 "actual|estimated|subscription|unknown"`, `"source": "ledger|reported|none"`. `cachedInput` is part of `input`.
+Committed tokens of a record are `input - cachedInput + output`, with an unreported `cachedInput` counting as 0
+(caching is never assumed). An agent loop re-reads its cached context on every request, so cached input does not
+commit again. Every token budget, reservation, forecast, total and comparison uses committed tokens;
+`committed_tokens(usage)` is that definition, and `partial_tokens(usage)` applies it to the reported parts of a
+partial record. Pricing still charges cached input at the cached price.
 
 - `normalize(raw) -> usage`; `price(usage, model_entry) -> usage` fills `usd` from prices, basis `estimated`, only when
   input and output are known, never replacing an actual cost.
-- `totals(attempts) -> {"tokens", "usd", "unknownTokens", "unknownUsd", "byModel", "byRole", "byTier"}`: unknown
+- `totals(attempts) -> {"tokens", "cachedTokens", "usd", "unknownTokens", "unknownUsd", "byModel", "byRole", "byTier"}`:
+  `tokens` are committed tokens; cached input is reported separately as `cachedTokens` (also in each bucket). Unknown
   entries are counted, not added as zero.
-- `remaining(budget, attempts) -> {"tokens", "usd", "attempts", "exhausted": [..]}`. An attempt with unknown usage
-  counts as its `reservedTokens`.
+- `remaining(budget, attempts) -> {"tokens", "usd", "attempts", "exhausted": [..]}`: the token remainder is over
+  committed tokens. An attempt with unknown usage counts as its `reservedTokens`.
 - `forecast(attempts, remaining_steps) -> {"tokens", "usd", "basis", "samples"}`; None with fewer than 3 samples of the
-  role.
-- `effectiveness(run_summaries, baseline=None) -> dict`: premium share of tokens, accepted at first review, corrections,
-  tokens per accepted task. Savings are only given against a supplied baseline of the same work.
+  role. Forecast tokens are committed tokens.
+- `effectiveness(run_summaries, baseline=None) -> dict`: premium share of committed tokens, accepted at first review,
+  corrections, committed tokens per accepted task, and `cachedTokens` reported separately. Savings are only given
+  against a supplied baseline of the same work.
 
 ## Workspace (`workspace.py`)
 
@@ -142,7 +155,7 @@ review, and `blocked`. Run states: `active`, `paused`, `awaiting-human`, `accept
   the role does not match the task state. A reviewer's model must differ from that of every implementer and corrector of
   the task, and its family too under `independence: family`. Under a USD cap (run or grant) a start needs a known
   estimate; an attempt counts as its known cost, else its estimate. Grant caps differ: usage is self-reported by
-  the calling agent, so for grant enforcement each attempt is charged `max(effective tokens, reservedTokens)` and
+  the calling agent, so for grant enforcement each attempt is charged `max(effective committed tokens, reservedTokens)` and
   `max(known usd, estimateUsd)` (unknown only when both are unknown), while the run budget keeps accepting reports
   as known-else-estimate. A reviewer attempt cannot be settled as `failed`/`quality` (that would bypass the
   correction count); its judgement goes through `review`, other failure kinds stay allowed.

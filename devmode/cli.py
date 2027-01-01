@@ -18,7 +18,7 @@ from .run import RunStore, decision_digest, next_steps as run_next_steps
 
 __all__ = ["main"]
 
-DEFAULT_RESERVE_TOKENS = 10_000
+DEFAULT_RESERVE_TOKENS = 60_000
 _TIERS = ("economy", "standard", "premium")
 _TIER_RANK = {tier: rank for rank, tier in enumerate(_TIERS)}
 _BIDI = frozenset([0x061C, 0x200E, 0x200F] + list(range(0x202A, 0x2030))
@@ -839,11 +839,11 @@ def _budget_lines(state):
     budget = state["contract"]["budget"]
     lines = []
     if budget.get("maxTokens") is None:
-        lines.append(f"tokens used: {totals['tokens']} known (unknown {totals['unknownTokens']}); left: no cap")
+        lines.append(f"tokens committed: {totals['tokens']} known (unknown {totals['unknownTokens']}); left: no cap")
     else:
         left = rem["tokens"]
         used = budget["maxTokens"] - left if left is not None else "unknown"
-        lines.append(f"tokens used: {used} left: {left if left is not None else 'unknown'} "
+        lines.append(f"tokens committed: {used} left: {left if left is not None else 'unknown'} "
                      f"(unknown {totals['unknownTokens']})")
     if budget.get("maxUsd") is None:
         lines.append(f"usd used: {totals['usd']:.4f} known (unknown {totals['unknownUsd']}); left: no cap")
@@ -954,6 +954,7 @@ def _cmd_usage(host, args):
         forecast = U.forecast(state["attempts"], role_steps) if role_steps else None
         lines = [f"run: {state['id']}",
                  f"tokens: {totals['tokens']} (unknown {totals['unknownTokens']})",
+                 f"cached tokens: {totals['cachedTokens']}",
                  f"usd: {_fmt_usd(totals['usd'])} (unknown {totals['unknownUsd']})",
                  f"attempts: {len(state['attempts'])}",
                  f"remaining tokens: {rem['tokens'] if rem['tokens'] is not None else 'unknown'}",
@@ -962,9 +963,9 @@ def _cmd_usage(host, args):
         for label, groups in (("model", totals["byModel"]), ("role", totals["byRole"])):
             for key in sorted(groups):
                 b = groups[key]
-                lines.append(f"{label} {_clean(key)}: tokens={b['tokens']} usd={_fmt_usd(b['usd'])} "
-                             f"attempts={b['attempts']} unknownTokens={b['unknownTokens']} "
-                             f"unknownUsd={b['unknownUsd']}")
+                lines.append(f"{label} {_clean(key)}: tokens={b['tokens']} cachedTokens={b['cachedTokens']} "
+                             f"usd={_fmt_usd(b['usd'])} attempts={b['attempts']} "
+                             f"unknownTokens={b['unknownTokens']} unknownUsd={b['unknownUsd']}")
         if forecast is None:
             lines.append("forecast: unavailable (fewer than 3 samples)")
         else:
@@ -979,6 +980,7 @@ def _cmd_usage(host, args):
     lines = [f"runs: {effectiveness['runs']} tasks: {effectiveness['tasks']} "
              f"accepted: {effectiveness['acceptedTasks']}",
              f"tokens: {effectiveness['tokens']} (unknown {effectiveness['unknownTokens']})",
+             f"cached tokens: {effectiveness['cachedTokens']}",
              f"usd: {_fmt_usd(effectiveness['usd'])} (unknown {effectiveness['unknownUsd']})",
              f"premium share: {effectiveness['premiumShare'] if effectiveness['premiumShare'] is not None else 'unknown'}",
              f"tokens per accepted task: "
@@ -1163,8 +1165,10 @@ def main(argv, host):
         else:
             print(f"dev: {code}: {message}", file=sys.stderr)
             for entry in extra.get("considered") or ():
-                print(f"  considered {_clean(entry.get('id'))}: "
-                      f"{_clean(entry.get('verdict'))}: {_clean(entry.get('reason'))}",
+                verdict = _clean(entry.get("verdict") or "")
+                reason = _clean(entry.get("reason") or "")
+                prefix = f"{verdict}: " if verdict and reason and not reason.startswith(f"{verdict}:") else ""
+                print(f"  considered {_clean(entry.get('id'))}: {prefix}{reason}",
                       file=sys.stderr)
         return 1
     except BrokenPipeError:

@@ -319,6 +319,26 @@ def test_brief_reviewer_contents():
     assert "{verdict: pass|fail, findings:[{severity, file, line, problem}]}" in text
     assert "defects" in text and "weakened tests" in text and "scope drift" in text
     assert digest(contract()) in brief(contract(), "impl", "reviewer")
+    # Reviewer must be told to make no edits, never to edit owned paths.
+    assert "Edit only owned paths" not in text
+    assert "do not edit any other path" not in text
+    assert "make no edits" in text.lower()
+    # Reviewer must be told where the change is and how to see it.
+    assert "workspace already contains the change" in text
+    assert "`brain dev patch RUN --task TASK` prints it" in text
+    assert "`brain dev patch demo --task impl`" in text
+    assert "each acceptance criterion separately" in text
+    assert "tests that would pass without the change" in text
+
+
+def test_brief_implementer_and_corrector_keep_edit_rule():
+    for role in ("implementer", "corrector"):
+        text = brief(contract(), "impl", role)
+        assert "Edit only owned paths; do not edit any other path." in text
+        assert "`brain dev patch RUN --task TASK`" not in text
+        assert "workspace already contains the change" not in text
+        assert "each acceptance criterion separately" not in text
+        assert "tests that would pass without the change" not in text
 
 
 def test_brief_corrector_findings_are_delimited_data():

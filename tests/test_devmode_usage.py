@@ -3,7 +3,8 @@ import math
 import pytest
 
 from devmode import DevError
-from devmode.usage import effectiveness, forecast, normalize, price, remaining, totals
+from devmode.usage import (committed_tokens, effectiveness, forecast, normalize, partial_tokens,
+                           price, remaining, totals)
 
 MODEL = {"id": "m1", "tier": "premium", "billing": "metered",
          "price": {"input": 1.0, "cachedInput": 0.1, "output": 2.0}}
@@ -135,6 +136,40 @@ def test_not_exhausted_below_the_limit():
     assert result["exhausted"] == []
 
 
+def test_cached_input_commits_only_fresh_tokens():
+    settled = attempt(usage=known(tokens_in=700000, tokens_out=8000, cached=640000))
+    # 700000 - 640000 cached + 8000 output commits 68000, not 708000.
+    assert committed_tokens(settled["usage"]) == 68000
+    result = remaining({"maxTokens": 100000, "maxUsd": None, "maxAttempts": 10}, [settled])
+    assert result["tokens"] == 32000
+    assert result["exhausted"] == []
+    total = totals([settled])
+    assert total["tokens"] == 68000
+    assert total["cachedTokens"] == 640000
+    assert total["byModel"]["m1"]["cachedTokens"] == 640000
+
+
+def test_unreported_cached_input_commits_all_input():
+    settled = attempt(usage=known(tokens_in=700000, tokens_out=8000, cached=None))
+    # No cached split reported: never assume caching, so all 708000 commit.
+    assert committed_tokens(settled["usage"]) == 708000
+    result = remaining({"maxTokens": 1000000, "maxUsd": None, "maxAttempts": 10}, [settled])
+    assert result["tokens"] == 292000
+    total = totals([settled])
+    assert total["tokens"] == 708000
+    assert total["cachedTokens"] == 0
+
+
+def test_partial_usage_commits_the_fresh_reported_part():
+    partial = normalize({"input": 700000, "cachedInput": 640000, "output": None,
+                         "usd": None, "basis": "unknown", "source": "reported"})
+    assert committed_tokens(partial) is None
+    assert partial_tokens(partial) == 60000
+    result = remaining({"maxTokens": 100000, "maxUsd": None, "maxAttempts": 10},
+                       [attempt(status="submitted", reserved=100, usage=partial)])
+    assert result["tokens"] == 40000
+
+
 def test_forecast_needs_three_samples():
     samples = [attempt(usage=known(tokens_in=1000, tokens_out=1000, usd=0.02)) for _ in range(3)]
     assert forecast(samples[:2], 4) is None
@@ -143,6 +178,30 @@ def test_forecast_needs_three_samples():
     assert result["samples"] == 3
     assert result["tokens"] == 8000
     assert result["usd"] == pytest.approx(0.08)
+
+
+def test_forecast_projects_committed_tokens():
+    cached = [attempt(usage=known(tokens_in=700000, tokens_out=8000, cached=640000))
+              for _ in range(3)]
+    assert forecast(cached, 2)["tokens"] == 136000
+    unreported = [attempt(usage=known(tokens_in=700000, tokens_out=8000, cached=None))
+                  for _ in range(3)]
+    assert forecast(unreported, 2)["tokens"] == 1416000
+
+
+def test_effectiveness_reports_cached_separately_over_fresh_tokens():
+    run = {"run": "r1", "attempts": [
+        attempt(tier="economy", model="cheap",
+                usage=known(tokens_in=1000, tokens_out=0, cached=900, usd=0.0)),
+        attempt(tier="premium", model="m1",
+                usage=known(tokens_in=1000, tokens_out=100, cached=0, usd=0.01)),
+    ], "tasks": [{"id": "t1", "state": "approved", "corrections": 0, "firstReviewPassed": True}]}
+    result = effectiveness([run])
+    assert result["tokens"] == 1200  # 100 fresh economy + 1100 fresh premium
+    assert result["cachedTokens"] == 900
+    assert result["premiumTokens"] == 1100
+    assert result["premiumShare"] == pytest.approx(1100 / 1200)
+    assert result["tokensPerAcceptedTask"] == pytest.approx(1200)
 
 
 _OMIT = object()
