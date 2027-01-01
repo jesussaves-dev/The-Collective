@@ -107,6 +107,12 @@ def test_end_orphan_ends_what_bears_the_mark_and_nothing_else(bench):
     mine = subprocess.Popen(["sleep", "300"], env=env)
     other = subprocess.Popen(["sleep", "300"], env={**env, bench.brain._DRONE_MARK: "run/a2/other"})
     try:
+        # Popen returns at exec; /proc shows the new environment only some ms later.
+        end = time.monotonic() + 5
+        while not (bench.brain._bears_drone_mark(mine.pid, "run/a1/mine")
+                   and bench.brain._bears_drone_mark(other.pid, "run/a2/other")):
+            assert time.monotonic() < end
+            time.sleep(0.01)
         ident = {"mark": "run/a1/mine", "boot": bench.brain._boot_id()}
         bench.host.end_orphan({**ident, "boot": "another boot"})
         assert mine.poll() is None
