@@ -6084,6 +6084,7 @@ def _reset_stale_running(sw, store=None):
             if store is not None:
                 _ledger_append(store, sw.get("id"), t, {"executor": "lost"})
             t["status"] = "pending"
+            t["interrupted"] = True
             _clear_ownership(t)
             t.pop("startedAt", None)
             t.pop("jobId", None)
@@ -7802,6 +7803,7 @@ def _queen_settle(sw, task_id, outcome, reason="", result=None, st=None):
         retries = int(sw.get("taskRetries") if sw.get("taskRetries") is not None else 0)
         if outcome == "cancelled":
             task["status"] = "pending"
+            task["interrupted"] = True  # what the drone changed stays: still work to review
             _clear_ownership(task)
             task.pop("startedAt", None)
             task.pop("jobId", None)
@@ -7812,6 +7814,7 @@ def _queen_settle(sw, task_id, outcome, reason="", result=None, st=None):
         elif outcome == "failed" and int(task.get("attempts") or 1) <= retries and sw.get("active") \
                 and not sw.get("stopRequested"):
             task["status"] = "pending"  # bounded retry: counts a failure and a dispatch
+            task["interrupted"] = True
             _clear_ownership(task)
             task.pop("startedAt", None)
             task.pop("jobId", None)
@@ -8588,13 +8591,21 @@ def _same_workspace(old_cwd, cwd):
     return isinstance(old_cwd, str) and bool(old_cwd) and "\0" not in old_cwd and _workspace(old_cwd) == _workspace(cwd)
 
 
+def _queen_dispatched(t):
+    """Has a drone ever worked on this task? A stopped or cancelled drone
+    goes back to pending, but what it changed in the workspace stays."""
+    return t.get("status") in ("running", "done", "failed", "blocked") or int(t.get("attempts") or 0) > 0 \
+        or any(t.get(k) for k in ("startedAt", "finishedAt", "usage", "result", "jobId", "interrupted", "agentName"))
+
+
 def _queen_unaudited(sw):
-    """Finished work of a mission whose independent reviewer has not run:
-    replacing the mission would leave the change unreviewed."""
+    """Work of a mission whose independent reviewer has not run: every task
+    a drone worked on, finished or not (a stopped builder may have changed
+    files). Replacing the mission would leave that change unreviewed."""
     reviewers = [t for _w, t in _all_tasks(sw) if t.get("role") in _QUEEN_REVIEW_ROLES]
     out = []
     for _w, t in _all_tasks(sw):
-        if t.get("role") in _QUEEN_REVIEW_ROLES or t.get("status") != "done":
+        if t.get("role") in _QUEEN_REVIEW_ROLES or not _queen_dispatched(t):
             continue
         covering = [r for r in reviewers if not r.get("reviews") or t.get("id") in (r.get("reviews") or [])]
         if not any(r.get("status") == "done" for r in covering):
@@ -8636,7 +8647,7 @@ def queen_hold(store, cwd, single=False, reading=False):
                     return f"you stopped mission {old.get('id')}; deploy the one that replaces it first", None
                 unaudited = _queen_unaudited(old)
                 if unaudited:
-                    return f"mission {old.get('id')} finished {', '.join(unaudited)} and no auditor has reviewed it; " \
+                    return f"mission {old.get('id')} worked on {', '.join(unaudited)} and no auditor has reviewed it; " \
                            "a new mission would leave that change unreviewed. Only an operator can resume or clear " \
                            "it", None
                 replaces = old.get("id")
@@ -8653,7 +8664,7 @@ def queen_hold(store, cwd, single=False, reading=False):
             return f"the drones of mission {old.get('id')} are still at work; a new mission would displace it. Wait " \
                    "for it (mission_wait), or stop it first", None
         elif not reader and _queen_unaudited(old):
-            return f"mission {old.get('id')} finished {', '.join(_queen_unaudited(old))} and its auditor has not run " \
+            return f"mission {old.get('id')} worked on {', '.join(_queen_unaudited(old))} and its auditor has not run " \
                    "yet; a new mission would leave that change unreviewed. Let it end (mission_wait)", None
     return None, replaces
 
@@ -9133,6 +9144,7 @@ def queen_cancel(store, sid, task_id):
                 _reap_orphan_drone(task)
                 _ledger_append(store, sid, task, {"executor": "lost"})
                 task["status"] = "pending"
+                task["interrupted"] = True
                 _clear_ownership(task)
                 task.pop("startedAt", None)
                 task.pop("jobId", None)

@@ -1,0 +1,88 @@
+"""Regression tests for the second independent review of the Queen lifecycle
+fixes (R1-1 .. R1-5, R1-8). Synthetic drones, stand-in programs and a
+temporary store: a SIMULATION, no model, no network."""
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO))
+sys.path.insert(0, str(REPO / "tests"))
+
+from test_queen_lifecycle_fixes import hub, _alive, _wait_for, _load, _tasks, LOOK  # noqa: E402,F401
+
+
+# -- R1-1: a builder the Queen stopped mid-edit is unaudited work --------------
+
+EDIT_THEN_HOLD = ("import json, os, sys, time\n"
+                  "flag, cwd = sys.argv[2], sys.argv[3]\n"
+                  "open(os.path.join(cwd, 'edits.log'), 'a').write('half an edit\\n')\n"
+                  "while os.path.exists(flag): time.sleep(0.05)\n"
+                  "json.dump({'summary': 'done\\nOUTCOME: ANSWERED'}, open(sys.argv[1], 'w'))\n")
+
+
+def test_the_queen_cannot_replace_a_mission_whose_builder_she_stopped_mid_edit(hub, monkeypatch, tmp_path):
+    script, flag = tmp_path / "edit.py", tmp_path / "hold"
+    script.write_text(EDIT_THEN_HOLD)
+    flag.write_text("1")
+    monkeypatch.setenv("BORG_DRONE_CMD", f"{sys.executable} {script} {{result}} {flag} {{cwd}}")
+    try:
+        code, out = hub.deploy("M1", [{"tasks": [{"id": "b1", "role": "builder", "title": "change foo.py"}]}],
+                               origin="queen")
+        assert code == 0, out
+        m1 = out["id"]
+        hub.start(m1)
+        assert _wait_for(lambda: (hub.workspace / "edits.log").exists())
+        hub.stop(m1, "correcting the plan", by="queen")
+        hub.wait(m1, 15)
+        sw = _load(hub, m1)
+        builder = _tasks(sw)[0]
+        assert builder["status"] == "pending" and not builder.get("held")  # checkpointed, as before
+        assert sw.get("stoppedBy") == "queen"
+        # The workspace holds an edit that no auditor saw: no replacement.
+        reason, _ = hub.brain.queen_hold(hub.store, str(hub.workspace))
+        assert reason and "b1" in reason and "unreviewed" in reason
+        code, out2 = hub.deploy("M2", LOOK, origin="queen")
+        assert code == 2 and "unreviewed" in out2["reason"], out2
+        assert "Superseded" not in str(_load(hub, m1).get("lastCheckpoint"))
+    finally:
+        if flag.exists():
+            flag.unlink()
+
+
+def test_a_stopped_mission_whose_builder_never_ran_may_still_be_corrected(hub):
+    """The one correction she is allowed stays: nothing was dispatched."""
+    code, out = hub.deploy("M1", [{"tasks": [{"id": "b1", "role": "builder", "title": "change foo.py"}]}],
+                           origin="queen")
+    m1 = out["id"]
+    hub.stop(m1, "correcting the plan", by="queen")
+    assert hub.brain.queen_hold(hub.store, str(hub.workspace)) == (None, m1)
+
+
+@pytest.mark.parametrize("how", ["settled cancel", "OMP dispatch record"])
+def test_work_a_drone_began_holds_however_it_was_recorded(hub, how):
+    """A task the OMP side ran carries no attempts count (only agentName);
+    one settled as cancelled keeps a mark. Either is work to review."""
+    brain = hub.brain
+    plan = {"waves": [{"tasks": [{"id": "b1", "role": "builder", "title": "edit code"}]},
+                      {"tasks": [{"id": "a1", "role": "auditor", "title": "review"}]}]}
+    code, out = brain.queen_deploy(hub.store, "goal", cwd=str(hub.workspace), plan=plan, new=True, origin="queen")
+    sid = out["id"]
+    with brain._SwarmLock(hub.store):
+        sw = brain._load_swarm(hub.store, sid)
+        _w, t = brain._find_task(sw, "b1")
+        if how == "settled cancel":
+            t["status"] = "running"
+            brain._queen_settle(sw, "b1", "cancelled", "stopped", {"summary": "partial edits"}, brain.borg_settings(hub.store))
+        else:
+            t.update(status="pending", agentName="builder")  # drones.ts: cancelled back to pending
+        brain._save_swarm(hub.store, sw)
+    brain.queen_stop(hub.store, sid, "stopped by the Queen", by="queen")
+    reason, replaces = brain.queen_hold(hub.store, str(hub.workspace))
+    assert reason and "unreviewed" in reason and replaces is None
