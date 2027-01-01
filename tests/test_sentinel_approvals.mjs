@@ -1,0 +1,138 @@
+// Regression tests for human approvals at the execution boundary
+// (fix/sentinel-approvals): an approval is spent only by the drone bound to
+// its task (B-4), not at spawn (B-5), and only on the command the human was
+// shown when the task recorded one (A-5).
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { setupEnv, SANDBOX_BIN, SANDBOX_AVAILABLE } from './fixtures/borg_env.mjs';
+
+const disk = t => JSON.parse(readFileSync(join(t.swarmDir, readdirSync(t.swarmDir).find(n => n.endsWith('.json'))), 'utf8'));
+const writeDisk = (t, sw) => writeFileSync(join(t.swarmDir, `${sw.id}.json`), JSON.stringify(sw));
+const spawnFactory = (t, ctx) => {
+  let n = 0;
+  return async (agent, name, text) => {
+    const id = `tc-${++n}`;
+    await t.emit('tool_call', { toolCallId: id, toolName: 'task', input: { tasks: [{ agent, name, task: text }] } }, ctx);
+    const r = await t.emit('before_subagent_spawn', { agent, patterns: ['antigravity-cli/gemini-4-hydrogen:medium'], parentToolCallId: id, itemIndex: 0 }, ctx);
+    return { id, r };
+  };
+};
+const contained = c => `${SANDBOX_BIN} -c '${c}'`;
+
+test('B-4 a drone working on task A cannot spend the approval a human gave task B', { skip: !SANDBOX_AVAILABLE }, async () => {
+  const t = setupEnv();
+  try {
+    const ctx = t.makeCtx();
+    await t.emit('session_start', {}, ctx);
+    await t.commands.drones.handler('deploy --concurrency 4 "approval binding probe"', ctx);
+    await t.commands.drones.handler('wave add task "Write docs" --files docs.md', ctx); // w1-t3, ungated
+    await t.commands.drones.handler('wave add task "rm -rf build" --files build', ctx); // w1-t4, gated
+    await t.commands.drones.handler('approve w1-t4', ctx);
+    const a = await spawnFactory(t, ctx)('task', 'w1-t3', 'Write docs');
+    assert.equal(a.r?.block, undefined);
+    const sub = t.makeCtx({ agent: { kind: 'subagent', name: 'task' }, parentToolCallId: a.id, itemIndex: 0 });
+    const res = await t.emit('tool_call', { toolCallId: 'x1', toolName: 'bash', input: { command: contained('rm -rf build') } }, sub);
+    assert.equal(res?.block, true, "only the drone of w1-t4 may spend w1-t4's approval");
+    assert.notEqual(disk(t).waves[0].tasks.find(x => x.id === 'w1-t4').approvedConsumed, true);
+    // A drone that cannot be told apart spends nothing either.
+    const anon = t.makeCtx({ agent: { kind: 'subagent', name: 'task' } });
+    const res2 = await t.emit('tool_call', { toolCallId: 'x2', toolName: 'bash', input: { command: contained('rm -rf build') } }, anon);
+    assert.equal(res2?.block, true);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test('B-4 the operator session cannot spend the approval of a task a drone works on', { skip: !SANDBOX_AVAILABLE }, async () => {
+  const t = setupEnv();
+  try {
+    const ctx = t.makeCtx();
+    await t.emit('session_start', {}, ctx);
+    await t.commands.drones.handler('deploy --concurrency 4 "operator binding probe"', ctx);
+    await t.commands.drones.handler('wave add task "rm -rf build" --files build', ctx); // w1-t3 gated
+    await t.commands.drones.handler('approve w1-t3', ctx);
+    const a = await spawnFactory(t, ctx)('task', 'w1-t3', 'rm -rf build');
+    assert.equal(a.r?.block, undefined);
+    const main = await t.emit('tool_call', { toolCallId: 'm1', toolName: 'bash', input: { command: 'rm -rf build' } }, ctx);
+    assert.equal(main?.block, true, 'the approval belongs to the drone bound to w1-t3');
+    const sub = t.makeCtx({ agent: { kind: 'subagent', name: 'task' }, parentToolCallId: a.id, itemIndex: 0 });
+    const own = await t.emit('tool_call', { toolCallId: 'x1', toolName: 'bash', input: { command: contained('rm -rf build') } }, sub);
+    assert.equal(own?.block, undefined);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test('B-4b a Queen-started drone process spends only its own task approval', { skip: !SANDBOX_AVAILABLE }, async () => {
+  const t = setupEnv();
+  try {
+    const ctx = t.makeCtx();
+    await t.commands.drones.handler('deploy --concurrency 4 "drone process binding probe"', ctx);
+    await t.commands.drones.handler('wave add task "Write docs" --files docs.md', ctx); // w1-t3
+    await t.commands.drones.handler('wave add task "rm -rf build" --files build', ctx); // w1-t4 gated
+    await t.commands.drones.handler('approve w1-t4', ctx);
+    Object.assign(process.env, { BORG_DRONE: '1', BORG_SWARM_ID: disk(t).id, BORG_TASK_ID: 'w1-t3' });
+    const droneMain = t.makeCtx({ sessionManager: { getBranch: () => [], getSessionId: () => 'drone-sess', getEntries: () => [] } });
+    await t.emit('session_start', {}, droneMain);
+    const r = await t.emit('tool_call', { toolCallId: 'd1', toolName: 'bash', input: { command: contained('rm -rf build') } }, droneMain);
+    assert.equal(r?.block, true);
+    assert.notEqual(disk(t).waves[0].tasks.find(x => x.id === 'w1-t4').approvedConsumed, true);
+  } finally {
+    for (const k of ['BORG_DRONE', 'BORG_SWARM_ID', 'BORG_TASK_ID']) delete process.env[k];
+    t.cleanup();
+  }
+});
+
+test('B-5 the spawn does not spend the approval: the approved drone runs its approved command once', { skip: !SANDBOX_AVAILABLE }, async () => {
+  const t = setupEnv();
+  try {
+    const ctx = t.makeCtx();
+    await t.emit('session_start', {}, ctx);
+    await t.commands.drones.handler('deploy --concurrency 4 "approval spend probe"', ctx);
+    await t.commands.drones.handler('wave add task "rm -rf build" --files build', ctx); // w1-t3 gated
+    await t.commands.drones.handler('approve w1-t3', ctx);
+    const spawn = spawnFactory(t, ctx);
+    const a = await spawn('task', 'w1-t3', 'rm -rf build');
+    assert.equal(a.r?.block, undefined);
+    assert.notEqual(disk(t).waves[0].tasks.find(x => x.id === 'w1-t3').approvedConsumed, true);
+    // The approval is now bound to that drone: a second spawn finds none to bind.
+    const b = await spawn('task', 'again', 'rm -rf build');
+    assert.equal(b.r?.block, true);
+    const sub = t.makeCtx({ agent: { kind: 'subagent', name: 'task' }, parentToolCallId: a.id, itemIndex: 0 });
+    const res = await t.emit('tool_call', { toolCallId: 'x1', toolName: 'bash', input: { command: contained('rm -rf build') } }, sub);
+    assert.equal(res?.block, undefined, 'the approved drone runs the approved command');
+    assert.equal(disk(t).waves[0].tasks.find(x => x.id === 'w1-t3').approvedConsumed, true);
+    const again = await t.emit('tool_call', { toolCallId: 'x2', toolName: 'bash', input: { command: contained('rm -rf build') } }, sub);
+    assert.equal(again?.block, true, 'single use');
+  } finally {
+    t.cleanup();
+  }
+});
+
+test('A-5 an approval for a blocked command is spent only on that command (drone process)', { skip: !SANDBOX_AVAILABLE }, async () => {
+  const t = setupEnv();
+  try {
+    const ctx = t.makeCtx();
+    await t.commands.drones.handler('deploy --concurrency 4 "command binding probe"', ctx);
+    await t.commands.drones.handler('wave add task "tidy" --files build', ctx); // w1-t3
+    const sw = disk(t);
+    const task = sw.waves[0].tasks.find(x => x.id === 'w1-t3');
+    // What the Python Queen records when the drone was blocked and a human approved it.
+    Object.assign(task, { requiresApproval: true, approved: true, approvedAt: new Date().toISOString(),
+      approvalReasons: ['destructive file/disk removal'], blockedCommand: 'rm -rf build', status: 'running' });
+    writeDisk(t, sw);
+    Object.assign(process.env, { BORG_DRONE: '1', BORG_SWARM_ID: sw.id, BORG_TASK_ID: 'w1-t3' });
+    const droneMain = t.makeCtx({ sessionManager: { getBranch: () => [], getSessionId: () => 'drone-sess', getEntries: () => [] } });
+    await t.emit('session_start', {}, droneMain);
+    const other = await t.emit('tool_call', { toolCallId: 'd1', toolName: 'bash', input: { command: contained('rm -rf src') } }, droneMain);
+    assert.equal(other?.block, true, 'rm -rf src was never shown to the human');
+    assert.notEqual(disk(t).waves[0].tasks.find(x => x.id === 'w1-t3').approvedConsumed, true);
+    const same = await t.emit('tool_call', { toolCallId: 'd2', toolName: 'bash', input: { command: contained('rm  -rf   build') } }, droneMain);
+    assert.equal(same?.block, undefined, 'the approved command, whitespace aside');
+  } finally {
+    for (const k of ['BORG_DRONE', 'BORG_SWARM_ID', 'BORG_TASK_ID']) delete process.env[k];
+    t.cleanup();
+  }
+});

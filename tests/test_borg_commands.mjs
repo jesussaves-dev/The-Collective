@@ -842,10 +842,18 @@ test('nested drone bash may spend a matching single-use approval exactly once', 
     // Approve the gated task (first wave-add id) -> nested command spends it once.
     await t.commands.drones.handler('approve w1-t3', ctx);
     assert.equal(t.notices.at(-1)?.level, 'info');
-    const allowed = await t.emit('tool_call', { toolCallId: 'nest-2', toolName: 'bash', input: { command: contained } }, subCtx);
+    // Only the drone bound to w1-t3 may spend its approval (audit B-4): a
+    // subagent that cannot be told apart spends nothing.
+    const unbound = await t.emit('tool_call', { toolCallId: 'nest-1b', toolName: 'bash', input: { command: contained } }, subCtx);
+    assert.equal(unbound?.block, true);
+    await t.emit('tool_call', { toolCallId: 'spawn-1', toolName: 'task', input: { tasks: [{ agent: 'task', name: 'w1-t3', task: 'rm -rf /tmp/x' }] } }, ctx);
+    const spawned = await t.emit('before_subagent_spawn', { agent: 'task', patterns: ['antigravity-cli/gemini-4-hydrogen:medium'], parentToolCallId: 'spawn-1', itemIndex: 0 }, ctx);
+    assert.equal(spawned?.block, undefined);
+    const drone = t.makeCtx({ agent: { kind: 'subagent', name: 'task' }, parentToolCallId: 'spawn-1', itemIndex: 0 });
+    const allowed = await t.emit('tool_call', { toolCallId: 'nest-2', toolName: 'bash', input: { command: contained } }, drone);
     assert.equal(allowed?.block, undefined);
     // Single-use: second identical nested command blocked again.
-    const blocked2 = await t.emit('tool_call', { toolCallId: 'nest-3', toolName: 'bash', input: { command: contained } }, subCtx);
+    const blocked2 = await t.emit('tool_call', { toolCallId: 'nest-3', toolName: 'bash', input: { command: contained } }, drone);
     assert.equal(blocked2?.block, true);
   } finally {
     t.cleanup();

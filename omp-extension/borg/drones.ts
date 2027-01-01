@@ -18,6 +18,7 @@ import {
   checkApprovalGate,
   clampConcurrency,
   SELF_GRANT_LABEL,
+  normalizeApprovedCommand,
   authorizeCommand,
   containedForm,
   containedInner,
@@ -58,6 +59,7 @@ import {
 
 import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { dirname, join, resolve as resolvePath } from "node:path";
 import { lstatSync, readlinkSync } from "node:fs";
@@ -598,7 +600,7 @@ export function mergeMonotonicFacts(ours: SwarmState, disk: SwarmState, resumed 
     if (dt.cancelRequested === true) t.cancelRequested = true;
     // Written only by the Python metering of a running drone: a stale copy
     // here would lose calls it already counted.
-    for (const k of ["meter", "tokenBudget"] as const) {
+    for (const k of ["meter", "tokenBudget", "blockedCommand", "blockedCommandDigest"] as const) {
       if (dt[k] === undefined) delete t[k];
       else t[k] = dt[k];
     }
@@ -1674,7 +1676,35 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     }
   }
 
-  function consumeMatchingApproval(sw: SwarmState, reasons: readonly string[], taskId?: string): WaveTask | null {
+  /** sha256 of the normalized command. Mirrors brain.py sentinel_command_digest. */
+  function approvedCommandDigest(command: string): string {
+    return `sha256:${createHash("sha256").update(normalizeApprovedCommand(command), "utf8").digest("hex")}`;
+  }
+
+  /** A task blocked at the execution boundary recorded the command the human
+   * was shown: its approval covers exactly that command. A task approved
+   * before it ran has none: label match only. Mirrors sentinel_approval_covers. */
+  function approvalCovers(t: WaveTask, command: string | undefined): boolean {
+    const digest = typeof t.blockedCommandDigest === "string" ? t.blockedCommandDigest : "";
+    const shown = typeof t.blockedCommand === "string" ? t.blockedCommand : "";
+    if (!digest && !shown) return true;
+    if (command === undefined) return false;
+    if (digest) return approvedCommandDigest(command) === digest;
+    return normalizeApprovedCommand(command) === normalizeApprovedCommand(shown);
+  }
+
+  type ApprovalQuery = {
+    /** Only this task's approval (a drone knows which task it runs). */
+    taskId?: string;
+    /** The command being authorized: checked against a recorded blocked command. */
+    command?: string;
+    /** Which tasks may have their approval used at all. */
+    eligible?: (t: WaveTask) => boolean;
+    /** Find without spending (a spawn: the bound drone spends it at the boundary). */
+    peek?: boolean;
+  };
+
+  function consumeMatchingApproval(sw: SwarmState, reasons: readonly string[], q: ApprovalQuery = {}): WaveTask | null {
     // A self-grant verdict (a drone trying to approve its own work) can never
     // be satisfied by an approval.
     if (reasons.length === 0 || reasons.includes(SELF_GRANT_LABEL)) return null;
@@ -1682,14 +1712,23 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     if (!wave) return null;
     for (const t of wave.tasks) {
       if (!t.requiresApproval || !t.approved || t.approvedConsumed) continue;
-      if (taskId !== undefined && t.id !== taskId) continue;
+      if (q.taskId !== undefined && t.id !== q.taskId) continue;
+      if (q.eligible && !q.eligible(t)) continue;
       const allowed = t.approvalReasons ?? [];
-      if (reasons.every(r => allowed.includes(r))) {
-        t.approvedConsumed = true;
-        return t;
-      }
+      if (!reasons.every(r => allowed.includes(r))) continue;
+      if (q.peek) return t;
+      if (!approvalCovers(t, q.command)) continue;
+      t.approvedConsumed = true;
+      return t;
     }
     return null;
+  }
+
+  /** A wave task some drone works on: running, or bound to an in-flight slot. */
+  function taskHasDrone(t: WaveTask): boolean {
+    if (t.status === "running") return true;
+    for (const m of inFlightBySession.values()) for (const s of m.values()) if (s.waveTaskId === t.id) return true;
+    return false;
   }
 
   let goUsed: number | undefined;
@@ -2249,25 +2288,29 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
           }
           let matched = false;
           try {
-            // A drone started by the Queen's omp executor knows its mission
-            // and task: it may spend only that task's approval.
-            const ownSwarm = process.env.BORG_SWARM_ID;
-            const ownTask = process.env.BORG_TASK_ID;
-            if (droneProcess && ownSwarm && ownTask) {
-              const fresh = loadDiskSwarmById(ownSwarm);
-              if (fresh && consumeMatchingApproval(fresh, gateReasons, ownTask)) {
+            if (droneProcess) {
+              // A drone started by the Queen's omp executor knows its mission
+              // and task: it may spend only that task's approval, and nothing
+              // else when it cannot say which task it runs.
+              const ownSwarm = process.env.BORG_SWARM_ID;
+              const ownTask = process.env.BORG_TASK_ID;
+              const fresh = ownSwarm && ownTask ? loadDiskSwarmById(ownSwarm) : null;
+              if (fresh && consumeMatchingApproval(fresh, gateReasons, { taskId: ownTask, command: payload })) {
                 persistSwarmToDisk(fresh);
                 matched = true;
               }
-            }
-            for (const ek of matched ? [] : enforcedSessions) {
-              const cached = swarms.get(ek);
-              if (!cached) continue;
-              const fresh = reloadSwarmFromDisk(ek, cached);
-              if (consumeMatchingApproval(fresh, gateReasons)) {
-                persistSwarmToDisk(fresh);
-                matched = true;
-                break;
+            } else {
+              // A subagent in this process: only the approval of the one wave
+              // task it is bound to (its spawning tool call says which).
+              const bound: [string, string][] = [];
+              for (const ek of enforcedSessions) for (const id of droneTaskIds(ctx, ek)) bound.push([ek, id]);
+              const cached = bound.length === 1 ? swarms.get(bound[0][0]) : undefined;
+              if (cached) {
+                const fresh = reloadSwarmFromDisk(bound[0][0], cached);
+                if (consumeMatchingApproval(fresh, gateReasons, { taskId: bound[0][1], command: payload })) {
+                  persistSwarmToDisk(fresh);
+                  matched = true;
+                }
               }
             }
           } finally {
@@ -2365,7 +2408,8 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
         let matched: WaveTask | null;
         try {
           const fresh = reloadSwarmFromDisk(sessionKey(ctx), sw);
-          matched = consumeMatchingApproval(fresh, gate.reasons);
+          // The operator's own session: never the approval of a task a drone works on.
+          matched = consumeMatchingApproval(fresh, gate.reasons, { command: payload, eligible: t => !taskHasDrone(t) });
           if (matched) persistSwarm(ctx, fresh);
         } finally {
           releaseStoreLock();
@@ -2498,13 +2542,14 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
         role: resolveRole(agent),
       });
       if (gate.requiresApproval) {
-        const matched = consumeMatchingApproval(curSw, gate.reasons);
+        // The approval must exist and its task must be free to bind; it is
+        // spent by the bound drone on its command at the execution boundary.
+        const matched = consumeMatchingApproval(curSw, gate.reasons, { peek: true, eligible: t => t.status === "pending" && !t.held });
         if (!matched) {
           notify(ctx, `Drones BLOCKED spawn (${agent}): human approval required for ${gate.reasons.join(", ")}.`, "warning");
           return { block: true, reason: `Human approval required: ${gate.reasons.join(", ")}` };
         }
         approvedTaskId = matched.id;
-        persistSwarm(ctx, curSw);
       }
 
       const rs = makeRouterState(ctx, curSw);

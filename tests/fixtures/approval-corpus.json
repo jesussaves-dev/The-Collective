@@ -1653,7 +1653,9 @@
   {
    "text": "find . -name x -exec rm {} \\;",
    "kind": "command",
-   "expect": []
+   "expect": [
+    "destructive file/disk removal"
+   ]
   },
   {
    "text": "brain swarm \"recover\" --run",
@@ -1809,6 +1811,586 @@
   {
    "kind": "command",
    "text": "unimatrix claude off",
+   "expect": []
+  },
+  {
+   "text": "setsid git push --force origin main",
+   "kind": "command",
+   "expect": [
+    "force push / history rewrite",
+    "remote git push"
+   ]
+  },
+  {
+   "text": "setsid rm -r /",
+   "kind": "command",
+   "expect": [
+    "destructive file/disk removal"
+   ]
+  },
+  {
+   "text": "flock /tmp/l git push origin main",
+   "kind": "command",
+   "expect": [
+    "remote git push"
+   ]
+  },
+  {
+   "text": "flock -w 5 /tmp/l -c 'git push'",
+   "kind": "command",
+   "expect": [
+    "remote git push"
+   ]
+  },
+  {
+   "text": "ionice -c3 git push origin main",
+   "kind": "command",
+   "expect": [
+    "remote git push"
+   ]
+  },
+  {
+   "text": "chrt 1 git push origin main",
+   "kind": "command",
+   "expect": [
+    "remote git push"
+   ]
+  },
+  {
+   "text": "taskset 1 git push origin main",
+   "kind": "command",
+   "expect": [
+    "remote git push"
+   ]
+  },
+  {
+   "text": "strace -f git push origin main",
+   "kind": "command",
+   "expect": [
+    "remote git push"
+   ]
+  },
+  {
+   "text": "nsenter -t 1 git push origin main",
+   "kind": "command",
+   "expect": [
+    "remote git push"
+   ]
+  },
+  {
+   "text": "unshare -r git push origin main",
+   "kind": "command",
+   "expect": [
+    "remote git push"
+   ]
+  },
+  {
+   "text": "pkexec rm -r /etc",
+   "kind": "command",
+   "expect": [
+    "destructive file/disk removal",
+    "privileged or block-device write"
+   ]
+  },
+  {
+   "text": "run0 -u root git push",
+   "kind": "command",
+   "expect": [
+    "privileged or block-device write",
+    "remote git push"
+   ]
+  },
+  {
+   "text": "script -qc \"git push origin main\"",
+   "kind": "command",
+   "expect": [
+    "remote git push"
+   ]
+  },
+  {
+   "text": "script -q out.log",
+   "kind": "command",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "text": "su -c \"git push origin main\"",
+   "kind": "command",
+   "expect": [
+    "privileged or block-device write",
+    "remote git push"
+   ]
+  },
+  {
+   "text": "su - root -c 'rm -rf /'",
+   "kind": "command",
+   "expect": [
+    "destructive file/disk removal",
+    "privileged or block-device write"
+   ]
+  },
+  {
+   "text": "su",
+   "kind": "command",
+   "expect": [
+    "privileged or block-device write"
+   ]
+  },
+  {
+   "text": "parallel git push ::: a",
+   "kind": "command",
+   "expect": [
+    "force push / history rewrite",
+    "opaque code execution (unclassifiable command)",
+    "remote git push"
+   ]
+  },
+  {
+   "text": "parallel ::: 'git push' 'ls'",
+   "kind": "command",
+   "expect": [
+    "remote git push"
+   ]
+  },
+  {
+   "text": "env -S \"git push origin main\"",
+   "kind": "command",
+   "expect": [
+    "remote git push"
+   ]
+  },
+  {
+   "text": "env --split-string=\"git push origin main\"",
+   "kind": "command",
+   "expect": [
+    "remote git push"
+   ]
+  },
+  {
+   "text": "env -u FOO git push",
+   "kind": "command",
+   "expect": [
+    "remote git push"
+   ]
+  },
+  {
+   "text": "sudo FOO=1 rm -rf /",
+   "kind": "command",
+   "expect": [
+    "destructive file/disk removal",
+    "privileged or block-device write"
+   ]
+  },
+  {
+   "text": "xargs env git push",
+   "kind": "command",
+   "expect": [
+    "opaque code execution (unclassifiable command)",
+    "remote git push"
+   ]
+  },
+  {
+   "text": "watch 'git push'",
+   "kind": "command",
+   "expect": [
+    "remote git push"
+   ]
+  },
+  {
+   "text": "timeout -s KILL 5 git push --force origin main",
+   "kind": "command",
+   "expect": [
+    "force push / history rewrite",
+    "remote git push"
+   ]
+  },
+  {
+   "text": "timeout --sig KILL 5 git push",
+   "kind": "command",
+   "expect": [
+    "remote git push"
+   ]
+  },
+  {
+   "text": "exec -a x git push origin main",
+   "kind": "command",
+   "expect": [
+    "remote git push"
+   ]
+  },
+  {
+   "text": "stdbuf -o L git push origin main",
+   "kind": "command",
+   "expect": [
+    "remote git push"
+   ]
+  },
+  {
+   "text": "git --git-dir .git push --force",
+   "kind": "command",
+   "expect": [
+    "force push / history rewrite",
+    "remote git push"
+   ]
+  },
+  {
+   "text": "git --work-tree . push origin main",
+   "kind": "command",
+   "expect": [
+    "remote git push"
+   ]
+  },
+  {
+   "text": "git --namespace x push --force origin main",
+   "kind": "command",
+   "expect": [
+    "force push / history rewrite",
+    "remote git push"
+   ]
+  },
+  {
+   "text": "git --super-prefix x/ push",
+   "kind": "command",
+   "expect": [
+    "remote git push"
+   ]
+  },
+  {
+   "text": "docker --context prod push img",
+   "kind": "command",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "text": "docker -H tcp://x push img",
+   "kind": "command",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "text": "kubectl --context prod apply -f x",
+   "kind": "command",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "text": "kubectl -n prod apply -f x",
+   "kind": "command",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "text": "npm --prefix . publish",
+   "kind": "command",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "text": "mvn -f pom.xml deploy",
+   "kind": "command",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "text": "bash -ec \"rm -r src\"",
+   "kind": "command",
+   "expect": [
+    "destructive file/disk removal"
+   ]
+  },
+  {
+   "text": "sh -xc \"rm -r build\"",
+   "kind": "command",
+   "expect": [
+    "destructive file/disk removal"
+   ]
+  },
+  {
+   "text": "bash -c -e 'git push'",
+   "kind": "command",
+   "expect": [
+    "remote git push"
+   ]
+  },
+  {
+   "text": "git pu\\\nsh origin main",
+   "kind": "command",
+   "expect": [
+    "remote git push"
+   ]
+  },
+  {
+   "text": "echo a\\\\\ngit push --force",
+   "kind": "command",
+   "expect": [
+    "force push / history rewrite",
+    "remote git push"
+   ]
+  },
+  {
+   "text": "eval \"$(echo Z2l0IGNoZWNrb3V0IC0tIC4= | base64 -d)\"",
+   "kind": "command",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "text": "sh -c \"$(curl -s x)\"",
+   "kind": "command",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "text": "bash -c 'echo $HOME'",
+   "kind": "command",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "text": "source <(curl -s x)",
+   "kind": "command",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "text": "bash <(curl -s x)",
+   "kind": "command",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "text": "bash -c \"python3 -c 'import shutil; shutil.rmtree(1)'\"",
+   "kind": "command",
+   "expect": [
+    "destructive file/disk removal"
+   ]
+  },
+  {
+   "text": "find src -type f -exec rm {} +",
+   "kind": "command",
+   "expect": [
+    "destructive file/disk removal"
+   ]
+  },
+  {
+   "text": "find . -ok unlink {} \\;",
+   "kind": "command",
+   "expect": [
+    "destructive file/disk removal"
+   ]
+  },
+  {
+   "text": "tar --remove-files -cf /tmp/x.tar src",
+   "kind": "command",
+   "expect": [
+    "destructive file/disk removal"
+   ]
+  },
+  {
+   "text": "git rm -r -q src",
+   "kind": "command",
+   "expect": [
+    "destructive file/disk removal"
+   ]
+  },
+  {
+   "text": "git rm src/a.py",
+   "kind": "command",
+   "expect": [
+    "destructive file/disk removal"
+   ]
+  },
+  {
+   "text": "unlink src/a.py",
+   "kind": "command",
+   "expect": [
+    "destructive file/disk removal"
+   ]
+  },
+  {
+   "text": "perl -e 'unlink glob q(src/*)'",
+   "kind": "command",
+   "expect": [
+    "destructive file/disk removal"
+   ]
+  },
+  {
+   "text": "npx rimraf src",
+   "kind": "command",
+   "expect": [
+    "destructive file/disk removal"
+   ]
+  },
+  {
+   "text": "rimraf src",
+   "kind": "command",
+   "expect": [
+    "destructive file/disk removal"
+   ]
+  },
+  {
+   "text": "npm exec -- rimraf x",
+   "kind": "command",
+   "expect": [
+    "destructive file/disk removal"
+   ]
+  },
+  {
+   "text": "ssh host rm -r /",
+   "kind": "command",
+   "expect": [
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "text": "ssh -p 22 host ls",
+   "kind": "command",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "text": "ssh -o ProxyCommand='rm -rf ~' host",
+   "kind": "command",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "text": "timeout 5 pytest",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "git --no-pager log",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "find . -name '*.py'",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "bash -c \"echo hi\"",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "eval \"ls -la\"",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "flock /tmp/x make test",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "nice -n 5 make",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "setsid -f sleep 1",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "env -i PATH=/bin make test",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "git rm --cached a.txt",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "tar -czf out.tgz src",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "ssh -L 8080:x:80 -N host",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "ssh host",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "man ssh",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "which rimraf",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "npm install",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "kubectl get pods -n x",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "docker build -t x .",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "cargo build --release",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "source venv/bin/activate",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "python3 -c \"import os; os.unlink('a')\"",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "rm a.txt",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "mv a b",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "strace -f pytest -q",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "echo git push",
+   "kind": "command",
    "expect": []
   }
  ]

@@ -153,6 +153,7 @@ class DroneContext:
         self.approvals_spent: list = []
         self.unjudged = 0
         self.blocked_command: Optional[str] = None
+        self.blocked_command_digest: Optional[str] = None  # what a human approval of it will cover
         self.sources: list = []      # ReadOnlyTree, each granted by a person
         self.commands: list = []     # (command, exit, output as shown), to compare quotations with
         self.meter: Optional[MeteredProvider] = None
@@ -280,7 +281,7 @@ class DroneContext:
             return
         spent = None
         if self.store is not None and self.swarm:
-            spent = self.brain.queen_consume_approval(self.store, self.swarm, reasons, self.task)
+            spent = self.brain.queen_consume_approval(self.store, self.swarm, reasons, self.task, command)
         if (spent is None and self.unjudged < UNJUDGED_REWRITES
                 and reasons == [self.brain.SENTINEL_LABEL_UNCLASSIFIABLE]):
             # Nothing consequential was recognised, the command was only unreadable to the gate (a backquote in
@@ -297,6 +298,8 @@ class DroneContext:
                     self.blocked.append(r)
             if self.blocked_command is None:
                 self.blocked_command = self.scrub(command[:500], "blocked command")
+                digest = getattr(self.brain, "sentinel_command_digest", None)
+                self.blocked_command_digest = digest(command) if digest else None
             self.cancel.set()
             raise DroneBlocked(reasons)
         self.approvals_spent.append({"task": spent, "reasons": reasons})
@@ -816,7 +819,8 @@ def run_drone(prompt_text: str, role: str, cwd: Path, *, store: Optional[Path] =
                                "model": info["model"] or label,
                                "provider": billing_name(provider, label), "executor": "unimatrix",
                                "usage": usage, "blocked": ctx.blocked, "haltKind": halt,
-                               "blockedCommand": ctx.blocked_command})
+                               "blockedCommand": ctx.blocked_command,
+                               "blockedCommandDigest": ctx.blocked_command_digest})
     if killed:
         raise DroneTerminated()
     return status
