@@ -4682,7 +4682,8 @@ _S_IMPERATIVE_REMOTE = _lazy_re(
 _S_SEGMENT_SPLIT = _lazy_re(r"[\n;`]+|\|\||&&|\|")
 _S_CMD_SPLIT = _lazy_re(r"&&|\|\||;|\||\r?\n")
 
-_S_LEGACY_GIT = (r"\bgit(?:\s+(?:-[Cc]\s+\S+|--git-dir(?:=\S+|\s+\S+)|--work-tree(?:=\S+|\s+\S+)|--no-pager))*")
+_S_LEGACY_GIT = (r"\bgit(?:\s+(?:-[Cc]\s+\S+|--(?:git-dir|work-tree|namespace|super-prefix|config-env)(?:=\S+|\s+\S+)"
+                 r"|--[a-z][a-z-]*(?:=\S+)?|-[pP]))*")
 _S_OPAQUE_FALLBACK = [
     (_lazy_re(_S_LEGACY_GIT + r"\s+push\b", re.I), SENTINEL_LABEL_PUSH),
     (_lazy_re(_S_LEGACY_GIT + r"\s+merge\b", re.I), SENTINEL_LABEL_MERGE),
@@ -4694,7 +4695,8 @@ _S_OPAQUE_FALLBACK = [
                 r"|\bdeploy\b|\brelease\b", re.I), SENTINEL_LABEL_PUBLICATION),
     (_lazy_re(r"\brm\b[^;|&]*(?:-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r|(?<!\S)-r(?!\S)[^;|&]*(?<!\S)-f(?!\S)|(?<!\S)-f(?!\S)"
                 r"[^;|&]*(?<!\S)-r(?!\S))|\bshred\b|\bwipefs\b|\bmkfs\b", re.I), SENTINEL_LABEL_REMOVAL),
-    (_lazy_re(r"\bsudo\b|\bdoas\b|\bdd\b[^;|&]*\b(?:if|of)=|\bflash(?:ing)?\b", re.I), SENTINEL_LABEL_PRIVILEGED),
+    (_lazy_re(r"\bsudo\b|\bdoas\b|\bpkexec\b|\brun0\b|\bdd\b[^;|&]*\b(?:if|of)=|\bflash(?:ing)?\b", re.I),
+     SENTINEL_LABEL_PRIVILEGED),
     (_lazy_re(r"\bdelete\s+(?:branch|vault|backup|repo)\b|\bdrop\s+(?:table|database)\b", re.I), SENTINEL_LABEL_DELETE),
 ]
 _S_LOADER_ENV = _lazy_re(r"^(?:LD_[A-Z_]+|DYLD_[A-Z_]+|PYTHONPATH|PYTHONSTARTUP|PYTHONHOME|NODE_OPTIONS|NODE_PATH|PERL5LIB"
@@ -5062,7 +5064,175 @@ def _s_classify_segments(raw, depth):
 _S_SENSITIVE_EXES = frozenset({"git", "hub", "gh", "rm", "npm", "pnpm", "yarn", "cargo", "poetry", "gem", "twine", "uv",
                                "mvn", "gradle", "docker", "podman", "make", "rsync", "scp", "dd", "kubectl",
                                "terraform", "tofu", "helm", "flash", "shred", "wipefs", "mkfs", "sh", "bash", "zsh",
-                               "dash", "eval", "python", "python3", "node", "perl", "ruby"})
+                               "dash", "eval", "python", "python3", "node", "perl", "ruby",
+                               "ksh", "fish", "ssh", "unlink", "rimraf", "npx", "pnpx", "bunx"})
+# Mirrors router.ts UNDERSTOOD_EXES / NON_EXEC_EXES / SHELL_EXES / WRAPPERS.
+_S_UNDERSTOOD_EXES = frozenset({"git", "hub", "gh", "npm", "pnpm", "yarn", "cargo", "poetry", "gem", "twine", "uv", "mvn",
+                                "gradle", "docker", "podman", "kubectl", "terraform", "tofu", "helm", "make", "rm", "rsync",
+                                "scp", "sftp", "shred", "wipefs", "mkfs", "dd", "flash", "delete", "deploy", "ssh", "unlink",
+                                "rimraf", "tar"})
+_S_NON_EXEC_EXES = frozenset({"echo", "printf", "which", "whereis", "man", "type", "help", "whatis", "apropos", "info"})
+_S_SHELL_EXES = frozenset({"sh", "bash", "zsh", "fish", "dash", "ksh"})
+_S_SHELL_C_FLAG = _lazy_re(r"^-[A-Za-z]*c[A-Za-z]*$")
+_S_WRAPPERS = {
+    "run": {"value": "", "noOpts": True},
+    "execute": {"value": "", "noOpts": True},
+    "please": {"value": "", "noOpts": True},
+    "sudo": {"value": "ughpCrtTUD", "long": ("--user", "--group", "--host", "--prompt", "--close-from", "--role", "--type",
+                                             "--other-user", "--chdir", "--command-timeout"),
+             "privileged": True, "assignments": True},
+    "doas": {"value": "uC", "privileged": True, "assignments": True},
+    "pkexec": {"value": "", "long": ("--user",), "privileged": True},
+    "run0": {"value": "ugD", "long": ("--user", "--group", "--chdir", "--nice", "--setenv", "--property", "--machine",
+                                      "--unit", "--description", "--slice", "--background"), "privileged": True},
+    "su": {"value": "sgGw", "long": ("--shell", "--group", "--supp-group", "--whitelist-environment"), "inner": "c",
+           "innerLong": ("--command", "--session-command"), "privileged": True, "innerOnly": True},
+    "env": {"value": "uCP", "long": ("--unset", "--chdir"), "inner": "S", "innerLong": ("--split-string",),
+            "assignments": True, "split": True},
+    "timeout": {"value": "sk", "long": ("--signal", "--kill-after"), "positional": "digit"},
+    "nice": {"value": "n", "long": ("--adjustment",)},
+    "nohup": {"value": ""},
+    "setsid": {"value": ""},
+    "command": {"value": ""},
+    "builtin": {"value": ""},
+    "busybox": {"value": ""},
+    "time": {"value": "fo", "long": ("--format", "--output")},
+    "stdbuf": {"value": "ioe", "long": ("--input", "--output", "--error")},
+    "exec": {"value": "a"},
+    "watch": {"value": "n", "long": ("--interval",), "rest": True},
+    "flock": {"value": "wE", "long": ("--wait", "--timeout", "--conflict-exit-code"), "inner": "c",
+              "innerLong": ("--command",), "positional": "one", "optsAfter": True},
+    "ionice": {"value": "cnpPu", "long": ("--class", "--classdata", "--pid", "--pgid", "--uid")},
+    "chrt": {"value": "TPD", "long": ("--sched-runtime", "--sched-period", "--sched-deadline"), "positional": "digit"},
+    "taskset": {"value": "", "positional": "one"},
+    "strace": {"value": "eopusEabIOSXPU", "long": ("--expr", "--output", "--attach", "--user", "--string-limit", "--env",
+                                                   "--columns", "--detach-on", "--interruptible", "--trace-path",
+                                                   "--signal", "--status", "--quiet", "--decode-fds")},
+    "ltrace": {"value": "eopusEanAD", "long": ("--output", "--library", "--align", "--indent")},
+    "nsenter": {"value": "tSGN", "long": ("--target", "--setuid", "--setgid", "--user-parent")},
+    "unshare": {"value": "RwSG", "long": ("--map-user", "--map-group", "--map-users", "--map-groups", "--root", "--wd",
+                                          "--setuid", "--setgid", "--propagation", "--setgroups")},
+    "script": {"value": "BIOTEm", "long": ("--log-io", "--log-in", "--log-out", "--log-timing", "--echo",
+                                           "--logging-format"),
+               "inner": "c", "innerLong": ("--command",), "innerOnly": True, "needsInner": True},
+    "npx": {"value": "pw", "long": ("--package", "--cache", "--userconfig", "--registry", "--workspace"), "inner": "c",
+            "innerLong": ("--call",)},
+    "pnpx": {"value": "pw", "long": ("--package", "--cache", "--userconfig", "--registry", "--workspace"), "inner": "c",
+             "innerLong": ("--call",)},
+    "bunx": {"value": "p", "long": ("--package",)},
+}
+
+
+def _s_peel_wrapper(tokens, i):
+    """Port of router.ts peelWrapper: (next, privileged, inner, unclassifiable,
+    escalates) for the wrapper at tokens[i], or None when it is no wrapper."""
+    name = _s_exe_base(tokens[i] if i < len(tokens) else "").lower()
+    w = _S_WRAPPERS.get(name)
+    if w is None:
+        return None
+    st = {"j": i + 1, "inner": None}
+
+    def read_opts(permute):
+        while st["j"] < len(tokens):
+            t = tokens[st["j"]]
+            if w.get("assignments") and _S_ENV_ASSIGN.match(t):
+                st["j"] += 1
+                continue
+            if t == "--":
+                st["j"] += 1
+                return
+            if t == "-" and w.get("split"):
+                st["j"] += 1
+                continue
+            if not t.startswith("-") or t == "-":
+                if not permute:
+                    return
+                st["j"] += 1
+                continue
+            st["j"] += 1
+            if t.startswith("--"):
+                eq = t.find("=")
+                opt = t[:eq] if eq >= 0 else t
+                is_inner = opt in w.get("innerLong", ())
+                val = t[eq + 1:] if eq >= 0 else None
+                if val is None and (is_inner or opt in w.get("long", ())):
+                    val = tokens[st["j"]] if st["j"] < len(tokens) else ""
+                    st["j"] += 1
+                if is_inner:
+                    st["inner"] = val if val is not None else ""
+                continue
+            for k in range(1, len(t)):
+                is_inner = bool(w.get("inner")) and t[k] in w["inner"]
+                if is_inner or t[k] in w["value"]:
+                    if k + 1 < len(t):
+                        val = t[k + 1:]
+                    else:
+                        val = tokens[st["j"]] if st["j"] < len(tokens) else ""
+                        st["j"] += 1
+                    if is_inner:
+                        st["inner"] = val
+                    break
+
+    if not w.get("noOpts"):
+        read_opts(bool(w.get("innerOnly")))
+    j = st["j"]
+    pos = w.get("positional")
+    if pos and st["inner"] is None and j < len(tokens) and (pos == "one" or re.match(r"^[0-9]", tokens[j])):
+        st["j"] += 1
+        if w.get("optsAfter"):
+            read_opts(False)
+    j, inner = st["j"], st["inner"]
+    if w.get("split") and inner is not None:
+        inner = " ".join([inner] + list(tokens[j:]))
+        j = len(tokens)
+    if w.get("rest") and inner is None and j < len(tokens):
+        inner = " ".join(tokens[j:])
+        j = len(tokens)
+    if w.get("innerOnly") or inner is not None:
+        j = len(tokens)
+    return (j, bool(w.get("privileged")), inner, bool(w.get("needsInner")) and inner is None,
+            bool(w.get("innerOnly")) and bool(w.get("privileged")))
+
+
+def _s_shell_command_operand(tokens, ci):
+    """Port of router.ts shellCommandOperand."""
+    k = ci + 1
+    while k < len(tokens) and re.match(r"^[-+].", tokens[k]) and tokens[k] != "--":
+        k += 2 if tokens[k] in ("-o", "+o", "-O", "+O") else 1
+    if k < len(tokens) and tokens[k] == "--":
+        k += 1
+    return tokens[k] if k < len(tokens) else None
+
+
+def _s_operand_indices(args, value_opts):
+    out, j = [], 0
+    while j < len(args):
+        if args[j] in value_opts:
+            j += 2
+            continue
+        if not args[j].startswith("-"):
+            out.append(j)
+        j += 1
+    return out
+
+
+_S_GIT_VALUE_OPTS = frozenset({"-c", "-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"})
+_S_PKG_VALUE_OPTS = frozenset({"--prefix", "-C", "--dir", "--cwd", "--workspace", "-w", "--filter", "--registry",
+                               "--userconfig", "--globalconfig", "--cache", "--loglevel", "--config", "--context", "-c",
+                               "-H", "--host", "--log-level", "--tlscacert", "--tlscert", "--tlskey", "--url",
+                               "--connection", "--root", "--runroot", "--storage-driver", "--directory", "--project",
+                               "--manifest-path", "-Z", "--otp", "-f", "--file", "-s", "--settings", "-pl",
+                               "--projects", "-b", "--build-file", "-p", "--project-dir"})
+_S_KUBE_VALUE_OPTS = frozenset({"--context", "--namespace", "-n", "--kubeconfig", "--cluster", "--user", "-s", "--server",
+                                "--token", "--as", "--as-group", "--request-timeout", "--certificate-authority",
+                                "--client-certificate", "--client-key", "--cache-dir", "-v", "--kube-context",
+                                "--registry-config", "--repository-config", "--repository-cache", "--kube-apiserver",
+                                "--kube-token", "--kube-as-user", "--kube-as-group", "--burst-limit"})
+_S_SSH_VALUE_FLAGS = "bceilmopBDEFIJLOQRSwW"
+_S_SSH_LOCAL_COMMAND = _lazy_re(r"^\s*(?:proxycommand|localcommand|knownhostscommand|remotecommand|permitlocalcommand)",
+                                re.I)
+_S_TAR_EXEC_OPT = _lazy_re(r"^--(?:to-command|use-compress-program|checkpoint-action|info-script|new-volume-script"
+                           r"|rsh-command|rmt-command)(?:=|$)")
 _S_RM_LONG_DANGEROUS = _lazy_re(r"^--(?:r|re|rec|recu|recur|recurs|recursi|recursiv|recursive|no-preserve-root)$")
 _S_GIT_EXEC_CONFIG = _lazy_re(r"^(?:alias\.|core\.(?:hookspath|fsmonitor|sshcommand|pager|editor|askpass|gitproxy|worktree)"
                                 r"|include\.|includeif\.|url\.|uploadpack\.|receivepack\.|protocol\.|credential\."
@@ -5085,36 +5255,12 @@ def _s_classify_tokens(tokens, depth):
     while i < len(tokens) and (tokens[i] == "$" or _S_ENV_ASSIGN.match(tokens[i])):
         i += 1
     privileged = False
+    escalates = False
+    appended = False
     while True:
-        if i >= len(tokens):
+        if i >= len(tokens) or not tokens[i]:
             break
         base = _s_exe_base(tokens[i]).lower()
-        if base in ("run", "execute", "please"):
-            i += 1
-            continue
-        if base in ("sudo", "doas"):
-            privileged = True
-            i += 1
-            while i < len(tokens) and tokens[i].startswith("-"):
-                f = tokens[i]
-                i += 1
-                if f in ("-u", "-g", "-h", "-p", "-C", "-r", "-t", "-T"):
-                    i += 1
-            continue
-        if base == "env":
-            i += 1
-            while i < len(tokens) and (tokens[i].startswith("-") or _S_ENV_ASSIGN.match(tokens[i])):
-                i += 1
-            continue
-        if base in ("timeout", "nice", "nohup", "command", "time", "stdbuf", "exec", "builtin", "busybox", "watch"):
-            i += 1
-            while i < len(tokens) and tokens[i].startswith("-"):
-                if tokens[i] in ("-n", "-k"):
-                    i += 1
-                i += 1
-            if base == "timeout" and i < len(tokens) and tokens[i][:1].isdigit():
-                i += 1
-            continue
         if base == "xargs":
             i += 1
             while i < len(tokens) and tokens[i].startswith("-"):
@@ -5127,35 +5273,82 @@ def _s_classify_tokens(tokens, depth):
                     i += 1
             # xargs appends stdin to the command: a sensitive command's
             # arguments are then invisible.
-            if i < len(tokens) and _s_exe_base(tokens[i]).lower() in _S_SENSITIVE_EXES:
+            if i < len(tokens) and tokens[i] and _s_exe_base(tokens[i]).lower() in _S_SENSITIVE_EXES:
                 push(SENTINEL_LABEL_UNCLASSIFIABLE)
+            appended = True
             continue
-        if base in ("sh", "bash", "zsh", "fish", "dash"):
-            try:
-                ci = tokens.index("-c", i + 1)
-            except ValueError:
-                ci = -1
-            inner = tokens[ci + 1] if ci >= 0 and ci + 1 < len(tokens) else None
+        if base in _S_SHELL_EXES:
+            ci = next((k for k in range(i + 1, len(tokens)) if _S_SHELL_C_FLAG.match(tokens[k])), -1)
+            inner = _s_shell_command_operand(tokens, ci) if ci >= 0 else None
             if inner:
                 for r in _s_classify_segments(inner, depth + 1):
                     push(r)
+                # Code the shell builds at run time is never seen here.
+                if "$" in inner or "`" in inner:
+                    push(SENTINEL_LABEL_UNCLASSIFIABLE)
                 if privileged:
                     push(SENTINEL_LABEL_PRIVILEGED)
                 return reasons
             break
         if base == "eval":
-            for r in _s_classify_segments(" ".join(tokens[i + 1:]), depth + 1):
+            rest = tokens[i + 1:]
+            for r in _s_classify_segments(" ".join(rest), depth + 1):
                 push(r)
+            if any("$" in t or "`" in t for t in rest):
+                push(SENTINEL_LABEL_UNCLASSIFIABLE)
             if privileged:
                 push(SENTINEL_LABEL_PRIVILEGED)
             return reasons
-        break
-    if privileged and i < len(tokens):
+        p = _s_peel_wrapper(tokens, i)
+        if p is None:
+            break
+        nxt, priv, inner, unclassifiable, esc = p
+        if priv:
+            privileged = True
+        if esc:
+            escalates = True
+        if unclassifiable:
+            push(SENTINEL_LABEL_UNCLASSIFIABLE)
+        if inner is not None:
+            for r in _s_classify_segments(inner, depth + 1):
+                push(r)
+            if "$" in inner or "`" in inner:
+                push(SENTINEL_LABEL_UNCLASSIFIABLE)
+            if privileged:
+                push(SENTINEL_LABEL_PRIVILEGED)
+            return reasons
+        i = nxt
+    if privileged and ((i < len(tokens) and tokens[i]) or escalates):
         push(SENTINEL_LABEL_PRIVILEGED)
     exe = _s_exe_base(tokens[i] if i < len(tokens) else "").lower()
     args = tokens[i + 1:]
     if not exe:
         return reasons
+    if appended and exe in _S_SENSITIVE_EXES:
+        push(SENTINEL_LABEL_UNCLASSIFIABLE)
+    # An executable without rules of its own may still run a sensitive one
+    # from its arguments: classify every such tail, apply the keyword rules.
+    if (exe not in _S_UNDERSTOOD_EXES and not exe.startswith("mkfs.") and not exe.endswith("deploy.sh")
+            and exe not in _S_NON_EXEC_EXES and exe not in _S_SAFE_READ_ONLY_CMDS):
+        hit = False
+        for j in range(i + 1, len(tokens)):
+            if _s_exe_base(tokens[j]).lower() not in _S_SENSITIVE_EXES:
+                continue
+            hit = True
+            for r in _s_classify_tokens(tokens[j:], depth + 1):
+                push(r)
+        if hit:
+            text = " ".join(tokens)
+            for rx, label in _S_OPAQUE_FALLBACK:
+                if rx.search(text):
+                    push(label)
+            if exe == "parallel":
+                push(SENTINEL_LABEL_UNCLASSIFIABLE)  # its ::: arguments complete the command
+        if exe == "parallel":
+            for a in args:
+                if re.search(r"[ \t\n\r\f\v]", a):
+                    for r in _s_classify_segments(a, depth + 1):
+                        push(r)
     for j, t in enumerate(tokens):
         if t in (">", ">>") and j + 1 < len(tokens) and _S_BLOCK_DEV.match(tokens[j + 1]):
             push(SENTINEL_LABEL_PRIVILEGED)
@@ -5178,10 +5371,12 @@ def _s_classify_tokens(tokens, depth):
             break
         j += 1
     if exe in ("git", "hub"):
-        sub = first_non_flag
+        # Global options that take a separate value (`git --git-dir .git push`).
+        sub_idx = (_s_operand_indices(args, _S_GIT_VALUE_OPTS) or [-1])[0]
+        sub = args[sub_idx] if sub_idx >= 0 else ""
         if "$" in sub or "`" in sub:
             push(SENTINEL_LABEL_UNCLASSIFIABLE)
-        sub_args = args[max(0, args.index(sub) if sub in args else -1) + 1:]
+        sub_args = args[sub_idx + 1:]
         for j, a in enumerate(args):
             if a == sub:
                 break
@@ -5200,6 +5395,8 @@ def _s_classify_tokens(tokens, depth):
             push(SENTINEL_LABEL_PUSH)
         elif sub in ("filter-branch", "filter-repo"):
             push(SENTINEL_LABEL_FORCE)
+        elif sub == "rm" and "--cached" not in sub_args:
+            push(SENTINEL_LABEL_REMOVAL)  # deletes the working-tree files
         elif sub == "checkout" and any(a in (".", "-f", "--force") for a in sub_args):
             push(SENTINEL_LABEL_DESTRUCTIVE_GIT)
         elif sub == "switch" and any(a in ("--discard-changes", "-f", "--force", "-C", "--force-create") for a in sub_args):
@@ -5260,18 +5457,64 @@ def _s_classify_tokens(tokens, depth):
                 push(SENTINEL_LABEL_PUBLICATION)
         return reasons
     if exe in ("npm", "pnpm", "yarn", "cargo", "poetry", "gem", "twine", "uv", "mvn", "gradle", "docker", "podman"):
-        words = [a for a in args if not a.startswith("-")]
-        verb = words[0] if words else ""
-        if verb in ("run", "run-script", "npm", "exec") and len(words) > 1:
-            verb = words[1]
-        if re.match(r"^(?:publish|push|deploy|upload|release)(?:$|[:-])", verb):
-            push(SENTINEL_LABEL_PUBLICATION)
+        # The verb read both ways: every non-flag word, and with the values of
+        # global options skipped (`npm --prefix . publish`); either one gates.
+        for idx in (_s_operand_indices(args, frozenset()), _s_operand_indices(args, _S_PKG_VALUE_OPTS)):
+            words = [args[k] for k in idx]
+            verb = words[0] if words else ""
+            if verb in ("run", "run-script", "npm", "exec") and len(words) > 1:
+                verb = words[1]
+            if re.match(r"^(?:publish|push|deploy|upload|release)(?:$|[:-])", verb):
+                push(SENTINEL_LABEL_PUBLICATION)
+            if exe in ("npm", "pnpm", "yarn") and words and words[0] in ("exec", "x", "dlx"):
+                for r in _s_classify_tokens(["npx"] + args[idx[0] + 1:], depth + 1):
+                    push(r)
         return reasons
     if exe in ("kubectl", "terraform", "tofu", "helm"):
-        verb = next((a for a in args if not a.startswith("-")), "")
-        if re.match(r"^(?:apply|create|delete|replace|patch|rollout|scale|edit|annotate|label|drain|cordon|destroy"
-                    r"|import|taint|install|upgrade|uninstall|rollback)$", verb):
-            push(SENTINEL_LABEL_PUBLICATION)
+        for idx in (_s_operand_indices(args, frozenset()), _s_operand_indices(args, _S_KUBE_VALUE_OPTS)):
+            verb = args[idx[0]] if idx else ""
+            if re.match(r"^(?:apply|create|delete|replace|patch|rollout|scale|edit|annotate|label|drain|cordon|destroy"
+                        r"|import|taint|install|upgrade|uninstall|rollback)$", verb):
+                push(SENTINEL_LABEL_PUBLICATION)
+        return reasons
+    if exe == "ssh":
+        # A command for the remote shell is never classifiable here; neither is
+        # a local command an -o option makes ssh run.
+        host, j = -1, 0
+        while j < len(args) and host < 0:
+            a = args[j]
+            if a == "--":
+                host = j + 1
+                break
+            if not a.startswith("-") or a == "-":
+                host = j
+                break
+            j += 1
+            for k in range(1, len(a)):
+                if a[k] in _S_SSH_VALUE_FLAGS:
+                    if k + 1 < len(a):
+                        val = a[k + 1:]
+                    else:
+                        val = args[j] if j < len(args) else ""
+                        j += 1
+                    if a[k] == "o" and _S_SSH_LOCAL_COMMAND.search(val):
+                        push(SENTINEL_LABEL_UNCLASSIFIABLE)
+                    break
+        if host >= 0 and host + 1 < len(args):
+            push(SENTINEL_LABEL_UNCLASSIFIABLE)
+            for r in _s_classify_segments(" ".join(args[host + 1:]), depth + 1):
+                push(r)
+        return reasons
+    if exe in ("unlink", "rimraf"):
+        if any(not a.startswith("-") for a in args):
+            push(SENTINEL_LABEL_REMOVAL)
+        return reasons
+    if exe == "tar":
+        if any((len(a) >= 5 and "--remove-files".startswith(a)) or (len(a) >= 10 and "--recursive-unlink".startswith(a))
+               for a in args):
+            push(SENTINEL_LABEL_REMOVAL)
+        if any(_S_TAR_EXEC_OPT.match(a) or a in ("-I", "-F") for a in args):
+            push(SENTINEL_LABEL_UNCLASSIFIABLE)
         return reasons
     if exe == "make":
         if any(re.match(r"^(release|deploy|publish|upload)(-|\b|$)", a) for a in args):
@@ -5308,8 +5551,32 @@ def _s_classify_tokens(tokens, depth):
     return reasons
 
 
+def sentinel_join_continuations(raw):
+    """Port of router.ts joinContinuations: backslash-newline continuations
+    joined as the shell reads them, or None when there is none."""
+    if "\\\n" not in raw:
+        return None
+    out, i = [], 0
+    while i < len(raw):
+        if raw[i] == "\\" and i + 1 < len(raw):
+            if raw[i + 1] != "\n":
+                out.append(raw[i:i + 2])
+            i += 2
+            continue
+        out.append(raw[i])
+        i += 1
+    joined = "".join(out)
+    return None if joined == raw else joined
+
+
 def sentinel_classify_command(raw):
-    return _s_classify_segments(str(raw or ""), 0)
+    s = str(raw or "")
+    reasons = _s_classify_segments(s, 0)
+    joined = sentinel_join_continuations(s)
+    if joined is not None:
+        for r in _s_classify_segments(joined, 0):
+            _s_push(reasons, r)
+    return reasons
 
 
 def sentinel_extract_eval_commands(code):
@@ -5373,18 +5640,21 @@ def _s_segment_opacity(tokens, reasons, depth):
         if _S_LOADER_ENV.match(tokens[i]):
             opaque = True
         i += 1
-    while i < len(tokens):
-        b = _s_exe_base(tokens[i]).lower()
-        if b in ("sudo", "doas", "env", "timeout", "nice", "nohup", "command", "time", "stdbuf",
-                 "run", "execute", "please", "$", "exec", "builtin"):
+    while True:
+        if i < len(tokens) and tokens[i] == "$":
             i += 1
-            while i < len(tokens) and (tokens[i].startswith("-") or _S_ENV_ASSIGN.match(tokens[i])
-                                       or re.match(r"^\d+[smhd]?$", tokens[i])):
-                if _S_LOADER_ENV.match(tokens[i]):
-                    opaque = True
-                i += 1
             continue
-        break
+        p = _s_peel_wrapper(tokens, i)
+        if p is None:
+            break
+        for k in range(i + 1, p[0]):
+            if _S_LOADER_ENV.match(tokens[k]):
+                opaque = True
+        # A command line the wrapper runs (su -c, env -S, flock -c...) is judged whole.
+        if p[2] is not None:
+            for r in sentinel_authorize_command(p[2], depth + 1):
+                _s_push(reasons, r)
+        i = p[0]
     exe = _s_exe_base(tokens[i] if i < len(tokens) else "").lower()
     args = tokens[i + 1:]
     if not exe:
@@ -5403,6 +5673,18 @@ def _s_segment_opacity(tokens, reasons, depth):
                     _s_push(reasons, r)
     if exe in ("source", "."):
         opaque = True
+    # Code read from a process substitution is built at run time.
+    if (exe in ("source", ".") or exe in _S_SHELLS) and any(a.startswith("<(") for a in args):
+        _s_push(reasons, SENTINEL_LABEL_UNCLASSIFIABLE)
+    if exe in _S_SHELLS:
+        ci = next((j for j, a in enumerate(args) if _S_SHELL_C_FLAG.match(a)), -1)
+        inner = _s_shell_command_operand(args, ci) if ci >= 0 else None
+        if inner:
+            for r in sentinel_authorize_command(inner, depth + 1):
+                _s_push(reasons, r)
+    if exe == "eval":
+        for r in sentinel_authorize_command(" ".join(args), depth + 1):
+            _s_push(reasons, r)
     if exe == "find":
         if "-delete" in args:
             _s_push(reasons, SENTINEL_LABEL_REMOVAL)
@@ -5413,6 +5695,8 @@ def _s_segment_opacity(tokens, reasons, depth):
                     if args[k] in (";", "\\;", "+"):
                         break
                     rest.append(args[k])
+                if rest and _s_exe_base(rest[0]).lower() in ("rm", "unlink", "rimraf"):
+                    _s_push(reasons, SENTINEL_LABEL_REMOVAL)
                 for r in sentinel_authorize_command(" ".join(rest), depth + 1):
                     _s_push(reasons, r)
                 opaque = True
@@ -5431,7 +5715,7 @@ def _s_segment_opacity(tokens, reasons, depth):
                 for r in sentinel_authorize_command(m.group(2), depth + 1):
                     _s_push(reasons, r)
             opaque = True
-    if exe in _S_SHELLS and "-c" not in args and any(not a.startswith("-") for a in args):
+    if exe in _S_SHELLS and not any(_S_SHELL_C_FLAG.match(a) for a in args) and any(not a.startswith("-") for a in args):
         opaque = True
     if exe in _S_SAFE_READ_ONLY_CMDS and _s_dangerous_ro_flag(exe, args):
         opaque = True
@@ -5439,7 +5723,7 @@ def _s_segment_opacity(tokens, reasons, depth):
 
 
 _S_RECURSIVE_DELETE_API = _lazy_re(
-    r"\bshutil\.rmtree\b|\brmtree\s*\(|\b(?:rm|rmdir)(?:Sync)?\s*\([^)]*recursive|\brimraf\b"
+    r"(?<![\w.$:>])unlink\b|\bshutil\.rmtree\b|\brmtree\s*\(|\b(?:rm|rmdir)(?:Sync)?\s*\([^)]*recursive|\brimraf\b"
     r"|\bremove_tree\b|\bFileUtils\.(?:rm_r|rm_rf|remove_dir|remove_entry)\b|\bDeno\.remove\s*\([^)]*recursive")
 _S_SPAWN_API = _lazy_re(
     r"\bos\.(?:system|popen|exec\w*|spawn\w*|posix_spawn\w*)\s*\(|\bsubprocess\b|\bpty\.spawn\b|\bchild_process\b"
@@ -5473,6 +5757,11 @@ def sentinel_authorize_command(raw, depth=0):
     reasons = list(sentinel_classify_command(s))
     if _s_self_grant(s):
         _s_push(reasons, SENTINEL_SELF_GRANT)
+    # Judged both as written and as the shell joins its continuation lines.
+    joined = sentinel_join_continuations(s)
+    if joined is not None:
+        for r in sentinel_authorize_command(joined, depth):
+            _s_push(reasons, r)
     if depth > 3:
         for rx, label in _S_OPAQUE_FALLBACK:
             if rx.search(s):
@@ -5552,13 +5841,51 @@ def sentinel_check(text, kind=None):
     return sentinel_staging_reasons(text, kind)
 
 
-def sentinel_consume_approval(sw, reasons, task_id=None):
+_S_DIGEST_RE = _lazy_re(r"^sha256:[0-9a-f]{64}$")
+_BLOCKED_COMMAND_MAX = 500
+
+
+def sentinel_normalize_command(command):
+    """A command as compared with the one a human approved: line endings made
+    \\n, runs of spaces and tabs collapsed. Mirrors router.ts
+    normalizeApprovedCommand."""
+    s = str(command or "").replace("\r\n", "\n").replace("\r", "\n")
+    s = re.sub(r"[ \t\f\v]+", " ", s)
+    s = re.sub(r" ?\n ?", "\n", s)
+    return s.strip(" \n")
+
+
+def sentinel_command_digest(command):
+    """sha256 of the normalized command (UTF-8, a lone surrogate as U+FFFD,
+    as Node encodes it). Mirrors drones.ts approvedCommandDigest."""
+    norm = sentinel_normalize_command(command)
+    data = norm.encode("utf-16", "surrogatepass").decode("utf-16", "replace").encode("utf-8")
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+def sentinel_approval_covers(task, command):
+    """A task blocked at the execution boundary records the command the human
+    is shown (blockedCommand, and its digest): its approval covers exactly
+    that command. A task approved before it ran has none: label match only."""
+    digest = task.get("blockedCommandDigest")
+    shown = task.get("blockedCommand")
+    if not digest and not shown:
+        return True
+    if command is None:
+        return False
+    if digest:
+        return sentinel_command_digest(command) == digest
+    return sentinel_normalize_command(command) == sentinel_normalize_command(shown)
+
+
+def sentinel_consume_approval(sw, reasons, task_id=None, command=None):
     """Spend one matching single-use human approval in the current wave.
     Mirrors drones.ts consumeMatchingApproval; a self-grant verdict can never
     be satisfied. When task_id is given (a drone executor knows which task it
     runs) only that task's approval can be spent, so one approved task never
-    unlocks another drone's command. Returns the task or None. Caller holds
-    the store lock."""
+    unlocks another drone's command. An approval given for a blocked command
+    is spent only on that command (sentinel_approval_covers). Returns the task
+    or None. Caller holds the store lock."""
     if not reasons or SENTINEL_SELF_GRANT in reasons:
         return None
     waves = sw.get("waves") or []
@@ -5571,7 +5898,7 @@ def sentinel_consume_approval(sw, reasons, task_id=None):
         if task_id is not None and t.get("id") != task_id:
             continue
         allowed = t.get("approvalReasons") or []
-        if all(r in allowed for r in reasons):
+        if all(r in allowed for r in reasons) and sentinel_approval_covers(t, command):
             t["approvedConsumed"] = True
             return t
     return None
@@ -5737,7 +6064,8 @@ def _reap_orphan_drone(t):
             except OSError:
                 return
         for _ in range(20):
-            if not _verified_same_process(ident):
+            # Verified above, so the group is still the drone's while it has members.
+            if not _verified_same_process(ident) and not _group_alive(ident["pid"]):
                 return
             time.sleep(0.05)
 
@@ -6080,6 +6408,18 @@ def _ledger_num(v, cast=int):
     if not math.isfinite(x) or x < 0:
         return cast(0)
     return cast(x)
+
+
+def _usage_figure(v):
+    """A reported token count that may close a reservation: a finite number
+    >= 0. (_ledger_num reads stored rows, where a bad figure counts as 0.)"""
+    if isinstance(v, bool):
+        return False
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(x) and x >= 0
 
 
 def _ledger_write(store, entry):
@@ -6942,6 +7282,8 @@ def queen_meter_commit(store, sid, task_id, rid, prompt=None, completion=None, c
     store = Path(store)
     if prompt is None and not released:
         return
+    if not released and not all(_usage_figure(v) for v in (prompt, completion)):
+        return  # a figure that is no count (negative, not finite): the reserve keeps its worst case
     try:
         with _SwarmLock(store):
             if released:
@@ -7389,6 +7731,10 @@ def _read_drone_result(path, native=False):
         out["usage"] = clean
     if isinstance(data.get("blocked"), list):
         out["blocked"] = [str(x)[:200] for x in data["blocked"][:10]]
+    if isinstance(data.get("blockedCommand"), str) and data["blockedCommand"]:
+        out["blockedCommand"] = data["blockedCommand"][:_BLOCKED_COMMAND_MAX + 1]
+        if isinstance(data.get("blockedCommandDigest"), str) and _S_DIGEST_RE.match(data["blockedCommandDigest"]):
+            out["blockedCommandDigest"] = data["blockedCommandDigest"]
     if data.get("haltKind") in ("tokens", "cost", "unmetered"):
         out["haltKind"] = data["haltKind"]
     return out
@@ -7407,8 +7753,17 @@ def _queen_record_result(sw, task, result, st):
         task["blocked"] = result["blocked"]
     if isinstance(result.get("blockedCommand"), str) and result["blockedCommand"]:
         # Shown to the human deciding the approval; the drone already
-        # scrubbed it. It is data, never re-executed from here.
-        task["blockedCommand"] = result["blockedCommand"][:500]
+        # scrubbed it. It is data, never re-executed from here. The approval
+        # then covers this command only: its digest is taken from the text
+        # shown when that is whole, else from the executor's digest of it.
+        shown = result["blockedCommand"]
+        task["blockedCommand"] = shown[:_BLOCKED_COMMAND_MAX]
+        whole = len(shown) < _BLOCKED_COMMAND_MAX and not shown.startswith("[blocked command withheld")
+        digest = sentinel_command_digest(shown) if whole else result.get("blockedCommandDigest")
+        if isinstance(digest, str) and _S_DIGEST_RE.match(digest):
+            task["blockedCommandDigest"] = digest
+        else:
+            task.pop("blockedCommandDigest", None)
     m = _meter_of(task)
     calls = _ledger_num(m.get("calls"))
     part = _unmetered_part(st, task, result)
@@ -7758,8 +8113,18 @@ def _queen_run_subprocess(sw, task, prompt_path, result_path=None, store=None, l
         cmd = template
         for k, v in subs.items():
             cmd = cmd.replace(k, shlex.quote(v))
-        return subprocess.Popen(cmd, shell=True, cwd=cwd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                start_new_session=True)
+        # Whichever sh the host has: a shell that does not exec its last
+        # command (dash) would die of the stop's SIGTERM at once and report
+        # its own signal, while the drone finishes, or lingers. With a trap
+        # the shell waits for the command it runs, starts nothing after it
+        # and exits with its status; the trap is not inherited by the drone.
+        proc = subprocess.Popen("trap exit TERM\n" + cmd, shell=True, cwd=cwd, env=env, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, start_new_session=True)
+        try:
+            proc.shell_wrapped = True
+        except AttributeError:  # a stand-in for Popen
+            pass
+        return proc
     if _queen_executor(sw, store) == "unimatrix":
         argv = [sys.executable, str(Path(__file__).resolve().parent.parent / "bin" / "unimatrix"), "drone",
                 "--prompt-file", prompt_path, "--role", str(task.get("role") or "builder"),
@@ -7799,9 +8164,56 @@ def _queen_run_subprocess(sw, task, prompt_path, result_path=None, store=None, l
     return proc
 
 
+def _group_alive(pgid):
+    """Is any process (zombies aside) left in process group `pgid`? A drone
+    runs in its own session, so its group is the drone and all it started."""
+    if not isinstance(pgid, int) or pgid <= 0:
+        return False
+    if not Path("/proc/self/stat").exists():
+        try:
+            os.killpg(pgid, 0)
+            return True
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+    for entry in os.scandir("/proc"):
+        if not entry.name.isdigit():
+            continue
+        try:
+            fields = Path(entry.path, "stat").read_text().rsplit(")", 1)[1].split()
+        except (OSError, IndexError):
+            continue
+        if len(fields) > 2 and fields[0] != "Z" and fields[2] == str(pgid):
+            return True
+    return False
+
+
+def _end_drone_group(proc, grace=5.0):
+    """The process that was started has exited; what it started may not have
+    (a shell that does not exec its last command leaves the real drone
+    behind when it is signalled). Wait up to `grace` for the group to empty,
+    then SIGKILL what is left. Only called once the leader is gone, so the
+    group is still the drone's: a pgid is not reused while it has members."""
+    pgid = getattr(proc, "pid", None)
+    deadline = time.monotonic() + grace
+    while _group_alive(pgid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    if _group_alive(pgid):
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except OSError:
+            pass
+        for _ in range(40):
+            if not _group_alive(pgid):
+                break
+            time.sleep(0.05)
+
+
 def _terminate_drone(proc, grace=5.0):
     """Stop a drone and everything it started: SIGTERM to its process group
-    (drones run in their own session), then SIGKILL after a grace period."""
+    (drones run in their own session), then SIGKILL after a grace period.
+    The whole group is the drone: its leader exiting is not enough."""
     def _signal(sig):
         try:
             os.killpg(proc.pid, sig)
@@ -7810,11 +8222,14 @@ def _terminate_drone(proc, grace=5.0):
                 proc.send_signal(sig)
             except OSError:
                 pass
+    deadline = time.monotonic() + grace
     _signal(signal.SIGTERM)
     try:
         proc.wait(timeout=grace)
     except subprocess.TimeoutExpired:
         _signal(signal.SIGKILL)
+        return
+    _end_drone_group(proc, max(0.0, deadline - time.monotonic()))
 
 
 def _queen_refresh_loop(stop_evt, interval, store, sid, task_id, proc=None, run_stop=None):
@@ -7897,8 +8312,12 @@ def _queen_execute(store, sid, task_id, prompt_text, timeout_s=None, run_stop=No
             timed_out = True
             _terminate_drone(proc)
             rc = proc.wait()
+        _end_drone_group(proc)  # its result is read only once the whole drone has ended
         stop_evt.set()
         refresher.join(timeout=2)
+        if getattr(proc, "shell_wrapped", False) and rc > 128 and rc - 128 in (signal.SIGTERM, signal.SIGKILL,
+                                                                                signal.SIGINT):
+            rc = 128 - rc  # the shell reports its command's signal as 128+N
         report = getattr(proc, "omp_report", None)
         result = report.result(rc) if report else _read_drone_result(result_path, getattr(proc, "native", False))
     finally:
@@ -7982,9 +8401,12 @@ def _queen_install_signal_handler():
             children = list(_queen_children)
         for p in children:
             try:
-                p.terminate()
+                os.killpg(p.pid, signal.SIGTERM)  # the drone's group, not only a shell around it
             except OSError:
-                pass
+                try:
+                    p.terminate()
+                except OSError:
+                    pass
     try:
         signal.signal(signal.SIGTERM, _handler)
     except (ValueError, OSError):
@@ -8139,15 +8561,104 @@ def _queen_require_audit(waves, goal, budget):
                          f"budget is {budget}. Reduce the plan or request a sufficient budget.")
 
 
+def _queen_obstacle(sw):
+    """Has the mission met a failure, a refusal or a question to the human?
+    Those stay his to clear: a new mission would start without them, and with
+    fresh limits. (Production's inline condition, factored out by the
+    security-transfer patches; includes ungranted repositories.)"""
+    return bool(sw.get("failures") or ungranted(sw)) or any(
+        t.get("status") in ("failed", "blocked") or t.get("requiresApproval") or t.get("held")
+        or t.get("rejected") or t.get("cancelRequested") or t.get("blocked") for _w, t in _all_tasks(sw))
+
+
 def _queen_may_replace(sw):
     """May the Queen plan anew where she stopped this mission herself? Only to
     correct a plan that had met no obstacle: a failure, a refusal or a question
     to the human stays his to clear. Once only, as a new mission starts with
     fresh limits."""
     own = sw.get("stoppedBy") == "queen" and sw.get("origin") in ("queen", "queen-drone")
-    return own and not sw.get("replaces") and not sw.get("failures") and not ungranted(sw) and not any(
-        t.get("status") in ("failed", "blocked") or t.get("requiresApproval") or t.get("held")
-        or t.get("rejected") or t.get("cancelRequested") or t.get("blocked") for _w, t in _all_tasks(sw))
+    return own and not sw.get("replaces") and not _queen_obstacle(sw)
+
+
+def _workspace(cwd):
+    """The one spelling of a workspace that missions are kept and compared
+    by: `ws/`, `ws/../ws` and a link to it are the same directory."""
+    return os.path.realpath(os.path.expanduser(str(cwd)))
+
+
+def _same_workspace(old_cwd, cwd):
+    """Does a stored mission's cwd (older records: any spelling) name `cwd`?"""
+    return isinstance(old_cwd, str) and bool(old_cwd) and "\0" not in old_cwd and _workspace(old_cwd) == _workspace(cwd)
+
+
+def _queen_unaudited(sw):
+    """Finished work of a mission whose independent reviewer has not run:
+    replacing the mission would leave the change unreviewed."""
+    reviewers = [t for _w, t in _all_tasks(sw) if t.get("role") in _QUEEN_REVIEW_ROLES]
+    out = []
+    for _w, t in _all_tasks(sw):
+        if t.get("role") in _QUEEN_REVIEW_ROLES or t.get("status") != "done":
+            continue
+        covering = [r for r in reviewers if not r.get("reviews") or t.get("id") in (r.get("reviews") or [])]
+        if not any(r.get("status") == "done" for r in covering):
+            out.append(str(t.get("id")))
+    return out
+
+
+def queen_hold(store, cwd, single=False, reading=False):
+    """(why the Queen may not start a mission in this workspace or None, the
+    mission of hers that a new one replaces). The Queen (a model) may start
+    new work, but never displace a mission a human stopped, one that halted,
+    one that waits for his decision, one a person deployed, one whose drones
+    are at work, or one whose finished work no auditor has reviewed yet.
+    `reading`: she only wants to read the workspace (Claude's plan or review
+    without a mission); then only a stop or halt that is not hers holds."""
+    replaces = None
+    cwd = _workspace(cwd)
+    for p in sorted(Path(store).glob("*.json")) if Path(store).is_dir() else []:
+        try:
+            old = json.loads(p.read_text())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(old, dict) or not _same_workspace(old.get("cwd"), cwd) \
+                or not (old.get("active") or old.get("halted")):
+            continue
+        reader = old.get("origin") == "queen-drone"  # one reading job; its own failure holds nothing
+        running = any(t.get("status") == "running" for _w, t in _all_tasks(old))
+        if old.get("stopRequested") or (old.get("halted") and not reader):
+            if not _queen_may_replace(old):
+                return f"mission {old.get('id')} in this workspace is stopped or halted; an operator must resume or " \
+                       "clear it before a new one", None
+            if reading:
+                continue
+            # Not only live ones: what a lost drone ran into is unknown.
+            if running:
+                return f"the drones of mission {old.get('id')} have not ended yet; deploy again in a few seconds", None
+            if not reader:
+                if single:
+                    return f"you stopped mission {old.get('id')}; deploy the one that replaces it first", None
+                unaudited = _queen_unaudited(old)
+                if unaudited:
+                    return f"mission {old.get('id')} finished {', '.join(unaudited)} and no auditor has reviewed it; " \
+                           "a new mission would leave that change unreviewed. Only an operator can resume or clear " \
+                           "it", None
+                replaces = old.get("id")
+        elif reading or not old.get("active") or single:
+            continue
+        elif (any(t.get("requiresApproval") for _w, t in _all_tasks(old)) if reader else _queen_obstacle(old)):
+            return f"mission {old.get('id')} in this workspace waits for the human's decision or has met a failure or " \
+                   "refusal; a new mission would displace it. Let it end, or tell the user what it needs: only an " \
+                   "operator can approve, resume or clear it", None
+        elif old.get("origin") not in ("queen", "queen-drone"):
+            return f"mission {old.get('id')} in this workspace was deployed by a person; a new mission would displace " \
+                   "it. Let it end, or tell the user: only a person can stop or replace it", None
+        elif running:
+            return f"the drones of mission {old.get('id')} are still at work; a new mission would displace it. Wait " \
+                   "for it (mission_wait), or stop it first", None
+        elif not reader and _queen_unaudited(old):
+            return f"mission {old.get('id')} finished {', '.join(_queen_unaudited(old))} and its auditor has not run " \
+                   "yet; a new mission would leave that change unreviewed. Let it end (mission_wait)", None
+    return None, replaces
 
 
 # ---- Python API (shared by the brain CLI, the standalone harness and its web UI)
@@ -8188,15 +8699,16 @@ def _grant_wait(sw):
 
 def queen_deploy(store, goal, cwd=None, plan=None, new=False, budget=None, concurrency=None,
                  failures=None, reserve=None, retries=None, max_cost_usd=None, max_tokens=None,
-                 origin="brain-cli", executor=None, sources=None, rehearsal=False, repositories=None):
+                 origin="brain-cli", executor=None, sources=None, rehearsal=False, repositories=None, session=None):
     """Create (or resume) a mission. Returns (exit_code, payload). Limits not
     given come from borg-settings.json, never from the caller's absence.
+    `session`: the conversation it was deployed from (Claude mode's scope).
     Origin "queen" is the Queen's own plan and always ends in a review;
     "queen-drone" is one reading job of hers, without one."""
     store = Path(store)
     single = origin == "queen-drone"
     st = borg_settings(store)
-    cwd = str(cwd or os.getcwd())
+    cwd = _workspace(cwd or os.getcwd())
     rehearsal = bool(rehearsal) or _offline()
     why = _store_exposed(store, cwd)
     if why:
@@ -8240,10 +8752,17 @@ def queen_deploy(store, goal, cwd=None, plan=None, new=False, budget=None, concu
             repositories = _repositories(repositories)
         except (ValueError, TypeError, OSError) as e:
             return 2, {"ok": False, "reason": str(e)}
-    if any(t.get("engine") for w in waves for t in w["tasks"]):
+    with_claude = any(t.get("engine") for w in waves for t in w["tasks"])
+    if with_claude:
         if not st["claudeMode"]:
             return 2, {"ok": False, "reason": "Claude mode is off, so no task can have engine \"claude\"; only a person "
                                               "can switch it on (`unimatrix claude on`, or the web settings)"}
+        if st.get("claudeSession") is not None and session != st["claudeSession"]:
+            return 2, {"ok": False, "reason": "Claude mode is on for one conversation only, and this mission is not "
+                                              "deployed from it; plan the tasks without engine \"claude\""}
+        if rehearsal:
+            return 2, {"ok": False, "reason": "a rehearsal sends nothing off this machine, and Claude runs at Anthropic; "
+                                              "plan the tasks without engine \"claude\""}
         if (executor or _queen_executor({}, store)) != "unimatrix" and not os.environ.get("BORG_DRONE_CMD"):
             return 2, {"ok": False, "reason": "only drones of the unimatrix executor can work with Claude"}
     if len(waves) > st["maxWaves"]:
@@ -8293,7 +8812,7 @@ def queen_deploy(store, goal, cwd=None, plan=None, new=False, budget=None, concu
                     old = json.loads(p.read_text())
                 except (OSError, ValueError):
                     continue
-                if isinstance(old, dict) and old.get("cwd") == cwd and old.get("active") and old.get("id") \
+                if isinstance(old, dict) and _same_workspace(old.get("cwd"), cwd) and old.get("active") and old.get("id") \
                         and old.get("origin") != "queen-drone":
                     if rehearsal != bool(old.get("rehearsal")):
                         return 2, {"ok": False, "reason": f"mission {old['id']} is active in this workspace and is "
@@ -8326,6 +8845,8 @@ def queen_deploy(store, goal, cwd=None, plan=None, new=False, budget=None, concu
             sw["lastCheckpoint"] = _grant_wait(sw)
         if rehearsal:
             sw["rehearsal"] = True
+        if with_claude and session:
+            sw["claudeSession"] = str(session)[:200]
         if origin == "queen" or single:
             # Too small a limit is a planning error: say so before spending.
             limits = [s["limit"] - s["used"] - s["held"] for s in _token_scopes(sw, store, st)]
@@ -8340,9 +8861,12 @@ def queen_deploy(store, goal, cwd=None, plan=None, new=False, budget=None, concu
                 old = json.loads(p.read_text())
             except (OSError, ValueError):
                 continue
-            if isinstance(old, dict) and old.get("id") and old["id"] != sw["id"] and old.get("cwd") == cwd and (old.get("active") or old.get("halted")):
+            if isinstance(old, dict) and old.get("id") and old["id"] != sw["id"] and _same_workspace(old.get("cwd"), cwd) \
+                    and (old.get("active") or old.get("halted")):
                 if origin == "queen" and old.get("active") and old.get("replaces"):
                     sw.setdefault("replaces", old["replaces"])  # still the same one correction
+                if any(t.get("status") == "running" for _w, t in _all_tasks(old)):
+                    old["stopRequested"] = True  # its owners end the drones in flight at their next heartbeat
                 old["active"] = False
                 old["halted"] = False
                 old.pop("stoppedBy", None)
@@ -8382,6 +8906,13 @@ def queen_dispatch(store, sid, agent="task", task_text="", timeout=None, run_sto
             gate = sentinel_staging_reasons(task_text, "subagent")
             task = next((t for t in wave.get("tasks") or []
                          if t.get("status") == "pending" and not t.get("held") and t.get("role") == role), None)
+            if (task is not None and task.get("requiresApproval") and (task_text or "").strip()
+                    and task_text.strip() != str(task.get("prompt") or task.get("title") or task["id"]).strip()):
+                # The human approved this task's own brief: a new one would
+                # carry that approval to work no one has seen.
+                return 3, {"ok": False, "refused": True,
+                           "reason": f"task {task['id']} was approved for its own brief; dispatch it without --task, "
+                                     "or plan the new work as a task of its own for a human to approve"}
             if task is None:
                 if gate:
                     return 3, {"ok": False, "refused": True,
@@ -8793,9 +9324,10 @@ def queen_reject(store, sid, task_id, reason="", actor="operator"):
         return 3, {"ok": False, "refused": True, "reason": str(e)}
 
 
-def queen_consume_approval(store, sid, reasons, task_id=None):
+def queen_consume_approval(store, sid, reasons, task_id=None, command=None):
     """Execution-boundary helper for drone executors: spend one matching
-    single-use approval (bound to task_id when given) under the store lock.
+    single-use approval (bound to task_id when given, and to the command a
+    human approved when the task recorded one) under the store lock.
     Fail closed."""
     store = Path(store)
     try:
@@ -8803,7 +9335,7 @@ def queen_consume_approval(store, sid, reasons, task_id=None):
             sw = _load_swarm(store, sid)
             if sw is None:
                 return None
-            t = sentinel_consume_approval(sw, list(reasons), task_id)
+            t = sentinel_consume_approval(sw, list(reasons), task_id, command)
             if t is not None:
                 _save_swarm(store, sw)
                 return t.get("id")
@@ -8831,7 +9363,7 @@ def queen_list(store, cwd=None):
             except (OSError, ValueError):
                 skipped += 1
     if cwd:
-        swarms = [s for s in swarms if s.get("cwd") == cwd]
+        swarms = [s for s in swarms if _same_workspace(s.get("cwd"), cwd)]
     return swarms, skipped
 
 
@@ -8954,6 +9486,14 @@ def _queen_command(a, store):
         rc, out = queen_cancel(store, a.id, a.task_id)
     elif a.sw_cmd == "stop":
         rc, out = queen_stop(store, a.id, a.reason or "stopped by operator")
+    elif a.sw_cmd in ("resume", "recover") and (a.sw_cmd == "resume" or a.run) \
+            and not (sys.stdin.isatty() and sys.stdout.isatty()):
+        # No weaker than approve: a resume lifts a person's stop (and with
+        # --reset-failures a breaker), and recover --run starts drones.
+        print(json.dumps({"ok": False, "refused": True,
+                          "reason": f"`brain swarm {a.sw_cmd}{' --run' if a.sw_cmd == 'recover' else ''}` is a human act: "
+                                    "run it in an interactive terminal, or use the web UI / OMP /drones recover"}))
+        return 3
     elif a.sw_cmd == "resume":
         rc, out = queen_resume(store, a.id, a.reset_failures)
     elif a.sw_cmd == "recover":
@@ -9022,7 +9562,7 @@ def _swarm_command(a):
         print(json.dumps(found, indent=2))
         return 0
     if getattr(a, "cwd", None):
-        swarms = [s for s in swarms if s.get("cwd") == a.cwd]
+        swarms = [s for s in swarms if _same_workspace(s.get("cwd"), a.cwd)]
     print(json.dumps({"store": str(store), "settings": settings, "effective": borg_settings(store),
                       "today": global_usage(store), "skipped": skipped,
                       "swarms": [_swarm_summary(s) for s in swarms]}, indent=2))

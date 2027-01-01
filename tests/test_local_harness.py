@@ -241,7 +241,7 @@ class _DroneBrain:
     def sentinel_authorize_command(self, command):
         return ["remote git push"]
 
-    def queen_consume_approval(self, store, swarm, reasons, task):
+    def queen_consume_approval(self, store, swarm, reasons, task, command=None):
         self.consumed.append(task)
         return task
 

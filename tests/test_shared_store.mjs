@@ -521,3 +521,238 @@ test('an agent write to index/borg-settings.json is refused however the path is 
     t.cleanup();
   }
 });
+
+test('/drones stop releases the session, holds the Queen in the store, and only a resume ends it', async () => {
+  const t = setupHarness();
+  try {
+    const ctx = t.makeCtx();
+    await t.commands.drones.handler('stop', ctx);
+    assert.match(t.notices.at(-1).msg, /nothing holds the Queen/);
+    await t.commands.drones.handler('deploy --concurrency 1 --budget 5 stop goal', ctx);
+    const before = t.disk();
+    await t.commands.drones.handler('stop', ctx);
+    const sw = t.disk();
+    assert.deepEqual([sw.active, sw.halted, sw.stopRequested, sw.haltKind, sw.routingReleased], [false, true, true, 'stopped', true]);
+    assert.match(t.notices.at(-1).msg, /Queen starts no mission/);
+    assert.equal(await t.spawn(ctx, 'st-1'), undefined); // default routing
+    // a stale copy of another session cannot reopen it
+    const stale = { ...before };
+    mergeMonotonicFacts(stale, sw);
+    assert.deepEqual([stale.active, stale.halted, stale.haltKind, stale.routingReleased], [false, true, 'stopped', true]);
+    await t.commands.drones.handler('stop', ctx);
+    assert.equal(t.disk().haltReason, sw.haltReason);
+    await t.commands.drones.handler('recover', ctx);
+    const back = t.disk();
+    assert.deepEqual([back.active, back.halted, back.stopRequested, back.routingReleased], [true, false, undefined, undefined]);
+    assert.equal((await t.spawn(ctx, 'st-2'))?.block, undefined);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test('/drones stop keeps a drone that is still at work contained until it has reported', async () => {
+  const t = setupHarness();
+  try {
+    const ctx = t.makeCtx();
+    const sub = { ...ctx, agent: { kind: 'sub' } };
+    await t.commands.drones.handler('deploy --concurrency 1 --budget 5 stop at work', ctx);
+    assert.equal((await t.spawn(ctx, 'aw-1'))?.block, undefined);
+    await t.commands.drones.handler('stop', ctx);
+    assert.match(t.notices.at(-1).msg, /1 drone\(s\) still at work/);
+    assert.deepEqual([t.disk().stopRequested, t.disk().routingReleased], [true, undefined]);
+    const push = { toolCallId: 'aw-push', toolName: 'bash', input: { command: 'git push' } };
+    assert.match((await t.emit('tool_call', push, sub))?.reason ?? '', /the operator stopped this mission/);
+    assert.equal((await t.spawn(ctx, 'aw-2'))?.block, true);
+    // another session has nothing at work and releases the mission: this one still has a drone
+    t.writeDisk({ ...t.disk(), routingReleased: true });
+    assert.equal((await t.spawn(ctx, 'aw-4'))?.block, true);
+    assert.equal((await t.emit('tool_call', { ...push, toolCallId: 'aw-push2' }, sub))?.block, true);
+    await t.emit('tool_execution_end', { toolCallId: 'aw-1', toolName: 'task', isError: false, result: { details: { results: [{ index: 0, status: 'completed', output: 'x' }] } } }, ctx);
+    const sw = t.disk();
+    assert.deepEqual([sw.active, sw.halted, sw.stopRequested, sw.haltKind, sw.routingReleased], [false, true, true, 'stopped', true]);
+    assert.notEqual(sw.waves[0].tasks[0].status, 'running');
+    assert.equal(await t.spawn(ctx, 'aw-3'), undefined);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test('no other mission takes the guard off a drone at work, and settling its task by hand does not either', async () => {
+  const t = setupHarness();
+  try {
+    const ctx = t.makeCtx();
+    const sub = { ...ctx, agent: { kind: 'sub' } };
+    const push = async (id) => (await t.emit('tool_call', { toolCallId: id, toolName: 'bash', input: { command: 'git push' } }, sub))?.block;
+    await t.commands.drones.handler('deploy --concurrency 1 --budget 5 guarded', ctx);
+    assert.equal((await t.spawn(ctx, 'gw-1'))?.block, undefined);
+    const { id, waves } = t.disk();
+    const other = { ...t.disk(), id: 'other', active: false, halted: true };
+    writeFileSync(join(t.swarmDir, 'other.json'), JSON.stringify(other));
+    const mission = () => JSON.parse(readFileSync(join(t.swarmDir, `${id}.json`), 'utf8'));
+    for (const stopped of [false, true]) {
+      if (stopped) {
+        await t.commands.drones.handler(`wave fail ${waves[0].tasks[0].id} given up`, ctx);
+        await t.commands.drones.handler('stop', ctx);
+        assert.match(t.notices.at(-1).msg, /1 drone\(s\) still at work/);
+      }
+      for (const cmd of ['plan next', 'deploy --new next', 'recover other']) {
+        await t.commands.drones.handler(cmd, ctx);
+        assert.match(t.notices.at(-1).msg, /refused: 1 drone\(s\)/, cmd);
+        assert.equal(await push(`gw-${stopped}-${cmd}`), true, cmd);
+      }
+      assert.deepEqual([mission().active, mission().routingReleased], [!stopped, undefined]);
+    }
+    await t.emit('tool_execution_end', { toolCallId: 'gw-1', toolName: 'task', isError: false, result: { details: { results: [{ index: 0, status: 'failed', output: 'x' }] } } }, ctx);
+    assert.deepEqual([mission().routingReleased, mission().failures], [true, 1]); // the failure counted once
+    await t.commands.drones.handler('deploy --new next', ctx);
+    assert.match(t.notices.at(-1).msg, /DEPLOYED/);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test('a mission that ends while a drone of it is at work keeps it guarded and can still be stopped', async () => {
+  const t = setupHarness();
+  try {
+    const ctx = t.makeCtx();
+    const push = { toolCallId: 'me-push', toolName: 'bash', input: { command: 'git push' } };
+    const sub = { ...ctx, agent: { kind: 'sub' } };
+    await t.commands.drones.handler('deploy --concurrency 1 --budget 5 ends early', ctx);
+    assert.equal((await t.spawn(ctx, 'me-1'))?.block, undefined);
+    while (t.disk().active) {
+      const { waves, currentWave } = t.disk();
+      for (const task of waves[currentWave - 1].tasks) await t.commands.drones.handler(`wave done ${task.id}`, ctx);
+      await t.commands.drones.handler('wave next', ctx);
+    }
+    assert.equal(t.disk().halted, false);
+    assert.equal((await t.emit('tool_call', push, sub))?.block, true);
+    assert.equal(await t.spawn(ctx, 'me-2'), undefined); // an ended mission routes nothing, its rules hold for every drone here
+    assert.equal((await t.emit('tool_call', push, sub))?.block, true);
+    await t.commands.drones.handler('stop', ctx);
+    assert.match(t.notices.at(-1).msg, /1 drone\(s\) still at work/);
+    const asked = { ...ctx, agent: { kind: 'sub', id: 'later' } }; // a halt answer is kept for a second per drone
+    assert.match((await t.emit('tool_call', push, asked))?.reason ?? '', /the operator stopped this mission/);
+    await t.emit('tool_execution_end', { toolCallId: 'me-1', toolName: 'task', isError: false, result: { details: { results: [{ index: 0, status: 'completed', output: 'x' }] } } }, ctx);
+    assert.equal(await t.spawn(ctx, 'me-3'), undefined);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test('moving in the session tree keeps the guard on drones at work; after /new it drains until the drone reports', async () => {
+  const t = setupHarness();
+  try {
+    const ctx = t.makeCtx();
+    const sub = (id) => ({ ...ctx, agent: { kind: 'sub', id } });
+    const push = { toolCallId: 'tr-push', toolName: 'bash', input: { command: 'git push' } };
+    await t.commands.drones.handler('deploy --concurrency 1 --budget 5 tree move', ctx);
+    assert.equal((await t.spawn(ctx, 'tr-1'))?.block, undefined);
+    await t.emit('tool_execution_end', { toolCallId: 'tr-1', toolName: 'task', isError: false, result: { details: { async: { state: 'running', jobId: 'job-tr' } } } }, ctx);
+    const elsewhere = { ...ctx, sessionManager: { ...ctx.sessionManager, getBranch: () => [], getSessionId: () => ctx.sessionManager.getSessionId() } };
+    await t.emit('session_before_tree', {}, ctx);
+    await t.emit('session_tree', {}, elsewhere); // to an entry before the deploy
+    assert.equal((await t.emit('tool_call', push, sub('a')))?.block, true);
+    await t.commands.drones.handler('deploy --new next', elsewhere);
+    assert.match(t.notices.at(-1).msg, /refused: 1 drone\(s\)/);
+    await t.commands.drones.handler('stop', elsewhere);
+    assert.match(t.notices.at(-1).msg, /1 drone\(s\) still at work/);
+    assert.match((await t.emit('tool_call', push, sub('b')))?.reason ?? '', /the operator stopped this mission/);
+    const fresh = { ...elsewhere, sessionManager: { ...elsewhere.sessionManager, getSessionId: () => 'after-new' } };
+    await t.emit('session_before_switch', { reason: 'new' }, elsewhere);
+    await t.emit('session_switch', { reason: 'new' }, fresh);
+    // /new is expected to cancel the job, but nothing here proves it did: a
+    // subagent may be that drone, so the stopped mission still holds it (B-7).
+    assert.match((await t.emit('tool_call', push, { ...fresh, agent: { kind: 'sub', id: 'c' } }))?.reason ?? '', /the operator stopped this mission/);
+    const left = t.disk();
+    assert.equal(left.stopRequested, true);
+    assert.equal(left.routingReleased, true);
+    assert.ok(left.waves.flatMap((w) => w.tasks).every((k) => k.status === 'pending'));
+    // Its report, seen in the new session, ends the draining guard.
+    await t.emit('tool_execution_end', { toolCallId: 'w-1', toolName: 'wait', isError: false, result: { details: { jobs: [{ jobId: 'job-tr', status: 'cancelled' }] } } }, fresh);
+    assert.equal(await t.emit('tool_call', push, { ...fresh, agent: { kind: 'sub', id: 'd' } }), undefined);
+    assert.ok(t.disk().waves.flatMap((w) => w.tasks).every((k) => k.status === 'pending'));
+  } finally {
+    t.cleanup();
+  }
+});
+
+test('/drones recover takes the mission as the store has it, not as this session left it', async () => {
+  const t = setupHarness();
+  try {
+    const ctx = t.makeCtx();
+    await t.commands.drones.handler('deploy --concurrency 1 --budget 5 stale recover', ctx);
+    await t.commands.drones.handler('stop', ctx);
+    const sw = t.disk();
+    sw.waves[0].tasks[0].status = 'done';
+    t.writeDisk({ ...sw, dispatchesUsed: 3, currentWave: 2 });
+    await t.commands.drones.handler('recover', ctx);
+    const back = t.disk();
+    assert.deepEqual([back.active, back.currentWave, back.dispatchesUsed, back.waves[0].tasks[0].status], [true, 2, 3, 'done']);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("the Queen's own stop survives an OMP write, and the operator's stop takes it over", async () => {
+  const t = setupHarness();
+  try {
+    const ctx = t.makeCtx();
+    await t.commands.drones.handler('deploy --concurrency 1 --budget 5 corrected by the Queen', ctx);
+    const queens = { ...t.disk(), origin: 'queen', active: false, halted: true, stopRequested: true, haltKind: 'stopped', stoppedBy: 'queen' };
+    const kept = hydrateSwarm(queens, t.cwd);
+    mergeMonotonicFacts(kept, queens);
+    assert.equal(kept.stoppedBy, 'queen');
+    // the operator stopped it meanwhile: a stale copy cannot give it back to her
+    mergeMonotonicFacts(kept, { ...queens, stoppedBy: undefined });
+    assert.equal(kept.stoppedBy, undefined);
+    t.writeDisk(queens);
+    await t.commands.drones.handler('stop', ctx);
+    assert.deepEqual([t.disk().stopRequested, t.disk().stoppedBy], [true, undefined]);
+    t.writeDisk(queens);
+    await t.commands.drones.handler('recover', ctx);
+    assert.deepEqual([t.disk().active, t.disk().stoppedBy], [true, undefined]);
+    t.writeDisk({ ...queens, dispatchesUsed: 5 });
+    await t.commands.drones.handler('recover', ctx);
+    assert.deepEqual([t.disk().active, t.disk().halted, t.disk().stoppedBy], [false, true, undefined]);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test('/drones stop takes the mission at work, not a reading job or an ended mission of this session', async () => {
+  for (const mine of [{ origin: 'queen-drone' }, { active: false, halted: true, haltKind: 'breaker' }]) {
+    const t = setupHarness();
+    try {
+      const ctx = t.makeCtx();
+      await t.commands.drones.handler('deploy --concurrency 1 --budget 5 own', ctx);
+      const own = t.disk();
+      t.writeDisk({ ...own, ...mine });
+      const file = join(t.swarmDir, 'queens.json');
+      writeFileSync(file, JSON.stringify({ ...own, id: 'queens', origin: 'queen' }));
+      await t.commands.drones.handler('stop', ctx);
+      const q = JSON.parse(readFileSync(file, 'utf8'));
+      assert.deepEqual([q.active, q.halted, q.stopRequested], [false, true, true]);
+    } finally {
+      t.cleanup();
+    }
+  }
+});
+
+test('/drones stop reaches a mission this session never saw, and a finished one stays finished', async () => {
+  const t = setupHarness();
+  try {
+    const ctx = t.makeCtx();
+    await t.commands.drones.handler('deploy --concurrency 1 --budget 5 other goal', ctx);
+    const own = t.disk();
+    t.writeDisk({ ...own, active: false });
+    await t.commands.drones.handler('stop', ctx);
+    assert.ok(!t.disk().halted && !t.disk().stopRequested);
+    writeFileSync(join(t.swarmDir, 'queens.json'), JSON.stringify({ ...own, id: 'queens', origin: 'queen', halted: true, active: false, haltKind: 'breaker', haltReason: 'three failures' }));
+    await t.commands.drones.handler('stop', ctx);
+    const q = JSON.parse(readFileSync(join(t.swarmDir, 'queens.json'), 'utf8'));
+    assert.deepEqual([q.halted, q.stopRequested, q.haltKind], [true, true, 'stopped']);
+    assert.match(q.haltReason, /before that: three failures/);
+  } finally {
+    t.cleanup();
+  }
+});

@@ -220,7 +220,8 @@ class MissionHub:
     def deploy(self, goal: str, waves: Optional[list] = None, *, budget=None, concurrency=None,
                max_cost_usd=None, origin="unimatrix", cwd: Optional[str] = None, new: bool = True,
                executor: Optional[str] = None, sources: Optional[list] = None,
-               repositories: Optional[list] = None) -> tuple[int, dict]:
+               repositories: Optional[list] = None, session: Optional[str] = None) -> tuple[int, dict]:
+        """`session`: the conversation it is deployed from, for Claude mode."""
         st = self.settings()
         if origin == "queen-drone" or _with_claude(waves):
             executor = "unimatrix"  # no other executor takes the shell away from a reading job, or can run Claude
@@ -237,7 +238,7 @@ class MissionHub:
             self.store, goal, cwd=str(cwd or self.workspace), plan=plan, new=new, budget=budget,
             concurrency=concurrency, max_cost_usd=max_cost_usd, origin=origin,
             executor=executor or os.environ.get("UNIMATRIX_DRONE_EXECUTOR") or None, sources=sources,
-            repositories=repositories)
+            repositories=repositories, session=session)
         if code == 0:
             self._emit(out.get("id"), {"type": "deployed"})
         return code, out
@@ -468,6 +469,12 @@ def register_mission_tools(registry: Any, hub: MissionHub, live: Optional[Any] =
     `live()`: the texts now in her prompt, to not repeat a report in it.
     `session_id`: her conversation, for Claude mode."""
 
+    def _here(mission_id: Any) -> bool:
+        """Her missions are this workspace's: another project's missions are
+        neither hers to read nor to stop."""
+        sw = hub.brain._load_swarm(hub.store, str(mission_id or "")) if mission_id else None
+        return bool(sw) and hub.brain._same_workspace(sw.get("cwd"), hub.workspace)
+
     def _report(text: Any, limit: int, shown: list) -> str:
         out = _reference(text, limit)
         return "(shown above in this conversation, unchanged)" if len(out) > 300 and any(
@@ -492,7 +499,7 @@ def register_mission_tools(registry: Any, hub: MissionHub, live: Optional[Any] =
         if _with_claude(waves) and not claude_enabled(hub.settings(), session_id):
             return {"error": "Claude mode is off in this conversation; plan the tasks without engine \"claude\""}
         code, out = hub.deploy(goal, waves, budget=budget, concurrency=concurrency, origin="queen",
-                               sources=sources, repositories=repositories)
+                               sources=sources, repositories=repositories, session=session_id)
         if code != 0:
             return {"error": out.get("reason") or "deploy refused"}
         if start:
@@ -531,14 +538,20 @@ def register_mission_tools(registry: Any, hub: MissionHub, live: Optional[Any] =
 
     def mission_status(mission_id: str = ""):
         if mission_id:
-            return _brief(hub.get(mission_id))
+            return _brief(hub.get(mission_id) if _here(mission_id) else None)
+        here = {m.get("id") for m in hub.brain.queen_list(hub.store, str(hub.workspace))[0]}
         return {"missions": [{k: m.get(k) for k in ("id", "state", "goal", "wave", "dispatches", "usage")}
-                             for m in hub.list(10)], "live_drones": hub.live_drones()}
+                             for m in hub.list(200) if m.get("id") in here][:10],
+                "live_drones": [d for d in hub.live_drones() if d.get("mission") in here]}
 
     def mission_wait(mission_id: str, seconds: int = 90):
+        if not _here(mission_id):
+            return {"error": "no such mission"}
         return _brief(hub.wait(mission_id, float(max(1, min(int(seconds), 300))), cancel))
 
     def mission_stop(mission_id: str, reason: str = "stopped by the Queen"):
+        if not _here(mission_id):
+            return {"error": "no such mission in this workspace"}
         code, out = hub.stop(mission_id, reason, by="queen")
         if code == 0:
             hub.wait(mission_id, 20, cancel)  # its drones end at their next heartbeat
@@ -564,6 +577,8 @@ def register_mission_tools(registry: Any, hub: MissionHub, live: Optional[Any] =
                     else f"cannot read {path}"}
 
     def mission_inspect(mission_id: str, task_id: str = ""):
+        if not _here(mission_id):
+            return {"error": "no such mission"}
         return inspect_mission(hub, mission_id, task_id)
 
     registry.register("mission_limits", "Dispatch, token, cost and time limits for a new mission, and what is left "

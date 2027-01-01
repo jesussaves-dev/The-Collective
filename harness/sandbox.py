@@ -12,7 +12,9 @@ namespace sandbox in which:
   (mission store, approvals, brain.db) are replaced by empty tmpfs mounts,
   so credentials, keyrings, SSH/gh/git credential helpers, the drone's
   own result/prompt files and the store are invisible;
-* a new PID namespace hides the Queen and other processes;
+* a new PID namespace hides the Queen and other processes, and a private
+  /dev (its own devpts instance) the operator's terminals and devices;
+  /sys is read-only and the command holds no capabilities;
 * the workspace's git directory is pinned in place (it cannot be renamed,
   removed or replaced) and its config, hooks, info, modules and worktree
   metadata are read-only, so a drone cannot plant config that runs code the
@@ -126,9 +128,10 @@ def unshare_argv(command: str, workspace: Path, hide: list[Path]) -> list[str]:
     """Two nested user namespaces. The outer one (root-mapped) builds the
     view: stage the workspace, remount every inherited mount read-only, hide
     paths under empty tmpfs, bind the workspace back read-write, and make the
-    workspace's git control files read-only. The command then runs in an
-    inner user + mount namespace, where every mount above is *locked*: it
-    cannot be unmounted or remounted to reveal what it hides."""
+    workspace's git control files read-only, and give it a private /dev. The
+    command then runs in an inner user + mount namespace, where every mount
+    above is *locked*: it cannot be unmounted or remounted to reveal what it
+    hides; and it holds no capability, so it cannot mount over the view."""
     q = shlex.quote
     stage = _staging_dir(workspace)
     if stage is None:
@@ -140,17 +143,31 @@ def unshare_argv(command: str, workspace: Path, hide: list[Path]) -> list[str]:
     to_hide = [h for h in to_hide if not any(a != h and _under(h, a) for a in to_hide)]
     inside = [h for h in hide if h.is_dir() and h != workspace and workspace in h.parents]
     inside = [h for h in inside if not any(a != h and _under(h, a) for a in inside)]
+    # Covered below anyway: a mount there that cannot be made read-only is never seen.
+    covered = "".join(f"|{q(str(h))}|{q(str(h))}/*" for h in to_hide)
     lines = [
         "set -e",
         f"mount -t tmpfs -o mode=0700 borg-stage {st}",
         f"mkdir {st}/ws",
         f"mount --bind {ws} {st}/ws",
-        # Read-only view of everything inherited (best effort per mount;
-        # pseudo filesystems and the staging tmpfs are left alone).
-        "awk '{print $5}' /proc/self/mountinfo | sort -u | while read -r mp; do",
-        f"  case \"$mp\" in {st}|{st}/*|/proc|/proc/*|/dev|/dev/*|/sys|/sys/*) continue;; esac",
-        "  mount -o remount,bind,ro \"$mp\" 2>/dev/null || true",
+        # Read-only view of everything inherited, /sys included. mountinfo
+        # writes a space, tab, newline or backslash in a path as \ooo; the
+        # remount needs the real path. A mount the command could reach that
+        # cannot be made read-only stops the sandbox: it never runs with a
+        # writable host mount. /proc is new (own PID namespace) and /dev is
+        # replaced below; the staging tmpfs is emptied before the command.
+        "set -f",
+        "mapfile -t borg_mi < /proc/self/mountinfo",
+        'for borg_line in "${borg_mi[@]}"; do',
+        "  borg_f=($borg_line)",
+        "  printf -v mp '%b' \"${borg_f[4]//\\\\/\\\\0}\"",
+        f"  case \"$mp\" in {st}|{st}/*|/proc|/proc/*|/dev|/dev/*{covered}) continue;; esac",
+        "  mount -o remount,bind,ro \"$mp\" 2>/dev/null && continue",
+        "  if [ -e \"$mp\" ] || [ -L \"$mp\" ]; then",
+        "    printf 'borg-sandbox: cannot make the host mount %q read-only; refusing to run\\n' \"$mp\" >&2; exit 125",
+        "  fi",
         "done",
+        "set +f",
     ]
     for h in sorted(to_hide, key=lambda x: len(x.parts)):
         lines.append(f"mount -t tmpfs -o mode=0755 borg-hide {q(str(h))}")
@@ -170,11 +187,36 @@ def unshare_argv(command: str, workspace: Path, hide: list[Path]) -> list[str]:
         lines.append(f"if [ -e {g} ] && [ ! -L {g} ]; then mount --bind {g} {g} && "
                      f"mount -o remount,bind,ro {g}; fi")
     lines.append(f"umount {st}/ws && rmdir {st}/ws")
+    # A private /dev, as bubblewrap's --dev gives: a few harmless devices and
+    # a new devpts instance. The host's /dev holds the operator's terminals
+    # (/dev/pts/N: a drone could forge text on their screen or read their
+    # keystrokes) and devices their login grants them.
+    lines += [
+        f"mkdir {st}/dev",
+        f"mount -t tmpfs -o mode=0755,nosuid borg-dev {st}/dev",
+        "for n in null zero full random urandom tty; do",
+        f"  touch {st}/dev/$n && mount --bind /dev/$n {st}/dev/$n",
+        "done",
+        f"mkdir {st}/dev/pts {st}/dev/shm && chmod 1777 {st}/dev/shm",
+        f"mount -t devpts -o newinstance,ptmxmode=0666,mode=0620 borg-devpts {st}/dev/pts",
+        f"ln -s pts/ptmx {st}/dev/ptmx && ln -s /proc/self/fd {st}/dev/fd",
+        f"ln -s /proc/self/fd/0 {st}/dev/stdin && ln -s /proc/self/fd/1 {st}/dev/stdout && "
+        f"ln -s /proc/self/fd/2 {st}/dev/stderr",
+        f"mount -n --move {st}/dev /dev",
+    ]
     lines.append(f"cd {ws}")
     unshare = system_tool("unshare") or "/usr/bin/unshare"
     envbin = system_tool("env") or "/usr/bin/env"
     bash = system_tool("bash") or "/bin/bash"
-    lines.append(f'exec {q(unshare)} --user --map-root-user --mount {q(envbin)} -u BORG_SANDBOX_CMD '
+    # The command keeps no capability (as under bubblewrap): otherwise, root of
+    # its own namespace, it could mount over the view it was given, e.g. the
+    # workspace over /tmp, where the scratch-cleanup exemption would then
+    # delete workspace files.
+    setpriv = system_tool("setpriv")
+    if not setpriv:
+        raise RuntimeError("no setpriv (util-linux) to drop the contained command's capabilities")
+    lines.append(f'exec {q(unshare)} --user --map-root-user --mount {q(setpriv)} --inh-caps=-all '
+                 f'--bounding-set=-all {q(envbin)} -u BORG_SANDBOX_CMD '
                  f'-u BORG_INNER_PATH PATH="$BORG_INNER_PATH" {q(bash)} -c "$BORG_SANDBOX_CMD"')
     script = "\n".join(lines)
     return [unshare, "--user", "--map-root-user", "--mount", "--pid", "--fork", "--kill-child",
@@ -238,6 +280,8 @@ def install_refusal(workspace: Path) -> Optional[str]:
         hp = Path(os.path.realpath(h))
         if workspace == hp or (h == "/run/user" and _under(workspace, hp)):
             return f"the drone workspace {workspace} is a shared system directory; give drones a project directory"
+    if _under(workspace, Path("/dev")):  # the sandbox gives the command a /dev of its own
+        return f"the drone workspace {workspace} is a shared system directory; give drones a project directory"
     return None
 
 

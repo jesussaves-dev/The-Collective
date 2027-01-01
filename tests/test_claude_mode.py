@@ -168,7 +168,8 @@ def test_the_program_gets_no_key_and_no_shell(env, monkeypatch):
     assert argv[argv.index("--tools") + 1] == "Read,Grep,Glob,Edit,Write"
     denied = argv[argv.index("--disallowedTools") + 1:]
     assert {"Read(**/.env)", "Edit(**/.git/**)", f"Read(/{env.work / 'private'}/**)"} <= set(denied)
-    assert not any(str(env.root) in d for d in denied)  # outside the workspace anyway
+    # Closed paths outside the workspace get rules too: the program can follow a link out (audit D-3).
+    assert {f"Read(/{env.root.resolve()})", f"Read(/{env.root.resolve()}/**)", "Read(**/.claude/**)"} <= set(denied)
     assert used == [{"model": "claude-test", "prompt": 1000, "cached": 900, "output": 50, "estimate": 0.25}]
 
 
@@ -210,10 +211,33 @@ def test_use_is_shown_apart_from_the_go_limits(env):
     assert (day["dispatches"], day["totalTokens"], day["costUsd"], day["queenCalls"]) == (0, 0, 0, 0)
 
 
+def _live_provider(tmp_path, monkeypatch):
+    """The synthetic provider on 127.0.0.2 over HTTPS: a drone model that is
+    not a rehearsal (localhost, 127.0.0.1 and ::1 make one, and a rehearsal
+    never starts Claude), still without leaving this machine."""
+    import shutil
+    import socket
+    if not shutil.which("openssl"):
+        pytest.skip("openssl is needed for a certificate of the synthetic provider")
+    try:
+        with socket.socket() as s:
+            s.bind(("127.0.0.2", 0))
+    except OSError:
+        pytest.skip("127.0.0.2 is not an address of this machine")
+    cert, key = tmp_path / "fake-cert.pem", tmp_path / "fake-key.pem"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=127.0.0.2",
+                    "-addext", "subjectAltName=IP:127.0.0.2", "-keyout", str(key), "-out", str(cert)],
+                   check=True, capture_output=True)
+    monkeypatch.setenv("SSL_CERT_FILE", str(cert))
+    for k in ("NO_PROXY", "no_proxy"):
+        monkeypatch.setenv(k, ",".join(x for x in (os.environ.get(k), "127.0.0.2") if x))
+    return FakeProvider(tls=("127.0.0.2", str(cert), str(key)))
+
+
 def _mission(env, monkeypatch, **act):
     env.on()
     env.act(output=PLAN, **act)
-    with FakeProvider() as fake:
+    with _live_provider(env.root.parent, monkeypatch) as fake:
         monkeypatch.setenv("UNIMATRIX_BASE_URL", fake.base_url)
         out = json.loads(_call(env.tools(), "claude_plan", task="greeting"))
         view = env.hub.wait(out["mission"], 120)
@@ -234,7 +258,7 @@ def test_plan_becomes_a_mission_claude_writes_a_drone_checks_an_auditor_reviews(
 def test_the_drone_does_the_work_when_the_plan_is_used_up_and_says_so(env, monkeypatch):
     env.on()
     env.act(limit={"status": "rejected"})
-    with FakeProvider() as fake:
+    with _live_provider(env.root.parent, monkeypatch) as fake:
         monkeypatch.setenv("UNIMATRIX_BASE_URL", fake.base_url)
         code, out = env.hub.deploy("greeting", PLAN["waves"], origin="queen")
         assert code == 0, out
