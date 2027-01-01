@@ -2114,9 +2114,22 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
    * Refusing a sibling its tools until the cancelled drone has reported is
    * safe; a cancelled drone that keeps working is not. */
   function droneTaskIds(ctx: unknown, ek: string): Set<string> {
+    return droneBinding(ctx, ek).ids;
+  }
+
+  /**
+   * `ids` as droneTaskIds. `positive`: the host names this subagent's slot
+   * itself, uniquely: by the tool call that spawned it (with its item index
+   * when given) or by its job id. A name is never positive (an agent type
+   * like "task" is shared, and a requested name is anyone's to choose), and
+   * neither is "the only drone there is": a stranger fits that too. Only a
+   * positive binding may spend an approval.
+   */
+  function droneBinding(ctx: unknown, ek: string): { ids: Set<string>; positive: boolean } {
     const c = rec(ctx);
     const a = rec(c.agent);
-    const parent = [c.parentToolCallId, a.parentToolCallId, c.toolCallId].find(v => typeof v === "string" && v) as string | undefined;
+    const explicitParent = [c.parentToolCallId, a.parentToolCallId].find(v => typeof v === "string" && v) as string | undefined;
+    const parent = explicitParent ?? ([c.toolCallId].find(v => typeof v === "string" && v) as string | undefined);
     const idxRaw = [c.itemIndex, a.itemIndex].find(v => typeof v === "number");
     const slots = [...inFlightFor(ek).values()].filter(s => s.waveTaskId);
     const ids = (list: InFlightDrone[]) => new Set(list.map(s => s.waveTaskId as string));
@@ -2126,12 +2139,14 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
       if (fits === null || hit.length < fits.length) fits = hit;
       return hit.length === 1;
     };
-    if (parent && narrow(slots.filter(s => s.parentToolCallId === parent && (idxRaw === undefined || s.itemIndex === idxRaw)))) return ids(fits ?? []);
+    if (parent && narrow(slots.filter(s => s.parentToolCallId === parent && (idxRaw === undefined || s.itemIndex === idxRaw)))) {
+      return { ids: ids(fits ?? []), positive: parent === explicitParent };
+    }
     const jobId = [c.jobId, a.jobId, a.id, c.sessionId].find(v => typeof v === "string" && v) as string | undefined;
-    if (jobId && narrow(slots.filter(s => s.jobId === jobId))) return ids(fits ?? []);
+    if (jobId && narrow(slots.filter(s => s.jobId === jobId))) return { ids: ids(fits ?? []), positive: true };
     const name = String(a.name ?? "");
-    if (name && narrow(slots.filter(s => s.requestedName === name || s.agent === name))) return ids(fits ?? []);
-    return ids(fits ?? slots);
+    if (name && narrow(slots.filter(s => s.requestedName === name || s.agent === name))) return { ids: ids(fits ?? []), positive: false };
+    return { ids: ids(fits ?? slots), positive: false };
   }
 
   function droneIdentity(ctx: unknown): string {
@@ -2352,9 +2367,14 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
               }
             } else {
               // A subagent in this process: only the approval of the one wave
-              // task it is bound to (its spawning tool call says which).
+              // task it is bound to, and only when the host names its slot
+              // (its spawning tool call or job id). "May be any of them"
+              // serves halts and cancels; it never spends an approval.
               const bound: [string, string][] = [];
-              for (const ek of enforcedSessions) for (const id of droneTaskIds(ctx, ek)) bound.push([ek, id]);
+              for (const ek of enforcedSessions) {
+                const b = droneBinding(ctx, ek);
+                if (b.positive) for (const id of b.ids) bound.push([ek, id]);
+              }
               const cached = bound.length === 1 ? swarms.get(bound[0][0]) : undefined;
               if (cached) {
                 const fresh = reloadSwarmFromDisk(bound[0][0], cached);

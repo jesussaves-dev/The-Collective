@@ -1,0 +1,63 @@
+// Regression tests for the second independent review of the OMP fixes
+// (R2-1 .. R2-4; PoCs of the reviewer adapted). Host tests: OMP is stubbed;
+// the events are the ones second-brain.ts and drones.ts listen to.
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { setupEnv, SANDBOX_BIN, SANDBOX_AVAILABLE } from './fixtures/borg_env.mjs';
+
+const disk = t => JSON.parse(readFileSync(join(t.swarmDir, readdirSync(t.swarmDir).find(n => n.endsWith('.json'))), 'utf8'));
+const task = (t, id) => disk(t).waves.flatMap(w => w.tasks).find(x => x.id === id);
+const contained = c => `${SANDBOX_BIN} -c '${c}'`;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+async function spawnDrone(t, ctx, tc, name, text) {
+  await t.emit('tool_call', { toolCallId: tc, toolName: 'task', input: { tasks: [{ agent: 'task', name, task: text }] } }, ctx);
+  return t.emit('before_subagent_spawn', { agent: 'task', patterns: ['antigravity-cli/gemini-4-hydrogen:medium'], parentToolCallId: tc, itemIndex: 0 }, ctx);
+}
+
+test('R2-1: a subagent the host does not name as the drone cannot spend the lone drone\'s approval', { skip: !SANDBOX_AVAILABLE }, async () => {
+  const t = setupEnv();
+  try {
+    const ctx = t.makeCtx();
+    await t.emit('session_start', {}, ctx);
+    await t.commands.drones.handler('deploy --concurrency 4 "anon probe"', ctx);
+    await t.commands.drones.handler('wave add task "rm -rf build" --files build', ctx); // w1-t3 gated
+    await t.commands.drones.handler('approve w1-t3', ctx);
+    assert.equal((await spawnDrone(t, ctx, 'tc-1', 'w1-t3', 'rm -rf build'))?.block, undefined);
+    // Another spawning tool call and another name: not that drone.
+    const stranger = t.makeCtx({ agent: { kind: 'subagent', name: 'someone-else' }, parentToolCallId: 'tc-unrelated', itemIndex: 0 });
+    const res = await t.emit('tool_call', { toolCallId: 'x1', toolName: 'bash', input: { command: contained('rm -rf build') } }, stranger);
+    assert.equal(res?.block, true, 'a stranger spends no approval');
+    assert.notEqual(task(t, 'w1-t3').approvedConsumed, true);
+    // Matching the shared agent type only ("task") is no identity either.
+    const sameType = t.makeCtx({ agent: { kind: 'subagent', name: 'task' } });
+    assert.equal((await t.emit('tool_call', { toolCallId: 'x2', toolName: 'bash', input: { command: contained('rm -rf build') } }, sameType))?.block, true);
+    assert.notEqual(task(t, 'w1-t3').approvedConsumed, true);
+    // The drone the host names by its spawning call spends it, once.
+    const drone = t.makeCtx({ agent: { kind: 'subagent', name: 'task' }, parentToolCallId: 'tc-1', itemIndex: 0 });
+    assert.equal(await t.emit('tool_call', { toolCallId: 'x3', toolName: 'bash', input: { command: contained('rm -rf build') } }, drone), undefined);
+    assert.equal(task(t, 'w1-t3').approvedConsumed, true);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test('R2-1: a drone named by its host job id spends its own approval', { skip: !SANDBOX_AVAILABLE }, async () => {
+  const t = setupEnv();
+  try {
+    const ctx = t.makeCtx();
+    await t.emit('session_start', {}, ctx);
+    await t.commands.drones.handler('deploy --concurrency 4 "job id probe"', ctx);
+    await t.commands.drones.handler('wave add task "rm -rf build" --files build', ctx); // w1-t3 gated
+    await t.commands.drones.handler('approve w1-t3', ctx);
+    assert.equal((await spawnDrone(t, ctx, 'tc-1', 'w1-t3', 'rm -rf build'))?.block, undefined);
+    await t.emit('tool_execution_end', { toolCallId: 'tc-1', toolName: 'task', isError: false, result: { details: { async: { state: 'running', jobId: 'job-1' } } } }, ctx);
+    const byJob = t.makeCtx({ agent: { kind: 'subagent', name: 'task', jobId: 'job-1' } });
+    assert.equal(await t.emit('tool_call', { toolCallId: 'x1', toolName: 'bash', input: { command: contained('rm -rf build') } }, byJob), undefined);
+    assert.equal(task(t, 'w1-t3').approvedConsumed, true);
+  } finally {
+    t.cleanup();
+  }
+});
