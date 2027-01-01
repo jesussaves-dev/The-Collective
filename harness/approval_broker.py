@@ -217,7 +217,125 @@ def _describe(payload):
     return f"{what}\nbound digest: {digest}\nThis ticket is single-use and expires in {TICKET_TTL_SECONDS} seconds."
 
 
-def main(stdin=None, stdout=None):
+ROOT_CONFIG = "/etc/collective/approval-broker.json"
+
+
+def _root_config():
+    """Root-owned broker configuration {key, ledger, consumedDir, requireApprovalBroker}.
+    Trusted only when the file and its parent are root-owned and not
+    group/world-writable; anything else is refused in production mode.
+    Returns {} when absent. Test mode (non-root) may skip it entirely."""
+    cfg = Path(ROOT_CONFIG)
+    if _test_mode():
+        return {}
+    try:
+        st = cfg.lstat()
+        pst = cfg.parent.lstat()
+    except OSError:
+        return {}
+    if st.st_uid != 0 or pst.st_uid != 0 or (st.st_mode & 0o022) or (pst.st_mode & 0o022):
+        raise BrokerRefused(f"root broker config {ROOT_CONFIG} is not root-owned/protected; refusing")
+    try:
+        raw = json.loads(cfg.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise BrokerRefused(f"root broker config {ROOT_CONFIG} is unreadable: {exc}") from exc
+    return raw if isinstance(raw, dict) else {}
+
+
+def _cfg_path(env_name, cfg, cfg_key):
+    # A present root config beats the environment: under sudo the env is
+    # stripped anyway, and if a misconfigured sudoers keeps BORG_* env the
+    # unprivileged caller must not redirect root paths. Test mode has no
+    # root config ({}), so env paths are used there.
+    if cfg.get(cfg_key):
+        return cfg[cfg_key]
+    return os.environ.get(env_name)
+
+
+def _check_ledger(path):
+    """Production mode: the ledger the broker trusts must be a root-owned
+    regular file in a root-owned, non-group/world-writable directory."""
+    if _test_mode():
+        return
+    p = Path(path)
+    try:
+        st = p.lstat()
+        pst = p.parent.lstat()
+    except OSError as exc:
+        raise BrokerRefused(f"ledger {p} is unavailable: {exc}") from exc
+    import stat as _stat
+    if (not _stat.S_ISREG(st.st_mode) or st.st_uid != 0 or pst.st_uid != 0
+            or (st.st_mode & 0o022) or (pst.st_mode & 0o022)):
+        raise BrokerRefused(f"ledger {p} must be root-owned and not group/world-writable")
+
+
+def _check_consumed_dir(path):
+    p = Path(path)
+    if _test_mode():
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+    try:
+        st = p.lstat()
+    except OSError as exc:
+        raise BrokerRefused(f"consumed-marker directory {p} is unavailable: {exc}") from exc
+    if st.st_uid != os.geteuid() or (st.st_mode & 0o077):
+        raise BrokerRefused(f"consumed-marker directory {p} must be owned by the broker's user with mode 0700")
+    return p
+
+
+def consume_ticket(payload, cfg):
+    """Atomically spend one issued ticket. The marker file (O_CREAT|O_EXCL
+    in the broker-owned consumed directory, keyed by the ledger entry's
+    nonce) is the single-use record: operator-writable state cannot
+    restore, replay or extend it, and expiry is checked here against the
+    broker's own ledger entry. Creating the marker is the commit point:
+    an interruption after it still counts as consumed (fail closed)."""
+    sha = str(payload.get("sha") or "")
+    if not sha:
+        raise BrokerRefused("consume: no ticket sha")
+    ledger = _cfg_path("BORG_APPROVAL_LEDGER", cfg, "ledger")
+    consumed_dir = _cfg_path("BORG_APPROVAL_CONSUMED_DIR", cfg, "consumedDir")
+    if not ledger:
+        raise BrokerRefused("consume: no ledger path (BORG_APPROVAL_LEDGER/root config)")
+    if not consumed_dir:
+        raise BrokerRefused("consume: no consumed-marker directory (BORG_APPROVAL_CONSUMED_DIR/root config)")
+    _check_ledger(ledger)
+    _check_consumed_dir(consumed_dir)
+    entry = None
+    for line in Path(ledger).read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            cand = json.loads(line)
+        except ValueError:
+            continue
+        if cand.get("ticketSha256") == sha:
+            entry = cand
+            break
+    if entry is None:
+        raise BrokerRefused("consume: ticket is not in the broker ledger")
+    for field in ("action", "swarm", "task", "digest"):
+        want = payload.get(field) or None
+        have = entry.get(field) or None
+        if have != want:
+            raise BrokerRefused(f"consume: ticket binding mismatch on {field}")
+    if int(entry.get("exp") or 0) < int(time.time()):
+        raise BrokerRefused("consume: ticket expired")
+    nonce = str(entry.get("nonce") or "")
+    if not nonce or not all(c.isalnum() or c in "-_" for c in nonce):
+        raise BrokerRefused("consume: ledger entry has no usable nonce")
+    marker = Path(consumed_dir) / nonce
+    try:
+        fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        raise BrokerRefused("consume: ticket already consumed") from None
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps({"ticketSha256": sha, "consumedAt": datetime.now(timezone.utc).isoformat()},
+                            sort_keys=True) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    return {"ok": True}
+
+
+def main(stdin=None, stdout=None, argv=None):
     stdin = stdin or sys.stdin
     stdout = stdout or sys.stdout
     test_stdin = _test_mode()
@@ -232,13 +350,14 @@ def main(stdin=None, stdout=None):
             raise BrokerRefused(f"request is not JSON: {exc}") from exc
         if payload.get("action") not in ACTIONS:
             raise BrokerRefused(f"unknown action {payload.get('action')!r} (want one of {', '.join(ACTIONS)})")
-        # The ledger path comes only from the broker's own environment
-        # (root-owned configuration under sudo): a caller-supplied path
-        # would let the unprivileged requester redirect root appends.
-        ledger = os.environ.get("BORG_APPROVAL_LEDGER")
+        # The ledger/key paths come only from the broker's own environment
+        # or the root-owned config: a caller-supplied path would let the
+        # unprivileged requester redirect root appends.
+        cfg = _root_config()
+        ledger = _cfg_path("BORG_APPROVAL_LEDGER", cfg, "ledger")
         if not ledger:
-            raise BrokerRefused("no ledger path (BORG_APPROVAL_LEDGER is not set for the broker)")
-        key_path = os.environ.get("BORG_APPROVAL_KEY")
+            raise BrokerRefused("no ledger path (BORG_APPROVAL_LEDGER/root config)")
+        key_path = _cfg_path("BORG_APPROVAL_KEY", cfg, "key")
         if not key_path:
             raise BrokerRefused("BORG_APPROVAL_KEY is not set")
         key = load_key(key_path)
@@ -272,5 +391,32 @@ def main(stdin=None, stdout=None):
         return 3
 
 
+def consume_main(stdin=None, stdout=None):
+    """`approval_broker.py consume`: spend one issued ticket atomically.
+    No prompt, no passphrase: consumption is not approval, and the caller
+    (unprivileged boundary) can only burn tickets, never mint them."""
+    stdin = stdin or sys.stdin
+    stdout = stdout or sys.stdout
+    try:
+        _refuse_test_hooks_at_root()
+        cfg = _root_config()
+        first = stdin.readline()
+        if not first.strip():
+            raise BrokerRefused("no request on stdin")
+        try:
+            payload = json.loads(first)
+        except ValueError as exc:
+            raise BrokerRefused(f"request is not JSON: {exc}") from exc
+        result = consume_ticket(payload, cfg)
+        print(json.dumps(result, sort_keys=True), file=stdout)
+        return 0
+    except BrokerRefused as exc:
+        print(f"approval broker refused: {exc}", file=sys.stderr)
+        return 3
+    except OSError as exc:
+        print(f"approval broker refused: {exc}", file=sys.stderr)
+        return 3
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(consume_main() if len(sys.argv) > 1 and sys.argv[1] == "consume" else main())

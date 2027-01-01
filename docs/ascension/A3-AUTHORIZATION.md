@@ -135,27 +135,68 @@ regression. Confirm at review:
    a loopback base URL now marks a rehearsal, in which Claude mode is
    refused (a rehearsal must never spend the operator's Claude plan).
 
+## Broker-owned consumption (single-use at the trust boundary)
+
+Spending is authoritative in the broker, not in operator-writable
+state. At the execution boundary (`queen_consume_approval` /
+`consumeMatchingApproval`), when broker mode is on, the boundary must
+also call `approval_broker.py consume` with
+`{sha, action, swarm, task, digest}`. The broker re-verifies the
+binding and expiry against its own ledger entry, then atomically
+creates a marker file (`O_CREAT|O_EXCL`, 0600) in the broker-owned
+consumed directory (`/var/lib/borg/approval-consumed`, root 0700),
+keyed by the ledger nonce. Marker creation is the commit point: a
+second submission, a store rollback (`approvedConsumed` reset), or
+truncation of the local spent ledger (retained as a secondary,
+approve-time record) cannot un-consume; an interruption after marker
+creation counts as consumed (fail closed); an expired entry is refused
+and can never become valid. The unprivileged caller can only burn
+tickets, never mint them. Concurrent submissions are serialized by
+`O_EXCL` (exactly one wins). Covered in
+`tests/test_approval_broker.py`: repeated submission, cross-task,
+expired, truncation+rollback, 8-way concurrency, pre-created marker.
+
+One-shot gates with no later execution boundary (`resume`,
+`recover --run`, `claude-on`) spend at the broker during verification
+(`spend_at_broker=True`), so truncating the local spent ledger cannot
+replay them either. Accepted tradeoff: `consume` needs no passphrase,
+so any local user who can invoke the sudoers-scoped broker can burn
+(but never mint) a ticket — availability only, bounded by re-approval.
+
+Enforcement precedence is env pin > trusted root-owned config
+(`/etc/collective/approval-broker.json`, readable only when file and
+parent are root-owned and not group/world-writable; an untrusted or
+corrupt existing root config fails closed) > operator settings
+(enable-only: `borg-settings.json` can turn the broker on, never off
+against a root/env requirement).
+
 ## Qualification status and live-install requirements
 
 Tested here (simulated): broker subprocess issue/refusal paths,
-forged/expired/wrong-binding/spent ticket rejection, `queen_approve`
-and `claude_set` ticket enforcement, digest parity Python↔TS.
+forged/expired/wrong-binding/spent ticket rejection, broker-owned
+consumption (above), `queen_approve` and `claude_set` ticket
+enforcement, digest parity Python↔TS.
 `tests/test_approval_broker.py` is labelled simulated: it uses a temp
 key, `BORG_APPROVAL_PASSPHRASE_HASH`, and stdin prompts.
 
-Before claiming live qualification, an operator must install and prove:
+Before claiming live qualification, an operator must install and prove
+the procedure in `docs/ascension/LIVE-QUALIFICATION-PLAN.md`
+(reversible install + rollback + live test matrix + token-bounded
+provider workload; not yet performed):
 
-1. root-owned broker key (0600) and append-only ledger outside the
-   swarm store (root-owned parent dir, ledger readable by the
-   operator uid at 0644 so `brain.py`/OMP can verify membership),
-   sudoers-scoped entry for the broker only, approver passphrase in
+1. root-owned broker key (0600), append-only ledger and consumed-marker
+   directory outside the swarm store, sudoers-scoped broker entry
+   (issue and consume forms, no wildcards), approver passphrase in
    `/etc/shadow`;
-2. `requireApprovalBroker: true` in `borg-settings.json` (or the env
-   override) with `BORG_APPROVAL_BROKER_CMD`/`BORG_APPROVAL_LEDGER`
-   pointing at the scoped entry, on a real terminal (Artix/OpenRC host);
-3. one live approve/resume/claude-on flow through the broker, plus a
-   forged-ticket refusal, on that host.
+2. `requireApprovalBroker: true` in the root config (with the env pin
+   as belt-and-braces) and `BORG_APPROVAL_BROKER_CMD` pointing at the
+   scoped entry, on a real terminal (Artix/OpenRC host);
+3. one live approve/resume/claude-on flow through the broker, a
+   forged-ticket refusal, and a replay-after-rollback refusal, on
+   that host.
 
-Until then: same-uid forgery is closed by construction and by
-simulated tests; the TTY-only path remains available by default and is
-documented as the weaker mode it is.
+Until then: same-uid forgery and replay are closed by construction
+and by simulated tests; the TTY-only path remains available by
+default and is documented as the weaker mode it is. The five reversed
+test expectations are itemized in
+`docs/ascension/TEST-EXPECTATIONS-REVIEW.md`.

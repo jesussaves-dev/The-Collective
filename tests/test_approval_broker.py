@@ -53,6 +53,8 @@ def broker_env(tmp_path, monkeypatch):
     monkeypatch.setenv("BORG_APPROVAL_PASSPHRASE_HASH", pw_hash)
     monkeypatch.setenv("BORG_APPROVAL_TEST_STDIN", "1")
     monkeypatch.setenv("BORG_APPROVAL_LEDGER", str(ledger))
+    monkeypatch.setenv("BORG_APPROVAL_CONSUMED_DIR", str(tmp_path / "consumed"))
+    monkeypatch.setenv("BORG_APPROVAL_BROKER_CMD", f"{sys.executable} {BROKER}")
     monkeypatch.setenv("BORG_REQUIRE_APPROVAL_BROKER", "1")
     # Simulated ledger: tmp files cannot be root-owned, and production
     # code has no env switch for this (the caller controls its env).
@@ -266,3 +268,133 @@ def test_cli_ticket_from_broker_command(broker_env, monkeypatch):
     # payload pipe, which carries only the payload, so it must refuse
     # (fail-closed) rather than issue.
     assert ticket is None and problem, (ticket, problem)
+
+
+# -- broker-owned consumption (root boundary single-use) -------------------
+
+LABEL_REASON = "destructive file/disk removal"
+LABEL_DIGEST = "label:" + LABEL_REASON
+
+
+def _approved_task(broker_env, nonce="c0ffee00c0ffee00c0ffee01"):
+    store = broker_env["store"]
+    sw = {"id": "m1", "currentWave": 1, "waves": [{"tasks": [
+        {"id": "t1", "role": "builder", "title": "rm", "status": "pending",
+         "requiresApproval": True, "approvalReasons": [LABEL_REASON]}]}]}
+    (store / "m1.json").write_text(json.dumps(sw))
+    ticket = ticket_from(issue(broker_env, digest=LABEL_DIGEST, nonce=nonce))
+    rc, out = B.queen_approve(store, "m1", "t1", actor="operator", pre_run=True, ticket=ticket)
+    assert rc == 0, out
+    return ticket
+
+
+def _consume_payload(ticket):
+    return {"sha": hashlib.sha256(json.dumps(ticket, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
+            "action": "approve", "swarm": "m1", "task": "t1", "digest": LABEL_DIGEST}
+
+
+def _broker_consume(payload, env_extra=None):
+    run_env = dict(os.environ)
+    if env_extra:
+        run_env.update(env_extra)
+    return subprocess.run([sys.executable, str(BROKER), "consume"],
+                          input=json.dumps(payload) + "\n", capture_output=True, text=True,
+                          env=run_env, timeout=30)
+
+
+def test_boundary_consume_spends_the_marker_and_refuses_replay(broker_env):
+    store = broker_env["store"]
+    ticket = _approved_task(broker_env)
+    assert B.queen_consume_approval(store, "m1", [LABEL_REASON], "t1") == "t1"
+    markers = list((broker_env["tmp"] / "consumed").glob("*"))
+    assert [m.name for m in markers] == [ticket["nonce"]]
+    # Store rollback: reset the consumed flag; the broker marker refuses.
+    sw = json.loads((store / "m1.json").read_text())
+    sw["waves"][0]["tasks"][0]["approvedConsumed"] = False
+    (store / "m1.json").write_text(json.dumps(sw))
+    assert B.queen_consume_approval(store, "m1", [LABEL_REASON], "t1") is None
+
+
+def test_spent_ledger_truncation_and_store_rollback_cannot_unconsume(broker_env):
+    store = broker_env["store"]
+    _approved_task(broker_env, nonce="c0ffee00c0ffee00c0ffee02")
+    snapshot = (store / "m1.json").read_text()
+    assert B.queen_consume_approval(store, "m1", [LABEL_REASON], "t1") == "t1"
+    # Attacker controls the operator-writable store: truncate the local
+    # spent ledger and roll the swarm file back to pre-consume state.
+    spent = B._approval_spent_path(store)
+    if spent.exists():
+        spent.write_text("")
+    (store / "m1.json").write_text(snapshot)
+    assert B.queen_consume_approval(store, "m1", [LABEL_REASON], "t1") is None
+
+
+def test_repeated_broker_consume_submission_is_refused(broker_env):
+    ticket = _approved_task(broker_env, nonce="c0ffee00c0ffee00c0ffee03")
+    payload = _consume_payload(ticket)
+    first = _broker_consume(payload)
+    assert first.returncode == 0 and json.loads(first.stdout)["ok"] is True, first.stderr
+    second = _broker_consume(payload)
+    assert second.returncode == 3 and "already consumed" in second.stderr, second.stderr
+
+
+def test_cross_task_broker_consume_is_refused(broker_env):
+    ticket = _approved_task(broker_env, nonce="c0ffee00c0ffee00c0ffee04")
+    payload = _consume_payload(ticket) | {"task": "t2"}
+    ran = _broker_consume(payload)
+    assert ran.returncode == 3 and "binding mismatch" in ran.stderr, ran.stderr
+
+
+def test_expired_ticket_can_never_consume(broker_env):
+    store = broker_env["store"]
+    ticket = _approved_task(broker_env, nonce="c0ffee00c0ffee00c0ffee05")
+    entries = [json.loads(line) for line in broker_env["ledger"].read_text().splitlines()]
+    for entry in entries:
+        if entry.get("ticketSha256") == _consume_payload(ticket)["sha"]:
+            entry["exp"] = int(time.time()) - 5
+    broker_env["ledger"].write_text("".join(json.dumps(e) + "\n" for e in entries))
+    payload = _consume_payload(ticket)
+    ran = _broker_consume(payload)
+    assert ran.returncode == 3 and "expired" in ran.stderr, ran.stderr
+    assert B.queen_consume_approval(store, "m1", [LABEL_REASON], "t1") is None
+
+
+def test_concurrent_broker_consume_is_atomic(broker_env):
+    ticket = _approved_task(broker_env, nonce="c0ffee00c0ffee00c0ffee06")
+    payload = _consume_payload(ticket)
+    procs = [subprocess.Popen([sys.executable, str(BROKER), "consume"], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                              env=dict(os.environ))
+             for _ in range(8)]
+    results = []
+    for proc in procs:
+        out, err = proc.communicate(json.dumps(payload) + "\n", timeout=60)
+        results.append(proc.returncode)
+    assert results.count(0) == 1, results
+    assert results.count(3) == 7, results
+
+
+def test_resume_ticket_cannot_replay_after_spent_truncation(broker_env):
+    store = broker_env["store"]
+    sw = {"id": "m1", "active": False, "halted": True, "failures": 9, "maxFailures": 4,
+          "currentWave": 1, "waves": [{"tasks": []}]}
+    (store / "m1.json").write_text(json.dumps(sw))
+    ticket = ticket_from(issue(broker_env, action="resume", task="", digest="reset-failures:1",
+                               nonce="c0ffee00c0ffee00c0ffee08"))
+    rc, out = B.queen_resume(store, "m1", reset_failures=True, ticket=ticket)
+    assert rc == 0, out
+    spent = B._approval_spent_path(store)
+    if spent.exists():
+        spent.write_text("")
+    rc, out = B.queen_resume(store, "m1", reset_failures=True, ticket=ticket)
+    assert rc == 3 and "broker" in out["reason"], out
+
+
+def test_precreated_marker_from_interruption_counts_as_consumed(broker_env):
+    ticket = _approved_task(broker_env, nonce="c0ffee00c0ffee00c0ffee07")
+    consumed = broker_env["tmp"] / "consumed"
+    consumed.mkdir(parents=True, exist_ok=True)
+    (consumed / ticket["nonce"]).write_text("")  # interrupted right after create
+    ran = _broker_consume(_consume_payload(ticket))
+    assert ran.returncode == 3 and "already consumed" in ran.stderr, ran.stderr
+    assert B.queen_consume_approval(broker_env["store"], "m1", [LABEL_REASON], "t1") is None

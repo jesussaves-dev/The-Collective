@@ -7158,15 +7158,53 @@ def sentinel_consume_approval(sw, reasons, task_id=None, command=None):
 # a pty or edit the store directly. Verification here: the ticket must be
 # present in the broker's append-only ledger (nonce + sha256 of the whole
 # ticket, fsynced by the broker), unexpired, bound to this
-# action/swarm/task/digest, and not in the spent ledger. Residual: the
-# spent ledger is operator-writable, so a same-user attacker who truncates
-# it could replay an unexpired ticket within its 120 s life; the ledger of
-# issued tickets is what stops forgery. See docs/ascension/A3-AUTHORIZATION.md.
+# action/swarm/task/digest, and not in the spent ledger. Single-use at
+# the execution boundary is broker-owned: queen_consume_approval must
+# also pass _broker_consume_ticket, whose root-owned O_EXCL marker the
+# operator-writable store/spent-ledger cannot undo. See
+# docs/ascension/A3-AUTHORIZATION.md.
+
+_ROOT_BROKER_CONFIG = "/etc/collective/approval-broker.json"
+
+
+def _root_broker_config():
+    """(trusted, cfg): the root-owned broker config is authoritative for
+    whether broker enforcement is on. Trusted only when file and parent
+    are root-owned and not group/world-writable. An existing but
+    untrusted/unreadable root config fails closed (require=True)."""
+    cfg_path = Path(_ROOT_BROKER_CONFIG)
+    try:
+        st = cfg_path.lstat()
+        pst = cfg_path.parent.lstat()
+    except FileNotFoundError:
+        return False, {}
+    except OSError:
+        # Exists but unreachable (EACCES, ELOOP, ...): fail closed, never
+        # silently fall back to operator-writable settings.
+        return True, {"requireApprovalBroker": True}
+    import stat as _stat
+    if (st.st_uid != 0 or pst.st_uid != 0 or (st.st_mode & 0o022) or (pst.st_mode & 0o022)
+            or not _stat.S_ISREG(st.st_mode)):
+        return True, {"requireApprovalBroker": True}
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("not an object")
+    except (OSError, ValueError, RecursionError):
+        return True, {"requireApprovalBroker": True}
+    return True, raw
+
 
 def _approval_broker_required(store=None):
+    # Precedence: launcher env pin > trusted root-owned config >
+    # operator settings (enable-only: true/corrupt counts as required,
+    # but operator settings can never disable a root/env requirement).
     if os.environ.get("BORG_REQUIRE_APPROVAL_BROKER") == "1":
         return True
     try:
+        present, cfg = _root_broker_config()
+        if present:
+            return cfg.get("requireApprovalBroker") is True
         store_dir = Path(store) if store is not None else swarm_store_dir()
         settings_file = store_dir.parent / "borg-settings.json"
         if settings_file.exists():
@@ -7175,8 +7213,6 @@ def _approval_broker_required(store=None):
                 if not isinstance(raw, dict):
                     raise ValueError("not an object")
             except (OSError, ValueError, RecursionError):
-                # A settings file that exists but cannot be read or parsed
-                # must never silently disarm the broker gate.
                 return True
         return bool(borg_settings(store).get("requireApprovalBroker"))
     except Exception:
@@ -7224,6 +7260,33 @@ def _approval_spent_path(store):
     return Path(store) / "approval-tickets-spent.jsonl"
 
 
+def _broker_consume_ticket(store, sha, swarm, task_id, digest, action="approve"):
+    """Spend the ticket at the privileged boundary via the broker
+    (`approval_broker.py consume`): the broker atomically creates its
+    root-owned consumption marker after re-verifying the binding and
+    expiry against its own ledger. Fail closed on any error, missing
+    broker command, or refusal. The caller can only burn tickets."""
+    cmd = os.environ.get("BORG_APPROVAL_BROKER_CMD")
+    if not cmd:
+        return False
+    payload = {"sha": sha, "action": action, "swarm": swarm or "",
+               "task": task_id, "digest": digest or ""}
+    try:
+        ran = subprocess.run(shlex.split(cmd) + ["consume"], input=json.dumps(payload) + "\n",
+                             capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if ran.returncode != 0:
+        return False
+    for line in reversed(ran.stdout.splitlines()):
+        if line.strip().startswith("{"):
+            try:
+                return json.loads(line).get("ok") is True
+            except ValueError:
+                return False
+    return False
+
+
 def _approval_ticket_bound(store, sha, swarm, task_id, digest):
     """True when the trusted ledger holds an unexpired broker entry for
     exactly this ticket sha bound to (approve, swarm, task, digest).
@@ -7258,7 +7321,7 @@ def _approval_ticket_sha(ticket):
     return hashlib.sha256(blob).hexdigest()
 
 
-def verify_approval_ticket(ticket, action, swarm, task, digest, store):
+def verify_approval_ticket(ticket, action, swarm, task, digest, store, spend_at_broker=False):
     """(ok, reason): spend a broker ticket bound to action/swarm/task/digest.
     Marks the nonce spent on success (append to the spent ledger)."""
     if not isinstance(ticket, dict):
@@ -7311,6 +7374,14 @@ def verify_approval_ticket(ticket, action, swarm, task, digest, store):
             os.fsync(fh.fileno())
     except OSError as exc:
         return False, f"approval ticket cannot be checked against the broker ledger: {exc}"
+    if spend_at_broker:
+        # One-shot human gates with no later execution boundary (resume,
+        # recover --run, claude-on): spend at the broker now, so truncating
+        # the operator-writable spent ledger cannot replay the ticket.
+        # `approve` tickets keep spend_at_broker=False: they are spent by
+        # the broker at the execution boundary instead.
+        if not _broker_consume_ticket(store, sha, swarm, task, digest, action=action):
+            return False, "approval ticket could not be spent at the broker (already spent or broker unavailable)"
     return True, ""
 
 
@@ -8401,7 +8472,8 @@ def claude_set(store, on, session=None, ticket=None):
                                     and re.fullmatch(r"[a-z0-9-]{1,64}", session)):
         return 2, {"ok": False, "reason": "Claude mode is on or off, for all conversations or for one session id"}
     if on and _approval_broker_required(store):
-        ok, why = verify_approval_ticket(ticket, "claude-on", "", session or "", "claudeMode:on", store)
+        ok, why = verify_approval_ticket(ticket, "claude-on", "", session or "", "claudeMode:on", store,
+                                         spend_at_broker=True)
         if not ok:
             return 3, {"ok": False, "refused": True, "reason": why}
     why = _borg_settings_change(store, {"claudeMode": on, "claudeSession": session if on else None})
@@ -10893,7 +10965,8 @@ def queen_resume(store, sid, reset_failures=False, ticket=None):
                 return 2, {"ok": False, "reason": f"no swarm '{sid}'"}
             if _approval_broker_required(store):
                 ok, why = verify_approval_ticket(ticket, "resume", sid, None,
-                                                  "reset-failures:1" if reset_failures else "reset-failures:0", store)
+                                                  "reset-failures:1" if reset_failures else "reset-failures:0", store,
+                                                  spend_at_broker=True)
                 if not ok:
                     return 3, {"ok": False, "refused": True, "reason": why}
             if int(sw.get("failures") or 0) >= int(sw.get("maxFailures") or 4) and not reset_failures:
@@ -11059,9 +11132,11 @@ def queen_consume_approval(store, sid, reasons, task_id=None, command=None):
             if t is not None:
                 if _approval_broker_required(store):
                     bound_digest = t.get("blockedCommandDigest") or ("label:" + ",".join(sorted(t.get("approvalReasons") or [])))
-                    if not _approval_ticket_bound(store, t.get("approvalTicketSha"), sid, t.get("id"), bound_digest):
-                        # Broker mode: a store-flag approval with no matching
-                        # broker ticket is a same-uid store edit, not a human act.
+                    if (not _approval_ticket_bound(store, t.get("approvalTicketSha"), sid, t.get("id"), bound_digest)
+                            or not _broker_consume_ticket(store, t.get("approvalTicketSha"), sid, t.get("id"), bound_digest)):
+                        # Broker mode: no matching broker ticket, or the
+                        # broker refused atomic consumption (already spent,
+                        # expired): a store rollback/replay spends nothing.
                         t["approvedConsumed"] = False
                         return None
                 _save_swarm(store, sw)
@@ -11267,7 +11342,8 @@ def _queen_command(a, store):
                     out["runs"][sid] = {"ok": False, "refused": True, "reason": problem}
                     continue
                 if ticket is not None:
-                    ok, why = verify_approval_ticket(ticket, "recover-run", sid, None, "", store)
+                    ok, why = verify_approval_ticket(ticket, "recover-run", sid, None, "", store,
+                                                     spend_at_broker=True)
                     if not ok:
                         out["runs"][sid] = {"ok": False, "refused": True, "reason": why}
                         continue

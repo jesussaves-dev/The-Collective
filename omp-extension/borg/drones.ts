@@ -1295,10 +1295,35 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     heartbeatTimer.unref?.();
   }
 
+  /** Root-owned broker config (/etc/collective/approval-broker.json) is
+   * authoritative for broker enforcement when present and trusted
+   * (root-owned file+parent, not group/world-writable). An existing but
+   * untrusted/unreadable root config fails closed. Mirrors brain.py. */
+  function rootBrokerConfig(): { present: boolean; require: boolean } {
+    const p = "/etc/collective/approval-broker.json";
+    let st, pst;
+    try { st = lstatSync(p); pst = lstatSync(dirname(p)); }
+    catch (e) {
+      // Only ENOENT means absent; EACCES/ELOOP/etc fail closed.
+      if ((e as NodeJS.ErrnoException)?.code === "ENOENT") return { present: false, require: false };
+      return { present: true, require: true };
+    }
+    if (!st.isFile() || st.uid !== 0 || pst.uid !== 0 || (st.mode & 0o022) !== 0 || (pst.mode & 0o022) !== 0) {
+      return { present: true, require: true };
+    }
+    try {
+      const raw = rec(JSON.parse(readFileSync(p, "utf8")));
+      return { present: true, require: raw.requireApprovalBroker === true };
+    } catch { return { present: true, require: true }; }
+  }
+
   /** Broker mode (A-3): approvals/resumes must carry a broker-issued ticket.
-   * Fail closed: an unreadable/corrupt settings file counts as required. */
+   * Precedence: launcher env pin > trusted root config > operator settings
+   * (enable-only). Fail closed on unreadable/corrupt settings. */
   function brokerRequired(): boolean {
     if (process.env.BORG_REQUIRE_APPROVAL_BROKER === "1") return true;
+    const root = rootBrokerConfig();
+    if (root.present) return root.require;
     try {
       const p = join(dirname(swarmDirOf()), "borg-settings.json");
       if (!existsSync(p)) return false;
@@ -1307,6 +1332,29 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     } catch {
       return true;
     }
+  }
+
+  /** Spend the ticket at the privileged boundary via the broker
+   * (`approval_broker.py consume`): atomic root-owned single-use marker
+   * after broker-side binding+expiry re-verification. Fail closed. */
+  function brokerConsumeTicket(sw: SwarmState, t: WaveTask): boolean {
+    const cmdEnv = process.env.BORG_APPROVAL_BROKER_CMD;
+    if (!cmdEnv) return false;
+    const parts = cmdEnv.split(/\s+/).filter(Boolean);
+    if (parts.length === 0) return false;
+    const sha = t.approvalTicketSha;
+    if (typeof sha !== "string" || !sha) return false;
+    const digest = typeof t.blockedCommandDigest === "string" && t.blockedCommandDigest
+      ? t.blockedCommandDigest
+      : "label:" + [...(t.approvalReasons ?? [])].sort().join(",");
+    const payload = JSON.stringify({ sha, action: "approve", swarm: sw.id, task: t.id, digest }) + "\n";
+    try {
+      const r = spawnSync(parts[0], [...parts.slice(1), "consume"], { input: payload, encoding: "utf8", timeout: 30_000 });
+      if (r.status !== 0 || typeof r.stdout !== "string") return false;
+      const lines = r.stdout.split("\n").filter(l => l.trim().startsWith("{"));
+      if (lines.length === 0) return false;
+      return rec(JSON.parse(lines[lines.length - 1])).ok === true;
+    } catch { return false; }
   }
 
   function loadBorgSettings(): BorgSettings {
@@ -2022,9 +2070,10 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
       if (!approvalCovers(t, q.command)) continue;
       // Broker mode: a store-flag approval with no broker-issued ticket
       // bound to (approve, swarm, task, digest) and unexpired in the
-      // trusted ledger is a same-uid store edit. Mirrors
-      // queen_consume_approval's _approval_ticket_bound.
-      if (brokerRequired() && !approvalTicketBound(sw, t)) continue;
+      // trusted ledger is a same-uid store edit; and the ticket must
+      // spend atomically at the broker (root-owned marker), so a store
+      // rollback/replay spends nothing. Mirrors queen_consume_approval.
+      if (brokerRequired() && (!approvalTicketBound(sw, t) || !brokerConsumeTicket(sw, t))) continue;
       t.approvedConsumed = true;
       return t;
     }
