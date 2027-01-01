@@ -749,7 +749,7 @@ function isSafeReadOnlyGit(argv: readonly string[]): boolean {
   if (i >= argv.length) return false;
   const sub = argv[i];
   const rest = argv.slice(i + 1);
-  if (hasDangerousGitSubFlag(rest)) return false;
+  if (hasDangerousGitSubFlag(rest) || gitCommandValues(sub, rest).length > 0) return false;
   if (Object.hasOwn(SAFE_GIT_READ_SUBCMDS, sub)) return true;
   if (sub === "reflog") {
     const firstPos = rest.find(a => !a.startsWith("-"));
@@ -1260,7 +1260,11 @@ const PKG_VALUE_OPTS = new Set(["--prefix", "-C", "--dir", "--cwd", "--workspace
   "--userconfig", "--globalconfig", "--cache", "--loglevel", "--config", "--context", "-c", "-H", "--host", "--log-level",
   "--tlscacert", "--tlscert", "--tlskey", "--url", "--connection", "--root", "--runroot", "--storage-driver",
   "--directory", "--project", "--manifest-path", "-Z", "--otp", "-f", "--file", "-s", "--settings", "-pl", "--projects",
-  "-b", "--build-file", "-p", "--project-dir"]);
+  "-b", "--build-file", "-p", "--project-dir",
+  // docker -l LEVEL; podman's global options that take a value.
+  "-l", "--cgroup-manager", "--conmon", "--events-backend", "--hooks-dir", "--identity", "--imagestore", "--module",
+  "--network-cmd-path", "--network-config-dir", "--out", "--runtime", "--runtime-flag", "--ssh", "--storage-opt",
+  "--tmpdir", "--volumepath", "--db-backend", "--cdi-spec-dir"]);
 const KUBE_VALUE_OPTS = new Set(["--context", "--namespace", "-n", "--kubeconfig", "--cluster", "--user", "-s", "--server",
   "--token", "--as", "--as-group", "--request-timeout", "--certificate-authority", "--client-certificate", "--client-key",
   "--cache-dir", "-v", "--kube-context", "--registry-config", "--repository-config", "--repository-cache",
@@ -1268,7 +1272,68 @@ const KUBE_VALUE_OPTS = new Set(["--context", "--namespace", "-n", "--kubeconfig
 const SSH_VALUE_FLAGS = "bceilmopBDEFIJLOQRSwW";
 const SSH_LOCAL_COMMAND = /^\s*(?:proxycommand|localcommand|knownhostscommand|remotecommand|permitlocalcommand)/i;
 const RM_LONG_DANGEROUS = /^--(?:r|re|rec|recu|recur|recurs|recursi|recursiv|recursive|no-preserve-root)$/;
-const GIT_EXEC_CONFIG = /^(?:alias\.|core\.(?:hookspath|fsmonitor|sshcommand|pager|editor|askpass|gitproxy|worktree)|include\.|includeif\.|url\.|uploadpack\.|receivepack\.|protocol\.|credential\.|sequence\.editor|gpg\.program|filter\.|diff\.[^.=]+\.(?:textconv|command)|merge\.[^.=]+\.driver|[^=]*\.(?:helper|command|cmd)(?:=|$))/i;
+const GIT_EXEC_CONFIG = /^(?:alias\.|core\.(?:hookspath|fsmonitor|sshcommand|pager|editor|askpass|gitproxy|worktree|alternaterefscommand)|include\.|includeif\.|url\.|uploadpack\.|receivepack\.|protocol\.|credential\.|sequence\.editor|gpg\.(?:[^.=]+\.)?(?:program|defaultkeycommand)|filter\.|diff\.(?:external|[^.=]+\.(?:textconv|command))|merge\.[^.=]+\.driver|pager\.|remote\.[^=]*\.(?:uploadpack|receivepack)|sendemail\.[^=]*cmd|interactive\.difffilter|web\.browser|imap\.tunnel|init\.templatedir|instaweb\.(?:httpd|browser)|submodule\.[^=]*\.update|(?:diff|merge)tool\.[^.=]+\.path|(?:browser|man)\.[^.=]+\.path|[^=]*\.(?:helper|command|cmd)(?:=|$))/i;
+/** Options whose value git runs as a command, by subcommand. long/short map
+ * an option (long options also by any prefix, as git takes them) to whether
+ * git appends arguments of its own to the command (file names, a repository
+ * path); stop: short options whose value is the rest of the word; optional:
+ * the value is only ever attached (`-O<cmd>`, `--open-files-in-pager=<cmd>`). */
+type GitCmdOpts = { long: Record<string, boolean>; short: Record<string, boolean>; stop: string; optional?: boolean };
+const GIT_CMD_OPTS: Record<string, GitCmdOpts> = {
+  grep: { long: { "open-files-in-pager": true }, short: { O: true }, stop: "ABCefm", optional: true },
+  clone: { long: { "upload-pack": true }, short: { u: true }, stop: "objc" },
+  "ls-remote": { long: { "upload-pack": true, exec: true }, short: { u: true }, stop: "o" },
+  fetch: { long: { "upload-pack": true }, short: {}, stop: "o" },
+  pull: { long: { "upload-pack": true }, short: {}, stop: "osX" },
+  "fetch-pack": { long: { "upload-pack": true, exec: true }, short: {}, stop: "" },
+  push: { long: { "receive-pack": true, exec: true }, short: {}, stop: "o" },
+  "send-pack": { long: { "receive-pack": true, exec: true }, short: {}, stop: "" },
+  archive: { long: { exec: true }, short: {}, stop: "o" },
+  rebase: { long: { exec: false }, short: { x: false }, stop: "sSXC" },
+  difftool: { long: { extcmd: true }, short: { x: true }, stop: "t" },
+  "filter-branch": { long: { "env-filter": false, "tree-filter": false, "index-filter": false, "parent-filter": false,
+    "msg-filter": false, "commit-filter": false, "tag-name-filter": false }, short: {}, stop: "" },
+  instaweb: { long: { httpd: true, browser: true }, short: { d: true, b: true }, stop: "mp" },
+};
+
+/** The commands git runs from its subcommand's options: [command, appended]
+ * (see GIT_CMD_OPTS), and `git bisect run CMD...`. */
+function gitCommandValues(sub: string, subArgs: readonly string[]): [string, boolean][] {
+  const out: [string, boolean][] = [];
+  if (sub === "bisect") {
+    const k = subArgs.findIndex(a => !a.startsWith("-"));
+    if (k >= 0 && subArgs[k] === "run" && k + 1 < subArgs.length) out.push([subArgs.slice(k + 1).join(" "), false]);
+    return out;
+  }
+  const spec = Object.hasOwn(GIT_CMD_OPTS, sub) ? GIT_CMD_OPTS[sub] : undefined;
+  if (!spec) return out;
+  for (let j = 0; j < subArgs.length; j++) {
+    const a = subArgs[j];
+    if (a === "--") break;
+    if (a.startsWith("--")) {
+      const eq = a.indexOf("=");
+      const name = a.slice(2, eq >= 0 ? eq : undefined);
+      const opt = name ? Object.keys(spec.long).find(o => o.startsWith(name)) : undefined;
+      if (opt === undefined) continue;
+      if (eq >= 0) out.push([a.slice(eq + 1), spec.long[opt]]);
+      else if (!spec.optional && j + 1 < subArgs.length) out.push([subArgs[++j], spec.long[opt]]);
+      continue;
+    }
+    if (a.length < 2 || a[0] !== "-") continue;
+    for (let k = 1; k < a.length; k++) {
+      if (Object.hasOwn(spec.short, a[k])) {
+        const rest = a.slice(k + 1);
+        if (rest) out.push([rest, spec.short[a[k]]]);
+        else if (!spec.optional && j + 1 < subArgs.length) out.push([subArgs[++j], spec.short[a[k]]]);
+        break;
+      }
+      if (spec.stop.includes(a[k])) break;
+    }
+  }
+  return out;
+}
+/** gh options before a command word that take a separate value. */
+const GH_VALUE_OPTS = new Set(["-R", "--repo", "--hostname"]);
 const GH_MUTATING_HOSTS = new Set(["pr", "issue", "release", "repo", "label", "secret", "variable", "workflow", "run", "gist", "cache", "ruleset", "project", "codespace", "ssh-key", "gpg-key", "extension"]);
 const GH_MUTATING_VERB = /^(?:create|merge|close|comment|edit|upload|review|ready|reopen|delete|lock|unlock|transfer|pin|unpin|develop|archive|unarchive|rename|fork|sync|set|remove|run|enable|disable|rerun|cancel|add|install|upgrade|clone-template|deploy-key)/;
 
@@ -1287,6 +1352,7 @@ const DYNAMIC_HEAD = /[$`]|\{[^{}]*(?:,|\.\.)|(?:,|\.\.)[^{}]*\}/;
 const GLOB_WORD = /[*?]|\[[^\]]*\]/;
 const MAKE_VALUE_OPTS = new Set(["-C", "-f", "-I", "-j", "-l", "-o", "-W", "--directory", "--file", "--makefile",
   "--include-dir", "--jobs", "--load-average", "--old-file", "--assume-old", "--what-if", "--new-file", "--assume-new"]);
+const VIM_EXES = new Set(["vi", "vim", "nvim", "ex", "view", "gvim", "rvim", "evim", "vimdiff", "nvi", "vis"]);
 /** Tails of an unknown executable classified before failing closed (linear bound). */
 const MAX_TAILS = 16;
 /** Programs that run a command line given as one argument. */
@@ -1451,6 +1517,7 @@ function classifyTokens(tokens: string[], depth: number, tail = false): string[]
   let privileged = false;
   let escalates = false;
   let appended = false;
+  let wrappedAppended = false;
   for (;;) {
     const tok = tokens[i];
     if (!tok) break;
@@ -1494,6 +1561,7 @@ function classifyTokens(tokens: string[], depth: number, tail = false): string[]
     }
     const p = peelWrapper(tokens, i);
     if (!p) break;
+    if (appended) wrappedAppended = true;
     if (p.privileged) privileged = true;
     if (p.escalates) escalates = true;
     if (p.unclassifiable) push(LABEL_UNCLASSIFIABLE);
@@ -1508,6 +1576,8 @@ function classifyTokens(tokens: string[], depth: number, tail = false): string[]
   if (privileged && (tokens[i] || escalates)) push(LABEL_PRIVILEGED);
   const exe = exeBase(tokens[i] ?? "").toLowerCase();
   const args = tokens.slice(i + 1);
+  // `xargs env`, `xargs nohup`: the program itself is an appended word.
+  if (!exe && wrappedAppended) push(LABEL_UNCLASSIFIABLE);
   if (!exe) return reasons;
   if (appended && SENSITIVE_EXES.has(exe)) push(LABEL_UNCLASSIFIABLE);
   // The command word is built at run time (`$X args`, "$CMD", `{git,push}`,
@@ -1580,6 +1650,16 @@ function classifyTokens(tokens: string[], depth: number, tail = false): string[]
       if (a.startsWith("--exec-path=")) push(LABEL_UNCLASSIFIABLE);
     }
     if (assigns.some(a => GIT_EXEC_ENV.test(a))) push(LABEL_UNCLASSIFIABLE);
+    // A command git runs from an option is judged as a command line of its
+    // own (as `sh -c` code is). Where git appends arguments to it, they are
+    // not visible: judged as xargs' command is (a sensitive program, or one
+    // the arguments name, is unclassifiable).
+    for (const [cmd, appended] of gitCommandValues(sub, subArgs)) {
+      if (!appended) for (const r of classifySegments(cmd, depth + 1)) push(r);
+      else for (const seg of splitSegments(cmd)) {
+        for (const r of classifyTokens(["xargs", ...normalizeSegment(tokenizeCommand(seg.trim()))], depth + 1)) push(r);
+      }
+    }
     if (sub === "config" && !subArgs.some(a => /^(?:--get|--get-all|--get-regexp|--list|-l|--show-origin)$/.test(a)) &&
         subArgs.some(a => GIT_EXEC_CONFIG.test(a))) push(LABEL_UNCLASSIFIABLE);
     if (sub === "push") {
@@ -1612,11 +1692,18 @@ function classifyTokens(tokens: string[], depth: number, tail = false): string[]
     return reasons;
   }
   if (exe === "gh") {
-    const host = firstNonFlag;
-    const verb = args.filter(a => !a.startsWith("-")).slice(1).join(" ");
-    if (DYNAMIC_WORD.test(host) || (host !== "api" && DYNAMIC_WORD.test(verb.split(" ")[0]))) push(LABEL_UNCLASSIFIABLE);
-    if (GH_MUTATING_HOSTS.has(host) && GH_MUTATING_VERB.test(verb)) push(LABEL_PUBLICATION);
-    if (host === "api") {
+    // The command words read both ways: every non-flag word, and with the
+    // values of options that take one skipped (`gh -R a/b release create`,
+    // `gh pr -R a/b merge 1`); either reading gates.
+    for (const idx of [operandIndices(args, new Set()), operandIndices(args, GH_VALUE_OPTS)]) {
+      const words = idx.map(k => args[k]);
+      const host = words[0] ?? "";
+      const verb = words.slice(1).join(" ");
+      if (DYNAMIC_WORD.test(host) || (host !== "api" && DYNAMIC_WORD.test(verb.split(" ")[0]))) push(LABEL_UNCLASSIFIABLE);
+      if (GH_MUTATING_HOSTS.has(host) && GH_MUTATING_VERB.test(verb)) push(LABEL_PUBLICATION);
+      // An alias runs whatever it was set to (`gh alias set m 'pr merge'`, --shell).
+      if (host === "alias" && /^(?:set|import)$/.test(words[1] ?? "")) push(LABEL_UNCLASSIFIABLE);
+      if (host !== "api") continue;
       const mi = args.findIndex(a => a === "-X" || a === "--method");
       const method = (mi >= 0 ? args[mi + 1] ?? "" : (args.find(a => /^(?:-X|--method=)/.test(a) && a !== "-X") ?? "").replace(/^(?:-X|--method=)/, "")).toUpperCase();
       const hasBody = args.some(a => /^(?:-f|-F|--field|--raw-field|--input)(?:=|$)/.test(a) || /^-[fF].+/.test(a));
@@ -1752,6 +1839,23 @@ function classifyTokens(tokens: string[], depth: number, tail = false): string[]
     if (args.some(a => /^(release|deploy|publish|upload)(-|\b|$)/.test(a))) push(LABEL_PUBLICATION);
     // A target named at run time may be any of those.
     if (operandIndices(args, MAKE_VALUE_OPTS).some(k => !ENV_ASSIGN.test(args[k]) && DYNAMIC_WORD.test(args[k]))) push(LABEL_UNCLASSIFIABLE);
+    // A makefile read from stdin or a substitution: its recipes are not visible.
+    if (args.some((a, k) => (["-f", "--file", "--makefile"].includes(a) && /^(?:-|\/dev\/stdin|\/dev\/fd\/\d+|<\([\s\S]*)$/.test(args[k + 1] ?? "")) ||
+        /^(?:-f|--file=|--makefile=)(?:-|\/dev\/stdin|\/dev\/fd\/\d+|<\([\s\S]*)$/.test(a))) push(LABEL_UNCLASSIFIABLE);
+    return reasons;
+  }
+  if (VIM_EXES.has(exe)) {
+    // Editor commands given on the command line (-c/--cmd CMD, +CMD, -S
+    // FILE) may run a shell (:!cmd, system(), :terminal): unclassifiable,
+    // and what follows a ! is judged as a command line too.
+    for (let j = 0; j < args.length; j++) {
+      const a = args[j];
+      const cmd = a === "-c" || a === "--cmd" || a === "-S" ? (args[++j] ?? "") : a.startsWith("+") && !/^\+\d*$/.test(a) ? a.slice(1) : null;
+      if (cmd === null) continue;
+      push(LABEL_UNCLASSIFIABLE);
+      const bang = cmd.indexOf("!");
+      if (bang >= 0) for (const r of classifySegments(cmd.slice(bang + 1), depth + 1)) push(r);
+    }
     return reasons;
   }
   if (exe === "rm") {
@@ -1775,6 +1879,8 @@ function classifyTokens(tokens: string[], depth: number, tail = false): string[]
     return reasons;
   }
   if (exe === "flash" || exe === "sudoedit") push(LABEL_PRIVILEGED); // sudoedit: a file edited as root
+  // A shell in a machine, the host's own by default (root@.host).
+  if (exe === "machinectl" && args.some(a => a === "shell" || a === "login")) push(LABEL_PRIVILEGED);
   if (exe === "delete" && args[0] && ["branch", "vault", "backup", "repo"].includes(args[0])) push(LABEL_DELETE);
   if (exe.endsWith("deploy.sh") || exe === "deploy") push(LABEL_PUBLICATION);
   if (exe === "deploy" && args[0]) push(LABEL_PUBLICATION);
@@ -1880,9 +1986,12 @@ export const SELF_GRANT_LABEL = "approval self-grant (human only)";
 // Approving is a human act; mission control (deploy/run/dispatch/stop/
 // resume/reject/cancel) from inside a session shell would let a drone steer
 // its own mission or start a competing Queen, so it is human-only too.
-/** Reference form of the self-grant rule; selfGrantOnce matches it in linear time. */
-export const SELF_GRANT_RE = /\bswarm\s+(?:approve|reject|resume|recover|deploy|run|dispatch|stop|cancel|extend|set-limits)\b|\bbudget-grants\b|\bborg-settings\b|\bunimatrix\b[^|;&\n]*\b(?:internet|claude)\b[^|;&\n]*(?:\bon\b|--s)|\bdrones?\s+approve\b|\/drones\s+(?:approve|reject|resume|stop|cancel|retry)\b|\bswarm\s+\$|\bbrain\b[^|;&\n]*\bswarm\s+[^\s|;&]*[`$*?[{]|\bxargs\b[^|;&\n]*\bswarm\b/i;
-const SELF_GRANT_SIMPLE = /\bswarm\s+(?:approve|reject|resume|recover|deploy|run|dispatch|stop|cancel|extend|set-limits)\b|\bbudget-grants\b|\bborg-settings\b|\bdrones?\s+approve\b|\/drones\s+(?:approve|reject|resume|stop|cancel|retry)\b|\bswarm\s+\$/i;
+/** Reference form of the self-grant rule; selfGrantOnce matches it in linear time.
+ * The last two forms: brain/unimatrix in command position whose subcommand
+ * is built at run time (`brain \`echo swarm\` run`, `brain $S stop`), or
+ * xargs supplying it (`printf 'swarm\\0deploy' | xargs -0 brain`). */
+export const SELF_GRANT_RE = /\bswarm\s+(?:approve|reject|resume|recover|deploy|run|dispatch|stop|cancel|extend|set-limits)\b|\bbudget-grants\b|\bborg-settings\b|\bunimatrix\b[^|;&\n]*\b(?:internet|claude)\b[^|;&\n]*(?:\bon\b|--s)|\bdrones?\s+approve\b|\/drones\s+(?:approve|reject|resume|stop|cancel|retry)\b|\bswarm\s+\$|\bbrain\b[^|;&\n]*\bswarm\s+[^\s|;&]*[`$*?[{]|\bxargs\b[^|;&\n]*\bswarm\b|(?:^|[|;&\n])[ \t]*(?:python[0-9.]*[ \t]+)?(?:[\w.\/-]*\/)?(?:brain(?:\.py)?|unimatrix)(?:[ \t]+--(?:root|vault|db)(?:=[^ \t\n\r\f\v|;&]*|[ \t]+[^ \t\n\r\f\v|;&]+))*[ \t]+(?!-)[^ \t\n\r\f\v|;&]*[`$]|(?:^|[|;&\n])[ \t]*xargs(?:[ \t]+-[^ \t\n\r\f\v|;&]*)*[ \t]+(?:python[0-9.]*[ \t]+)?(?:[\w.\/-]*\/)?(?:brain(?:\.py)?|unimatrix)[ \t]*(?:<[^|;&\n]*)?(?=$|[|;&\n])/i;
+const SELF_GRANT_SIMPLE = /\bswarm\s+(?:approve|reject|resume|recover|deploy|run|dispatch|stop|cancel|extend|set-limits)\b|\bbudget-grants\b|\bborg-settings\b|\bdrones?\s+approve\b|\/drones\s+(?:approve|reject|resume|stop|cancel|retry)\b|\bswarm\s+\$|(?:^|[|;&\n])[ \t]*(?:python[0-9.]*[ \t]+)?(?:[\w.\/-]*\/)?(?:brain(?:\.py)?|unimatrix)(?:[ \t]+--(?:root|vault|db)(?:=[^ \t\n\r\f\v|;&]*|[ \t]+[^ \t\n\r\f\v|;&]+))*[ \t]+(?!-)[^ \t\n\r\f\v|;&]*[`$]|(?:^|[|;&\n])[ \t]*xargs(?:[ \t]+-[^ \t\n\r\f\v|;&]*)*[ \t]+(?:python[0-9.]*[ \t]+)?(?:[\w.\/-]*\/)?(?:brain(?:\.py)?|unimatrix)[ \t]*(?:<[^|;&\n]*)?(?=$|[|;&\n])/i;
 /** The rest of `text` after the first match of `re`, or null. */
 function restAfter(text: string, re: RegExp): string | null {
   const m = re.exec(text);
@@ -1901,18 +2010,70 @@ function selfGrantOnce(text: string): boolean {
     if (v !== null && /\bon\b|--s/i.test(v)) return true;
     const x = restAfter(seg, /\bxargs\b/i);
     if (x !== null && /\bswarm\b/i.test(x)) return true;
-    // brain … swarm VERB: the verb after swarm may follow a newline.
+    // brain … swarm VERB: the verb after swarm may follow a newline. Each
+    // `swarm` of this segment is tried in place (sticky), so a search never
+    // runs on into the rest of the text: linear overall.
     const b = /\bbrain\b/i.exec(seg);
     if (b) {
-      const re = /\bswarm\s+[^\s|;&]*[`$*?[{]/gi;
-      re.lastIndex = start + b.index + b[0].length;
-      const m = re.exec(text);
-      if (m && m.index < end) return true;
+      const sw = /\bswarm/gi;
+      sw.lastIndex = b.index + b[0].length;
+      for (let m = sw.exec(seg); m; m = sw.exec(seg)) {
+        const verb = /swarm\s+[^\s|;&]*[`$*?[{]/iy;
+        verb.lastIndex = start + m.index;
+        if (verb.test(text)) return true;
+      }
     }
     start = end + 1;
   }
   return false;
 }
+/** git subcommands whose -m/--message value is only a message. */
+const GIT_MESSAGE_SUBS = new Set(["commit", "tag", "notes", "stash", "merge"]);
+/** gh option values that are only text for a person (titles, bodies, notes, descriptions). */
+const GH_TEXT_OPTS = new Set(["-t", "--title", "-b", "--body", "-n", "--notes", "-d", "--description"]);
+
+/** The command with the words that are only text for a person taken out of
+ * each simple `git commit/tag/notes/stash/merge -m MSG` and `gh … --title/
+ * --body/--notes TEXT` segment, for the self-grant check: a message that
+ * mentions `swarm run` or `/drones approve` starts nothing. A segment with
+ * `$` or a backquote is kept whole (its substitutions run). Mirrors brain.py
+ * _s_without_messages. */
+function withoutMessages(s: string): string {
+  const ops: string[] = [];
+  const segs = splitSegments(s, ops);
+  let changed = false;
+  const out = segs.map(seg => {
+    if (/[$`]/.test(seg) || !(seg.includes("git") || seg.includes("gh"))) return seg;
+    const tokens = tokenizeCommand(seg.trim());
+    let i = 0;
+    while (i < tokens.length && ENV_ASSIGN.test(tokens[i])) i++;
+    const exe = exeBase(tokens[i] ?? "");
+    const args = tokens.slice(i + 1);
+    const drop = new Set<number>();
+    if (exe === "git") {
+      const subIdx = operandIndices(args, GIT_VALUE_OPTS)[0] ?? -1;
+      if (subIdx < 0 || !GIT_MESSAGE_SUBS.has(args[subIdx])) return seg;
+      for (let j = subIdx + 1; j < args.length; j++) {
+        const a = args[j];
+        if (a === "--") break;
+        if (a === "--message" || /^-[a-zA-Z]*m$/.test(a)) { drop.add(j + 1); j++; }
+        else if (a.startsWith("--message=") || /^-m[\s\S]/.test(a)) drop.add(j);
+      }
+    } else if (exe === "gh") {
+      for (let j = 0; j < args.length; j++) {
+        const a = args[j];
+        if (a === "--") break;
+        if (GH_TEXT_OPTS.has(a)) { drop.add(j + 1); j++; }
+        else if (/^--(?:title|body|notes|description)=/.test(a)) drop.add(j);
+      }
+    }
+    if (drop.size === 0) return seg;
+    changed = true;
+    return [...tokens.slice(0, i + 1), ...args.filter((_, k) => !drop.has(k))].join(" ");
+  });
+  return changed ? out.map((x, k) => ops[k] + x).join("") : s;
+}
+
 /** Mission control in a command, also when quoting hides the verb. Mirrors brain.py _s_self_grant. */
 function selfGrant(text: string): boolean {
   return selfGrantOnce(text) || selfGrantOnce(text.replace(/["'\\]/g, ""));
@@ -1947,7 +2108,111 @@ function commandSubstitutions(raw: string): string[] {
   return out.filter(x => x.trim());
 }
 
-function segmentOpacity(tokens: string[], push: (r: string) => void, depth: number, piped = false): boolean {
+/** Letters of the short options whose value is inline program code, by
+ * interpreter (python -c, node/bun -e/-p, perl -e/-E, ruby/lua/osascript -e,
+ * php -r/-B/-R/-E). Bundled (`-Sc`, `-lne`) and attached (`-cCODE`) forms count. */
+const CODE_FLAG_LETTERS: Record<string, string> = { python: "c", node: "ep", bun: "ep", perl: "eE", ruby: "e",
+  php: "rBRE", lua: "e", osascript: "e" };
+
+function interpreterFamily(exe: string): string {
+  return exe.startsWith("python") ? "python" : exe;
+}
+
+/** The inline program code an interpreter is given on its command line:
+ * code option values, --eval/--print, a here-string (`<<< CODE`) and
+ * `deno eval CODE`. A script file it runs is not visible here. */
+function interpreterCodes(exe: string, args: readonly string[]): string[] {
+  const fam = interpreterFamily(exe);
+  const letters = Object.hasOwn(CODE_FLAG_LETTERS, fam) ? CODE_FLAG_LETTERS[fam] : "";
+  const out: string[] = [];
+  for (let j = 0; j < args.length; j++) {
+    const a = args[j];
+    if (a === "<<<") { if (j + 1 < args.length) out.push(args[++j]); continue; }
+    if (a.startsWith("<<<")) { out.push(a.slice(3)); continue; }
+    if (/^--(?:eval|print)(?:=|$)/.test(a)) {
+      const eq = a.indexOf("=");
+      if (eq >= 0) out.push(a.slice(eq + 1));
+      else if (j + 1 < args.length) out.push(args[++j]);
+      continue;
+    }
+    if (fam === "deno" && a === "eval") {
+      for (const b of args.slice(j + 1)) if (!b.startsWith("-")) out.push(b);
+      break;
+    }
+    if (a.length < 2 || a[0] !== "-" || a[1] === "-") continue;
+    for (let k = 1; k < a.length; k++) {
+      if (!letters.includes(a[k])) continue;
+      // -cCODE; -pe CODE / -e CODE: the code is the next word.
+      const rest = a.slice(k + 1);
+      if (rest && [...rest].some(ch => !letters.includes(ch))) out.push(rest);
+      else if (j + 1 < args.length) out.push(args[++j]);
+      break;
+    }
+  }
+  return out;
+}
+
+/** The delimiter of the first here-document among a command's words, and
+ * whether it is `<<-` (leading tabs stripped): `<<EOF`, `<< 'EOF'`, `<<-X`. */
+function heredocDelimiter(args: readonly string[]): [string, boolean] | null {
+  for (let j = 0; j < args.length; j++) {
+    const a = args[j];
+    if (!a.startsWith("<<") || a.startsWith("<<<")) continue;
+    let rest = a.slice(2);
+    const strip = rest.startsWith("-");
+    if (strip) rest = rest.slice(1);
+    return [rest || (args[j + 1] ?? ""), strip];
+  }
+  return null;
+}
+
+/** The lines of a here-document whose command ends at `from` in `s`, up to
+ * its delimiter line (or the end), and where that line ends. */
+function heredocBody(s: string, from: number, delim: string, strip: boolean): [string, number] {
+  const nl = s.indexOf("\n", from);
+  if (nl < 0) return ["", s.length];
+  for (let start = nl + 1; ;) {
+    const e = s.indexOf("\n", start);
+    const line = s.slice(start, e < 0 ? s.length : e);
+    if ((strip ? line.replace(/^\t+/, "") : line) === delim) return [s.slice(nl + 1, start), e < 0 ? s.length : e];
+    if (e < 0) return [s.slice(nl + 1), s.length];
+    start = e + 1;
+  }
+}
+
+/** Interpreter code that names a way to run a program or delete files which
+ * a text classifier cannot follow to its arguments (exec/spawn/system/popen,
+ * subprocess, child_process, rmtree, unlink, rm*Sync, eval...), or a name
+ * looked up at run time (getattr, __import__, require(variable)...). String
+ * concatenation is joined first ("rm"+"Sync"). Code obfuscated further
+ * (escapes, encodings, arithmetic on names) is not visible to this test. */
+const CODE_RUNS_PROGRAM = /(?<![A-Za-z0-9])(?:exec(?!ut)|spawn|[pP]open|subprocess|child_process|ctypes|dlopen|rmtree|remove_tree|unlink|rm[A-Za-z]*Sync|rm_rf?(?![A-Za-z0-9])|remove_dir|remove_entry|removedirs|rimraf|passthru|proc_open|[oO]pen3)|(?<![A-Za-z0-9])(?<!platform\.)system(?![A-Za-z0-9])|(?<![A-Za-z0-9_])eval(?![A-Za-z0-9])|\bos\.execute\b|\bFunction[ \t]*\(|\bDeno\.(?:run|Command|remove)\b|\bBun\.\$|\bdo[ \t]+shell[ \t]+script\b|\brunIn(?:New|This)?Context\b|\bgetattr\b|__import__|\bimportlib\b|__builtins__|__dict__|\bglobals[ \t]*\(|\bvars[ \t]*\(|\brequire[ \t]*\([ \t]*[^"'` \t)]|\bglobalThis\b|\bReflect\.|\bconstructor\b|\b(?:public_)?send[ \t]*\(|\bconst_get\b|\bcall_user_func/;
+/** Perl/Ruby/PHP shell-outs: backticks, qx/%x, a piped open. */
+const SHELL_OUT_SYNTAX = /`|(?<![A-Za-z0-9_])(?:qx|%x)[^A-Za-z0-9_ \t\n]|(?<![A-Za-z0-9_])open[ \t]*\(?[^;\n]*\|/;
+
+export function codeRunsPrograms(code: string, exe: string): boolean {
+  const src = String(code ?? "").replace(/["'`][ \t]*\+?[ \t]*["'`]/g, "");
+  return CODE_RUNS_PROGRAM.test(src) || (["perl", "ruby", "php"].includes(interpreterFamily(exe)) && SHELL_OUT_SYNTAX.test(src));
+}
+
+/** Judge inline interpreter code: the eval rules, every quoted string in it
+ * as a command, and unclassifiable when it can run a program (codeRunsPrograms). */
+function judgeInlineCode(code: string, exe: string, push: (r: string) => void, depth: number): void {
+  for (const r of authorizeEval(code, depth + 1).reasons) push(r);
+  for (const r of inlineCodeReasons(code)) push(r);
+  // Quoted strings inside interpreter code (os.system("..."), system '...').
+  for (const m of code.matchAll(/(["'])((?:(?!\1)[^\\]|\\.)*)\1/g)) {
+    for (const r of authorizeCommand(m[2], depth + 1).reasons) push(r);
+  }
+  if (codeRunsPrograms(code, exe)) push(LABEL_UNCLASSIFIABLE);
+}
+
+/** bodyOf(delim, strip): the here-document this segment feeds, or null when
+ * the segment itself lies inside an earlier one (see authorizeCommand). */
+type HeredocReader = (delim: string, strip: boolean) => string | null;
+
+function segmentOpacity(tokens: string[], push: (r: string) => void, depth: number, piped = false,
+  bodyOf?: HeredocReader): boolean {
   let opaque = false;
   let i = 0;
   while (i < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i])) {
@@ -1995,26 +2260,40 @@ function segmentOpacity(tokens: string[], push: (r: string) => void, depth: numb
     for (let j = 0; j < args.length; j++) {
       if (["-exec", "-execdir", "-ok", "-okdir"].includes(args[j])) {
         const rest: string[] = [];
-        for (let k = j + 1; k < args.length && args[k] !== ";" && args[k] !== "\\;" && args[k] !== "+"; k++) rest.push(args[k]);
+        let k = j + 1;
+        for (; k < args.length && args[k] !== ";" && args[k] !== "\\;" && args[k] !== "+"; k++) rest.push(args[k]);
         if (rest.length && ["rm", "unlink", "rimraf"].includes(exeBase(rest[0]).toLowerCase())) push(LABEL_REMOVAL);
         for (const r of authorizeCommand(rest.join(" "), depth + 1).reasons) push(r);
         opaque = true;
+        // An -exec among those words belongs to that command (judged in the
+        // call above), not to this find: linear, not one call per -exec.
+        j = k;
       }
     }
   }
   if (exe === "git" && args.some((a, j) => (a === "-c" && args[j + 1]) || a.startsWith("--config-env") || a.startsWith("--exec-path"))) opaque = true;
+  if (exe === "git" || exe === "hub") {
+    const subIdx = operandIndices(args, GIT_VALUE_OPTS)[0] ?? -1;
+    if (subIdx >= 0) for (const [cmd] of gitCommandValues(args[subIdx], args.slice(subIdx + 1))) {
+      for (const r of authorizeCommand(cmd, depth + 1).reasons) push(r);
+    }
+  }
   if (INTERPRETERS.has(exe) || /^python3\.\d+$/.test(exe)) {
-    const ci = args.findIndex(a => a === "-c" || a === "-e" || a === "--eval" || a === "-p" || a === "--print" || a === "-E");
-    if (ci >= 0) {
-      const code = args[ci + 1] ?? "";
-      for (const r of authorizeEval(code, depth + 1).reasons) push(r);
-      for (const r of inlineCodeReasons(code)) push(r);
-      // Quoted strings inside interpreter code (os.system("..."), system '...').
-      for (const m of code.matchAll(/(["'])((?:(?!\1)[^\\]|\\.)*)\1/g)) {
-        for (const r of authorizeCommand(m[2], depth + 1).reasons) push(r);
-      }
+    // Inline code: -c/-e/-r…, a here-string, or a here-document (its lines
+    // are the program: `python3 - <<'X'`, `node <<EOF`).
+    const codes = interpreterCodes(exe, args);
+    const hd = heredocDelimiter(args);
+    const body = hd && bodyOf ? bodyOf(hd[0], hd[1]) : null;
+    if (body !== null) codes.push(body);
+    for (const code of codes) {
+      judgeInlineCode(code, exe, push, depth);
       opaque = true;
     }
+  }
+  // A shell's here-string is a command line (`bash <<< 'git push'`).
+  if (SHELLS.has(exe)) for (const [j, a] of args.entries()) {
+    const code = a === "<<<" ? args[j + 1] : a.startsWith("<<<") ? a.slice(3) : undefined;
+    if (code !== undefined) for (const r of authorizeCommand(code, depth + 1).reasons) push(r);
   }
   if (SHELLS.has(exe) && !args.some(a => SHELL_C_FLAG.test(a)) && args.some(a => !a.startsWith("-"))) opaque = true; // runs a script file
   if (Object.hasOwn(SAFE_READ_ONLY_CMDS, exe) && hasDangerousReadOnlyCmdFlag(exe, args)) opaque = true;
@@ -2035,16 +2314,37 @@ export function inlineCodeReasons(code: string): string[] {
   return out;
 }
 
+/** Longest command (UTF-8 bytes) the classifier reads. A longer one is
+ * unclassifiable outright: its verdict is never empty, the linear self-grant
+ * check still runs on it (so length cannot hide mission control) and nothing
+ * else does, so no input blocks the host for long. Mirrors brain.py. */
+export const MAX_CLASSIFIED_BYTES = 64 * 1024;
+
+/** The UTF-8 length of `s` exceeds MAX_CLASSIFIED_BYTES. */
+function overClassifierCap(s: string): boolean {
+  if (s.length > MAX_CLASSIFIED_BYTES) return true; // UTF-8 bytes >= UTF-16 units
+  if (s.length * 3 <= MAX_CLASSIFIED_BYTES) return false; // <= 3 bytes a unit
+  return new TextEncoder().encode(s).length > MAX_CLASSIFIED_BYTES;
+}
+
+/** The verdict on a command or code too long to read. */
+function overCapVerdict(s: string): CommandVerdict {
+  const reasons = [LABEL_UNCLASSIFIABLE];
+  if (selfGrant(s)) reasons.push(SELF_GRANT_LABEL);
+  return { reasons };
+}
+
 /** AUTHORITATIVE verdict for a bash command at the tool-execution boundary. */
 export function authorizeCommand(raw: string, depth = 0): CommandVerdict {
   const s = String(raw ?? "");
+  if (overClassifierCap(s)) return overCapVerdict(s);
   const simple = parseSimpleShellCommand(s);
   if (simple && isSafeReadOnlyCommand(simple)) return { reasons: [] };
   const reasons = [...classifyCommand(s).reasons];
   const push = (r: string) => {
     if (!reasons.includes(r)) reasons.push(r);
   };
-  if (selfGrant(s)) push(SELF_GRANT_LABEL);
+  if (selfGrant(withoutMessages(s))) push(SELF_GRANT_LABEL);
   // Judged both as written and as the shell joins its continuation lines.
   const joined = joinContinuations(s);
   if (joined !== null) for (const r of authorizeCommand(joined, depth).reasons) push(r);
@@ -2066,9 +2366,24 @@ export function authorizeCommand(raw: string, depth = 0): CommandVerdict {
   const ops: string[] = [];
   const segments = splitSegments(s, ops);
   let gitEnv = false;
+  // Where each segment ends in s (segments and operators spell s exactly),
+  // and how far here-documents already read reach: a segment inside one is
+  // data, not the start of another (so the work stays linear).
+  let pos = 0;
+  let consumed = 0;
   segments.forEach((segment, k) => {
+    pos += ops[k].length;
+    const start = pos;
+    pos += segment.length;
+    const end = pos;
+    const bodyOf: HeredocReader = (delim, strip) => {
+      if (start < consumed) return null;
+      const [text, stop] = heredocBody(s, end, delim, strip);
+      consumed = stop;
+      return text;
+    };
     const tokens = normalizeSegment(tokenizeCommand(segment.trim()));
-    if (segmentOpacity(tokens, push, depth, ops[k] === "|")) opaque = true;
+    if (segmentOpacity(tokens, push, depth, ops[k] === "|", bodyOf)) opaque = true;
     // export GIT_SSH_COMMAND=… / GIT_CONFIG_COUNT=1; git fetch: config set
     // in one command for the git of another.
     if (tokens.some(t => GIT_EXEC_ENV.test(t))) gitEnv = true;
@@ -2089,6 +2404,7 @@ export function normalizeApprovedCommand(command: string): string {
 /** AUTHORITATIVE verdict for eval JS at the tool-execution boundary. */
 export function authorizeEval(code: string, depth = 0): CommandVerdict {
   const src = String(code ?? "");
+  if (overClassifierCap(src)) return overCapVerdict(src);
   const reasons = [...classifyEval(src).reasons];
   const push = (r: string) => {
     if (!reasons.includes(r)) reasons.push(r);

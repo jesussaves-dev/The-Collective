@@ -150,6 +150,14 @@ def _deny(closed: Iterable[Path], workspace: Path) -> list:
 # environment's bin/python3 -> /usr/bin/python3), never into these.
 _SYSTEM_CLOSED = ("/proc", "/sys", "/dev", "/run", "/var/run", "/root", "/boot")
 _LINK_OK = ("/dev/null",)
+# Where a link out of the workspace may lead at all (an allowlist: /etc,
+# /var/lib, other users' homes and the like are refused): the system's
+# toolchain trees, and the interpreters and tools a version manager keeps
+# under HOME (uv and pyenv virtual environments link there). Secret or closed
+# names and the closed directories below stay refused inside them.
+_LINK_SYSTEM = ("/usr", "/opt", "/nix/store", "/gnu/store", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32")
+_LINK_HOME = (".pyenv/versions", ".local/share/uv/python", ".local/share/uv/tools", ".local/share/mise/installs",
+              ".asdf/installs", ".rustup/toolchains", ".cargo/bin", ".nvm/versions", ".volta/tools")
 # Not walked (a package tree can hold hundreds of thousands of entries, each
 # a link a drone could plant): closed to the program by a deny rule instead.
 _UNWALKED = ("node_modules",)
@@ -169,13 +177,27 @@ def _closed_roots(closed: Iterable[Path]) -> list:
     return out
 
 
+def _under(real: Path, roots: Iterable[str]) -> Optional[Path]:
+    for r in roots:
+        p = Path(os.path.realpath(r))
+        if real == p or p in real.parents:
+            return p
+    return None
+
+
 def _link_refusal(real: Path, roots: list) -> Optional[str]:
     if str(real) in _LINK_OK:
         return None
     for part in real.parts[1:]:
         if part.lower() in _CLOSED_DIRS or any(fnmatch.fnmatch(part.lower(), n) for n in _SECRET_NAMES):
             return "a file the program may not read"
+    home = Path(os.path.realpath(Path.home()))
+    toolchain = _under(real, [str(home / d) for d in _LINK_HOME])
+    if toolchain is None and _under(real, _LINK_SYSTEM) is None:
+        return f"{real}, which is not a system or version-manager toolchain path"
     for r in roots:
+        if toolchain is not None and r == home:
+            continue  # HOME stays closed; only the toolchain trees in it are open
         if real == r or r in real.parents:
             return f"{r}, which is closed to the program"
         if real in r.parents:
@@ -189,7 +211,8 @@ def workspace_refusal(workspace: Path, closed: Iterable[Path] = ()) -> Optional[
     written, and it follows links, which its deny rules name by their own
     path, to what lies outside. A link out is refused when it leads into
     HOME, a closed directory, temp or a private system tree, or holds one
-    of them; links to other system paths (/usr) are ordinary."""
+    of them, or leads anywhere but a system toolchain tree (/usr, /opt,
+    /nix/store, /lib...) or a version manager's interpreters under HOME."""
     ws = Path(workspace).resolve()
     roots = _closed_roots(closed)
     seen, stack = 0, [ws]
