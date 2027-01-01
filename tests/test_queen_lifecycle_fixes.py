@@ -265,3 +265,69 @@ def test_a_person_at_a_terminal_still_resumes(hub):
     hub.brain.queen_stop(hub.store, sid, "stopped by operator")
     assert _brain_cli(hub, ["resume", sid], tty=True) == 0
     assert _load(hub, sid)["active"] is True
+
+
+# -- A-6: what the reservation assumed is what the provider is told ----------
+
+class _Provider:
+    model, timeout, deadline, base_url = "synthetic/dear", 30.0, 60.0, "http://127.0.0.1:9/v1"
+
+    def __init__(self, usage):
+        self.usage, self.kwargs = usage, []
+
+    def complete(self, messages, tools=None, **kw):
+        self.kwargs.append(kw)
+        return {"choices": [{"message": {"content": "x"}}], "usage": dict(self.usage)}
+
+
+def _bound(hub, settings):
+    (hub.store.parent / "borg-settings.json").write_text(json.dumps(settings))
+    code, out = hub.brain.queen_deploy(hub.store, "g", cwd=str(hub.workspace), new=True, plan={"waves": LOOK})
+    sid = out["id"]
+    with hub.brain._SwarmLock(hub.store):
+        sw = hub.brain._load_swarm(hub.store, sid)
+        task = sw["waves"][0]["tasks"][0]
+        hub.brain._queen_bind_task(sw, task, "x", hub.store)
+        hub.brain._save_swarm(hub.store, sw)
+    return sid
+
+
+def _ledger(hub):
+    return [json.loads(x) for x in (hub.store / "usage-ledger.jsonl").read_text().splitlines()]
+
+
+def test_a_spending_limit_alone_caps_the_answer_at_the_reserved_size(hub):
+    from harness.metering import MeteredProvider
+    sid = _bound(hub, {"globalMaxCostUsdPerDay": 0.10, "allowUnmeteredDrones": False,
+                       "tokenPrices": {"synthetic/dear": {"input": 1.0, "output": 10.0}}})
+    fake = _Provider({"prompt_tokens": 100, "completion_tokens": 50})
+    MeteredProvider(fake, hub.brain, hub.store, sid, "g1", attempt=1, label="synthetic/dear").complete(
+        [{"role": "user", "content": "hello"}])
+    reserve = next(r for r in _ledger(hub) if r.get("kind") == "reserve")
+    assert fake.kwargs[0].get("max_tokens"), "the provider was not told the output size the cost check assumed"
+    assert fake.kwargs[0]["max_tokens"] <= reserve["reservedTokens"]
+
+
+def test_negative_usage_keeps_the_reservation_at_its_worst_case(hub):
+    from harness.metering import MeteredProvider
+    sid = _bound(hub, {"globalMaxTokensPerDay": 40000})
+    mp = MeteredProvider(_Provider({"prompt_tokens": -1, "completion_tokens": -1}), hub.brain, hub.store, sid, "g1",
+                         attempt=1, label="m")
+    refused = None
+    for n in range(1, 30):
+        try:
+            mp.complete([{"role": "user", "content": "y" * 30000}])  # about 10k prompt tokens each
+        except Exception as exc:  # BudgetRefused
+            refused = n
+            break
+    assert refused is not None and refused <= 4, "negative usage let the daily token limit be passed"
+    assert not [r for r in _ledger(hub) if r.get("kind") == "call"]  # no call was closed as 0 tokens
+
+
+def test_a_negative_figure_does_not_close_a_reserve(hub):
+    sid = _bound(hub, {"globalMaxTokensPerDay": 40000})
+    grant = hub.brain.queen_meter_reserve(hub.store, sid, "g1", 1, 1000, 1000)
+    assert grant["ok"]
+    hub.brain.queen_meter_commit(hub.store, sid, "g1", grant["id"], -5, float("nan"))
+    assert not [r for r in _ledger(hub) if r.get("kind") == "call"]
+    assert grant["id"] in hub.brain._ledger_scan(hub.store)["open"]

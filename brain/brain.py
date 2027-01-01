@@ -6083,6 +6083,18 @@ def _ledger_num(v, cast=int):
     return cast(x)
 
 
+def _usage_figure(v):
+    """A reported token count that may close a reservation: a finite number
+    >= 0. (_ledger_num reads stored rows, where a bad figure counts as 0.)"""
+    if isinstance(v, bool):
+        return False
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(x) and x >= 0
+
+
 def _ledger_write(store, entry):
     try:
         Path(store).mkdir(parents=True, exist_ok=True)
@@ -6943,6 +6955,8 @@ def queen_meter_commit(store, sid, task_id, rid, prompt=None, completion=None, c
     store = Path(store)
     if prompt is None and not released:
         return
+    if not released and not all(_usage_figure(v) for v in (prompt, completion)):
+        return  # a figure that is no count (negative, not finite): the reserve keeps its worst case
     try:
         with _SwarmLock(store):
             if released:
