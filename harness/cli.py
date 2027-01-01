@@ -63,6 +63,23 @@ _BRAIN_MODULES: dict = {}
 _BRAIN_LOCK = threading.RLock()
 
 
+def _authority_feature(brain, feature: str, on: bool, session: Optional[str] = None) -> Optional[str]:
+    """Enforced authorization: switching a feature on is decided by the
+    daemon with the one-time code (shown the daemon's own description first);
+    switching it off is recorded there without one. Why not, or None."""
+    if not on:
+        try:
+            brain.authority_call("feature-off", feature=feature)
+        except brain.AuthorityUnavailable:
+            pass  # while unverifiable it counts as off anyway
+        return None
+    fields = {"kind": f"{feature}-on"}
+    if feature == "claude":
+        fields["params"] = {"session": session}
+    rc, out = brain.authority_human_act(fields, ask=brain._authority_ask)
+    return None if rc == 0 else (out.get("reason") or "not approved")
+
+
 def _load_brain_module():
     """Load the ported brain.py by explicit path under a private name.
 
@@ -357,7 +374,15 @@ def main(argv: Optional[list] = None, transport=None) -> int:
         if args.search_url:
             changes["searxngUrl"] = None if args.search_url == "off" else args.search_url
         if changes:
-            if os.environ.get("BORG_DRONE") == "1" or not (sys.stdin.isatty() and sys.stdout.isatty()):
+            if os.environ.get("BORG_DRONE") == "1":
+                print("error: changing internet access is a human act", file=sys.stderr)
+                return 3
+            if hub.brain.authority_enforced():
+                why = _authority_feature(hub.brain, "internet", changes.get("internetAccess") is True)
+                if why:
+                    print(f"error: {why}", file=sys.stderr)
+                    return 3
+            elif not (sys.stdin.isatty() and sys.stdout.isatty()):
                 print("error: changing internet access is a human act: use an interactive terminal or the web settings",
                       file=sys.stderr)
                 return 3
@@ -384,7 +409,15 @@ def main(argv: Optional[list] = None, transport=None) -> int:
         from .missions import MissionHub
         hub = MissionHub(root)
         if args.action != "status":
-            if os.environ.get("BORG_DRONE") == "1" or not (sys.stdin.isatty() and sys.stdout.isatty()):
+            if os.environ.get("BORG_DRONE") == "1":
+                print("error: switching Claude mode is a human act", file=sys.stderr)
+                return 3
+            if hub.brain.authority_enforced():
+                why = _authority_feature(hub.brain, "claude", args.action == "on", args.session)
+                if why:
+                    print(f"error: {why}", file=sys.stderr)
+                    return 3
+            elif not (sys.stdin.isatty() and sys.stdout.isatty()):
                 print("error: switching Claude mode is a human act: use an interactive terminal or the web settings",
                       file=sys.stderr)
                 return 3

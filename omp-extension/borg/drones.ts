@@ -552,7 +552,13 @@ export type DronesDeps = {
   sandboxBin?: string;
   /** Override the sandbox probe ("sandbox" | "disabled" | "off"); tests only. */
   sandboxMode?: () => "sandbox" | "disabled" | "off";
+  /** The authorization config (default /etc/collective/authority.json); tests only. */
+  authorityConfig?: string;
 };
+
+/** Fixed, root-owned: its presence means authorization is enforced (docs/security/AUTHORITY.md). */
+export const AUTHORITY_CONFIG = "/etc/collective/authority.json";
+export const AUTHORITY_NOT_ENFORCED = "authorization not enforced (single user)";
 
 /** A drone in this process: an OMP subagent, or a whole OMP session started
  * as a drone by the Queen's omp executor (BORG_DRONE=1 in its environment). */
@@ -952,6 +958,116 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     return deps.swarmDir ?? process.env.BORG_SWARM_DIR ?? join(homedir(), "collective", "index", "swarms");
   }
 
+  // --- Authority (docs/security/AUTHORITY.md) --------------------------------
+  // Level 0 (no /etc/collective/authority.json): unchanged, labelled "not
+  // enforced". Enforced: every human act and every consumer goes through
+  // `brain authority ...` (Node has no SO_PEERCRED; brain.py checks that the
+  // daemon's socket is served by its own user). Any failure fails closed.
+  // The config path comes from code (deps, for tests), never the environment.
+  function authorityEnforced(): boolean {
+    try {
+      lstatSync(deps.authorityConfig ?? AUTHORITY_CONFIG);
+      return true;
+    } catch (e) {
+      return (e as NodeJS.ErrnoException).code !== "ENOENT"; // cannot tell: enforced, fail closed
+    }
+  }
+
+  type AuthorityAnswer = { ok: boolean; reason?: string; [k: string]: unknown };
+
+  function authorityRun(args: string[], input?: string): AuthorityAnswer {
+    if (!deps.brainBin) return { ok: false, reason: "the brain command is not configured, so authorization cannot be verified" };
+    const r = spawnSync(deps.brainBin, ["authority", ...args], {
+      encoding: "utf8", timeout: 15_000, input: input ?? "",
+      env: { ...process.env, BORG_SWARM_DIR: swarmDirOf() },
+    });
+    const line = String(r.stdout ?? "").trim().split("\n").pop() ?? "";
+    try {
+      const out = JSON.parse(line) as unknown;
+      if (typeof out === "object" && out !== null && typeof (out as AuthorityAnswer).ok === "boolean") return out as AuthorityAnswer;
+    } catch {
+      // fall through
+    }
+    return { ok: false, reason: `authorization cannot be verified (brain authority ${args[0]} gave no answer${r.error ? `: ${r.error.message}` : ""})` };
+  }
+
+  let authorityCache: { at: number; st: AuthorityAnswer } | null = null;
+  /** The daemon's status for limits and display (2 s cache); never for a decision that spends or lifts. */
+  function authorityStatusCached(): AuthorityAnswer {
+    if (authorityCache && Date.now() - authorityCache.at < 2000) return authorityCache.st;
+    const st = authorityRun(["status"]);
+    authorityCache = { at: Date.now(), st };
+    return st;
+  }
+
+  function authorityLabel(): string {
+    if (!authorityEnforced()) return AUTHORITY_NOT_ENFORCED;
+    const st = authorityRun(["status"]);
+    return typeof st.label === "string" ? st.label : `authorization enforced but not verifiable (${st.reason ?? "no answer"}): everything is held`;
+  }
+
+  /** Why nothing may start for this workspace/mission, or null (level 0 or free). */
+  function authorityHeld(workspace: string, mission?: string): string | null {
+    if (!authorityEnforced()) return null;
+    const r = authorityRun(["held", "--workspace", workspace, ...(mission ? ["--mission", mission] : [])]);
+    if (!r.ok || typeof r.held !== "boolean") return `${r.reason ?? "authorization cannot be verified"}; nothing starts until it can be`;
+    return r.held ? String(r.reason ?? "held by the operator's stop") : null;
+  }
+
+  /** Spend the daemon's approval for this task and exact command. */
+  function authorityConsume(sw: SwarmState, taskId: string, reasons: readonly string[], command: string | undefined): boolean {
+    const args = ["consume", "--kind", "approve", "--mission", sw.id, "--task", taskId, "--workspace", sw.cwd];
+    if (command !== undefined) args.push("--digest", approvedCommandDigest(command));
+    for (const r of reasons) args.push("--label", r);
+    return authorityRun(args).ok === true;
+  }
+
+  /** Is this task approved at the daemon (spent or not)? */
+  function authorityTaskApproved(sw: SwarmState, taskId: string): boolean {
+    const st = authorityRun(["status"]);
+    const list = Array.isArray(st.approvedTasks) ? st.approvedTasks as unknown[] : [];
+    return st.ok && list.some(x => Array.isArray(x) && x[0] === sw.id && x[1] === taskId);
+  }
+
+  /** A human act: file (or find) the request, then decide it with `code`. */
+  function authorityDecide(fields: string[], code: string | undefined): { ok: boolean; text: string; request?: string } {
+    const rq = authorityRun(["request", ...fields]);
+    const req = rec(rq.request);
+    if (!rq.ok || typeof req.id !== "string") return { ok: false, text: `Nothing was approved: ${rq.reason ?? "the request was refused"}` };
+    const what = `authorization request ${req.id}: ${terminalSafe(String(req.description ?? "")).text}`;
+    if (!code) return { ok: false, text: `Nothing was approved yet. The ${what}`, request: req.id };
+    const d = authorityRun(["decide", req.id, "--code", "-"], `${code}\n`);
+    if (!d.ok || d.decision !== "approved") return { ok: false, text: `Nothing was approved: ${d.reason ?? `request ${req.id} was ${String(d.decision)}`}. The ${what}`, request: req.id };
+    return { ok: true, text: `The daemon approved ${what}`, request: req.id };
+  }
+
+  /** The daemon's ceiling on a limit (enforced), or undefined. */
+  function authorityCeiling(key: string): number | null | undefined {
+    if (!authorityEnforced()) return undefined;
+    const st = authorityStatusCached();
+    if (!st.ok) return 0; // cannot be verified: the strictest
+    const c = rec(st.ceiling)[key];
+    return typeof c === "number" ? c : c === null ? null : undefined;
+  }
+  function capped(key: string, value: number, fallback: number): number {
+    const c = authorityCeiling(key);
+    if (c === undefined) return value;
+    const cap = c === null ? fallback : c;
+    return key === "reserveReview" ? Math.max(value, cap) : Math.min(value, cap);
+  }
+  function cappedOptional(key: string, value: number | undefined): number | undefined {
+    const c = authorityCeiling(key);
+    if (c === undefined || c === null) return value;
+    return value === undefined ? c : Math.min(value, c);
+  }
+  function authorityCode(tokens: string[]): { code?: string; rest: string[] } {
+    const i = tokens.findIndex(t => /^\d{6}$/.test(t));
+    const j = tokens.indexOf("--code");
+    if (j >= 0 && j + 1 < tokens.length) return { code: tokens[j + 1], rest: tokens.filter((_, k) => k !== j && k !== j + 1) };
+    if (i >= 0) return { code: tokens[i], rest: tokens.filter((_, k) => k !== i) };
+    return { rest: tokens };
+  }
+
   function persistSwarmToDisk(swarm: SwarmState): void {
     try {
       const dir = swarmDirOf();
@@ -1270,25 +1386,27 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
   }
 
   function loadBorgSettings(): BorgSettings {
+    const keys = ["maxConcurrency", "maxDispatches", "maxFailures", "maxWaves", "reserveReview"] as const;
+    const defaults = (): BorgSettings => {
+      const out = { ...DEFAULT_BORG_SETTINGS };
+      for (const k of keys) out[k] = capped(k, out[k], DEFAULT_BORG_SETTINGS[k]);
+      return out;
+    };
     try {
       const p = join(dirname(swarmDirOf()), "borg-settings.json");
-      if (!existsSync(p)) return { ...DEFAULT_BORG_SETTINGS };
+      if (!existsSync(p)) return defaults();
       const raw = rec(JSON.parse(readFileSync(p, "utf8")));
       const num = (key: "maxConcurrency" | "maxDispatches" | "maxFailures" | "maxWaves" | "reserveReview") => {
         const v = raw[key];
         const [lo, hi] = BORG_RANGES[key];
         return typeof v === "number" && Number.isFinite(v) ? Math.min(hi, Math.max(lo, Math.floor(v))) : DEFAULT_BORG_SETTINGS[key];
       };
-      return {
-        autonomy: raw.autonomy !== false,
-        maxConcurrency: num("maxConcurrency"),
-        maxDispatches: num("maxDispatches"),
-        maxFailures: num("maxFailures"),
-        maxWaves: num("maxWaves"),
-        reserveReview: num("reserveReview"),
-      };
+      const out = { autonomy: raw.autonomy !== false } as BorgSettings;
+      // Enforced: no more than a person allowed at the daemon (a raise written into the file is not honoured).
+      for (const k of keys) out[k] = capped(k, num(k), DEFAULT_BORG_SETTINGS[k]);
+      return out;
     } catch {
-      return { ...DEFAULT_BORG_SETTINGS };
+      return defaults();
     }
   }
 
@@ -1305,6 +1423,10 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     } catch {
       // No settings: no per-mission limit.
     }
+    const c = cappedOptional("maxCostUsd", out.maxCostUsd ?? undefined);
+    const t = cappedOptional("maxTokens", out.maxTokens ?? undefined);
+    if (c !== undefined) out.maxCostUsd = c;
+    if (t !== undefined) out.maxTokens = t;
     return out;
   }
 
@@ -1331,6 +1453,11 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
       // No settings: no global limits. Settings that cannot be read: no drones.
       if ((e as NodeJS.ErrnoException).code !== "ENOENT") return { globalMaxCostUsdPerDay: 0, globalMaxTokensPerDay: 1 };
     }
+    // Enforced: no more than a person allowed at the daemon, file or no file.
+    const cc = cappedOptional("globalMaxCostUsdPerDay", out.globalMaxCostUsdPerDay);
+    const ct = cappedOptional("globalMaxTokensPerDay", out.globalMaxTokensPerDay);
+    if (cc !== undefined) out.globalMaxCostUsdPerDay = cc;
+    if (ct !== undefined) out.globalMaxTokensPerDay = ct;
     if (out.globalMaxCostUsdPerDay !== undefined || out.globalMaxTokensPerDay !== undefined) {
       const text = (p: string): string => {
         try {
@@ -1339,8 +1466,23 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
           return ""; // nothing used, nothing granted
         }
       };
-      return withGrants(out, budgetGrants(text(join(dirname(swarmDirOf()), "budget-grants.jsonl"))),
-        text(join(swarmDirOf(), "usage-ledger.jsonl")), mission);
+      let grants = budgetGrants(text(join(dirname(swarmDirOf()), "budget-grants.jsonl")));
+      if (authorityEnforced()) {
+        // Only allowances a person approved at the daemon, as it recorded them.
+        const st = authorityStatusCached();
+        const allowed = new Map<string, Record<string, unknown>>();
+        for (const e of Array.isArray(st.extends) ? st.extends as unknown[] : []) {
+          const r = rec(e);
+          if (st.ok && typeof r.id === "string" && r.revoked !== true && r.pool === "global") allowed.set(r.id, r);
+        }
+        grants = grants.flatMap(g => {
+          const e = allowed.get(g.id);
+          if (!e || (e.mission ?? null) !== g.mission) return [];
+          const until = typeof e.until === "string" && e.until < g.until ? e.until : g.until;
+          return [{ ...g, tokens: typeof e.tokens === "number" ? e.tokens : 0, usd: typeof e.usd === "number" ? e.usd : 0, until }];
+        });
+      }
+      return withGrants(out, grants, text(join(swarmDirOf(), "usage-ledger.jsonl")), mission);
     }
     return out;
   }
@@ -1457,12 +1599,12 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
       const v = rec(JSON.parse(readFileSync(join(dirname(swarmDirOf()), "borg-settings.json"), "utf8"))).droneTimeoutSeconds;
       if (typeof v === "number" && Number.isFinite(v)) {
         const [least, most] = BORG_RANGES.droneTimeoutSeconds;
-        return Math.min(most, Math.max(least, Math.floor(v)));
+        return capped("droneTimeoutSeconds", Math.min(most, Math.max(least, Math.floor(v))), DEFAULT_DRONE_TIMEOUT_S);
       }
     } catch {
       // No settings: the default.
     }
-    return DEFAULT_DRONE_TIMEOUT_S;
+    return capped("droneTimeoutSeconds", DEFAULT_DRONE_TIMEOUT_S, DEFAULT_DRONE_TIMEOUT_S);
   }
 
   /** Let draining slots whose time is up go: no report came, and the guard they kept ends. `dropped`: the operator lets every one go now. Returns how many went. */
@@ -1954,8 +2096,14 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
       if (q.eligible && !q.eligible(t)) continue;
       const allowed = t.approvalReasons ?? [];
       if (!reasons.every(r => allowed.includes(r))) continue;
-      if (q.peek) return t;
+      if (q.peek) {
+        // Enforced: the store's flag is a mirror; the daemon must hold the approval.
+        if (authorityEnforced() && !authorityTaskApproved(sw, t.id)) continue;
+        return t;
+      }
       if (!approvalCovers(t, q.command)) continue;
+      // Enforced: spent at the daemon, bound to mission, task, command digest and labels.
+      if (authorityEnforced() && !authorityConsume(sw, t.id, reasons, q.command)) continue;
       t.approvedConsumed = true;
       return t;
     }
@@ -2336,6 +2484,8 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     const halted = (sw: SwarmState | null, taskIds: Set<string> | null): string | null => {
       if (!sw) return null;
       if (sw.stopRequested) return "the operator stopped this mission";
+      const authHeld = authorityHeld(sw.cwd, sw.id);
+      if (authHeld) return authHeld;
       for (const w of sw.waves ?? []) for (const t of w.tasks ?? []) {
         if (t.cancelRequested && t.status === "running" && (taskIds === null || taskIds.has(t.id))) return `the operator cancelled task ${t.id}`;
       }
@@ -2837,6 +2987,11 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
         notify(ctx, `Drones BLOCKED spawn (${agent}): ${reason}`, "warning");
         return { block: true, reason };
       }
+      const authHeld = authorityHeld(curSw.cwd, curSw.id);
+      if (authHeld) {
+        notify(ctx, `Drones BLOCKED spawn (${agent}): ${authHeld}`, "warning");
+        return { block: true, reason: authHeld };
+      }
       const shared = sharedStoreRefusal(curSw, globalLimits(curSw.id));
       if (shared) {
         const kind = haltKindForRefusal(shared);
@@ -2994,6 +3149,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
           "=== Borg Drones ===",
           `preset: ${preset} | Go quota: ${goUsed === undefined ? "unknown" : `${Math.round(goUsed * 100)}% (${goResets || mode})`} | mode: ${mode}`,
           `cooling models: ${cool.size ? [...cool].join(", ") : "none"} | writers: ${wrote.size ? [...wrote].join(", ") : "none"}`,
+          `authority: ${authorityLabel()}`,
         ];
         if (!sw) {
           lines.push("swarm: idle (default OMP / omp-hybrid / omp-go routing undisturbed)");
@@ -3090,7 +3246,8 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
             goalParts.push(tok);
           }
         }
-        const goal = goalParts.join(" ").trim();
+        const { code: deployCode, rest: goalWords } = authorityCode(goalParts);
+        const goal = goalWords.join(" ").trim();
         if (!goal) {
           notify(ctx, `Usage: /drones ${sub} [--policy go-first|strict-go|hybrid] [--concurrency 1-16] [--budget N] [--failures N] [--reserve N] [--autonomy on|off] [--new | --supersede] <goal>`, "warning");
           return;
@@ -3129,6 +3286,21 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
               `Let it finish, stop it with /drones stop, or replace it anyway with /drones deploy --supersede <goal> ` +
               `(its drones in flight are stopped${unaudited.length ? " and that work stays unreviewed" : ""}). Nothing was changed.`, "warning");
             return;
+          }
+        }
+        if (sub === "deploy" && authorityEnforced()) {
+          // Deploying over a stop or halt (or where the daemon holds a stop) is a human act.
+          const ws = workspaceOf(cwdOf(ctx));
+          const over = readDiskSwarms().filter(o => o.cwd === ws && (o.active || o.halted) && (o.stopRequested || o.halted));
+          if (authorityHeld(ws) || (forceNew && over.length)) {
+            const d = authorityDecide(["--kind", "deploy-over-stop", "--workspace", ws, "--summary",
+              `deploy ${JSON.stringify(goal.slice(0, 200))} over ${over.map(o => o.id).join(", ") || "a stop"}`], deployCode);
+            const spent = d.ok && authorityRun(["consume", "--kind", "deploy-over-stop", "--workspace", ws]).ok === true;
+            if (!spent) {
+              notify(ctx, `${d.ok ? "Nothing was deployed: the approval could not be spent" : d.text}` +
+                `${d.request ? `\nDeploy with: /drones deploy ${forceNew ? (supersede ? "--supersede " : "--new ") : ""}--code <one-time code> <goal>` : ""}`, "warning");
+              return;
+            }
           }
         }
         const waves = defaultWaves(goal, maxConcurrency);
@@ -3230,6 +3402,20 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
             `Its approval now ${approvalScope(target)}. Run /drones approve ${taskId} again to approve this one.`, "warning");
           return;
         }
+        let authorityNote = "";
+        if (authorityEnforced()) {
+          // The daemon decides, with the operator's one-time code; the flag below is a mirror.
+          const fields = ["--kind", "approve", "--mission", sw.id, "--task", target.id, "--workspace", sw.cwd,
+            "--summary", (target.blockedCommand ? `command: ${target.blockedCommand}` : `task: ${target.title}`).slice(0, 500)];
+          if (target.blockedCommandDigest) fields.push("--digest", target.blockedCommandDigest);
+          for (const r of target.approvalReasons ?? []) fields.push("--label", r);
+          const d = authorityDecide(fields, authorityCode(rest.slice(1)).code);
+          if (!d.ok) {
+            notify(ctx, `${d.text}${d.request ? `\nApprove with: /drones approve ${taskId} <one-time code>` : ""}`, "warning");
+            return;
+          }
+          authorityNote = ` ${d.text}.`;
+        }
         target.approved = true;
         // A new approval carries its own time (as brain.py swarm approve), or
         // the store's copy of the one spent before would be merged back in
@@ -3239,7 +3425,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
         if (target.status === "blocked-approval") target.status = "pending";
         const cpNote = await checkpointSwarm(ctx, sw, `Human approved task ${taskId} (${(target.approvalReasons ?? []).join(", ")})`);
         if (sw.active && sw.autonomy) maybeAutoAdvanceWave(ctx, sw);
-        notify(ctx, `Approved ${taskId} (single-use) in ${sw.id}; the approval ${approvalScope(target)}. ${cpNote}`, "info");
+        notify(ctx, `Approved ${taskId} (single-use) in ${sw.id}; the approval ${approvalScope(target)}.${authorityNote} ${cpNote}`, "info");
         return;
       }
 
@@ -3375,7 +3561,8 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
 
       if (sub === "recover") {
         let sw: SwarmState | null;
-        const recoverId = rest[0];
+        const { code: recoverCode, rest: recoverArgs } = authorityCode(rest);
+        const recoverId = recoverArgs[0];
         if (recoverId) {
           sw = loadDiskSwarmById(recoverId);
           if (!sw) {
@@ -3400,6 +3587,17 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
         if (!sw) {
           notify(ctx, `No swarm state found on this branch or in the shared store (${swarmDirOf()}) to recover. Nothing was created.`, "info");
           return;
+        }
+        if (authorityEnforced() && (sw.stopRequested || sw.halted || authorityHeld(sw.cwd, sw.id))) {
+          // Lifting a stop or halt is a human act: the daemon decides, with the one-time code.
+          const d = authorityDecide(["--kind", "resume", "--mission", sw.id, "--workspace", sw.cwd, "--summary", "resume (/drones recover)"], recoverCode);
+          const spent = d.ok && authorityRun(["consume", "--kind", "resume", "--mission", sw.id]).ok === true;
+          const still = spent ? authorityHeld(sw.cwd, sw.id) : null;
+          if (!d.ok || !spent || still) {
+            notify(ctx, `${d.ok ? (still ?? "Nothing was resumed: the approved resume could not be spent") : d.text}` +
+              `${d.request ? `\nResume with: /drones recover ${sw.id} <one-time code>` : ""}`, "warning");
+            return;
+          }
         }
         reconcileInFlight(ctx);
         const liveTaskIds = new Set(
@@ -3481,12 +3679,17 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
           clearInFlight(key, branchOf(ctx).length);
         }
         const cp = await checkpointSwarm(ctx, sw, "Swarm halted by operator");
+        // Anyone may record a stop at the daemon; only a person with the code lifts it.
+        const recorded = authorityEnforced()
+          ? (authorityRun(["stop", "--mission", sw.id, "--workspace", sw.cwd, "--reason", "stopped by operator (/drones stop)"]).ok
+            ? " The stop is recorded by the authorization service." : " The authorization service could not record the stop; it is stopped here.")
+          : "";
         const others = here.filter(s => s.active && s.id !== sw.id).map(s => s.id);
         notify(ctx, `Halted swarm ${sw.id}. ${atWork > 0
           ? `${atWork} drone(s) still at work are refused every further tool; default OMP routing returns when they have reported.`
           : "Default OMP routing restored."} The Queen starts no mission in this workspace until ` +
           `/drones recover ${sw.id} or \`brain swarm resume ${sw.id}\`.` +
-          `${others.length ? ` Still running here: ${others.join(", ")}.` : ""}${drainingNote()} ${cp}`, "info");
+          `${others.length ? ` Still running here: ${others.join(", ")}.` : ""}${drainingNote()}${recorded} ${cp}`, "info");
         return;
       }
 

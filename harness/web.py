@@ -84,10 +84,11 @@ _FAVICON_SVG = (
 
 
 class ApiError(Exception):
-    def __init__(self, status: int, message: str):
+    def __init__(self, status: int, message: str, extra: Optional[dict] = None):
         super().__init__(message)
         self.status = status
         self.message = message
+        self.extra = extra or {}
 
 
 def _turn_view(events) -> Optional[dict]:
@@ -165,6 +166,11 @@ class WebApp:
                                      (Path.home() / "collective" / "vault").resolve(),
             "version": safe_version,
         }
+        try:
+            hub = self.mission_hub()
+            info["authority"] = hub.brain.authority_label()
+        except Exception as exc:  # never fail status on it; say it cannot be verified
+            info["authority"] = f"authorization state unknown ({type(exc).__name__})"
         try:
             doctor = client.doctor()
             if isinstance(doctor, dict):
@@ -521,10 +527,37 @@ class WebApp:
             raise ApiError(404, f"unknown mission {sid!r}")
         return view
 
+    # -- human-only acts under enforced authorization ----------------------
+    def _authorize(self, fields: dict, body: Any) -> Optional[dict]:
+        """Level 0: None, the act goes ahead as before (this UI's token is the
+        human check). Enforced: the daemon decides `fields` with the one-time
+        code in body["code"]; without one, 428 with the daemon's own
+        description of what would be approved, so the page can ask for it."""
+        brain = self.mission_hub().brain
+        if not brain.authority_enforced():
+            return None
+        code = body.get("code") if isinstance(body, dict) else None
+        rc, out = brain.authority_human_act(fields, code=str(code) if code else None)
+        if rc == 4:
+            raise ApiError(428, out["reason"], {"needsCode": True, "request": out["request"]})
+        if rc:
+            raise ApiError(403, out.get("reason") or "refused", {"request": out.get("request")})
+        return out
+
     def mission_deploy(self, body: dict) -> dict:
         goal = str(body.get("goal") or "").strip()
         if not goal:
             raise ApiError(400, "mission goal required")
+        hub = self.mission_hub()
+        if hub.brain.authority_enforced():
+            ws = hub.brain._workspace(str(hub.workspace))
+            stopped = hub.brain._stopped_missions(hub.store, ws)
+            if stopped or hub.brain.authority_held(ws):
+                self._authorize({"kind": "deploy-over-stop", "workspace": ws,
+                                 "summary": f"deploy {goal[:200]!r} over {', '.join(stopped) or 'a stop'}"}, body)
+                ok, why = hub.brain.authority_consume("deploy-over-stop", workspace=ws)
+                if not ok:
+                    raise ApiError(403, why or "refused")
         waves = body.get("waves")
         if waves is not None and not isinstance(waves, list):
             raise ApiError(400, "waves must be a list")
@@ -563,11 +596,23 @@ class WebApp:
         return self._mission_action(self.mission_hub().stop(sid, str(body.get("reason") or "stopped from the web UI")[:200]))
 
     def mission_resume(self, sid: str, body: dict) -> dict:
-        return self._mission_action(self.mission_hub().resume(sid, bool(body.get("reset_failures"))))
+        hub = self.mission_hub()
+        sw = hub.brain._load_swarm(hub.store, sid)
+        if sw is not None:
+            self._authorize({"kind": "resume", "mission": sid, "workspace": hub.brain._workspace(sw.get("cwd") or "/"),
+                             "summary": "resume" + (" and clear the circuit breaker" if body.get("reset_failures") else "")},
+                            body)
+        return self._mission_action(hub.resume(sid, bool(body.get("reset_failures"))))
 
-    def mission_approve(self, sid: str, task_id: str) -> dict:
-        # Human act: reachable only through this token-protected loopback UI.
-        return self._mission_action(self.mission_hub().approve(sid, task_id, actor="web-ui"))
+    def mission_approve(self, sid: str, task_id: str, body: Optional[dict] = None) -> dict:
+        # Human act: reachable only through this token-protected loopback UI;
+        # under enforced authorization, decided by the daemon with the code.
+        hub = self.mission_hub()
+        sw = hub.brain._load_swarm(hub.store, sid)
+        fields = hub.brain.authority_task_fields(sw, task_id) if sw else None
+        if fields:
+            self._authorize(fields, body or {})
+        return self._mission_action(hub.approve(sid, task_id, actor="web-ui"))
 
     def mission_reject(self, sid: str, task_id: str, body: dict) -> dict:
         return self._mission_action(self.mission_hub().reject(
@@ -639,6 +684,20 @@ class WebApp:
     def set_budget_limits(self, body: dict) -> dict:
         """The operator's daily budgets, in the file OMP and the terminal read too."""
         hub = self.mission_hub()
+        body = dict(body) if isinstance(body, dict) else body
+        code = body.pop("code", None) if isinstance(body, dict) else None
+        if isinstance(body, dict) and hub.brain.authority_enforced():
+            known = {k: v for k, v in body.items() if k in hub.brain.budget_limits(hub.store)}
+            lower, raise_ = hub.brain._authority_limit_changes(hub.store, known)
+            if raise_:
+                self._authorize({"kind": "limits-raise", "params": {"limits": raise_}}, {"code": code})
+            if lower:
+                try:
+                    r = hub.brain.authority_call("limits-lower", limits=lower)
+                except hub.brain.AuthorityUnavailable as exc:
+                    raise ApiError(403, str(exc)) from None
+                if not r.get("ok"):
+                    raise ApiError(403, r.get("reason") or "refused")
         rc, out = hub.brain.budget_limits_set(hub.store, body)
         if rc:
             raise ApiError(400, out["reason"])
@@ -904,6 +963,38 @@ class WebApp:
         st = self.mission_hub().settings()
         return {k: st[k] for k in ("claudeMode", "claudeSession")}
 
+    def _authorize_features(self, body: dict) -> None:
+        """Enforced: switching Claude mode or internet access on (or Claude
+        to another conversation) needs the code; switching off is recorded
+        at the daemon without one."""
+        brain = self.mission_hub().brain
+        if not brain.authority_enforced():
+            return
+        try:
+            feats = (brain.authority_status() or {}).get("features") or {}
+        except brain.AuthorityUnavailable as exc:
+            raise ApiError(403, str(exc)) from None
+        claude, net = body.get("claude") or {}, body.get("internet") or {}
+        if "claudeMode" in claude:
+            want, sess = claude.get("claudeMode") is True, claude.get("claudeSession")
+            have = feats.get("claude") or {}
+            if want and not (have.get("on") and have.get("session") in (None, sess)):
+                self._authorize({"kind": "claude-on", "params": {"session": sess}}, body)
+            elif not want and have.get("on"):
+                self._feature_off(brain, "claude")
+        if "internetAccess" in net:
+            if net.get("internetAccess") is True and not (feats.get("internet") or {}).get("on"):
+                self._authorize({"kind": "internet-on"}, body)
+            elif net.get("internetAccess") is False and (feats.get("internet") or {}).get("on"):
+                self._feature_off(brain, "internet")
+
+    @staticmethod
+    def _feature_off(brain, feature: str) -> None:
+        try:
+            brain.authority_call("feature-off", feature=feature)
+        except brain.AuthorityUnavailable:
+            pass  # off in the file anyway; while unverifiable both are treated as off
+
     def save_settings(self, body: dict) -> dict:
         from . import preferences
         from .provider import ProviderConfigError
@@ -949,6 +1040,7 @@ class WebApp:
             data["timeouts"] = previous["timeouts"]
         if not all(isinstance(body.get(k, {}), dict) for k in ("timeouts", "internet", "claude")):
             raise ApiError(400, "timeouts, internet and claude must be objects")
+        self._authorize_features(body)
         try:
             data = preferences.with_timeouts(data, body.get("timeouts", {}))
             preferences.save(data, previous)
@@ -1158,7 +1250,7 @@ def _make_handler(app: WebApp, token: str):
                     if len(parts) == 2 and parts[1] == "resume":
                         return self._json(200, app.mission_resume(parts[0], body))
                     if len(parts) == 4 and parts[1] == "tasks" and parts[3] == "approve":
-                        return self._json(200, app.mission_approve(parts[0], parts[2]))
+                        return self._json(200, app.mission_approve(parts[0], parts[2], body))
                     if len(parts) == 4 and parts[1] == "tasks" and parts[3] == "reject":
                         return self._json(200, app.mission_reject(parts[0], parts[2], body))
                     if len(parts) == 4 and parts[1] == "tasks" and parts[3] == "cancel":
@@ -1178,7 +1270,7 @@ def _make_handler(app: WebApp, token: str):
                     return self._json(200, app.set_budget_limits(body))
                 return self._json(404, {"error": "not found"})
             except ApiError as exc:
-                return self._json(exc.status, {"error": exc.message})
+                return self._json(exc.status, {**exc.extra, "error": exc.message})
             except BrokenPipeError:
                 pass
             except Exception as exc:

@@ -208,6 +208,18 @@ async function api(path, options) {
   let data = null;
   try { data = text ? JSON.parse(text) : null; } catch { data = { text }; }
   if (res.status === 401) setLink("err", "TOKEN REJECTED");
+  if (res.status === 428 && data && data.needsCode && opts.method === "POST" && !opts.codeGiven) {
+    // Enforced authorization: the daemon decides, with the one-time code from
+    // the operator's authenticator. The text is the daemon's description; this
+    // page is drawn by code running as the operator, so the daemon's own
+    // client (authority.py status) is the reference view.
+    const req = data.request || {};
+    const code = window.prompt("AUTHORIZATION " + (req.id || "") + "\n" + (req.description || data.error)
+                               + "\n\nOne-time code from your authenticator:", "");
+    if (!code) throw new Error("not approved: no one-time code given");
+    return api(path, Object.assign({}, opts, { body: Object.assign({}, opts.body || {}, { code: code.trim() }),
+                                              codeGiven: true }));
+  }
   if (!res.ok) throw new Error((data && data.error) || ("HTTP " + res.status));
   return data;
 }
@@ -1308,7 +1320,8 @@ $("#deploy-form").addEventListener("submit", async (e) => {
 function renderSentinel() {
   const box = clear($("#approval-list"));
   const items = STATE.approvals || [];
-  $("#sentinel-meta").textContent = items.length + " pending";
+  $("#sentinel-meta").textContent = items.length + " pending · "
+    + ((STATE.status && STATE.status.authority) || "authorization state unknown");
   if (!items.length) { box.appendChild(empty("No tasks are waiting for approval.")); return; }
   for (const a of items) {
     const card = el("article", "approval-card");
