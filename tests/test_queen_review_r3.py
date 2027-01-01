@@ -294,3 +294,60 @@ def test_a_drone_is_started_with_a_mark_naming_its_mission_and_task(hub, monkeyp
     hub.wait(sid, 15)
     mark = seen.read_text()
     assert mark.startswith(f"{sid}/g1/") and len(mark) > len(f"{sid}/g1/") + 8, mark
+
+
+# -- R3-5: links out of a Claude workspace: an allowlist, not a denylist --------
+
+from harness import claude_mode  # noqa: E402
+
+
+@pytest.mark.parametrize("target", ["/etc/shadow", "/etc/ssh/ssh_host_ed25519_key", "/etc/ssh", "/etc/wireguard/wg0.conf",
+                                    "/var/lib", "/var/lib/docker", "/var/log", "/srv", "/mnt", "/home",
+                                    "/home/someone-else/.bash_history", "/usr/../etc/shadow", "/etc/sudoers"])
+def test_a_link_to_a_system_tree_outside_the_allowlist_is_refused(tmp_path, target):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    os.symlink(target, ws / "lnk")
+    why = claude_mode.workspace_refusal(ws)
+    assert why and "link to a place outside" in why, why
+
+
+@pytest.mark.parametrize("target", ["/usr/bin/python3", "/usr/lib", "/opt", "/dev/null", "/lib64", "/nix/store/x-python"])
+def test_a_link_to_a_system_toolchain_tree_is_ordinary(tmp_path, target):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    os.symlink(target, ws / "lnk")
+    assert claude_mode.workspace_refusal(ws) is None
+
+
+@pytest.mark.parametrize("manager", [".local/share/uv/python/cpython-3.12/bin/python3.12",
+                                     ".pyenv/versions/3.12.1/bin/python3.12", ".rustup/toolchains/stable/bin/rustc",
+                                     ".nvm/versions/node/v22/bin/node"])
+def test_a_virtual_environment_of_a_version_manager_in_home_runs(tmp_path, monkeypatch, manager):
+    import shutil
+    import tempfile
+    # Not under the temp dir, which is closed as a whole; beside the checkout.
+    home = Path(tempfile.mkdtemp(prefix=".r3-home-", dir=REPO.parent))
+    monkeypatch.setenv("HOME", str(home))
+    try:
+        _venv_in(tmp_path, home, manager)
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+
+
+def _venv_in(tmp_path, home, manager):
+    interp = home / manager
+    interp.parent.mkdir(parents=True)
+    interp.write_text("")
+    ws = home.parent / f"{home.name}-ws"
+    (ws / ".venv" / "bin").mkdir(parents=True)
+    os.symlink(interp, ws / ".venv" / "bin" / "python")
+    try:
+        assert claude_mode.workspace_refusal(ws) is None
+    finally:
+        import shutil
+        shutil.rmtree(ws, ignore_errors=True)
+    # The rest of HOME stays closed, and so do secret names inside a toolchain tree.
+    for bad in (home / ".ssh" / "config", home / ".cargo" / "credentials.toml", home / ".pyenv" / "version",
+                home / ".local" / "share" / "uv" / "python" / ".env"):
+        assert claude_mode._link_refusal(Path(os.path.realpath(bad)), claude_mode._closed_roots([])), bad
