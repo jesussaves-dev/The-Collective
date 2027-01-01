@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3 -I
 """A-3 approval broker: issue single-use human-approval tickets for the
 privileged gates (swarm approve, resume, recover --run, Claude mode on).
 
@@ -8,7 +8,8 @@ typed task id, a yes/no prompt) can be satisfied by the agent itself with
 a pty or by editing the swarm store. This broker is meant to run
 PRIVILEGED -- as root through a sudoers-scoped entry point, for example:
 
-    operator  ALL=(root) NOPASSWD: /usr/local/lib/collective/harness/approval_broker.py
+    operator  ALL=(root) NOPASSWD: /usr/local/lib/collective/harness/approval_broker.py "", \
+                                   /usr/local/lib/collective/harness/approval_broker.py consume
 
 with its HMAC key (BORG_APPROVAL_KEY) and its append-only ticket ledger
 root-owned and not writable by the operator's uid. It shows the exact

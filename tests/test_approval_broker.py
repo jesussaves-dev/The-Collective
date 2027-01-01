@@ -110,6 +110,19 @@ def test_broker_refuses_a_wrong_passphrase_and_a_wrong_code(broker_env):
     assert ran.returncode == 3 and "code" in ran.stderr
 
 
+@pytest.mark.skipif(not os.path.exists("/usr/bin/python3"), reason="the broker is installed for /usr/bin/python3")
+def test_the_caller_cannot_choose_what_the_broker_runs_with(broker_env, tmp_path):
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    for name in ("python3", "hmac.py"):
+        (fake / name).write_text("#!/bin/sh\necho hijacked\n" if name == "python3" else "print('hijacked')\n")
+        (fake / name).chmod(0o755)
+    payload = json.dumps({"action": "approve", "swarm": "m1", "task": "t1", "digest": "d"})
+    ran = subprocess.run([str(BROKER)], input=f"{payload}\nwrong\nwrong\n", capture_output=True, text=True, timeout=30,
+                         env={**os.environ, "PATH": f"{fake}:{os.environ['PATH']}", "PYTHONPATH": str(fake)})
+    assert ran.returncode == 3 and "hijacked" not in ran.stdout + ran.stderr
+
+
 def test_broker_refuses_a_group_readable_key_outside_test_mode(broker_env):
     os.chmod(broker_env["key"], 0o644)
     ran = issue(broker_env, extra_env={"BORG_APPROVAL_TEST_STDIN": ""})

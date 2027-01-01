@@ -17,8 +17,9 @@ own scripts, not an authorization boundary.
 ## The broker (`harness/approval_broker.py`)
 
 A small separate process, meant to run **privileged** (root, via a
-sudoers-scoped entry point, e.g.
-`operator ALL=(root) NOPASSWD: /usr/local/lib/collective/harness/approval_broker.py`):
+sudoers-scoped entry point:
+one entry without arguments, one with the single argument `consume`; literal text in
+`LIVE-QUALIFICATION-PLAN.md` §5):
 
 - holds an HMAC key (`BORG_APPROVAL_KEY`, mode 0600, owned by the broker
   user; the broker refuses a group/world-readable key);
