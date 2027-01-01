@@ -7195,6 +7195,21 @@ def _root_broker_config():
     return True, raw
 
 
+def _broker_cmd():
+    """Broker executable command (issue + consume). A present root
+    config is authoritative: only its `brokerCmd` is trusted, and a
+    present-but-untrusted config or a trusted config without brokerCmd
+    fails closed (None). The env override is trusted only when no root
+    config exists (simulated/manual deployments): the OMP/brain process
+    env is attacker-controlled, so a fake consume helper injected via
+    BORG_APPROVAL_BROKER_CMD must never attest consumption."""
+    present, cfg = _root_broker_config()
+    if present:
+        cmd = cfg.get("brokerCmd")
+        return cmd if isinstance(cmd, str) and cmd.strip() else None
+    return os.environ.get("BORG_APPROVAL_BROKER_CMD") or None
+
+
 def _approval_broker_required(store=None):
     # Precedence: launcher env pin > trusted root-owned config >
     # operator settings (enable-only: true/corrupt counts as required,
@@ -7224,7 +7239,12 @@ _DEFAULT_APPROVAL_LEDGER = "/var/lib/borg/approval-tickets.jsonl"
 
 def _approval_ledger_path(store):
     # Production default is a root-owned path outside the operator-writable
-    # swarm store; the env override is for root-owned configuration and tests.
+    # swarm store. A trusted root config's ledger wins over env (same
+    # precedence as the broker itself); env is for tests/manual setups.
+    present, cfg = _root_broker_config()
+    rooted = cfg.get("ledger") if present else None
+    if isinstance(rooted, str) and rooted:
+        return Path(rooted)
     env = os.environ.get("BORG_APPROVAL_LEDGER")
     return Path(env) if env else Path(_DEFAULT_APPROVAL_LEDGER)
 
@@ -7266,7 +7286,7 @@ def _broker_consume_ticket(store, sha, swarm, task_id, digest, action="approve")
     root-owned consumption marker after re-verifying the binding and
     expiry against its own ledger. Fail closed on any error, missing
     broker command, or refusal. The caller can only burn tickets."""
-    cmd = os.environ.get("BORG_APPROVAL_BROKER_CMD")
+    cmd = _broker_cmd()
     if not cmd:
         return False
     payload = {"sha": sha, "action": action, "swarm": swarm or "",
@@ -7398,7 +7418,7 @@ def _cli_approval_ticket(action, sid, task_id, digest, store):
             return json.loads(env_ticket), ""
         except ValueError:
             return None, "BORG_APPROVAL_TICKET is not valid JSON"
-    cmd = os.environ.get("BORG_APPROVAL_BROKER_CMD")
+    cmd = _broker_cmd()
     if not cmd:
         return None, ("approval broker required (requireApprovalBroker) but neither "
                       "BORG_APPROVAL_TICKET nor BORG_APPROVAL_BROKER_CMD is set")
@@ -11026,7 +11046,8 @@ def queen_approve(store, sid, task_id, actor="operator", shown=None, pre_run=Fal
     try:
         if str(task_id).startswith("repo:"):
             if _approval_broker_required(store):
-                ok, why = verify_approval_ticket(ticket, "approve", sid, str(task_id), f"repo:{task_id[5:]}", store)
+                ok, why = verify_approval_ticket(ticket, "approve", sid, str(task_id), f"repo:{task_id[5:]}", store,
+                                                 spend_at_broker=True)
                 if not ok:
                     return 3, {"ok": False, "refused": True, "reason": why}
             return _queen_decide_repository(store, sid, task_id[5:], True, actor)

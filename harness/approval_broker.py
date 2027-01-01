@@ -231,15 +231,19 @@ def _root_config():
     try:
         st = cfg.lstat()
         pst = cfg.parent.lstat()
-    except OSError:
+    except FileNotFoundError:
         return {}
+    except OSError as exc:
+        raise BrokerRefused(f"root broker config {ROOT_CONFIG} is unreachable: {exc}") from exc
     if st.st_uid != 0 or pst.st_uid != 0 or (st.st_mode & 0o022) or (pst.st_mode & 0o022):
         raise BrokerRefused(f"root broker config {ROOT_CONFIG} is not root-owned/protected; refusing")
     try:
         raw = json.loads(cfg.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise BrokerRefused(f"root broker config {ROOT_CONFIG} is unreadable: {exc}") from exc
-    return raw if isinstance(raw, dict) else {}
+    if not isinstance(raw, dict):
+        raise BrokerRefused(f"root broker config {ROOT_CONFIG} is not a JSON object; refusing")
+    return raw
 
 
 def _cfg_path(env_name, cfg, cfg_key):

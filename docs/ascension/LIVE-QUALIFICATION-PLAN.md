@@ -54,6 +54,7 @@ cat > /etc/collective/approval-broker.json <<'EOF'
 {"key": "/etc/collective/approval.key",
  "ledger": "/var/lib/borg/approval-tickets.jsonl",
  "consumedDir": "/var/lib/borg/approval-consumed",
+ "brokerCmd": "sudo -n /usr/lib/collective/harness/approval_broker.py",
  "requireApprovalBroker": true}
 EOF
 chmod 0644 /etc/collective/approval-broker.json
@@ -70,8 +71,11 @@ Launcher environment for both the standalone CLI and OMP processes:
 
 ```sh
 export BORG_REQUIRE_APPROVAL_BROKER=1
-export BORG_APPROVAL_BROKER_CMD="sudo -n /usr/lib/collective/harness/approval_broker.py"
 ```
+(`brokerCmd` in the root config is authoritative for both issue and
+consume; do not set `BORG_APPROVAL_BROKER_CMD` in the live install —
+when a root config is present the verifiers ignore the env override,
+so a fake consume helper injected via env cannot attest consumption.)
 
 The approver passphrase is the operator's existing account password,
 verified by the root broker against `/etc/shadow` (libcrypt). No new

@@ -1299,7 +1299,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
    * authoritative for broker enforcement when present and trusted
    * (root-owned file+parent, not group/world-writable). An existing but
    * untrusted/unreadable root config fails closed. Mirrors brain.py. */
-  function rootBrokerConfig(): { present: boolean; require: boolean } {
+  function rootBrokerConfig(): { present: boolean; require: boolean; ledger?: string; brokerCmd?: string } {
     const p = "/etc/collective/approval-broker.json";
     let st, pst;
     try { st = lstatSync(p); pst = lstatSync(dirname(p)); }
@@ -1313,8 +1313,24 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     }
     try {
       const raw = rec(JSON.parse(readFileSync(p, "utf8")));
-      return { present: true, require: raw.requireApprovalBroker === true };
+      return {
+        present: true,
+        require: raw.requireApprovalBroker === true,
+        ledger: typeof raw.ledger === "string" && raw.ledger ? raw.ledger : undefined,
+        brokerCmd: typeof raw.brokerCmd === "string" && raw.brokerCmd.trim() ? raw.brokerCmd : undefined,
+      };
     } catch { return { present: true, require: true }; }
+  }
+
+  /** Broker executable for consume. A present root config is
+   * authoritative: only its brokerCmd is trusted (absent -> fail
+   * closed). Env is trusted only when no root config exists: process
+   * env is attacker-controlled, so a fake consume helper must never
+   * attest consumption. Mirrors brain.py _broker_cmd. */
+  function brokerCmd(): string | undefined {
+    const root = rootBrokerConfig();
+    if (root.present) return root.brokerCmd;
+    return process.env.BORG_APPROVAL_BROKER_CMD || undefined;
   }
 
   /** Broker mode (A-3): approvals/resumes must carry a broker-issued ticket.
@@ -1338,7 +1354,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
    * (`approval_broker.py consume`): atomic root-owned single-use marker
    * after broker-side binding+expiry re-verification. Fail closed. */
   function brokerConsumeTicket(sw: SwarmState, t: WaveTask): boolean {
-    const cmdEnv = process.env.BORG_APPROVAL_BROKER_CMD;
+    const cmdEnv = brokerCmd();
     if (!cmdEnv) return false;
     const parts = cmdEnv.split(/\s+/).filter(Boolean);
     if (parts.length === 0) return false;
@@ -2036,7 +2052,8 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
   function approvalTicketBound(sw: SwarmState, t: WaveTask): boolean {
     const sha = t.approvalTicketSha;
     if (typeof sha !== "string" || !sha) return false;
-    const p = process.env.BORG_APPROVAL_LEDGER || "/var/lib/borg/approval-tickets.jsonl";
+    const root = rootBrokerConfig();
+    const p = root.ledger || process.env.BORG_APPROVAL_LEDGER || "/var/lib/borg/approval-tickets.jsonl";
     if (!approvalLedgerTrusted(p, swarmDirOf())) return false;
     const digest = typeof t.blockedCommandDigest === "string" && t.blockedCommandDigest
       ? t.blockedCommandDigest

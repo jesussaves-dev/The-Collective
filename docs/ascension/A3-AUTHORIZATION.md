@@ -168,7 +168,13 @@ Enforcement precedence is env pin > trusted root-owned config
 parent are root-owned and not group/world-writable; an untrusted or
 corrupt existing root config fails closed) > operator settings
 (enable-only: `borg-settings.json` can turn the broker on, never off
-against a root/env requirement).
+against a root/env requirement). The broker executable itself
+(`brokerCmd` in the root config) is pinned the same way: when a root
+config is present, `BORG_APPROVAL_BROKER_CMD` from the process
+environment is ignored for both issue and consume, so a fake consume
+helper injected via env cannot attest consumption (independent
+re-review Finding A). The env command is trusted only when no root
+config exists (simulated/manual deployments).
 
 ## Qualification status and live-install requirements
 

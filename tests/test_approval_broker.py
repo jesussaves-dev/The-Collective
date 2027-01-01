@@ -390,6 +390,25 @@ def test_resume_ticket_cannot_replay_after_spent_truncation(broker_env):
     assert rc == 3 and "broker" in out["reason"], out
 
 
+def test_fake_env_broker_cmd_cannot_attest_consumption_when_root_config_present(broker_env, monkeypatch, tmp_path):
+    # A present (here: untrusted, operator-owned) root config makes the
+    # verifiers ignore BORG_APPROVAL_BROKER_CMD entirely: a fake helper
+    # printing {"ok": true} in the attacker-controlled env must not
+    # attest consumption, or store rollback would replay the ticket.
+    cfg = tmp_path / "approval-broker.json"
+    cfg.write_text('{"requireApprovalBroker": true}')
+    monkeypatch.setattr(B, "_ROOT_BROKER_CONFIG", str(cfg))
+    fake = tmp_path / "fakeconsume"
+    fake.write_text("#!/bin/sh\necho '{\"ok\": true}'\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("BORG_APPROVAL_BROKER_CMD", str(fake))
+    assert B._broker_cmd() is None
+    store = broker_env["store"]
+    ticket = _approved_task(broker_env, nonce="c0ffee00c0ffee00c0ffee09")
+    assert B.queen_consume_approval(store, "m1", [LABEL_REASON], "t1") is None
+    assert not (broker_env["tmp"] / "consumed" / ticket["nonce"]).exists()
+
+
 def test_precreated_marker_from_interruption_counts_as_consumed(broker_env):
     ticket = _approved_task(broker_env, nonce="c0ffee00c0ffee00c0ffee07")
     consumed = broker_env["tmp"] / "consumed"
