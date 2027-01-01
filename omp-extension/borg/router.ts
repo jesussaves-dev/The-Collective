@@ -2047,7 +2047,9 @@ function withoutMessages(s: string): string {
     const tokens = tokenizeCommand(seg.trim());
     let i = 0;
     while (i < tokens.length && ENV_ASSIGN.test(tokens[i])) i++;
-    const exe = exeBase(tokens[i] ?? "");
+    // Only git and gh found on PATH: `./git commit -m …` runs a program of
+    // the caller's, which may read its "message" as a command.
+    const exe = tokens[i] ?? "";
     const args = tokens.slice(i + 1);
     const drop = new Set<number>();
     if (exe === "git") {
@@ -2077,6 +2079,160 @@ function withoutMessages(s: string): string {
 /** Mission control in a command, also when quoting hides the verb. Mirrors brain.py _s_self_grant. */
 function selfGrant(text: string): boolean {
   return selfGrantOnce(text) || selfGrantOnce(text.replace(/["'\\]/g, ""));
+}
+
+/** The brain CLI, its script and the standalone harness, by basename. */
+const BRAIN_EXES = new Set(["brain", "brain.py", "unimatrix"]);
+/** brain swarm verbs that only read; every other verb is mission control. */
+const SWARM_READ_VERBS = new Set(["list", "show", "limits", "status"]);
+/** A word the shell (or xargs, find, parallel) fills in at run time. */
+const NONLITERAL_WORD = /[$`*?[{]/;
+/** brain, brain.py or unimatrix named anywhere in a command line. */
+const BRAIN_WORD = /(?:^|[ \t\n\r\f\v/'"`(;&|=:,])(?:[Bb][Rr][Aa][Ii][Nn](?:\.[Pp][Yy])?|[Uu][Nn][Ii][Mm][Aa][Tt][Rr][Ii][Xx])(?=$|[ \t\n\r\f\v'"`);&|,])/;
+/** Programs that run their command on a terminal of their own: brain's
+ * "interactive stdin and stdout" test then passes with no person there. */
+const PTY_SPAWNERS = new Set(["script", "unbuffer", "expect", "empty", "ptyget", "pty", "socat", "dtach", "abduco",
+  "tmux", "screen", "byobu", "zpty", "ttyrec", "asciinema"]);
+const XARGS_VALUE_OPTS = new Set(["-n", "-I", "-L", "-P", "-s", "-a", "-d", "-E", "-e", "--max-args", "--replace",
+  "--max-procs", "--max-chars", "--arg-file", "--delimiter", "--eof", "--max-lines", "--process-slot-var"]);
+const PARALLEL_VALUE_OPTS = new Set(["-a", "-j", "-P", "-S", "-I", "-C", "-d", "-E", "-n", "-N", "-L", "-s",
+  "--arg-file", "--jobs", "--sshlogin", "--sshloginfile", "--colsep", "--delimiter", "--max-args",
+  "--max-replace-args", "--max-lines", "--max-chars", "--delay", "--timeout", "--joblog", "--results", "--tmpdir",
+  "--workdir", "--wd", "--env", "--basefile", "--bf", "--return", "--transfer-file", "--tf", "--replace"]);
+
+/** Skip a redirection at tokens[j] (`<f`, `< f`, `2>`, `>>f`): the index after it, or j when it is none. */
+function skipRedirect(tokens: readonly string[], j: number): number {
+  const m = /^[0-9]*(?:<<<|<<|<>|<&|>&|>>|<|>)(.*)$/s.exec(tokens[j] ?? "");
+  if (!m) return j;
+  return m[1] === "" ? j + 2 : j + 1;
+}
+
+/** Where the command of `xargs`/`parallel` at tokens[i] starts; the words
+ * they replace with their input (-I R, -i, {}) are added to `holes`. */
+function feederCommandStart(tokens: readonly string[], i: number, holes: string[]): number {
+  const xargs = exeBase(tokens[i]).toLowerCase() === "xargs";
+  const valueOpts = xargs ? XARGS_VALUE_OPTS : PARALLEL_VALUE_OPTS;
+  let j = i + 1;
+  while (j < tokens.length && tokens[j].startsWith("-") && tokens[j] !== "-") {
+    const f = tokens[j++];
+    if (f === "--") break;
+    const eq = f.indexOf("=");
+    const opt = f.startsWith("--") && eq >= 0 ? f.slice(0, eq) : f;
+    let val: string | null = null;
+    if (valueOpts.has(opt)) val = f.startsWith("--") && eq >= 0 ? f.slice(eq + 1) : (tokens[j++] ?? "");
+    else if (!f.startsWith("--") && /^-[IiE]./s.test(f)) val = f.slice(2);
+    else if (f === "-i" || f === "--replace") val = "{}";
+    if (val !== null && (opt === "-I" || opt === "--replace" || /^-[Ii]/.test(f))) holes.push(val || "{}");
+  }
+  if (!xargs) holes.push("{}");
+  return j;
+}
+
+/** The command at tokens[start..] runs brain, brain.py or unimatrix (by
+ * basename, after the wrappers, xargs, parallel and `python3 [opts]` that
+ * precede it) with a mission-control subcommand, or with one the shell or
+ * a feeder fills in at run time; or runs one on a pty of its own. `fed`:
+ * xargs/parallel append words to it. Mirrors brain.py _s_invocation_self_grant. */
+function invocationSelfGrant(tokens: readonly string[], start: number, fed = false, holes: string[] = [],
+  depth = 0): boolean {
+  let i = start;
+  let ptySeen = false;
+  while (i < tokens.length) {
+    if (tokens[i] === "$" || ENV_ASSIGN.test(tokens[i])) { i++; continue; }
+    const r = skipRedirect(tokens, i); // `<f brain …`, `2>/dev/null brain …`
+    if (r !== i) { i = r; continue; }
+    const base = exeBase(tokens[i]).toLowerCase();
+    if (PTY_SPAWNERS.has(base) && !ptySeen) {
+      // Judged once: a spawner further on lies inside the text tested here.
+      if (BRAIN_WORD.test(tokens.slice(i + 1).join(" "))) return true;
+      ptySeen = true;
+    }
+    if (base === "xargs" || base === "parallel") {
+      i = feederCommandStart(tokens, i, holes);
+      fed = true;
+      // parallel 'brain $S approve' ::: x: the command line is one word.
+      const w = tokens[i];
+      if (w !== undefined && /[ \t\n\r\f\v]/.test(w) && depth < 4) {
+        if (invocationSelfGrant(tokenizeCommand(w), 0, true, holes, depth + 1)) return true;
+      }
+      continue;
+    }
+    if (base === "unbuffer") {
+      i++;
+      while (i < tokens.length && /^-/.test(tokens[i])) i++;
+      continue;
+    }
+    const p = peelWrapper(tokens, i);
+    if (!p || p.inner !== null) break; // a command line it runs is judged by authorizeCommand
+    i = p.next;
+  }
+  if (i >= tokens.length) return false;
+  let base = exeBase(tokens[i]).toLowerCase();
+  let j = i + 1;
+  if (/^python[0-9.]*$/.test(base)) {
+    while (j < tokens.length && tokens[j].startsWith("-") && tokens[j] !== "-") {
+      const t = tokens[j++];
+      if (t === "--") break;
+      if (t.startsWith("--")) {
+        if (t === "--check-hash-based-pycs") j++;
+        continue;
+      }
+      for (let k = 1; k < t.length; k++) {
+        if (t[k] === "c" || t[k] === "m") return false; // -c code / -m module: judged elsewhere
+        if (t[k] === "W" || t[k] === "X") {
+          if (k + 1 === t.length) j++;
+          break;
+        }
+      }
+    }
+    base = exeBase(tokens[j] ?? "").toLowerCase();
+    if (base !== "brain.py" && base !== "brain") return false;
+    j++;
+  } else if (!BRAIN_EXES.has(base)) return false;
+  // Past MAX_TAILS replaced words nothing is literal (fail closed, linear).
+  const lit = (t: string) => holes.length <= MAX_TAILS && !NONLITERAL_WORD.test(t) && !holes.some(h => h !== "" && t.includes(h));
+  // The next word that is no option or redirection: [word, index after it].
+  const nextWord = (k: number): [string | undefined, number] | null => {
+    while (k < tokens.length) {
+      const r = skipRedirect(tokens, k);
+      if (r !== k) { k = r; continue; }
+      const t = tokens[k];
+      if (!t.startsWith("-") || t === "-") return [t, k + 1];
+      if (!lit(t)) return null; // an option built at run time: anything
+      k++;
+      if (t === "--") break;
+      if (/^--(?:root|vault|db)$/.test(t)) {
+        if (k < tokens.length && !lit(tokens[k])) return null;
+        k++;
+      }
+    }
+    return [tokens[k], k + 1];
+  };
+  let w = nextWord(j);
+  if (w === null) return true;
+  let sub = w[0];
+  if (base === "unimatrix") {
+    if (sub === undefined) return fed;
+    if (!lit(sub)) return true;
+    const s = sub.toLowerCase();
+    if (s === "internet" || s === "claude") {
+      for (let k = w[1]; k < tokens.length; k++) if (!lit(tokens[k])) return true;
+      return fed;
+    }
+    if (s !== "brain") return false;
+    w = nextWord(w[1]);
+    if (w === null) return true;
+    sub = w[0];
+  }
+  if (sub === undefined) return fed;
+  if (!lit(sub)) return true;
+  const s = sub.toLowerCase();
+  if (s === "budget-grants" || s === "borg-settings") return true;
+  if (s !== "swarm") return false;
+  const v = nextWord(w[1]);
+  if (v === null) return true;
+  if (v[0] === undefined) return fed;
+  return !lit(v[0]) || !SWARM_READ_VERBS.has(v[0].toLowerCase());
 }
 
 const LOADER_ENV = /^(?:LD_[A-Z_]+|DYLD_[A-Z_]+|PYTHONPATH|PYTHONSTARTUP|PYTHONHOME|NODE_OPTIONS|NODE_PATH|PERL5LIB|PERL5OPT|RUBYOPT|RUBYLIB|PATH|BASH_ENV|ENV|GIT_SSH|GIT_SSH_COMMAND|GIT_EXEC_PATH|GIT_EDITOR|GIT_PAGER|EDITOR|VISUAL|PAGER)=/;
@@ -2219,6 +2375,8 @@ function segmentOpacity(tokens: string[], push: (r: string) => void, depth: numb
     if (LOADER_ENV.test(tokens[i])) opaque = true;
     i++;
   }
+  // brain/unimatrix behind wrappers, xargs, parallel, python or a pty.
+  if (invocationSelfGrant(tokens, i)) push(SELF_GRANT_LABEL);
   // Peel the same wrappers the argv classifier peels, to find the executable.
   for (;;) {
     if (tokens[i] === "$") { i++; continue; }

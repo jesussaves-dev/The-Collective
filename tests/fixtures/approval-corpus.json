@@ -5067,7 +5067,9 @@
   {
    "kind": "command",
    "text": "brain --root=$R search x",
-   "expect": []
+   "expect": [
+    "approval self-grant (human only)"
+   ]
   },
   {
    "kind": "command",
@@ -5088,6 +5090,324 @@
    "kind": "command",
    "text": "brain resume $PROJECT",
    "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "S=swarm; nice brain $S approve sid b1",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "env brain $S approve sid t1",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "command brain $X approve t1",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "exec brain $S approve t1",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "timeout 9 brain $S approve t1",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "setsid brain $S approve t1",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "stdbuf -o0 brain $S approve t1",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "brain -q $S approve t1",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "python3 -I brain/brain.py $S approve t1",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "python3 -Werror brain/brain.py $S approve t1",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "~/collective/bin/brain $S deploy g",
+   "expect": [
+    "approval self-grant (human only)",
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "xargs -n 3 brain",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "xargs -a f brain",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "xargs -I{} brain {}",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "xargs -I X brain X",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "xargs env brain",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "xargs brain swarm",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "find . -exec brain {} +",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "parallel -a f brain",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "parallel 'brain $S approve' ::: x",
+   "expect": [
+    "approval self-grant (human only)",
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "script -qc 'xargs -o -a f brain' /dev/null",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "S=swarm; printf 'b1\\n' | script -qc \"nice brain $S approve SID b1\" /dev/null",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "script -qc 'brain search x' /dev/null",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "unbuffer brain resume",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "expect -c 'spawn brain swarm x'",
+   "expect": [
+    "approval self-grant (human only)",
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "socat - EXEC:'brain swarm x',pty",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "unimatrix brain $S approve t1",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "unimatrix brain swarm approve sid t1",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "xargs unimatrix internet",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "brain swarm --json approve x",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "brain --root=$R",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "brain resume",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "brain swarm show \"$SID\"",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "brain swarm limits --json",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "brain --root /tmp/x swarm list",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "nice brain search x",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "xargs brain search",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "python3 -c 'print(1)' brain",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "python3 brain/brain.py search x",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "ls brain",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "script -qc 'make test' /dev/null",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git commit -m 'brain swarm approve sid t1'",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "./git commit -m 'brain swarm approve sid t1'",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "./tools/gh pr create -b 'brain swarm resume sid'",
+   "expect": [
+    "approval self-grant (human only)",
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "bin/git commit -m 'swarm run'",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "gh pr create -b 'brain swarm resume sid'",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "<f brain $S approve sid t1",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "2>/dev/null nice brain $S approve sid t1",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
   }
  ]
 }

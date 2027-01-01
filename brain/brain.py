@@ -4784,6 +4784,197 @@ def _s_self_grant(text):
     return _s_self_grant_once(text) or _s_self_grant_once(_S_QUOTES_RE.sub("", text))
 
 
+_S_BRAIN_EXES = frozenset({"brain", "brain.py", "unimatrix"})
+_S_SWARM_READ_VERBS = frozenset({"list", "show", "limits", "status"})
+_S_NONLITERAL_WORD = _lazy_re(r"[$`*?\[{]")
+_S_BRAIN_WORD = _lazy_re(r"(?:^|[ \t\n\r\f\v/'\"`(;&|=:,])(?:[Bb][Rr][Aa][Ii][Nn](?:\.[Pp][Yy])?"
+                         r"|[Uu][Nn][Ii][Mm][Aa][Tt][Rr][Ii][Xx])(?=\Z|[ \t\n\r\f\v'\"`);&|,])")
+# Programs that run their command on a terminal of their own: brain's
+# "interactive stdin and stdout" test then passes with no person there.
+_S_PTY_SPAWNERS = frozenset({"script", "unbuffer", "expect", "empty", "ptyget", "pty", "socat", "dtach", "abduco",
+                             "tmux", "screen", "byobu", "zpty", "ttyrec", "asciinema"})
+_S_XARGS_VALUE_OPTS = frozenset({"-n", "-I", "-L", "-P", "-s", "-a", "-d", "-E", "-e", "--max-args", "--replace",
+                                 "--max-procs", "--max-chars", "--arg-file", "--delimiter", "--eof", "--max-lines",
+                                 "--process-slot-var"})
+_S_PARALLEL_VALUE_OPTS = frozenset({"-a", "-j", "-P", "-S", "-I", "-C", "-d", "-E", "-n", "-N", "-L", "-s",
+                                    "--arg-file", "--jobs", "--sshlogin", "--sshloginfile", "--colsep", "--delimiter",
+                                    "--max-args", "--max-replace-args", "--max-lines", "--max-chars", "--delay",
+                                    "--timeout", "--joblog", "--results", "--tmpdir", "--workdir", "--wd", "--env",
+                                    "--basefile", "--bf", "--return", "--transfer-file", "--tf", "--replace"})
+_S_REDIRECT_TOKEN = _lazy_re(r"^[0-9]*(?:<<<|<<|<>|<&|>&|>>|<|>)(.*)\Z", re.S)
+_S_WS_CHAR = _lazy_re(r"[ \t\n\r\f\v]")
+
+
+def _s_skip_redirect(tokens, j):
+    """Port of router.ts skipRedirect."""
+    m = _S_REDIRECT_TOKEN.match(tokens[j]) if j < len(tokens) else None
+    if not m:
+        return j
+    return j + 2 if m.group(1) == "" else j + 1
+
+
+def _s_feeder_command_start(tokens, i, holes):
+    """Port of router.ts feederCommandStart (xargs / parallel)."""
+    xargs = _s_exe_base(tokens[i]).lower() == "xargs"
+    value_opts = _S_XARGS_VALUE_OPTS if xargs else _S_PARALLEL_VALUE_OPTS
+    j = i + 1
+    while j < len(tokens) and tokens[j].startswith("-") and tokens[j] != "-":
+        f = tokens[j]
+        j += 1
+        if f == "--":
+            break
+        eq = f.find("=")
+        opt = f[:eq] if f.startswith("--") and eq >= 0 else f
+        val = None
+        if opt in value_opts:
+            if f.startswith("--") and eq >= 0:
+                val = f[eq + 1:]
+            else:
+                val = tokens[j] if j < len(tokens) else ""
+                j += 1
+        elif not f.startswith("--") and re.match(r"^-[IiE].", f, re.S):
+            val = f[2:]
+        elif f in ("-i", "--replace"):
+            val = "{}"
+        if val is not None and (opt in ("-I", "--replace") or re.match(r"^-[Ii]", f)):
+            holes.append(val or "{}")
+    if not xargs:
+        holes.append("{}")
+    return j
+
+
+def _s_invocation_self_grant(tokens, start, fed=False, holes=None, depth=0):
+    """The command at tokens[start:] runs brain, brain.py or unimatrix (by
+    basename, after the wrappers, xargs, parallel and `python3 [opts]` that
+    precede it) with a mission-control subcommand, or one the shell or a
+    feeder fills in at run time; or runs one on a pty of its own. Mirrors
+    router.ts invocationSelfGrant."""
+    holes = [] if holes is None else holes
+    i = start
+    pty_seen = False
+    n = len(tokens)
+    while i < n:
+        if tokens[i] == "$" or _S_ENV_ASSIGN.match(tokens[i]):
+            i += 1
+            continue
+        r = _s_skip_redirect(tokens, i)  # `<f brain ...`, `2>/dev/null brain ...`
+        if r != i:
+            i = r
+            continue
+        base = _s_exe_base(tokens[i]).lower()
+        if base in _S_PTY_SPAWNERS and not pty_seen:
+            # Judged once: a spawner further on lies inside the text tested here.
+            if _S_BRAIN_WORD.search(" ".join(tokens[i + 1:])):
+                return True
+            pty_seen = True
+        if base in ("xargs", "parallel"):
+            i = _s_feeder_command_start(tokens, i, holes)
+            fed = True
+            w = tokens[i] if i < n else None
+            if w is not None and _S_WS_CHAR.search(w) and depth < 4:
+                if _s_invocation_self_grant(_s_tokenize(w), 0, True, holes, depth + 1):
+                    return True
+            continue
+        if base == "unbuffer":
+            i += 1
+            while i < n and tokens[i].startswith("-"):
+                i += 1
+            continue
+        p = _s_peel_wrapper(tokens, i)
+        if p is None or p[2] is not None:  # a command line it runs is judged by sentinel_authorize_command
+            break
+        i = p[0]
+    if i >= n:
+        return False
+    base = _s_exe_base(tokens[i]).lower()
+    j = i + 1
+    if re.match(r"^python[0-9.]*\Z", base):
+        while j < n and tokens[j].startswith("-") and tokens[j] != "-":
+            t = tokens[j]
+            j += 1
+            if t == "--":
+                break
+            if t.startswith("--"):
+                if t == "--check-hash-based-pycs":
+                    j += 1
+                continue
+            for k in range(1, len(t)):
+                if t[k] in "cm":  # -c code / -m module: judged elsewhere
+                    return False
+                if t[k] in "WX":
+                    if k + 1 == len(t):
+                        j += 1
+                    break
+        base = _s_exe_base(tokens[j] if j < n else "").lower()
+        if base not in ("brain.py", "brain"):
+            return False
+        j += 1
+    elif base not in _S_BRAIN_EXES:
+        return False
+
+    def lit(t):
+        # Past _S_MAX_TAILS replaced words nothing is literal (fail closed, linear).
+        return (len(holes) <= _S_MAX_TAILS and not _S_NONLITERAL_WORD.search(t)
+                and not any(h != "" and h in t for h in holes))
+
+    def next_word(k):
+        while k < n:
+            r = _s_skip_redirect(tokens, k)
+            if r != k:
+                k = r
+                continue
+            t = tokens[k]
+            if not t.startswith("-") or t == "-":
+                return (t, k + 1)
+            if not lit(t):
+                return None  # an option built at run time: anything
+            k += 1
+            if t == "--":
+                break
+            if t in ("--root", "--vault", "--db"):
+                if k < n and not lit(tokens[k]):
+                    return None
+                k += 1
+        return (tokens[k] if k < n else None, k + 1)
+
+    w = next_word(j)
+    if w is None:
+        return True
+    sub = w[0]
+    if base == "unimatrix":
+        if sub is None:
+            return fed
+        if not lit(sub):
+            return True
+        s = sub.lower()
+        if s in ("internet", "claude"):
+            for k in range(w[1], n):
+                if not lit(tokens[k]):
+                    return True
+            return fed
+        if s != "brain":
+            return False
+        w = next_word(w[1])
+        if w is None:
+            return True
+        sub = w[0]
+    if sub is None:
+        return fed
+    if not lit(sub):
+        return True
+    s = sub.lower()
+    if s in ("budget-grants", "borg-settings"):
+        return True
+    if s != "swarm":
+        return False
+    v = next_word(w[1])
+    if v is None:
+        return True
+    if v[0] is None:
+        return fed
+    return not lit(v[0]) or v[0].lower() not in _S_SWARM_READ_VERBS
+
+
 _S_GIT_MESSAGE_SUBS = frozenset({"commit", "tag", "notes", "stash", "merge"})
 _S_GH_TEXT_OPTS = frozenset({"-t", "--title", "-b", "--body", "-n", "--notes", "-d", "--description"})
 
@@ -4804,7 +4995,9 @@ def _s_without_messages(s):
         i = 0
         while i < len(tokens) and _S_ENV_ASSIGN.match(tokens[i]):
             i += 1
-        exe = _s_exe_base(tokens[i] if i < len(tokens) else "")
+        # Only git and gh found on PATH: `./git commit -m ...` runs a program
+        # of the caller's, which may read its "message" as a command.
+        exe = tokens[i] if i < len(tokens) else ""
         args = tokens[i + 1:]
         drop = set()
         if exe == "git":
@@ -6401,6 +6594,9 @@ def _s_segment_opacity(tokens, reasons, depth, piped=False, body_of=None):
         if _S_LOADER_ENV.match(tokens[i]):
             opaque = True
         i += 1
+    # brain/unimatrix behind wrappers, xargs, parallel, python or a pty.
+    if _s_invocation_self_grant(tokens, i):
+        _s_push(reasons, SENTINEL_SELF_GRANT)
     while True:
         if i < len(tokens) and tokens[i] == "$":
             i += 1
