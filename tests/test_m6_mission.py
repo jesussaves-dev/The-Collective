@@ -95,7 +95,7 @@ def test_live_mission_strict_go_compaction_recovery(tmp_path, monkeypatch):
     assert joined.count("VAULT-MISSION-MARKER") == 1
 
     # --- Human approval, then autonomous completion ------------------------
-    assert B.queen_approve(store, sid, "b2", actor="m6-human")[0] == 0
+    assert B.queen_approve(store, sid, "b2", actor="m6-human", pre_run=True)[0] == 0
     rc, out = B.queen_run(store, sid)
     assert rc == 0, out
     final = json.loads((store / f"{sid}.json").read_text())  # recovery via store alone

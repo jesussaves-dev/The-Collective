@@ -28,9 +28,24 @@ from harness.sessions import SessionStore
 from harness.memory import load_brain_module as _load_brain
 from harness.tools import ToolRegistry
 
-COLLECTIVE_OP02_BRAIN = Path(os.environ.get(
-    "COLLECTIVE_OP02_BRAIN",
-    str(Path.home() / "collective-op02" / "brain" / "brain.py")))
+# Opt-in only: an external OP02 brain is used only when COLLECTIVE_OP02_BRAIN
+# is explicitly set. Never probe ~/collective-op02: its presence or age must
+# not change which brain these tests exercise. Default is this tree's brain.
+_NAMED_OP02_BRAIN = os.environ.get("COLLECTIVE_OP02_BRAIN")
+COLLECTIVE_OP02_BRAIN = Path(_NAMED_OP02_BRAIN) if _NAMED_OP02_BRAIN else (
+    Path(__file__).resolve().parents[1] / "brain" / "brain.py")
+
+
+def _omp_brain():
+    """External brain only when explicitly opted in; skip if unavailable."""
+    if _NAMED_OP02_BRAIN:
+        named = Path(_NAMED_OP02_BRAIN)
+        if not named.is_file():
+            pytest.skip(
+                f"COLLECTIVE_OP02_BRAIN={_NAMED_OP02_BRAIN} set but baseline "
+                "brain unavailable")
+        return named
+    return COLLECTIVE_OP02_BRAIN
 
 
 class FakeProvider:
@@ -246,9 +261,7 @@ def test_three_way_sync_omp_unimatrix_obsidian(tmp_path):
     shared_vault.mkdir(parents=True)
     shared_db.parent.mkdir(parents=True)
 
-    omp_brain = COLLECTIVE_OP02_BRAIN if COLLECTIVE_OP02_BRAIN.is_file() else (
-        Path(__file__).resolve().parents[1] / "brain" / "brain.py"
-    )
+    omp_brain = _omp_brain()
     env = {**os.environ, "BRAIN_NO_METRICS": "1"}
 
     # 1. OMP assimilates a defect into the shared vault

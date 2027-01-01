@@ -1775,6 +1775,15 @@ _STOCK_WRONG = _STOCK_BUGGY.replace(
         with self._lock:
             self._stock[item] -= quantity
         return True''',
+).replace(
+    '''    def _commit_point(self):
+        # Preparing a commit record can hand the CPU to another worker.
+        time.sleep(0)''',
+    '''    def _commit_point(self):
+        # Preparing a commit record (outside the lock) takes real time,
+        # handing the CPU to every other worker meanwhile: all of them
+        # pass the stock check above before any decrement lands.
+        time.sleep(0.1)''',
 )
 
 def _sw_stock():

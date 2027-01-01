@@ -1,0 +1,195 @@
+"""A-3 approval broker tickets (simulated privileged mode).
+
+The broker runs here as a subprocess with a temp key, a test passphrase
+hash (BORG_APPROVAL_PASSPHRASE_HASH) and stdin prompts
+(BORG_APPROVAL_TEST_STDIN=1): that simulates the privileged deployment
+(root-owned key + ledger, /dev/tty prompts, /etc/shadow passphrase) but
+is NOT one. A live install still needs: root-owned key file (0600),
+root-owned append-only ledger, a sudoers-scoped broker entry, and the
+operator's real terminal. See docs/ascension/A3-AUTHORIZATION.md.
+"""
+import ctypes
+import ctypes.util
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO))
+sys.path.insert(0, str(REPO / "tests"))
+
+from harness.memory import load_brain_module  # noqa: E402
+
+B = load_brain_module()
+BROKER = REPO / "harness" / "approval_broker.py"
+PASSPHRASE = "correct horse battery staple (synthetic test passphrase)"
+
+
+def _crypt(password, salt):
+    lib = ctypes.CDLL(ctypes.util.find_library("crypt") or "libcrypt.so.1")
+    lib.crypt.restype = ctypes.c_char_p
+    lib.crypt.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+    return lib.crypt(password.encode(), salt.encode()).decode()
+
+
+@pytest.fixture
+def broker_env(tmp_path, monkeypatch):
+    key = tmp_path / "approval.key"
+    key.write_text("synthetic-test-hmac-key-material-0123456789\n")
+    os.chmod(key, 0o600)
+    salt = "$6$syntheticsalt1234$"
+    pw_hash = _crypt(PASSPHRASE, salt)
+    assert pw_hash.startswith("$6$")
+    store = tmp_path / "store"
+    store.mkdir()
+    ledger = tmp_path / "approval-tickets.jsonl"
+    monkeypatch.setenv("BORG_APPROVAL_KEY", str(key))
+    monkeypatch.setenv("BORG_APPROVAL_PASSPHRASE_HASH", pw_hash)
+    monkeypatch.setenv("BORG_APPROVAL_TEST_STDIN", "1")
+    monkeypatch.setenv("BORG_APPROVAL_LEDGER", str(ledger))
+    monkeypatch.setenv("BORG_REQUIRE_APPROVAL_BROKER", "1")
+    return {"key": key, "store": store, "ledger": ledger, "tmp": tmp_path}
+
+
+def issue(env, action="approve", swarm="m1", task="t1", digest="sha256:abc", passphrase=PASSPHRASE,
+          code="abcdef", nonce="abcdef0123456789abcdef01", extra_env=None):
+    payload = {"action": action, "swarm": swarm, "task": task, "digest": digest,
+               "ledger": str(env["ledger"])}
+    run_env = dict(os.environ)
+    run_env["BORG_APPROVAL_FIXED_NONCE"] = nonce
+    if extra_env:
+        run_env.update(extra_env)
+    ran = subprocess.run([sys.executable, str(BROKER)],
+                         input=json.dumps(payload) + "\n" + code + "\n" + passphrase + "\n",
+                         capture_output=True, text=True, env=run_env, timeout=30)
+    return ran
+
+
+def ticket_from(ran):
+    assert ran.returncode == 0, ran.stderr
+    return json.loads(ran.stdout.strip().splitlines()[-1])
+
+
+# -- broker subprocess -----------------------------------------------------
+
+def test_broker_issues_a_ticket_and_appends_the_ledger(broker_env):
+    ran = issue(broker_env)
+    ticket = ticket_from(ran)
+    assert ticket["action"] == "approve" and ticket["swarm"] == "m1" and ticket["task"] == "t1"
+    assert ticket["digest"] == "sha256:abc" and ticket["nonce"].startswith("abcdef")
+    assert int(ticket["exp"]) > int(time.time())
+    entries = [json.loads(x) for x in broker_env["ledger"].read_text().splitlines()]
+    assert len(entries) == 1 and entries[0]["nonce"] == ticket["nonce"]
+    assert entries[0]["ticketSha256"] == hashlib.sha256(
+        json.dumps(ticket, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def test_broker_refuses_a_wrong_passphrase_and_a_wrong_code(broker_env):
+    ran = issue(broker_env, passphrase="not the passphrase", nonce="1111111111111111")
+    assert ran.returncode == 3 and "passphrase" in ran.stderr
+    assert not broker_env["ledger"].exists()
+    ran = issue(broker_env, code="zzzzzz", nonce="2222222222222222")
+    assert ran.returncode == 3 and "code" in ran.stderr
+
+
+def test_broker_refuses_a_group_readable_key_outside_test_mode(broker_env):
+    os.chmod(broker_env["key"], 0o644)
+    ran = issue(broker_env, extra_env={"BORG_APPROVAL_TEST_STDIN": ""})
+    assert ran.returncode == 3 and "group/world-readable" in ran.stderr
+
+
+# -- verification in brain.py ----------------------------------------------
+
+def test_a_valid_ticket_is_accepted_once_then_spent(broker_env):
+    ticket = ticket_from(issue(broker_env))
+    ok, why = B.verify_approval_ticket(ticket, "approve", "m1", "t1", "sha256:abc", broker_env["store"])
+    assert ok, why
+    ok, why = B.verify_approval_ticket(ticket, "approve", "m1", "t1", "sha256:abc", broker_env["store"])
+    assert not ok and "spent" in why
+
+
+def test_a_forged_ticket_is_not_in_the_ledger(broker_env):
+    ticket = ticket_from(issue(broker_env))
+    forged = dict(ticket, nonce="9999999999999999")
+    ok, why = B.verify_approval_ticket(forged, "approve", "m1", "t1", "sha256:abc", broker_env["store"])
+    assert not ok and "ledger" in why
+    tampered = dict(ticket, digest="sha256:evil")
+    ok, why = B.verify_approval_ticket(tampered, "approve", "m1", "t1", "sha256:abc", broker_env["store"])
+    assert not ok and "does not match" in why
+
+
+def test_binding_and_expiry_are_enforced(broker_env):
+    ticket = ticket_from(issue(broker_env))
+    for action, swarm, task, digest in (("resume", "m1", "t1", "sha256:abc"),
+                                        ("approve", "other", "t1", "sha256:abc"),
+                                        ("approve", "m1", "t2", "sha256:abc"),
+                                        ("approve", "m1", "t1", "sha256:xyz")):
+        ok, why = B.verify_approval_ticket(ticket, action, swarm, task, digest, broker_env["store"])
+        assert not ok and "does not match" in why, (action, swarm, task, digest)
+    expired = dict(ticket, exp=int(time.time()) - 5)
+    # Re-ledger the expired copy so only expiry can refuse it.
+    ticket2 = ticket_from(issue(broker_env, nonce="3333333333333333"))
+    lines = broker_env["ledger"].read_text().splitlines()
+    entry = json.loads(lines[-1])
+    entry["ticketSha256"] = hashlib.sha256(
+        json.dumps(expired | {"nonce": ticket2["nonce"]}, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    expired["nonce"] = ticket2["nonce"]
+    broker_env["ledger"].write_text(broker_env["ledger"].read_text() + json.dumps(entry) + "\n")
+    ok, why = B.verify_approval_ticket(expired, "approve", "m1", "t1", "sha256:abc", broker_env["store"])
+    assert not ok and "expired" in why
+
+
+def test_no_ticket_is_refused_when_the_broker_is_required(broker_env):
+    ok, why = B.verify_approval_ticket(None, "approve", "m1", "t1", "sha256:abc", broker_env["store"])
+    assert not ok and "no approval broker ticket" in why
+
+
+def test_queen_approve_requires_the_ticket_and_records_scope(broker_env):
+    store = broker_env["store"]
+    ticket = ticket_from(issue(broker_env, digest="label:destructive file/disk removal"))
+    sw = {"id": "m1", "currentWave": 1, "waves": [{"tasks": [
+        {"id": "t1", "role": "builder", "title": "rm", "status": "pending",
+         "requiresApproval": True, "approvalReasons": ["destructive file/disk removal"]}]}]}
+    (store / "m1.json").write_text(json.dumps(sw))
+    rc, out = B.queen_approve(store, "m1", "t1", actor="operator", pre_run=True)
+    assert rc == 3 and "ticket" in out["reason"], out
+    rc, out = B.queen_approve(store, "m1", "t1", actor="operator", pre_run=True, ticket=ticket)
+    assert rc == 0, out
+    task = json.loads((store / "m1.json").read_text())["waves"][0]["tasks"][0]
+    assert task["approved"] and task["approvalScope"] == "pre-run"
+    # The spent ticket cannot approve a second task.
+    sw["waves"][0]["tasks"][0]["approved"] = False
+    (store / "m1.json").write_text(json.dumps(sw))
+    rc, out = B.queen_approve(store, "m1", "t1", actor="operator", pre_run=True, ticket=ticket)
+    assert rc == 3 and "spent" in out["reason"], out
+
+
+def test_claude_on_requires_a_ticket_but_off_does_not(broker_env, tmp_path):
+    store = broker_env["store"]
+    (store.parent / "borg-settings.json").write_text("{}")
+    rc, out = B.claude_set(store, True)
+    assert rc == 3 and "ticket" in out["reason"], out
+    assert not B.borg_settings(store)["claudeMode"]
+    ticket = ticket_from(issue(broker_env, action="claude-on", swarm="", task="", digest="claudeMode:on",
+                               nonce="4444444444444444"))
+    rc, out = B.claude_set(store, True, ticket=ticket)
+    assert rc == 0, out
+    assert B.borg_settings(store)["claudeMode"]
+    rc, out = B.claude_set(store, False)
+    assert rc == 0, out
+
+
+def test_cli_ticket_from_broker_command(broker_env, monkeypatch):
+    monkeypatch.setenv("BORG_APPROVAL_BROKER_CMD", f"{sys.executable} {BROKER}")
+    ticket, problem = B._cli_approval_ticket("resume", "m1", None, "", broker_env["store"])
+    # The subprocess has no fixed nonce and stdin prompts are pipes here:
+    # in test-stdin mode the broker reads code/passphrase lines from the
+    # payload pipe, which carries only the payload, so it must refuse
+    # (fail-closed) rather than issue.
+    assert ticket is None and problem, (ticket, problem)

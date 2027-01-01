@@ -11,7 +11,9 @@ those variables.
 
 These tests pin that hazard on a copy of the live production source and
 prove the method writes only under the tmp root. They never execute the
-production brain in place.
+production brain in place. Opt-in only: they run only when COLLECTIVE_ROOT
+is explicitly set to the tree to pin against; they never default to
+~/collective, whose live vault/index evolve underfoot.
 """
 import hashlib
 import os
@@ -22,15 +24,24 @@ from pathlib import Path
 
 import pytest
 
-PROD_ROOT = Path(os.environ.get("COLLECTIVE_ROOT", str(Path.home() / "collective")))
+_COLLECTIVE_ROOT_ENV = os.environ.get("COLLECTIVE_ROOT")
+PROD_ROOT = Path(_COLLECTIVE_ROOT_ENV) if _COLLECTIVE_ROOT_ENV else Path.home() / "collective"
 PROD_BRAIN_DIR = PROD_ROOT / "brain"
 PROD_BRAIN_PY = PROD_BRAIN_DIR / "brain.py"
 PROD_DB = PROD_ROOT / "index" / "brain.db"
 
-pytestmark = pytest.mark.skipif(
-    not PROD_BRAIN_PY.is_file(),
-    reason="production baseline tree not present on this host",
-)
+pytestmark = [
+    pytest.mark.skipif(
+        not _COLLECTIVE_ROOT_ENV,
+        reason=("opt-in only: set COLLECTIVE_ROOT explicitly to the tree to "
+                "pin against; refusing to default to ~/collective (live "
+                "vault/index are not a hermetic fixture)"),
+    ),
+    pytest.mark.skipif(
+        not PROD_BRAIN_PY.is_file(),
+        reason="production baseline tree not present on this host",
+    ),
+]
 
 
 def _fingerprint(path: Path):

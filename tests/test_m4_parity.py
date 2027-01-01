@@ -31,6 +31,15 @@ def baseline_brain():
     named = os.environ.get('UNIMATRIX_BASELINE_BRAIN')
     if named:
         return Path(named)
+    if not (os.environ.get('COLLECTIVE_ROOT')
+            or os.environ.get('UNIMATRIX_REQUIRE_PARITY') == '1'):
+        # Opt-in only: without an explicit baseline pointer (or an explicit
+        # COLLECTIVE_ROOT opt-in) do not extract or compare against any
+        # tree at import time. Return a path that does not exist so
+        # ParityTests skips instead of depending on ambient checkout or
+        # production state (e.g. ~/collective, which is no longer the
+        # qualified baseline and whose live vault/index evolve underfoot).
+        return Path(tempfile.gettempdir()) / 'parity-baseline-not-opted-in' / 'brain'
     tmp = tempfile.mkdtemp(prefix='parity-baseline-')
     atexit.register(shutil.rmtree, tmp, ignore_errors=True)
     tar = subprocess.run(['git', '-C', str(REPO), 'archive', BASELINE_COMMIT, 'brain'], capture_output=True)
@@ -153,7 +162,9 @@ class Side:
 
 
 @unittest.skipUnless(BASELINE_BRAIN.is_dir(),
-                     'qualified baseline brain/ tree not present')
+                     'opt-in only: set UNIMATRIX_BASELINE_BRAIN (or '
+                     'COLLECTIVE_ROOT) to run M4 parity; qualified baseline '
+                     'brain/ tree not selected or not present')
 class ParityTests(unittest.TestCase):
     def setUp(self):
         self.base = Side(BASELINE_BRAIN, 'baseline')

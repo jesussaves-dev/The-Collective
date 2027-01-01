@@ -883,6 +883,9 @@ export type WaveTask = {
    * the Python Queen); its approval then covers that command only. */
   blockedCommand?: string;
   blockedCommandDigest?: string;
+  /** What the approval covers: "shown-command" (the blocked command above)
+   * or "pre-run" (label match only, given before the task ran). */
+  approvalScope?: string;
   /** "blocked": the drone ended and said it could not answer. */
   status: "pending" | "running" | "done" | "failed" | "blocked" | "blocked-approval";
   outcome?: "answered" | "blocked" | "failed" | "cancelled" | "unstated";
@@ -2656,8 +2659,36 @@ export function authorizeCommand(raw: string, depth = 0): CommandVerdict {
  * \n, runs of spaces and tabs collapsed. Mirrors brain.py
  * sentinel_normalize_command. */
 export function normalizeApprovedCommand(command: string): string {
-  return String(command ?? "").replace(/\r\n?/g, "\n").replace(/[ \t\f\v]+/g, " ").replace(/ ?\n ?/g, "\n")
-    .replace(/^[ \n]+|[ \n]+$/g, "");
+  // Quote-aware, mirroring brain.py sentinel_normalize_command exactly:
+  // whitespace runs collapse only OUTSIDE single/double quotes; inside
+  // quotes it is part of the argument and preserved verbatim. Digests
+  // recorded before this change used global collapsing and will no
+  // longer match (fail-closed: the human approves again).
+  const s = String(command ?? "").replace(/\r\n?/g, "\n");
+  let out = "", inSingle = false, inDouble = false, pending = false;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (inSingle) {
+      out += c;
+      if (c === "'") inSingle = false;
+      continue;
+    }
+    if (inDouble) {
+      out += c;
+      if (c === "\\" && i + 1 < s.length) { out += s[++i]; continue; }
+      if (c === '"') inDouble = false;
+      continue;
+    }
+    if (c === " " || c === "\t" || c === "\f" || c === "\v") { pending = true; continue; }
+    if (c === "\n") { pending = false; out += "\n"; continue; }
+    if (pending && out && out[out.length - 1] !== "\n") out += " ";
+    pending = false;
+    out += c;
+    if (c === "'") inSingle = true;
+    else if (c === '"') inDouble = true;
+    else if (c === "\\" && i + 1 < s.length) out += s[++i];
+  }
+  return out.replace(/^[ \n]+|[ \n]+$/g, "");
 }
 
 /** AUTHORITATIVE verdict for eval JS at the tool-execution boundary. */

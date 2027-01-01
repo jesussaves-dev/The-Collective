@@ -388,7 +388,14 @@ def main(argv: Optional[list] = None, transport=None) -> int:
                 print("error: switching Claude mode is a human act: use an interactive terminal or the web settings",
                       file=sys.stderr)
                 return 3
-            code, out = hub.brain.claude_set(hub.store, args.action == "on", args.session)
+            ticket = None
+            if args.action == "on":
+                ticket, problem = hub.brain._cli_approval_ticket(
+                    "claude-on", "", args.session or "", "claudeMode:on", hub.store)
+                if problem:
+                    print(f"error: {problem}", file=sys.stderr)
+                    return 3
+            code, out = hub.brain.claude_set(hub.store, args.action == "on", args.session, ticket=ticket)
             if code:
                 print(f"error: {out['reason']}", file=sys.stderr)
                 return code

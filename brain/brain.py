@@ -10,7 +10,7 @@ or UNIMATRIX_ROOT/UNIMATRIX_VAULT/UNIMATRIX_DB env override the layout-derived
 defaults (unchanged from baseline). cwd->project inference loads repoDirs from
 project-registry.json at the configured root when present.
 """
-import argparse, bisect, concurrent.futures, hashlib, io, json, math, os, posixpath, re, shutil, signal, sqlite3, stat, subprocess, sys, tempfile, threading, time
+import argparse, bisect, concurrent.futures, hashlib, io, json, math, os, posixpath, re, shlex, shutil, signal, sqlite3, stat, subprocess, sys, tempfile, threading, time
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from itertools import islice
@@ -7041,12 +7041,57 @@ _BLOCKED_COMMAND_MAX = 500
 
 def sentinel_normalize_command(command):
     """A command as compared with the one a human approved: line endings made
-    \\n, runs of spaces and tabs collapsed. Mirrors router.ts
-    normalizeApprovedCommand."""
+    \\n, runs of spaces and tabs collapsed OUTSIDE quotes only. Whitespace
+    inside single or double quotes is part of the argument the human saw
+    (`rm -rf "build  dir"` is a different command from `rm -rf "build dir"`)
+    and is preserved verbatim. Mirrors router.ts normalizeApprovedCommand
+    exactly; keep the two in lockstep. Digests recorded before this change
+    used global collapsing and will no longer match: fail-closed, the human
+    is shown the command and approves again."""
     s = str(command or "").replace("\r\n", "\n").replace("\r", "\n")
-    s = re.sub(r"[ \t\f\v]+", " ", s)
-    s = re.sub(r" ?\n ?", "\n", s)
-    return s.strip(" \n")
+    out, in_single, in_double, pending = [], False, False, False
+    i = 0
+    while i < len(s):
+        c = s[i]
+        if in_single:
+            out.append(c)
+            if c == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            out.append(c)
+            if c == "\\" and i + 1 < len(s):
+                out.append(s[i + 1])
+                i += 2
+                continue
+            if c == '"':
+                in_double = False
+            i += 1
+            continue
+        if c in " \t\f\v":
+            pending = True
+            i += 1
+            continue
+        if c == "\n":
+            pending = False
+            out.append("\n")
+            i += 1
+            continue
+        if pending and out and out[-1] != "\n":
+            out.append(" ")
+        pending = False
+        out.append(c)
+        if c == "'":
+            in_single = True
+        elif c == '"':
+            in_double = True
+        elif c == "\\" and i + 1 < len(s):
+            out.append(s[i + 1])
+            i += 2
+            continue
+        i += 1
+    return "".join(out).strip(" \n")
 
 
 def sentinel_command_digest(command):
@@ -7060,11 +7105,15 @@ def sentinel_command_digest(command):
 def sentinel_approval_covers(task, command):
     """A task blocked at the execution boundary records the command the human
     is shown (blockedCommand, and its digest): its approval covers exactly
-    that command. A task approved before it ran has none: label match only."""
+    that command. A task approved before it ran has none: label match only,
+    and only when the approval was explicitly recorded as a pre-run approval
+    (approvalScope == "pre-run", made by a caller that showed the human the
+    reasons). An approval with neither a shown command nor that recorded
+    scope covers nothing (fail-closed)."""
     digest = task.get("blockedCommandDigest")
     shown = task.get("blockedCommand")
     if not digest and not shown:
-        return True
+        return task.get("approvalScope") == "pre-run"
     if command is None:
         return False
     if digest:
@@ -7096,6 +7145,129 @@ def sentinel_consume_approval(sw, reasons, task_id=None, command=None):
             t["approvedConsumed"] = True
             return t
     return None
+
+
+# --- A-3 approval broker tickets -----------------------------------------
+# When requireApprovalBroker is on, the privileged human gates (swarm
+# approve, resume, recover --run, claude mode on) additionally need a
+# single-use ticket issued by harness/approval_broker.py: a process the
+# operator runs privileged (root-owned key and ledger in production) that
+# shows the exact action on /dev/tty and requires a typed nonce plus the
+# approver's passphrase. A TTY check alone binds nothing: the OMP main
+# agent holds an unsandboxed same-user shell and can satisfy isatty() with
+# a pty or edit the store directly. Verification here: the ticket must be
+# present in the broker's append-only ledger (nonce + sha256 of the whole
+# ticket, fsynced by the broker), unexpired, bound to this
+# action/swarm/task/digest, and not in the spent ledger. Residual: the
+# spent ledger is operator-writable, so a same-user attacker who truncates
+# it could replay an unexpired ticket within its 120 s life; the ledger of
+# issued tickets is what stops forgery. See docs/ascension/A3-AUTHORIZATION.md.
+
+def _approval_broker_required(store=None):
+    if os.environ.get("BORG_REQUIRE_APPROVAL_BROKER") == "1":
+        return True
+    try:
+        return bool(borg_settings(store).get("requireApprovalBroker"))
+    except Exception:
+        return False
+
+
+def _approval_ledger_path(store):
+    env = os.environ.get("BORG_APPROVAL_LEDGER")
+    return Path(env) if env else Path(store) / "approval-tickets.jsonl"
+
+
+def _approval_spent_path(store):
+    return Path(store) / "approval-tickets-spent.jsonl"
+
+
+def _approval_ticket_sha(ticket):
+    blob = json.dumps(ticket, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()
+
+
+def verify_approval_ticket(ticket, action, swarm, task, digest, store):
+    """(ok, reason): spend a broker ticket bound to action/swarm/task/digest.
+    Marks the nonce spent on success (append to the spent ledger)."""
+    if not isinstance(ticket, dict):
+        return False, "no approval broker ticket (run the broker, or set BORG_APPROVAL_TICKET)"
+    if (ticket.get("v") != 1 or ticket.get("action") != action or ticket.get("swarm") != swarm
+            or (ticket.get("task") or None) != (task or None) or ticket.get("digest") != (digest or "")):
+        return False, "approval ticket does not match this action, swarm, task and command"
+    try:
+        if int(ticket.get("exp") or 0) < int(time.time()):
+            return False, "approval ticket expired; ask the broker again"
+    except (TypeError, ValueError):
+        return False, "approval ticket expiry is unreadable"
+    nonce = str(ticket.get("nonce") or "")
+    if not nonce:
+        return False, "approval ticket has no nonce"
+    sha = _approval_ticket_sha(ticket)
+    try:
+        ledger = _approval_ledger_path(store)
+        issued = False
+        if ledger.exists():
+            for line in ledger.read_text(encoding="utf-8", errors="replace").splitlines():
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                if entry.get("nonce") == nonce and entry.get("ticketSha256") == sha:
+                    issued = True
+                    break
+        if not issued:
+            return False, "approval ticket is not in the broker ledger (the broker did not issue it)"
+        spent_path = _approval_spent_path(store)
+        if spent_path.exists():
+            for line in spent_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                if entry.get("nonce") == nonce:
+                    return False, "approval ticket already spent"
+        with open(spent_path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"nonce": nonce, "ticketSha256": sha, "spentAt": _iso_now()}) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+    except OSError as exc:
+        return False, f"approval ticket cannot be checked against the broker ledger: {exc}"
+    return True, ""
+
+
+def _cli_approval_ticket(action, sid, task_id, digest, store):
+    """(ticket-or-None, problem): obtain a broker ticket in the CLI. From
+    BORG_APPROVAL_TICKET (JSON), or by running BORG_APPROVAL_BROKER_CMD
+    (production: a sudoers-scoped broker entry) with the payload on stdin;
+    the broker prompts on /dev/tty and prints the ticket JSON on stdout."""
+    if not _approval_broker_required(store):
+        return None, ""
+    env_ticket = os.environ.get("BORG_APPROVAL_TICKET")
+    if env_ticket:
+        try:
+            return json.loads(env_ticket), ""
+        except ValueError:
+            return None, "BORG_APPROVAL_TICKET is not valid JSON"
+    cmd = os.environ.get("BORG_APPROVAL_BROKER_CMD")
+    if not cmd:
+        return None, ("approval broker required (requireApprovalBroker) but neither "
+                      "BORG_APPROVAL_TICKET nor BORG_APPROVAL_BROKER_CMD is set")
+    payload = {"action": action, "swarm": sid or "", "task": task_id or None,
+               "digest": digest or "", "ledger": str(_approval_ledger_path(store))}
+    try:
+        ran = subprocess.run(shlex.split(cmd), input=json.dumps(payload) + "\n",
+                             capture_output=True, text=True, timeout=300)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, f"approval broker could not be run: {exc}"
+    if ran.returncode != 0:
+        return None, (ran.stderr.strip() or "approval broker refused")[-300:]
+    for line in reversed(ran.stdout.splitlines()):
+        if line.strip().startswith("{"):
+            try:
+                return json.loads(line), ""
+            except ValueError:
+                break
+    return None, "approval broker printed no ticket"
 
 
 # --- Standalone Borg Queen ---------------------------------------------------
@@ -7494,6 +7666,7 @@ _BORG_DEFAULTS = {"autonomy": True, "maxConcurrency": 3, "maxDispatches": 12, "m
                   "queenWarnCostUsdPerDay": None, "queenWarnTokensPerDay": 500_000,
                   "allowUnmeteredDrones": False, "allowHarnessSource": False, "allowRepositories": False,
                   "internetAccess": False, "searxngUrl": None, "claudeMode": False, "claudeSession": None,
+                  "requireApprovalBroker": False,
                   "subscriptionProviders": ["opencode-go"], "tokenPrices": {}}
 # What each whole-number setting may be, in the settings and for one mission.
 # Same table as BORG_RANGES in omp-extension/borg/router.ts.
@@ -7599,6 +7772,9 @@ def borg_settings(store=None):
     v = raw.get("claudeSession")
     out["claudeMode"] = raw.get("claudeMode") is True and (v is None or isinstance(v, str))
     out["claudeSession"] = v if out["claudeMode"] else None
+    # A-3: human approvals at privileged gates need a broker-issued ticket
+    # (harness/approval_broker.py) instead of a same-user TTY check alone.
+    out["requireApprovalBroker"] = raw.get("requireApprovalBroker") is True
     # Operator opt-in: self-assessment missions may read (never write) the
     # harness source through the drones' file tools (harness/source_access.py).
     out["allowHarnessSource"] = raw.get("allowHarnessSource") is True
@@ -8137,12 +8313,18 @@ def internet_set(store, changes):
     return no(why) if why else (0, {"ok": True, "internetAccess": st["internetAccess"], "searxngUrl": st["searxngUrl"]})
 
 
-def claude_set(store, on, session=None):
+def claude_set(store, on, session=None, ticket=None):
     """HUMAN-ONLY: Claude mode on or off, for one conversation or for all.
-    Callers: `unimatrix claude` in a terminal and the web settings."""
+    Callers: `unimatrix claude` in a terminal and the web settings. Turning
+    it on needs a broker ticket when requireApprovalBroker is on; turning
+    it off never does."""
     if type(on) is not bool or not (session is None or isinstance(session, str)
                                     and re.fullmatch(r"[a-z0-9-]{1,64}", session)):
         return 2, {"ok": False, "reason": "Claude mode is on or off, for all conversations or for one session id"}
+    if on and _approval_broker_required(store):
+        ok, why = verify_approval_ticket(ticket, "claude-on", "", session or "", "claudeMode:on", store)
+        if not ok:
+            return 3, {"ok": False, "refused": True, "reason": why}
     why = _borg_settings_change(store, {"claudeMode": on, "claudeSession": session if on else None})
     return (2, {"ok": False, "reason": why}) if why else (0, {"ok": True})
 
@@ -10642,7 +10824,7 @@ def queen_stop(store, sid, reason="stopped by operator", by="operator"):
         return 3, {"ok": False, "refused": True, "reason": str(e)}
 
 
-def queen_resume(store, sid, reset_failures=False):
+def queen_resume(store, sid, reset_failures=False, ticket=None):
     """Resume a stopped or breaker-halted mission (human act). Tripped
     breakers need reset_failures=True so the failure history is a decision."""
     store = Path(store)
@@ -10651,6 +10833,10 @@ def queen_resume(store, sid, reset_failures=False):
             sw = _load_swarm(store, sid)
             if sw is None:
                 return 2, {"ok": False, "reason": f"no swarm '{sid}'"}
+            if _approval_broker_required(store):
+                ok, why = verify_approval_ticket(ticket, "resume", sid, None, "", store)
+                if not ok:
+                    return 3, {"ok": False, "refused": True, "reason": why}
             if int(sw.get("failures") or 0) >= int(sw.get("maxFailures") or 4) and not reset_failures:
                 return 3, {"ok": False, "refused": True,
                            "reason": "circuit breaker tripped; resume with reset_failures to clear it"}
@@ -10697,7 +10883,7 @@ def _queen_decide_repository(store, sid, name, grant, actor):
         return 0, {"ok": True, "taskId": f"repo:{name}", "path": repo["path"], "granted": grant}
 
 
-def queen_approve(store, sid, task_id, actor="operator", shown=None):
+def queen_approve(store, sid, task_id, actor="operator", shown=None, pre_run=False, ticket=None):
     """HUMAN-ONLY approval of one gated task (single use at the boundary), or,
     as `repo:NAME`, of a mission's request to read another repository.
     Callers: interactive `brain swarm approve` (TTY confirmation), the
@@ -10722,8 +10908,22 @@ def queen_approve(store, sid, task_id, actor="operator", shown=None):
             if shown is not None and (task.get("blockedCommand"), task.get("blockedCommandDigest")) != tuple(shown):
                 return 3, {"ok": False, "refused": True, "reason": f"the command task {task_id} is blocked on changed "
                                                                     "after it was shown; nothing was approved, look again"}
+            blocked = bool(task.get("blockedCommand") or task.get("blockedCommandDigest"))
+            if _approval_broker_required(store):
+                digest = task.get("blockedCommandDigest") or ("label:" + ",".join(sorted(task.get("approvalReasons") or [])))
+                ok, why = verify_approval_ticket(ticket, "approve", sid, task_id, digest, store)
+                if not ok:
+                    return 3, {"ok": False, "refused": True, "reason": why}
             if task.get("approved") and not task.get("approvedConsumed"):
+                if not blocked and pre_run and task.get("approvalScope") != "pre-run":
+                    task["approvalScope"] = "pre-run"
+                    _save_swarm(store, sw)
                 return 0, {"ok": True, "taskId": task_id, "already": True}
+            if not blocked and not pre_run:
+                return 3, {"ok": False, "refused": True,
+                           "reason": "no blocked command was shown for this task: a label-only approval must be "
+                                     "given explicitly as a pre-run approval by a caller that showed the reasons"}
+            task["approvalScope"] = "shown-command" if blocked else "pre-run"
             task["approved"] = True
             task.pop("approvedConsumed", None)
             task["approvedBy"] = str(actor)[:40]
@@ -10968,12 +11168,27 @@ def _queen_command(a, store):
                                     "run it in an interactive terminal, or use the web UI / OMP /drones recover"}))
         return 3
     elif a.sw_cmd == "resume":
-        rc, out = queen_resume(store, a.id, a.reset_failures)
+        ticket, problem = _cli_approval_ticket("resume", a.id, None, "", store)
+        if problem:
+            print(json.dumps({"ok": False, "refused": True, "reason": problem}))
+            return 3
+        rc, out = queen_resume(store, a.id, a.reset_failures, ticket=ticket)
     elif a.sw_cmd == "recover":
         sids = queen_recover(store)
         out = {"ok": True, "recovered": sids}
         if a.run:
-            out["runs"] = {sid: queen_run(store, sid, layout=_cli_layout())[1] for sid in sids}
+            out["runs"] = {}
+            for sid in sids:
+                ticket, problem = _cli_approval_ticket("recover-run", sid, None, "", store)
+                if problem:
+                    out["runs"][sid] = {"ok": False, "refused": True, "reason": problem}
+                    continue
+                if ticket is not None:
+                    ok, why = verify_approval_ticket(ticket, "recover-run", sid, None, "", store)
+                    if not ok:
+                        out["runs"][sid] = {"ok": False, "refused": True, "reason": why}
+                        continue
+                out["runs"][sid] = queen_run(store, sid, layout=_cli_layout())[1]
         rc = 0
     elif a.sw_cmd == "extend":
         return _extend_command(a, store)
@@ -11005,8 +11220,17 @@ def _queen_command(a, store):
         if typed != a.task_id:
             print(json.dumps({"ok": False, "refused": True, "reason": "confirmation did not match"}))
             return 3
+        ticket = None
+        if not repo:
+            digest = task.get("blockedCommandDigest") or ("label:" + ",".join(sorted(task.get("approvalReasons") or [])))
+            ticket, problem = _cli_approval_ticket("approve", a.id, a.task_id, digest, store)
+            if problem:
+                print(json.dumps({"ok": False, "refused": True, "reason": problem}))
+                return 3
         rc, out = queen_approve(store, a.id, a.task_id, actor="terminal",
-                                shown=None if repo else (task.get("blockedCommand"), task.get("blockedCommandDigest")))
+                                shown=None if repo else (task.get("blockedCommand"), task.get("blockedCommandDigest")),
+                                pre_run=not bool(task.get("blockedCommand") or task.get("blockedCommandDigest")),
+                                ticket=ticket)
     else:
         return 2
     print(json.dumps(out))

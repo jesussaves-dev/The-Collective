@@ -1910,11 +1910,13 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
 
   /** A task blocked at the execution boundary recorded the command the human
    * was shown: its approval covers exactly that command. A task approved
-   * before it ran has none: label match only. Mirrors sentinel_approval_covers. */
+   * before it ran has none: label match only, and only when the approval
+   * was explicitly recorded as a pre-run approval (approvalScope).
+   * Mirrors sentinel_approval_covers. */
   function approvalCovers(t: WaveTask, command: string | undefined): boolean {
     const digest = typeof t.blockedCommandDigest === "string" ? t.blockedCommandDigest : "";
     const shown = typeof t.blockedCommand === "string" ? t.blockedCommand : "";
-    if (!digest && !shown) return true;
+    if (!digest && !shown) return t.approvalScope === "pre-run";
     if (command === undefined) return false;
     if (digest) return approvedCommandDigest(command) === digest;
     return normalizeApprovedCommand(command) === normalizeApprovedCommand(shown);
@@ -3209,13 +3211,19 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
         refreshBlockedCommands(sw); // the approval is bound to the store's blocked command: name that one
         const shownKey = `${sw.id}/${target.id}`;
         const seen = shownApprovals.get(shownKey);
-        if (seen !== undefined && seen !== approvalShownAs(target)) {
+        if (seen === undefined) {
+          notify(ctx, `Nothing approved: task '${taskId}' was not shown by /drones status in this session. ` +
+            `Run /drones status first, read what its approval would cover, then approve.`, "warning");
+          return;
+        }
+        if (seen !== approvalShownAs(target)) {
           shownApprovals.set(shownKey, approvalShownAs(target));
           notify(ctx, `Nothing approved: the command task '${taskId}' waits on changed since /drones status showed it. ` +
             `Its approval now ${approvalScope(target)}. Run /drones approve ${taskId} again to approve this one.`, "warning");
           return;
         }
         target.approved = true;
+        target.approvalScope = (target.blockedCommand || target.blockedCommandDigest) ? "shown-command" : "pre-run";
         // A new approval carries its own time (as brain.py swarm approve), or
         // the store's copy of the one spent before would be merged back in
         // and the operator could never approve the task again.

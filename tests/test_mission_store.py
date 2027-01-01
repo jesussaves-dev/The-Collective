@@ -183,7 +183,7 @@ class MissionStore(unittest.TestCase):
         self.assertIn("awaits human approval", sw["lastCheckpoint"])
         # Drone cannot spend an approval that does not exist yet.
         self.assertIsNone(B.queen_consume_approval(self.store, sid, ["remote git push"]))
-        rc, out = B.queen_approve(self.store, sid, "p", actor="test-human")
+        rc, out = B.queen_approve(self.store, sid, "p", actor="test-human", pre_run=True)
         self.assertEqual(rc, 0, out)
         self.assertEqual(B.queen_consume_approval(self.store, sid, ["remote git push"]), "p")
         self.assertIsNone(B.queen_consume_approval(self.store, sid, ["remote git push"]))

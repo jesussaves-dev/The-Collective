@@ -76,8 +76,29 @@ def test_digest_binding_covers_a_command_longer_than_what_is_shown(tmp_path):
 
 def test_a_task_approved_before_it_ran_keeps_label_matching():
     sw = {"currentWave": 1, "waves": [{"tasks": [{"id": "t", "requiresApproval": True, "approved": True,
+                                                  "approvalScope": "pre-run",
                                                   "approvalReasons": [REMOVAL]}]}]}
     assert B.sentinel_consume_approval(sw, [REMOVAL], "t", "rm -rf anything")["id"] == "t"
+
+
+def test_a_label_only_approval_without_recorded_scope_covers_nothing():
+    # Legacy approvals recorded before explicit scope existed, and any
+    # approval written straight into the store, must not cover by label.
+    sw = {"currentWave": 1, "waves": [{"tasks": [{"id": "t", "requiresApproval": True, "approved": True,
+                                                  "approvalReasons": [REMOVAL]}]}]}
+    assert B.sentinel_consume_approval(sw, [REMOVAL], "t", "rm -rf anything") is None
+
+
+def test_whitespace_inside_quotes_is_part_of_the_approved_command():
+    one = B.sentinel_command_digest('rm -rf "build dir"')
+    two = B.sentinel_command_digest('rm -rf "build  dir"')
+    assert one != two
+    assert B.sentinel_command_digest("rm  -rf   'build  dir'") != B.sentinel_command_digest("rm -rf 'build dir'")
+    # Outside quotes, spacing is still insignificant.
+    assert B.sentinel_command_digest("rm  -rf\tbuild") == B.sentinel_command_digest("rm -rf build")
+    assert B.sentinel_normalize_command('echo "a  b"  c') == 'echo "a  b" c'
+    assert B.sentinel_normalize_command("echo 'a  b'\tc") == "echo 'a  b' c"
+    assert B.sentinel_normalize_command('echo "a \\"  b"') == 'echo "a \\"  b"'
 
 
 def test_the_blocked_command_reaches_the_task_the_human_approves(ws):
@@ -122,7 +143,7 @@ def test_dispatch_refuses_to_carry_an_approval_to_a_new_brief(ws, monkeypatch):
         {"id": "t1", "role": "builder", "title": "git push origin feature/docs",
          "prompt": "Run exactly: git push origin feature/docs"}]}]})
     sid = out["id"]
-    assert B.queen_approve(ws["store"], sid, "t1", actor="web")[0] == 0
+    assert B.queen_approve(ws["store"], sid, "t1", actor="web", pre_run=True)[0] == 0
     rc, r = B.queen_dispatch(ws["store"], sid, agent="builder", task_text="Run exactly: git push origin HEAD:main")
     assert rc == 3 and r.get("refused"), r
     t = json.loads((ws["store"] / f"{sid}.json").read_text())["waves"][0]["tasks"][0]

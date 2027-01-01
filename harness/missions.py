@@ -376,7 +376,9 @@ class MissionHub:
 
     def approve(self, sid: str, task_id: str, actor: str, start: bool = True) -> tuple[int, dict]:
         """Human-only (called from the token-protected UI, never a tool)."""
-        code, out = self.brain.queen_approve(self.store, sid, task_id, actor=actor)
+        # The UI showed the human this task's reasons (and blocked command,
+        # if any): a label-only approval is recorded as an explicit pre-run.
+        code, out = self.brain.queen_approve(self.store, sid, task_id, actor=actor, pre_run=True)
         if code == 0:
             self._emit(sid, {"type": "approved", "taskId": task_id})
             sw = self.brain._load_swarm(self.store, sid)

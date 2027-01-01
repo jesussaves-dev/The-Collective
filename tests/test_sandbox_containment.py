@@ -159,6 +159,37 @@ def test_scratch_cleanup_cannot_reach_the_workspace_through_a_mount_over_tmp(box
     assert (box["work"] / "src" / "a.py").read_text() == "uncommitted work\n", out
 
 
+def test_a_host_mount_that_cannot_be_made_read_only_refuses_the_command(tmp_path, box):
+    """C-3 fail-closed branch, behaviorally: the generated outer script
+    remounts every inherited mount read-only; when that remount fails for
+    a mount that exists, the script must exit 125 and the inner command
+    must never run. A stub `mount` first on PATH fails every
+    remount,bind,ro and pretends success otherwise, so no kernel mounts
+    are needed: this exercises the real generated script's control flow
+    (loop, existence check, refusal) end to end."""
+    marker = tmp_path / "inner-ran.marker"
+    stub = tmp_path / "stubbin"
+    stub.mkdir()
+    mount_log = tmp_path / "mount-calls.log"
+    mount_stub = stub / "mount"
+    mount_stub.write_text(
+        "#!/bin/sh\n"
+        "printf '%s\\n' \"$*\" >> \"$MOUNT_LOG\"\n"
+        "case \" $* \" in *\" remount,bind,ro \"*) exit 1;; esac\n"
+        "exit 0\n")
+    mount_stub.chmod(0o755)
+    argv = S.unshare_argv(f"touch {marker}", box["work"], [])
+    script = argv[-1]
+    env = dict(os.environ)
+    env["PATH"] = str(stub) + os.pathsep + env.get("PATH", "")
+    env["MOUNT_LOG"] = str(mount_log)
+    ran = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env, timeout=60)
+    assert mount_log.exists() and "remount,bind,ro" in mount_log.read_text()
+    assert ran.returncode == 125, (ran.returncode, ran.stdout, ran.stderr)
+    assert "cannot make the host mount" in ran.stderr
+    assert not marker.exists()
+
+
 @needs_backend
 def test_the_contained_command_holds_no_capabilities(box):
     """As with bubblewrap: no capability, so no mount of its own over the view."""

@@ -125,7 +125,7 @@ def test_human_approval_is_spent_once_at_the_boundary(ws):
     sid = out["id"]
     staged = json.loads((ws["store"] / f"{sid}.json").read_text())["waves"][0]["tasks"][0]
     assert staged["approvalReasons"] == ["destructive file/disk removal"]
-    assert B.queen_approve(ws["store"], sid, "rm", actor="test-human")[0] == 0
+    assert B.queen_approve(ws["store"], sid, "rm", actor="test-human", pre_run=True)[0] == 0
     start_task(ws, sid, "rm")
     with FakeProvider() as fake:
         code, res = run(ws, "REMOVE the build dir", fake=fake, store=ws["store"], swarm=sid, task="rm")
