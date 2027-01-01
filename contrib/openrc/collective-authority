@@ -1,0 +1,42 @@
+#!/sbin/openrc-run
+# OpenRC service for The Collective's authorization daemon (docs/security/AUTHORITY.md).
+# Installed by scripts/authority/setup.sh, or by hand:
+#
+#   install -m 755 contrib/openrc/collective-authority /etc/init.d/collective-authority
+#   rc-update add collective-authority default ; rc-service collective-authority start
+#
+# No systemd needed. Without an init system it runs in the foreground:
+#   sudo -u collective-auth python3 -I /usr/local/lib/collective-authority/authority.py serve
+#
+# While /etc/collective/authority.json exists and this daemon is not running,
+# every consumer fails closed: nothing is approved and every workspace is held.
+# Stopping the daemon therefore stops the swarm (the safe direction).
+
+description="The Collective: human-only authorization daemon"
+
+: "${AUTHORITY_USER:=collective-auth}"
+: "${AUTHORITY_LIB:=/usr/local/lib/collective-authority}"
+: "${AUTHORITY_SOCKET_DIR:=/run/collective-auth}"
+: "${AUTHORITY_STATE_DIR:=/var/lib/collective-auth}"
+
+command="/usr/bin/python3"
+command_args="-I \"${AUTHORITY_LIB}/authority.py\" serve"
+command_user="${AUTHORITY_USER}:${AUTHORITY_USER}"
+command_background="yes"
+pidfile="/run/${RC_SVCNAME}.pid"
+directory="/"
+output_log="/var/log/${RC_SVCNAME}.log"
+error_log="/var/log/${RC_SVCNAME}.log"
+retry="TERM/10/KILL/5"
+
+depend() {
+	need localmount
+	before unimatrix-web
+}
+
+start_pre() {
+	# /run is a tmpfs: the socket directory is made at each start.
+	checkpath --directory --owner "${AUTHORITY_USER}:${AUTHORITY_USER}" --mode 0755 "${AUTHORITY_SOCKET_DIR}"
+	checkpath --directory --owner "${AUTHORITY_USER}:${AUTHORITY_USER}" --mode 0700 "${AUTHORITY_STATE_DIR}"
+	checkpath --file --owner "${AUTHORITY_USER}:${AUTHORITY_USER}" --mode 0640 "${output_log}"
+}

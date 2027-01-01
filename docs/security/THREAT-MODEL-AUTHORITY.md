@@ -65,6 +65,32 @@ Both stay **convenience channels**: they show pending requests from the daemon a
 
 Root compromise, kernel exploits, a compromised phone holding the TOTP seed, a malicious operator, physical access.
 
-## Enforcement inventory (to be filled in by the implementation)
+## Enforcement inventory
 
-For each human-only act: where it is requested, where it is honoured, what the daemon checks, and what happens at Level 0, 1 and 2.
+Implemented by `authority/authority.py` (daemon), the client in `brain/brain.py` (`authority_*`), `harness/web.py`, `harness/cli.py`, `harness/drone.py` and `omp-extension/borg/drones.ts` (through `brain authority`). Operator guide: `docs/security/AUTHORITY.md`. "Enforced" means level 1 and 2; level 2 adds the peer-uid refusal of agent users to every `decide`. At level 0 every act behaves as before this work, and every surface showing authority state says "authorization not enforced (single user)".
+
+| Human-only act | Requested at | Honoured at (asks the daemon) | Daemon checks | Level 0 | Enforced |
+|---|---|---|---|---|---|
+| Approve a command blocked at the execution boundary | `brain swarm approve`, web Approve, `/drones approve TASK [CODE]` | `queen_consume_approval` (harness drones), TS `consumeMatchingApproval` (OMP drones and the main session): `consume` | code; grant bound to mission, task, command digest, labels ⊆ approved, workspace; single use; 24 h | tty / web token / slash command; store flag | code; the store flag is a mirror; a forged flag spends nothing |
+| Approve a task gated at plan time | same | `queen_dispatch` and the run loop (`authority_task_approved`), TS spawn check (`approvedTasks`); its commands at the boundary as above | as above, without a digest (labels only) | as above | code; dispatch refused without a daemon grant |
+| Grant read access to another repository | `brain swarm approve ID repo:NAME`, web | `harness/drone.py` (mount), `ungranted(sw, status)` at dispatch | code; standing grant bound to mission, `repo:NAME`, path digest | tty / web | code; forged `granted: true` not mounted |
+| Stop a mission | `brain swarm stop`, web Stop, `/drones stop`, (the Queen's own stop is not a human stop and is not recorded) | `queen_hold`, `queen_deploy`, `queen_dispatch`, the run loop, every drone provider call (`queen_meter_reserve`), TS spawn and drone tool calls: `status` (stops nested with the workspace, except `/` and the real home directory) | anyone may record; no code | store flag | recorded at the daemon; a store edit that clears it starts nothing; if the daemon is unreachable the local stop stands and everything is held anyway |
+| Resume a stopped or halted mission | `brain swarm resume`, web Resume, `/drones recover ID CODE` | `queen_resume` (`consume` kind resume) and the daemon no longer reporting the stop; TS recover the same | code; clears that mission's stops; single-use resume grant | tty / web / slash command | code |
+| Deploy over a stop | `brain swarm deploy` (over stopped missions), web Deploy, `/drones deploy --supersede --code` | `queen_deploy` (refuses while the daemon holds the workspace), CLI/web/TS consume kind deploy-over-stop | code; clears stops in, inside or around the workspace | tty for the CLI | code |
+| Raise a limit (`set-limits`, web settings) | CLI, web | `borg_settings` (the limit in force is the stricter of file and daemon ceiling), TS `loadBorgSettings`, `missionLimitDefaults`, `globalLimits`, `settingsDroneTimeoutS` | code; ceiling raised to the approved values; lowering recorded without a code (`limits-lower`) | tty / web | code; a raise written into `borg-settings.json` is not honoured |
+| Extend a budget (`extend`) | CLI | `_budget_grants`, TS `globalLimits` | code; allowance recorded with pool, mission, amount, expiry; revocation by anyone | tty | code; a row written into `budget-grants.jsonl` is not honoured |
+| Claude mode on (or to another session) | `unimatrix claude on`, web settings | `borg_settings` (`claudeMode` only if the daemon's switch is on; session narrowed to the approved one) | code; off by anyone | tty / web | code |
+| Internet access on | `unimatrix internet on`, web settings | `borg_settings` (`internetAccess`) | code; off by anyone | tty / web | code |
+| `recover --run` (continue missions whose runner died) | CLI | every dispatch (stops, approvals) | — | tty | no code: it only continues missions nobody stopped or halted, as the web UI does at start; every dispatch is checked |
+
+Fail closed: when the configuration exists but is unsafe or unparseable, or the daemon is unreachable, not the configured user (`SO_PEERCRED`), or gives no valid answer, then: nothing is consumed or approved, every workspace is held, drones and the Queen are refused provider calls, Claude mode and internet access count as off, budget allowances count as none. Stops still apply locally.
+
+### What the implementation showed (additions to the analysis above)
+
+- **Enrollment** prints the seed once. At level 1 a same-uid process can read the terminal and its scrollback, so enrollment must happen with no agent running (a fresh login or the console). The seed file itself is readable only by `collective-auth`.
+- **Lockout is a denial of service at level 1**: a same-uid agent can send wrong codes to lock decisions for up to 15 minutes at a time. It is recorded in the audit log; stopping needs no code. At level 2 agent uids are refused before the code check and cannot cause it.
+- **Only operator stops are recorded at the daemon.** Breaker, budget and other halts are local store state: resuming them through any interface needs the code (`queen_resume` consumes a resume grant), but at level 1 a same-uid store edit can clear them. Their limits stay capped by the daemon, so a budget halt cleared that way is refused again at the next provider call; a breaker halt cleared that way lets the mission try again.
+- **The display is not the binding.** What a person approves is the daemon's record (mission, task, workspace, digest, labels). The command text shown beside it comes from the requesting program; the stored command is clipped to 500 characters and may be shortened. The root-owned trusted client (`authority.py pending` / `decide`) is the reference view.
+- **Warning levels** (`queenWarn...`) inform and never refuse; they are not limits and need no code.
+- The old nesting rule excluded `$HOME` read from the environment; the daemon-stop check uses the home directory from the password database, which an agent cannot move.
+- Same-uid bypass, unchanged: at level 1 an agent can run its own copy of the program (with its own configuration path), its own drones, or act with the operator's credentials outside the system. The guarantee is that the system's own components honour only the daemon's decisions, not that a same-uid agent is contained.
