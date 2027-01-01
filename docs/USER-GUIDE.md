@@ -112,7 +112,8 @@ The global `--root`, `--vault` and `--db` flags must come before the
 1. Stop writers. Close OMP sessions and stop any `unimatrix web` service.
 2. Back up the checkout data. See [Backup and restore](#backup-and-restore).
 3. Update the checkout with `git pull` in the checkout directory.
-4. Run `./install.sh`, then `./install.sh --check`.
+4. Run `./install.sh`, then `./install.sh --check`. Repeat the options you
+   installed with (`--standalone`, `--omp`, `--bin-dir DIR`).
 5. Run `brain doctor` and compare notes, vault path and index path with
    the values from before the update.
 6. If behaviour changed, rebuild the derived data in this order:
@@ -134,7 +135,8 @@ does not back it up for you.
 ```
 
 - `--dry-run` shows what would be removed. Read it before you continue.
-- `--uninstall` removes the installed links and registration.
+- `--uninstall` removes the installed links and registration. If you
+  installed with `--bin-dir DIR`, pass it again, or the links in `DIR` stay.
 - Your checkout, `vault/`, `index/` and backups stay where they are. Delete
   them yourself only after you no longer need them.
 - To remove only the OMP integration, run `./install.sh --uninstall --omp`.
