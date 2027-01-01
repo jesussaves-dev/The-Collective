@@ -75,14 +75,27 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 class FakeProvider:
-    def __init__(self):
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    """`tls`: (host, certificate file, key file) to serve HTTPS on another
+    address of this machine, which the harness does not take for a
+    rehearsal (only localhost, 127.0.0.1 and ::1 make one)."""
+
+    def __init__(self, tls=None):
+        host = tls[0] if tls else "127.0.0.1"
+        self.server = ThreadingHTTPServer((host, 0), _Handler)
+        self.scheme = "http"
+        if tls:
+            import ssl
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(tls[1], tls[2])
+            self.server.socket = ctx.wrap_socket(self.server.socket, server_side=True)
+            self.scheme = "https"
+        self.host = host
         self.server.requests = []
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
 
     @property
     def base_url(self):
-        return f"http://127.0.0.1:{self.server.server_address[1]}/v1"
+        return f"{self.scheme}://{self.host}:{self.server.server_address[1]}/v1"
 
     @property
     def requests(self):

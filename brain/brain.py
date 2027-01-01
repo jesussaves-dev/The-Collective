@@ -5737,7 +5737,8 @@ def _reap_orphan_drone(t):
             except OSError:
                 return
         for _ in range(20):
-            if not _verified_same_process(ident):
+            # Verified above, so the group is still the drone's while it has members.
+            if not _verified_same_process(ident) and not _group_alive(ident["pid"]):
                 return
             time.sleep(0.05)
 
@@ -6080,6 +6081,18 @@ def _ledger_num(v, cast=int):
     if not math.isfinite(x) or x < 0:
         return cast(0)
     return cast(x)
+
+
+def _usage_figure(v):
+    """A reported token count that may close a reservation: a finite number
+    >= 0. (_ledger_num reads stored rows, where a bad figure counts as 0.)"""
+    if isinstance(v, bool):
+        return False
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(x) and x >= 0
 
 
 def _ledger_write(store, entry):
@@ -6942,6 +6955,8 @@ def queen_meter_commit(store, sid, task_id, rid, prompt=None, completion=None, c
     store = Path(store)
     if prompt is None and not released:
         return
+    if not released and not all(_usage_figure(v) for v in (prompt, completion)):
+        return  # a figure that is no count (negative, not finite): the reserve keeps its worst case
     try:
         with _SwarmLock(store):
             if released:
@@ -7758,8 +7773,18 @@ def _queen_run_subprocess(sw, task, prompt_path, result_path=None, store=None, l
         cmd = template
         for k, v in subs.items():
             cmd = cmd.replace(k, shlex.quote(v))
-        return subprocess.Popen(cmd, shell=True, cwd=cwd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                start_new_session=True)
+        # Whichever sh the host has: a shell that does not exec its last
+        # command (dash) would die of the stop's SIGTERM at once and report
+        # its own signal, while the drone finishes, or lingers. With a trap
+        # the shell waits for the command it runs, starts nothing after it
+        # and exits with its status; the trap is not inherited by the drone.
+        proc = subprocess.Popen("trap exit TERM\n" + cmd, shell=True, cwd=cwd, env=env, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, start_new_session=True)
+        try:
+            proc.shell_wrapped = True
+        except AttributeError:  # a stand-in for Popen
+            pass
+        return proc
     if _queen_executor(sw, store) == "unimatrix":
         argv = [sys.executable, str(Path(__file__).resolve().parent.parent / "bin" / "unimatrix"), "drone",
                 "--prompt-file", prompt_path, "--role", str(task.get("role") or "builder"),
@@ -7799,9 +7824,56 @@ def _queen_run_subprocess(sw, task, prompt_path, result_path=None, store=None, l
     return proc
 
 
+def _group_alive(pgid):
+    """Is any process (zombies aside) left in process group `pgid`? A drone
+    runs in its own session, so its group is the drone and all it started."""
+    if not isinstance(pgid, int) or pgid <= 0:
+        return False
+    if not Path("/proc/self/stat").exists():
+        try:
+            os.killpg(pgid, 0)
+            return True
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+    for entry in os.scandir("/proc"):
+        if not entry.name.isdigit():
+            continue
+        try:
+            fields = Path(entry.path, "stat").read_text().rsplit(")", 1)[1].split()
+        except (OSError, IndexError):
+            continue
+        if len(fields) > 2 and fields[0] != "Z" and fields[2] == str(pgid):
+            return True
+    return False
+
+
+def _end_drone_group(proc, grace=5.0):
+    """The process that was started has exited; what it started may not have
+    (a shell that does not exec its last command leaves the real drone
+    behind when it is signalled). Wait up to `grace` for the group to empty,
+    then SIGKILL what is left. Only called once the leader is gone, so the
+    group is still the drone's: a pgid is not reused while it has members."""
+    pgid = getattr(proc, "pid", None)
+    deadline = time.monotonic() + grace
+    while _group_alive(pgid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    if _group_alive(pgid):
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except OSError:
+            pass
+        for _ in range(40):
+            if not _group_alive(pgid):
+                break
+            time.sleep(0.05)
+
+
 def _terminate_drone(proc, grace=5.0):
     """Stop a drone and everything it started: SIGTERM to its process group
-    (drones run in their own session), then SIGKILL after a grace period."""
+    (drones run in their own session), then SIGKILL after a grace period.
+    The whole group is the drone: its leader exiting is not enough."""
     def _signal(sig):
         try:
             os.killpg(proc.pid, sig)
@@ -7810,11 +7882,14 @@ def _terminate_drone(proc, grace=5.0):
                 proc.send_signal(sig)
             except OSError:
                 pass
+    deadline = time.monotonic() + grace
     _signal(signal.SIGTERM)
     try:
         proc.wait(timeout=grace)
     except subprocess.TimeoutExpired:
         _signal(signal.SIGKILL)
+        return
+    _end_drone_group(proc, max(0.0, deadline - time.monotonic()))
 
 
 def _queen_refresh_loop(stop_evt, interval, store, sid, task_id, proc=None, run_stop=None):
@@ -7897,8 +7972,12 @@ def _queen_execute(store, sid, task_id, prompt_text, timeout_s=None, run_stop=No
             timed_out = True
             _terminate_drone(proc)
             rc = proc.wait()
+        _end_drone_group(proc)  # its result is read only once the whole drone has ended
         stop_evt.set()
         refresher.join(timeout=2)
+        if getattr(proc, "shell_wrapped", False) and rc > 128 and rc - 128 in (signal.SIGTERM, signal.SIGKILL,
+                                                                                signal.SIGINT):
+            rc = 128 - rc  # the shell reports its command's signal as 128+N
         report = getattr(proc, "omp_report", None)
         result = report.result(rc) if report else _read_drone_result(result_path, getattr(proc, "native", False))
     finally:
@@ -7982,9 +8061,12 @@ def _queen_install_signal_handler():
             children = list(_queen_children)
         for p in children:
             try:
-                p.terminate()
+                os.killpg(p.pid, signal.SIGTERM)  # the drone's group, not only a shell around it
             except OSError:
-                pass
+                try:
+                    p.terminate()
+                except OSError:
+                    pass
     try:
         signal.signal(signal.SIGTERM, _handler)
     except (ValueError, OSError):
@@ -8155,36 +8237,84 @@ def _queen_may_replace(sw):
     return own and not sw.get("replaces") and not _queen_obstacle(sw)
 
 
-def queen_hold(store, cwd, single=False):
+def _workspace(cwd):
+    """The one spelling of a workspace that missions are kept and compared
+    by: `ws/`, `ws/../ws` and a link to it are the same directory."""
+    return os.path.realpath(os.path.expanduser(str(cwd)))
+
+
+def _same_workspace(old_cwd, cwd):
+    """Does a stored mission's cwd (older records: any spelling) name `cwd`?"""
+    return isinstance(old_cwd, str) and bool(old_cwd) and "\0" not in old_cwd and _workspace(old_cwd) == _workspace(cwd)
+
+
+def _queen_unaudited(sw):
+    """Finished work of a mission whose independent reviewer has not run:
+    replacing the mission would leave the change unreviewed."""
+    reviewers = [t for _w, t in _all_tasks(sw) if t.get("role") in _QUEEN_REVIEW_ROLES]
+    out = []
+    for _w, t in _all_tasks(sw):
+        if t.get("role") in _QUEEN_REVIEW_ROLES or t.get("status") != "done":
+            continue
+        covering = [r for r in reviewers if not r.get("reviews") or t.get("id") in (r.get("reviews") or [])]
+        if not any(r.get("status") == "done" for r in covering):
+            out.append(str(t.get("id")))
+    return out
+
+
+def queen_hold(store, cwd, single=False, reading=False):
     """(why the Queen may not start a mission in this workspace or None, the
     mission of hers that a new one replaces). The Queen (a model) may start
     new work, but never displace a mission a human stopped, one that halted,
-    or one that waits for his decision."""
+    one that waits for his decision, one a person deployed, one whose drones
+    are at work, or one whose finished work no auditor has reviewed yet.
+    `reading`: she only wants to read the workspace (Claude's plan or review
+    without a mission); then only a stop or halt that is not hers holds."""
     replaces = None
+    cwd = _workspace(cwd)
     for p in sorted(Path(store).glob("*.json")) if Path(store).is_dir() else []:
         try:
             old = json.loads(p.read_text())
         except (OSError, ValueError):
             continue
-        if not isinstance(old, dict) or old.get("cwd") != cwd or not (old.get("active") or old.get("halted")):
+        if not isinstance(old, dict) or not _same_workspace(old.get("cwd"), cwd) \
+                or not (old.get("active") or old.get("halted")):
             continue
         reader = old.get("origin") == "queen-drone"  # one reading job; its own failure holds nothing
+        running = any(t.get("status") == "running" for _w, t in _all_tasks(old))
         if old.get("stopRequested") or (old.get("halted") and not reader):
             if not _queen_may_replace(old):
                 return f"mission {old.get('id')} in this workspace is stopped or halted; an operator must resume or " \
                        "clear it before a new one", None
+            if reading:
+                continue
             # Not only live ones: what a lost drone ran into is unknown.
-            if any(t.get("status") == "running" for _w, t in _all_tasks(old)):
+            if running:
                 return f"the drones of mission {old.get('id')} have not ended yet; deploy again in a few seconds", None
             if not reader:
                 if single:
                     return f"you stopped mission {old.get('id')}; deploy the one that replaces it first", None
+                unaudited = _queen_unaudited(old)
+                if unaudited:
+                    return f"mission {old.get('id')} finished {', '.join(unaudited)} and no auditor has reviewed it; " \
+                           "a new mission would leave that change unreviewed. Only an operator can resume or clear " \
+                           "it", None
                 replaces = old.get("id")
-        elif old.get("active") and not single and (
-                any(t.get("requiresApproval") for _w, t in _all_tasks(old)) if reader else _queen_obstacle(old)):
+        elif reading or not old.get("active") or single:
+            continue
+        elif (any(t.get("requiresApproval") for _w, t in _all_tasks(old)) if reader else _queen_obstacle(old)):
             return f"mission {old.get('id')} in this workspace waits for the human's decision or has met a failure or " \
                    "refusal; a new mission would displace it. Let it end, or tell the user what it needs: only an " \
                    "operator can approve, resume or clear it", None
+        elif old.get("origin") not in ("queen", "queen-drone"):
+            return f"mission {old.get('id')} in this workspace was deployed by a person; a new mission would displace " \
+                   "it. Let it end, or tell the user: only a person can stop or replace it", None
+        elif running:
+            return f"the drones of mission {old.get('id')} are still at work; a new mission would displace it. Wait " \
+                   "for it (mission_wait), or stop it first", None
+        elif not reader and _queen_unaudited(old):
+            return f"mission {old.get('id')} finished {', '.join(_queen_unaudited(old))} and its auditor has not run " \
+                   "yet; a new mission would leave that change unreviewed. Let it end (mission_wait)", None
     return None, replaces
 
 
@@ -8226,15 +8356,16 @@ def _grant_wait(sw):
 
 def queen_deploy(store, goal, cwd=None, plan=None, new=False, budget=None, concurrency=None,
                  failures=None, reserve=None, retries=None, max_cost_usd=None, max_tokens=None,
-                 origin="brain-cli", executor=None, sources=None, rehearsal=False, repositories=None):
+                 origin="brain-cli", executor=None, sources=None, rehearsal=False, repositories=None, session=None):
     """Create (or resume) a mission. Returns (exit_code, payload). Limits not
     given come from borg-settings.json, never from the caller's absence.
+    `session`: the conversation it was deployed from (Claude mode's scope).
     Origin "queen" is the Queen's own plan and always ends in a review;
     "queen-drone" is one reading job of hers, without one."""
     store = Path(store)
     single = origin == "queen-drone"
     st = borg_settings(store)
-    cwd = str(cwd or os.getcwd())
+    cwd = _workspace(cwd or os.getcwd())
     rehearsal = bool(rehearsal) or _offline()
     why = _store_exposed(store, cwd)
     if why:
@@ -8278,10 +8409,17 @@ def queen_deploy(store, goal, cwd=None, plan=None, new=False, budget=None, concu
             repositories = _repositories(repositories)
         except (ValueError, TypeError, OSError) as e:
             return 2, {"ok": False, "reason": str(e)}
-    if any(t.get("engine") for w in waves for t in w["tasks"]):
+    with_claude = any(t.get("engine") for w in waves for t in w["tasks"])
+    if with_claude:
         if not st["claudeMode"]:
             return 2, {"ok": False, "reason": "Claude mode is off, so no task can have engine \"claude\"; only a person "
                                               "can switch it on (`unimatrix claude on`, or the web settings)"}
+        if st.get("claudeSession") is not None and session != st["claudeSession"]:
+            return 2, {"ok": False, "reason": "Claude mode is on for one conversation only, and this mission is not "
+                                              "deployed from it; plan the tasks without engine \"claude\""}
+        if rehearsal:
+            return 2, {"ok": False, "reason": "a rehearsal sends nothing off this machine, and Claude runs at Anthropic; "
+                                              "plan the tasks without engine \"claude\""}
         if (executor or _queen_executor({}, store)) != "unimatrix" and not os.environ.get("BORG_DRONE_CMD"):
             return 2, {"ok": False, "reason": "only drones of the unimatrix executor can work with Claude"}
     if len(waves) > st["maxWaves"]:
@@ -8310,7 +8448,7 @@ def queen_deploy(store, goal, cwd=None, plan=None, new=False, budget=None, concu
                     old = json.loads(p.read_text())
                 except (OSError, ValueError):
                     continue
-                if isinstance(old, dict) and old.get("cwd") == cwd and old.get("active") and old.get("id") \
+                if isinstance(old, dict) and _same_workspace(old.get("cwd"), cwd) and old.get("active") and old.get("id") \
                         and old.get("origin") != "queen-drone":
                     if rehearsal != bool(old.get("rehearsal")):
                         return 2, {"ok": False, "reason": f"mission {old['id']} is active in this workspace and is "
@@ -8343,6 +8481,8 @@ def queen_deploy(store, goal, cwd=None, plan=None, new=False, budget=None, concu
             sw["lastCheckpoint"] = _grant_wait(sw)
         if rehearsal:
             sw["rehearsal"] = True
+        if with_claude and session:
+            sw["claudeSession"] = str(session)[:200]
         if origin == "queen" or single:
             # Too small a limit is a planning error: say so before spending.
             limits = [s["limit"] - s["used"] - s["held"] for s in _token_scopes(sw, store, st)]
@@ -8357,9 +8497,12 @@ def queen_deploy(store, goal, cwd=None, plan=None, new=False, budget=None, concu
                 old = json.loads(p.read_text())
             except (OSError, ValueError):
                 continue
-            if isinstance(old, dict) and old.get("id") and old["id"] != sw["id"] and old.get("cwd") == cwd and (old.get("active") or old.get("halted")):
+            if isinstance(old, dict) and old.get("id") and old["id"] != sw["id"] and _same_workspace(old.get("cwd"), cwd) \
+                    and (old.get("active") or old.get("halted")):
                 if origin == "queen" and old.get("active") and old.get("replaces"):
                     sw.setdefault("replaces", old["replaces"])  # still the same one correction
+                if any(t.get("status") == "running" for _w, t in _all_tasks(old)):
+                    old["stopRequested"] = True  # its owners end the drones in flight at their next heartbeat
                 old["active"] = False
                 old["halted"] = False
                 old.pop("stoppedBy", None)
@@ -8848,7 +8991,7 @@ def queen_list(store, cwd=None):
             except (OSError, ValueError):
                 skipped += 1
     if cwd:
-        swarms = [s for s in swarms if s.get("cwd") == cwd]
+        swarms = [s for s in swarms if _same_workspace(s.get("cwd"), cwd)]
     return swarms, skipped
 
 
@@ -8971,6 +9114,14 @@ def _queen_command(a, store):
         rc, out = queen_cancel(store, a.id, a.task_id)
     elif a.sw_cmd == "stop":
         rc, out = queen_stop(store, a.id, a.reason or "stopped by operator")
+    elif a.sw_cmd in ("resume", "recover") and (a.sw_cmd == "resume" or a.run) \
+            and not (sys.stdin.isatty() and sys.stdout.isatty()):
+        # No weaker than approve: a resume lifts a person's stop (and with
+        # --reset-failures a breaker), and recover --run starts drones.
+        print(json.dumps({"ok": False, "refused": True,
+                          "reason": f"`brain swarm {a.sw_cmd}{' --run' if a.sw_cmd == 'recover' else ''}` is a human act: "
+                                    "run it in an interactive terminal, or use the web UI / OMP /drones recover"}))
+        return 3
     elif a.sw_cmd == "resume":
         rc, out = queen_resume(store, a.id, a.reset_failures)
     elif a.sw_cmd == "recover":
@@ -9039,7 +9190,7 @@ def _swarm_command(a):
         print(json.dumps(found, indent=2))
         return 0
     if getattr(a, "cwd", None):
-        swarms = [s for s in swarms if s.get("cwd") == a.cwd]
+        swarms = [s for s in swarms if _same_workspace(s.get("cwd"), a.cwd)]
     print(json.dumps({"store": str(store), "settings": settings, "effective": borg_settings(store),
                       "today": global_usage(store), "skipped": skipped,
                       "swarms": [_swarm_summary(s) for s in swarms]}, indent=2))
