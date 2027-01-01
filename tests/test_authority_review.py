@@ -137,7 +137,7 @@ def test_s1_trusted_client_and_web_escape(monkeypatch, capsys):
         brain = B
     app.mission_hub = lambda: Hub
     monkeypatch.setattr(B, "authority_enforced", lambda: True)
-    monkeypatch.setattr(B, "authority_human_act", lambda f, code=None: (
+    monkeypatch.setattr(B, "authority_human_act", lambda f, code=None, **_k: (
         4, {"ok": False, "needsCode": True, "reason": "r\x1b[2K", "request": {"id": "i", "description": "D\x1b[8mE"}}))
     with pytest.raises(ApiError) as e:
         app._authorize({"kind": "resume", "mission": "m"}, {})
@@ -180,7 +180,7 @@ def test_s2_daemon_binds_and_shows_the_command_it_digests(env):
     base = {"op": "request", "kind": "approve", "mission": "m", "task": "t", "workspace": "/w", "labels": [PUSH]}
     r = env.call({**base, "command": SHOWN})["request"]
     assert r["digest"] == B.sentinel_command_digest(SHOWN) and r["command"] == SHOWN
-    assert SHOWN in r["description"] and "only this command" in r["description"]
+    assert SHOWN in r["description"] and "only exactly this command" in r["description"]
     # A digest that is not the command's: refused, nothing filed.
     bad = env.call({**base, "command": SHOWN, "digest": B.sentinel_command_digest(EVIL)})
     assert not bad["ok"] and "does not match" in bad["reason"]
@@ -195,7 +195,10 @@ def test_s2_daemon_binds_and_shows_the_command_it_digests(env):
     assert env.call({"op": "decide", "request": r["id"], "code": env.code(1), "decision": "approve"})["ok"]
     spend = {"op": "consume", "mission": "m", "task": "t", "labels": [PUSH], "workspace": "/w"}
     assert not env.call({**spend, "digest": B.sentinel_command_digest(EVIL)})["ok"]
-    assert env.call({**spend, "digest": B.sentinel_command_digest("git   push origin feature")})["ok"]
+    # S4-2 (review 2): the same digest with other spacing no longer spends it; only the very words do.
+    spaced = "git   push origin feature"
+    assert not env.call({**spend, "digest": B.sentinel_command_digest(spaced), "command": spaced})["ok"]
+    assert env.call({**spend, "digest": B.sentinel_command_digest(SHOWN), "command": SHOWN})["ok"]
 
 
 @ROOT_ONLY
@@ -496,28 +499,9 @@ def test_s1_entry_points_never_import_from_the_workspace(tmp_path):
 
 
 # ------------------------------------------------------ S1-9: setup.sh
-
-def test_s1_setup_verifies_the_staged_copy_and_changes_nothing_in_a_dry_run(tmp_path):
-    setup = REPO / "scripts" / "authority" / "setup.sh"
-    assert subprocess.run(["sh", "-n", str(setup)]).returncode == 0
-    good = subprocess.run(["sha256sum", str(REPO / "authority" / "authority.py")], capture_output=True,
-                          text=True).stdout.split()[0]
-    env = dict(os.environ, TMPDIR_STAGE=str(tmp_path))
-    r = subprocess.run(["sh", str(setup), "--dry-run", "--operator", "root", "--expect-sha256", "0" * 64],
-                       capture_output=True, text=True, env=env, timeout=60)
-    assert r.returncode == 3 and "does not match" in r.stderr and "would run" not in r.stdout
-    r = subprocess.run(["sh", str(setup), "--dry-run", "--operator", "root", "--expect-sha256", good, "--level2"],
-                       capture_output=True, text=True, env=env, timeout=60)
-    assert r.returncode == 0, r.stderr
-    assert "nothing was changed" in r.stdout and ("runuser -u collective-auth" in r.stdout or "setpriv" in r.stdout)
-    assert "install -o root -g root -m 0755 " + str(tmp_path) in r.stdout     # from the staged copy
-    assert str(REPO / "authority" / "authority.py") not in r.stdout.split("verified:")[1]
-    assert "chgrp" not in setup.read_text()                                  # no agent-writable workspaces
-    assert not os.path.exists("/etc/collective/authority.json") or os.environ.get("CI_HAS_AUTHORITY")
-    assert list(tmp_path.iterdir()) == []                                    # staging removed
-    if os.geteuid() == 0:
-        r = subprocess.run(["sh", str(setup), "--operator", "root"], capture_output=True, text=True, env=env)
-        assert r.returncode == 2 and "--expect-sha256" in r.stderr
+# Replaced in review 2 (S3-1): setup.sh no longer installs from a checkout at
+# all; tests/test_authority_review2.py test_s3_1_* cover the commit-bound
+# install (the hash check from a checkout these tests held is gone).
 
 
 # ------------------------------------------------------ S2-1 / S1-11: an operator's stop is never lost
@@ -880,17 +864,29 @@ def test_s1_run_loop_itself_holds_on_a_recorded_stop(env, tmp_path, monkeypatch)
     _edit(store, sid, lambda s: B._find_task(s, "b1")[1].update(requiresApproval=False, status="pending"))
     assert B.queen_stop(store, sid)[1]["authority"] == "stop recorded"
     _edit(store, sid, lambda s: (s.update(active=True, halted=False), s.pop("stopRequested", None)))
-    tried = []
+    tried, asked = [], []
 
     def bind(*a, **k):
         tried.append(a)
         raise RuntimeError("a task was bound")
     monkeypatch.setattr(B, "_queen_bind_task", bind)
+    # Deterministic (review 2, S4-5): nothing else may keep the loop from
+    # binding (a budget or limit refusal under load made the mutation
+    # "run loop ignores daemon stop" survive once), and the loop must have
+    # asked the daemon and been told the stop holds.
+    monkeypatch.setattr(B, "_queen_refusal", lambda *a, **k: None)
+    real_held = B.authority_held
+
+    def held(*a, **k):
+        asked.append(real_held(*a, **k))
+        return asked[-1]
+    monkeypatch.setattr(B, "authority_held", held)
     try:
         B.queen_run(store, sid, timeout=10)
     except RuntimeError:
         pass
     assert tried == []
+    assert asked and asked[-1] and "stopped by the operator" in asked[-1]
 
 
 @ROOT_ONLY

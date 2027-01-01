@@ -546,11 +546,13 @@ def test_web_api_needs_the_code(env, tmp_path, monkeypatch):
     with pytest.raises(ApiError) as e:
         app.mission_approve(sid, "b1", {})
     assert e.value.status == 428 and e.value.extra["needsCode"] and "APPROVE task b1" in e.value.extra["request"]["description"]
+    rid = e.value.extra["request"]["id"]   # the page sends back the id of the request it showed with the code
     with pytest.raises(ApiError) as e:
-        app.mission_approve(sid, "b1", {"code": "000000"})
+        app.mission_approve(sid, "b1", {"code": "000000", "request": rid})
     assert e.value.status == 403
     assert not B._find_task(B._load_swarm(store, sid), "b1")[1].get("approved")
-    app.mission_approve(sid, "b1", {"code": env.code(1)})
+    out = app.mission_approve(sid, "b1", {"code": env.code(1), "request": rid})
+    assert "APPROVE task b1" in out["authorized"]   # what the daemon says was approved
     assert B.queen_consume_approval(store, sid, [PUSH], "b1", SHOWN) == "b1"
     B.queen_stop(store, sid)
     with pytest.raises(ApiError) as e:
