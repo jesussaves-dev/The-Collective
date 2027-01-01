@@ -1230,7 +1230,7 @@ test('every drone tool is classified: other command runners refused, every path 
   }
 });
 
-test('cancelling one OMP drone does not halt a sibling that shares its agent type', async () => {
+test('cancelling one OMP drone does not halt an identified sibling that shares its agent type; an unidentified one fails closed', async () => {
   const t = setupEnv();
   try {
     const ctx = t.makeCtx();
@@ -1255,8 +1255,13 @@ test('cancelling one OMP drone does not halt a sibling that shares its agent typ
     writeFileSync(join(t.swarmDir, file), JSON.stringify(sw));
     await new Promise(r => setTimeout(r, 1100));
     const write = (c, p) => t.emit('tool_call', { toolCallId: `w-${Math.random()}`, toolName: 'write', input: { path: p } }, c);
-    // Only the name is known and two drones share it: nobody is halted by mistake.
-    assert.equal((await write(t.makeCtx({ agent: { kind: 'subagent', name: 'task' } }), 'b.txt'))?.block, undefined);
+    // Only the name is known and two drones share it: it may be the cancelled
+    // one, so the cancel reaches it (fail closed, B-10). A sibling is refused
+    // its tools until the cancelled drone has reported; a cancel that reaches
+    // no drone would let the cancelled one work on.
+    const ambiguous = await write(t.makeCtx({ agent: { kind: 'subagent', name: 'task' } }), 'b.txt');
+    assert.equal(ambiguous?.block, true);
+    assert.match(ambiguous.reason, /cancelled task/);
     // When the host says which spawn a subagent came from, the cancel reaches exactly that drone.
     const a = await write(t.makeCtx({ agent: { kind: 'subagent', name: 'task' }, parentToolCallId: idA, itemIndex: 0 }), 'a.txt');
     assert.equal(a?.block, true);
