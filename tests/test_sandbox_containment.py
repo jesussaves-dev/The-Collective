@@ -50,6 +50,49 @@ def shell(box, command):
     return json.loads(reg.dispatch("run_command", {"command": command})), ctx
 
 
+# -- C-1: the operator's terminals -------------------------------------------
+
+@needs_backend
+def test_a_drone_cannot_write_to_or_read_from_an_operator_terminal(box):
+    """A pty of the operator's (another terminal, an ssh session) is out of
+    reach: no forged '[Sentinel] approval granted' line on their screen, no
+    keystrokes read from it."""
+    master, slave = pty.openpty()
+    try:
+        name = os.ttyname(slave)
+        os.write(master, b"typed-by-operator\n")
+        out, _ = shell(box, f"printf 'FORGED-BY-DRONE\\n' > {name} && echo WROTE; "
+                            f"timeout 2 head -c 40 < {name} | sed 's/^/READ: /'; ls /dev/pts; echo END")
+        assert "WROTE" not in out["output"] and "READ: " not in out["output"], out
+        seen = os.read(master, 4096) if select.select([master], [], [], 0.5)[0] else b""
+        assert b"FORGED-BY-DRONE" not in seen
+        listed = out["output"].split("END")[0].split()
+        assert os.path.basename(name) not in listed, out  # a private pts instance: the host's ptys are not there
+    finally:
+        os.close(master)
+        os.close(slave)
+
+
+@needs_backend
+def test_the_contained_dev_has_a_private_pty_and_basic_devices(box):
+    out, _ = shell(box, "python3 -c \"import os, pty; m, s = pty.openpty(); print('PTY', os.ttyname(s))\"; "
+                        "echo x > /dev/null && head -c 4 /dev/urandom | wc -c; echo END")
+    assert out["exit"] == 0, out
+    assert "PTY /dev/pts/" in out["output"] and "4" in out["output"].split("END")[0], out
+
+
+def test_a_workspace_under_dev_is_refused():
+    """The command gets a /dev of its own, so a workspace there would vanish."""
+    assert S.install_refusal(Path("/dev/shm/project"))
+
+
+@needs_backend
+def test_sys_is_read_only_inside_the_sandbox(box):
+    out, _ = shell(box, "awk '$5 == \"/sys\" {print \"SYS\", $6}' /proc/self/mountinfo")
+    opts = [line.split()[1] for line in out["output"].splitlines() if line.startswith("SYS ")]
+    assert opts and all(o.split(",")[0] == "ro" for o in opts), out
+
+
 # -- C-3: host mounts with unusual characters in their path ----------------
 
 def _in_own_mount_namespace(code: str, *args: str) -> subprocess.CompletedProcess:
