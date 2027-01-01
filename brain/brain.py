@@ -5737,7 +5737,8 @@ def _reap_orphan_drone(t):
             except OSError:
                 return
         for _ in range(20):
-            if not _verified_same_process(ident):
+            # Verified above, so the group is still the drone's while it has members.
+            if not _verified_same_process(ident) and not _group_alive(ident["pid"]):
                 return
             time.sleep(0.05)
 
@@ -7758,8 +7759,15 @@ def _queen_run_subprocess(sw, task, prompt_path, result_path=None, store=None, l
         cmd = template
         for k, v in subs.items():
             cmd = cmd.replace(k, shlex.quote(v))
-        return subprocess.Popen(cmd, shell=True, cwd=cwd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                start_new_session=True)
+        # Whichever sh the host has: a shell that does not exec its last
+        # command (dash) would die of the stop's SIGTERM at once and report
+        # its own signal, while the drone finishes, or lingers. With a trap
+        # the shell waits for the command it runs, starts nothing after it
+        # and exits with its status; the trap is not inherited by the drone.
+        proc = subprocess.Popen("trap exit TERM\n" + cmd, shell=True, cwd=cwd, env=env, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, start_new_session=True)
+        proc.shell_wrapped = True
+        return proc
     if _queen_executor(sw, store) == "unimatrix":
         argv = [sys.executable, str(Path(__file__).resolve().parent.parent / "bin" / "unimatrix"), "drone",
                 "--prompt-file", prompt_path, "--role", str(task.get("role") or "builder"),
@@ -7799,9 +7807,56 @@ def _queen_run_subprocess(sw, task, prompt_path, result_path=None, store=None, l
     return proc
 
 
+def _group_alive(pgid):
+    """Is any process (zombies aside) left in process group `pgid`? A drone
+    runs in its own session, so its group is the drone and all it started."""
+    if not isinstance(pgid, int) or pgid <= 0:
+        return False
+    if not Path("/proc/self/stat").exists():
+        try:
+            os.killpg(pgid, 0)
+            return True
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+    for entry in os.scandir("/proc"):
+        if not entry.name.isdigit():
+            continue
+        try:
+            fields = Path(entry.path, "stat").read_text().rsplit(")", 1)[1].split()
+        except (OSError, IndexError):
+            continue
+        if len(fields) > 2 and fields[0] != "Z" and fields[2] == str(pgid):
+            return True
+    return False
+
+
+def _end_drone_group(proc, grace=5.0):
+    """The process that was started has exited; what it started may not have
+    (a shell that does not exec its last command leaves the real drone
+    behind when it is signalled). Wait up to `grace` for the group to empty,
+    then SIGKILL what is left. Only called once the leader is gone, so the
+    group is still the drone's: a pgid is not reused while it has members."""
+    pgid = getattr(proc, "pid", None)
+    deadline = time.monotonic() + grace
+    while _group_alive(pgid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    if _group_alive(pgid):
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except OSError:
+            pass
+        for _ in range(40):
+            if not _group_alive(pgid):
+                break
+            time.sleep(0.05)
+
+
 def _terminate_drone(proc, grace=5.0):
     """Stop a drone and everything it started: SIGTERM to its process group
-    (drones run in their own session), then SIGKILL after a grace period."""
+    (drones run in their own session), then SIGKILL after a grace period.
+    The whole group is the drone: its leader exiting is not enough."""
     def _signal(sig):
         try:
             os.killpg(proc.pid, sig)
@@ -7810,11 +7865,14 @@ def _terminate_drone(proc, grace=5.0):
                 proc.send_signal(sig)
             except OSError:
                 pass
+    deadline = time.monotonic() + grace
     _signal(signal.SIGTERM)
     try:
         proc.wait(timeout=grace)
     except subprocess.TimeoutExpired:
         _signal(signal.SIGKILL)
+        return
+    _end_drone_group(proc, max(0.0, deadline - time.monotonic()))
 
 
 def _queen_refresh_loop(stop_evt, interval, store, sid, task_id, proc=None, run_stop=None):
@@ -7897,8 +7955,12 @@ def _queen_execute(store, sid, task_id, prompt_text, timeout_s=None, run_stop=No
             timed_out = True
             _terminate_drone(proc)
             rc = proc.wait()
+        _end_drone_group(proc)  # its result is read only once the whole drone has ended
         stop_evt.set()
         refresher.join(timeout=2)
+        if getattr(proc, "shell_wrapped", False) and rc > 128 and rc - 128 in (signal.SIGTERM, signal.SIGKILL,
+                                                                                signal.SIGINT):
+            rc = 128 - rc  # the shell reports its command's signal as 128+N
         report = getattr(proc, "omp_report", None)
         result = report.result(rc) if report else _read_drone_result(result_path, getattr(proc, "native", False))
     finally:
@@ -7982,9 +8044,12 @@ def _queen_install_signal_handler():
             children = list(_queen_children)
         for p in children:
             try:
-                p.terminate()
+                os.killpg(p.pid, signal.SIGTERM)  # the drone's group, not only a shell around it
             except OSError:
-                pass
+                try:
+                    p.terminate()
+                except OSError:
+                    pass
     try:
         signal.signal(signal.SIGTERM, _handler)
     except (ValueError, OSError):
