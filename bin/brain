@@ -6,4 +6,7 @@
 # If the cache directory is not writable Python simply compiles in memory.
 script=$(readlink -f "$0")
 dir="$(dirname "$script")/../brain"
-exec python3 -c 'import sys; d = sys.argv.pop(1); sys.argv[0] = "brain"; sys.path.insert(0, d); import brain; sys.exit(brain.main())' "$dir" "$@"
+# -I: neither the current directory (a workspace an agent may have written a
+# json.py into) nor user site-packages nor PYTHON* variables reach the
+# interpreter; the install's own modules come from its real location only.
+exec python3 -I -c 'import sys; d = sys.argv.pop(1); sys.argv[0] = "brain"; sys.path.insert(0, d); import brain; sys.exit(brain.main())' "$dir" "$@"

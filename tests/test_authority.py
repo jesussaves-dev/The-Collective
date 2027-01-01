@@ -198,7 +198,10 @@ def test_unsafe_configuration_fails_closed(tmp_path, monkeypatch, flaw):
         assert B.queen_hold(store, str(ws))[0]
         assert "not verifiable" in B.authority_label()
         st = B.borg_settings(store)
-        assert st["globalMaxTokensPerDay"] == 1 and st["queenMaxTokensPerDay"] == 1 and st["claudeMode"] is False
+        assert st["globalMaxTokensPerDay"] == 1 and st["claudeMode"] is False
+        # Ordinary non-mission work (the Queen's chat) is not clamped: its limit is the file's (none here);
+        # missions are held anyway (S2-8, docs/security/AUTHORITY.md "Daemon down").
+        assert st["queenMaxTokensPerDay"] is None and "queen" not in st["limitsProblem"]
         assert A.load_config(e.config)[0] is None  # the daemon refuses it too
     finally:
         e.close()
@@ -281,7 +284,7 @@ def test_agent_cannot_read_or_write_the_authority_state(env):
 @ROOT_ONLY
 def test_forged_decide_without_wrong_expired_or_replayed_code(env):
     req = lambda t: env.call({"op": "request", "kind": "approve", "mission": "m", "task": t,  # noqa: E731
-                              "digest": "sha256:" + "a" * 64, "labels": [PUSH]})["request"]["id"]
+                              "workspace": "/w", "digest": "sha256:" + "a" * 64, "labels": [PUSH]})["request"]["id"]
     a = req("a")
     for bad in (None, "12345", env.code(-3), env.code(3)):         # missing, malformed, expired, not yet valid
         out = env.call({"op": "decide", "request": a, "code": bad, "decision": "approve"})
@@ -352,7 +355,8 @@ def test_consume_is_bound_to_mission_task_digest_and_labels_and_single_use(env, 
     dig = B.sentinel_command_digest(SHOWN)
     for kw in ({"mission": "other"}, {"task": "b2"}, {"digest": B.sentinel_command_digest("git push origin HEAD:main")},
                {"labels": [PUSH, B.SENTINEL_LABEL_FORCE]}, {"labels": []}, {"digest": None}):
-        args = {"kind": "approve", "mission": sid, "task": "b1", "digest": dig, "labels": [PUSH], **kw}
+        args = {"kind": "approve", "mission": sid, "task": "b1", "digest": dig, "labels": [PUSH],
+                "workspace": B._workspace(ws), **kw}   # only the field under test differs
         assert B.authority_consume(**args)[0] is False, kw
     # The same through the store: another command, another task.
     assert B.queen_consume_approval(store, sid, [PUSH], "b1", "git push origin HEAD:main") is None
@@ -391,13 +395,13 @@ def test_grant_expiry(tmp_path, monkeypatch):
         monkeypatch.setattr(A, "now", lambda: t0)
         peer = {"uid": 0, "pid": 1, "gid": 0}
         r = a.handle({"op": "request", "kind": "approve", "mission": "m", "task": "t", "labels": [PUSH], "grantTtl": 60,
-                      "ttl": 60}, peer)["request"]
-        r2 = a.handle({"op": "request", "kind": "approve", "mission": "m", "task": "t2", "labels": [PUSH], "ttl": 60},
-                      peer)["request"]
+                      "ttl": 60, "workspace": "/w"}, peer)["request"]
+        r2 = a.handle({"op": "request", "kind": "approve", "mission": "m", "task": "t2", "labels": [PUSH], "ttl": 60,
+                       "workspace": "/w"}, peer)["request"]
         assert a.handle({"op": "decide", "request": r["id"], "code": A.totp(key, int(t0 // 30)),
                          "decision": "approve"}, peer)["ok"]
         monkeypatch.setattr(A, "now", lambda: t0 + 61)
-        assert not a.handle({"op": "consume", "mission": "m", "task": "t", "labels": [PUSH]}, peer)["ok"]
+        assert not a.handle({"op": "consume", "mission": "m", "task": "t", "labels": [PUSH], "workspace": "/w"}, peer)["ok"]
         with pytest.raises(A.Refused, match="expired"):
             a.handle({"op": "decide", "request": r2["id"], "code": A.totp(key, int((t0 + 61) // 30)),
                       "decision": "approve"}, peer)

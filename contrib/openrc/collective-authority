@@ -5,8 +5,9 @@
 #   install -m 755 contrib/openrc/collective-authority /etc/init.d/collective-authority
 #   rc-update add collective-authority default ; rc-service collective-authority start
 #
-# No systemd needed. Without an init system it runs in the foreground:
-#   sudo -u collective-auth python3 -I /usr/local/lib/collective-authority/authority.py serve
+# No systemd needed. Without an init system it runs in the foreground (after
+# remaking /run/collective-auth, which tmpfiles does at boot if installed):
+#   cd / && sudo -u collective-auth /usr/bin/python3 -I /usr/local/lib/collective-authority/authority.py serve
 #
 # While /etc/collective/authority.json exists and this daemon is not running,
 # every consumer fails closed: nothing is approved and every workspace is held.

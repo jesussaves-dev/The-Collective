@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S python3 -I
 """unimatrix — standalone Borg harness entrypoint.
 
 Subcommands:
@@ -21,6 +21,10 @@ Subcommands:
 import sys
 from pathlib import Path
 
+# Run isolated (-I, in the line above): the current directory, user
+# site-packages and PYTHON* variables are not on the path, so a module an
+# agent planted in a workspace is never imported; the install's own modules
+# come from its real location only.
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "brain"))

@@ -44,6 +44,27 @@ from pathlib import Path
 from typing import Iterable, Optional
 
 HIDE_ALWAYS = ("/tmp", "/var/tmp", "/run/user", "/dev/shm")
+# The authorization daemon's socket directory (docs/security/AUTHORITY.md):
+# a drone must not reach the daemon at all (it could spend an approval meant
+# for another mission). The default one, and the one the root-owned
+# configuration names, are always hidden.
+AUTHORITY_CONFIG = "/etc/collective/authority.json"
+AUTHORITY_SOCKET_DIR = "/run/collective-auth"
+
+
+def authority_hidden_paths() -> list[Path]:
+    out = [Path(AUTHORITY_SOCKET_DIR)]
+    try:
+        import json as _json
+        with open(AUTHORITY_CONFIG, "rb") as f:
+            sock = _json.loads(f.read(65536).decode("utf-8")).get("socket")
+        if isinstance(sock, str) and sock.startswith("/") and "\0" not in sock:
+            d = Path(os.path.normpath(os.path.dirname(sock)))
+            if d != Path("/"):
+                out.append(d)
+    except (OSError, ValueError, AttributeError):
+        pass
+    return out
 
 
 def _dedupe(paths: Iterable[Optional[Path]]) -> list[Path]:
@@ -639,7 +660,7 @@ def collective_hidden_paths(root: Optional[Path] = None) -> list[Path]:
         if os.environ.get(var):
             out += [Path(os.environ[var]) / "index", Path(os.environ[var]) / "vault"]
     install = Path(root) if root else Path(__file__).resolve().parent.parent
-    out += [install / "index", install / "vault"]
+    out += [install / "index", install / "vault", *authority_hidden_paths()]
     return [p for p in _dedupe(out) if p.is_dir()]
 
 
@@ -681,6 +702,19 @@ def run_contained(command: str, workspace: Path, extra_hide: Iterable[Path] = ()
     return 124 if rc is None else rc
 
 
+def _authority_allows_sandbox_off() -> bool:
+    """Ask the daemon, through this install's brain (which checks the
+    socket's owner); anything but a clear yes is no."""
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("_borg_brain", str(INSTALL_ROOT / "brain" / "brain.py"))
+        brain = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(brain)
+        return brain.authority_switch_on("sandboxOff") is True
+    except Exception:
+        return False
+
+
 def main(argv: Optional[list] = None) -> int:
     """borg-sandbox [--workspace DIR] [--hide PATH]... (-c COMMAND | --probe)
 
@@ -697,6 +731,12 @@ def main(argv: Optional[list] = None) -> int:
     g.add_argument("--probe", action="store_true")
     a = ap.parse_args(argv)
     setting = "off" if os.environ.get("BORG_SANDBOX") == "off" else None
+    if setting == "off" and os.path.lexists(AUTHORITY_CONFIG) and not _authority_allows_sandbox_off():
+        # Enforced authorization: the opt-out counts only while a person
+        # switched it on at the daemon (`brain authority switch sandboxOff on`).
+        print("borg-sandbox: BORG_SANDBOX=off is not honoured: authorization is enforced and no person switched "
+              "sandboxOff on at the authorization service; running contained", file=sys.stderr)
+        setting = None
     if a.probe:
         mode, backend = mode_for(setting)
         print(f"{mode} {backend or '-'}")

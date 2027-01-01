@@ -982,13 +982,30 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
       env: { ...process.env, BORG_SWARM_DIR: swarmDirOf() },
     });
     const line = String(r.stdout ?? "").trim().split("\n").pop() ?? "";
+    let out: AuthorityAnswer | null = null;
     try {
-      const out = JSON.parse(line) as unknown;
-      if (typeof out === "object" && out !== null && typeof (out as AuthorityAnswer).ok === "boolean") return out as AuthorityAnswer;
+      const v = JSON.parse(line) as unknown;
+      if (typeof v === "object" && v !== null && typeof (v as AuthorityAnswer).ok === "boolean") out = v as AuthorityAnswer;
     } catch {
-      // fall through
+      // no answer
     }
+    if (out && r.status === 0) return out;
+    // Both are required: exit status 0 and the JSON answer. Anything else
+    // (a crash after printing, a signal, a refusal) counts as no.
+    if (out) return { ...out, ok: false, reason: String(out.reason ?? `brain authority ${args[0]} exited with ${r.status ?? r.signal}`) };
     return { ok: false, reason: `authorization cannot be verified (brain authority ${args[0]} gave no answer${r.error ? `: ${r.error.message}` : ""})` };
+  }
+
+  /** Stops the operator gave here that the daemon has not recorded yet (it
+   * was busy or unreachable): sent again at every hold check; while one is
+   * unconfirmed its mission and workspace are held (fail closed). */
+  const unconfirmedStops = new Map<string, { workspace: string }>();
+  function recordStop(id: string, workspace: string, reason: string, patience?: number): boolean {
+    const ok = authorityRun(["stop", "--mission", id, "--workspace", workspace, "--reason", reason,
+      ...(patience === undefined ? [] : ["--patience", String(patience)])]).ok === true;
+    if (ok) unconfirmedStops.delete(id);
+    else unconfirmedStops.set(id, { workspace });
+    return ok;
   }
 
   let authorityCache: { at: number; st: AuthorityAnswer } | null = null;
@@ -1003,12 +1020,18 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
   function authorityLabel(): string {
     if (!authorityEnforced()) return AUTHORITY_NOT_ENFORCED;
     const st = authorityRun(["status"]);
-    return typeof st.label === "string" ? st.label : `authorization enforced but not verifiable (${st.reason ?? "no answer"}): everything is held`;
+    return terminalSafe(typeof st.label === "string" ? st.label : `authorization enforced but not verifiable (${st.reason ?? "no answer"}): everything is held`).text;
   }
 
   /** Why nothing may start for this workspace/mission, or null (level 0 or free). */
   function authorityHeld(workspace: string, mission?: string): string | null {
     if (!authorityEnforced()) return null;
+    for (const [id, p] of [...unconfirmedStops]) {
+      if (recordStop(id, p.workspace, "stopped by operator (/drones stop, sent again)", 0)) continue;
+      if (id === mission || p.workspace === workspace) {
+        return `the operator's stop of mission ${id} is not yet recorded by the authorization service (busy or unreachable); it is sent again at every check, and nothing starts until it is recorded`;
+      }
+    }
     const r = authorityRun(["held", "--workspace", workspace, ...(mission ? ["--mission", mission] : [])]);
     if (!r.ok || typeof r.held !== "boolean") return `${r.reason ?? "authorization cannot be verified"}; nothing starts until it can be`;
     return r.held ? String(r.reason ?? "held by the operator's stop") : null;
@@ -1448,7 +1471,9 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
       if (!costOk || !tokOk || !missionOk) return { globalMaxCostUsdPerDay: 0, globalMaxTokensPerDay: 1 };
       if (typeof cost === "number") out.globalMaxCostUsdPerDay = cost;
       if (typeof tok === "number") out.globalMaxTokensPerDay = tok;
-      out.allowUnmeteredDrones = raw.allowUnmeteredDrones === true;
+      // Enforced: only while a person switched unmeteredDrones on at the daemon.
+      out.allowUnmeteredDrones = raw.allowUnmeteredDrones === true &&
+        (!authorityEnforced() || (authorityStatusCached().ok === true && rec(rec(authorityStatusCached().features).unmeteredDrones).on === true));
     } catch (e) {
       // No settings: no global limits. Settings that cannot be read: no drones.
       if ((e as NodeJS.ErrnoException).code !== "ENOENT") return { globalMaxCostUsdPerDay: 0, globalMaxTokensPerDay: 1 };
@@ -2395,10 +2420,16 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
   let sandboxProbe: "sandbox" | "disabled" | null = null;
   function droneSandboxMode(): "sandbox" | "disabled" | "off" {
     if (deps.sandboxMode) return deps.sandboxMode();
-    if (process.env.BORG_SANDBOX === "off") return "off";
+    // Enforced: the opt-out counts only while a person switched sandboxOff on at the daemon.
+    const offAllowed = (): boolean => {
+      if (!authorityEnforced()) return true;
+      const st = authorityStatusCached();
+      return st.ok === true && rec(rec(st.features).sandboxOff).on === true;
+    };
+    if (process.env.BORG_SANDBOX === "off" && offAllowed()) return "off";
     try {
       const raw = rec(JSON.parse(readFileSync(join(dirname(swarmDirOf()), "borg-settings.json"), "utf8")));
-      if (raw.droneSandbox === "off") return "off";
+      if (raw.droneSandbox === "off" && offAllowed()) return "off";
     } catch {
       // No settings file: contained by default.
     }
@@ -3405,8 +3436,13 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
         let authorityNote = "";
         if (authorityEnforced()) {
           // The daemon decides, with the operator's one-time code; the flag below is a mirror.
+          // The daemon keeps the command's words and computes their digest
+          // itself (brain.py authority_task_fields): what the operator reads
+          // is what is bound. A cut or withheld command goes as its digest alone.
+          const words = typeof target.blockedCommand === "string" ? target.blockedCommand : "";
+          const whole = words !== "" && words.length < BLOCKED_COMMAND_MAX && !words.startsWith("[blocked command withheld");
           const fields = ["--kind", "approve", "--mission", sw.id, "--task", target.id, "--workspace", sw.cwd,
-            "--summary", (target.blockedCommand ? `command: ${target.blockedCommand}` : `task: ${target.title}`).slice(0, 500)];
+            ...(whole ? ["--command", words] : ["--summary", terminalSafe(`task: ${target.title}`).text.slice(0, 500)])];
           if (target.blockedCommandDigest) fields.push("--digest", target.blockedCommandDigest);
           for (const r of target.approvalReasons ?? []) fields.push("--label", r);
           const d = authorityDecide(fields, authorityCode(rest.slice(1)).code);
@@ -3681,8 +3717,9 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
         const cp = await checkpointSwarm(ctx, sw, "Swarm halted by operator");
         // Anyone may record a stop at the daemon; only a person with the code lifts it.
         const recorded = authorityEnforced()
-          ? (authorityRun(["stop", "--mission", sw.id, "--workspace", sw.cwd, "--reason", "stopped by operator (/drones stop)"]).ok
-            ? " The stop is recorded by the authorization service." : " The authorization service could not record the stop; it is stopped here.")
+          ? (recordStop(sw.id, sw.cwd, "stopped by operator (/drones stop)")
+            ? " The stop is recorded by the authorization service."
+            : " The authorization service could not record the stop (busy or unreachable): it is stopped here, sent again at every check, and held until it is recorded.")
           : "";
         const others = here.filter(s => s.active && s.id !== sw.id).map(s => s.id);
         notify(ctx, `Halted swarm ${sw.id}. ${atWork > 0

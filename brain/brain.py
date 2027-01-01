@@ -4801,9 +4801,10 @@ def authority_held(cwd=None, mission=None, status=None):
     ws = _workspace(cwd) if cwd else None
     for s in st.get("stops") or []:
         if (mission and s.get("mission") == mission) or (ws and _authority_nested(s.get("workspace"), ws)):
-            return (f"stopped by the operator ({s.get('reason') or 'stop'}; mission {s.get('mission') or '-'} in "
-                    f"{s.get('workspace') or '-'}), recorded by the authorization service: only a person with the "
-                    "one-time code can resume it")
+            shown = lambda v: terminal_safe(str(v))[0]  # noqa: E731
+            return (f"stopped by the operator ({shown(s.get('reason') or 'stop')}; mission {shown(s.get('mission') or '-')} "
+                    f"in {shown(s.get('workspace') or '-')}), recorded by the authorization service: only a person with "
+                    "the one-time code can resume it")
     return None
 
 
@@ -4833,16 +4834,62 @@ def authority_consume(kind, mission=None, task=None, digest=None, labels=None, w
     return (True, None) if out.get("ok") else (False, out.get("reason") or "refused")
 
 
-def authority_stop(mission=None, workspace=None, reason="stopped by operator"):
+AUTHORITY_STOP_PATIENCE = 10.0   # seconds an operator's stop keeps trying to reach a busy or absent daemon
+
+
+def authority_stop(mission=None, workspace=None, reason="stopped by operator", patience=None):
     """Record a stop at the daemon (anyone may; stopping is the safe
-    direction). False when not enforced or not reachable; never raises: the
-    local stop stands either way."""
+    direction), trying again with backoff for `patience` seconds while the
+    daemon is busy or unreachable. False when not enforced or not recorded;
+    never raises: the local stop stands either way, and callers keep it
+    marked unconfirmed (authorityStopPending) so that every later check
+    sends it again and holds until the daemon has it."""
     if not authority_enforced():
         return False
-    try:
-        return bool(authority_call("stop", mission=mission, workspace=workspace, reason=str(reason)[:200]).get("ok"))
-    except AuthorityUnavailable:
-        return False
+    deadline = time.monotonic() + (AUTHORITY_STOP_PATIENCE if patience is None else patience)
+    delay = 0.1
+    while True:
+        try:
+            out = authority_call("stop", mission=mission, workspace=workspace, reason=str(reason)[:200])
+            if out.get("ok"):
+                return True
+            if not out.get("busy"):
+                return False   # refused for good (for example: too many stops recorded): held locally
+        except AuthorityUnavailable:
+            pass
+        if time.monotonic() + delay > deadline:
+            return False
+        time.sleep(delay)
+        delay = min(delay * 2, 2.0)
+
+
+def authority_unconfirmed_stop(sw):
+    """A stop the operator gave for mission `sw` that the daemon has not
+    confirmed yet (it was busy or down): sent again now, once. Returns why
+    the mission is held while it stays unconfirmed, or None; when the
+    daemon confirms it, the marker is removed from `sw` (the caller, under
+    the store lock, saves)."""
+    p = sw.get("authorityStopPending") if isinstance(sw, dict) else None
+    if not isinstance(p, dict):
+        return None
+    if not authority_enforced():
+        sw.pop("authorityStopPending", None)
+        return None
+    if authority_stop(p.get("mission"), p.get("workspace"), p.get("reason") or "stopped by operator", patience=0):
+        sw.pop("authorityStopPending", None)
+        return None
+    return (f"the operator's stop of mission {sw.get('id')} is not yet recorded by the authorization service (it was "
+            "busy or unreachable); it is sent again at every check, and nothing starts until it is recorded")
+
+
+def _authority_stop_check(store, sw):
+    """Under the store lock: authority_unconfirmed_stop, saving `sw` when the
+    daemon confirmed the stop."""
+    had = isinstance(sw.get("authorityStopPending"), dict)
+    why = authority_unconfirmed_stop(sw)
+    if had and "authorityStopPending" not in sw:
+        _save_swarm(store, sw)
+    return why
 
 
 def _authority_read_code(prompt="One-time code from your authenticator: "):
@@ -4861,6 +4908,11 @@ def authority_human_act(fields, code=None, ask=None, decision="approve"):
     decide it with `code`, or with the one `ask(request)` returns. (0, the
     daemon's decision) when approved; (4, needsCode + the request) when no
     code was given; (3, refusal) otherwise. Never raises."""
+    fields = dict(fields)
+    if fields.get("summary"):
+        # The daemon refuses non-printing characters; the requesting
+        # program's own note is sent escaped (a title or goal may hold any).
+        fields["summary"] = terminal_safe(str(fields["summary"]))[0][:500]
     try:
         rq = authority_call("request", **fields)
         if not rq.get("ok"):
@@ -4897,9 +4949,16 @@ def authority_task_fields(sw, task_id):
     if task is None or not task.get("requiresApproval"):
         return None
     shown = task.get("blockedCommand")
+    # The daemon keeps the words and computes their digest itself, so the
+    # person sees what is bound. Only when the store has no whole text (cut at
+    # _BLOCKED_COMMAND_MAX or withheld by the secret scanner) does the request
+    # carry the digest alone, and the daemon then says it cannot show it.
+    whole = (isinstance(shown, str) and shown and len(shown) < _BLOCKED_COMMAND_MAX
+             and not shown.startswith("[blocked command withheld"))
     return {"kind": "approve", "mission": sw.get("id"), "task": str(task_id), "workspace": _workspace(sw.get("cwd")),
             "digest": task.get("blockedCommandDigest") or None, "labels": list(task.get("approvalReasons") or []),
-            "summary": (f"command: {shown}" if shown else f"task: {task.get('title')}")[:500]}
+            **({"command": shown} if whole else {}),
+            "summary": ("" if whole else f"task: {str(task.get('title'))[:300]}")}
 
 
 def _authority_repo_in(st, sw, repo):
@@ -4941,28 +5000,74 @@ def _authority_stricter(key, a, b):
     return min(a, b)
 
 
-def _authority_clamp_settings(out, broken):
-    """Enforced: the limits the settings file gives are capped by what a
-    person allowed at the daemon (a raise written into the file is not
-    honoured), and Claude mode and internet access are on only when the
-    daemon says a person switched them on. Not verifiable: drones and the
-    Queen are refused provider calls, both features are off."""
+# Security switches in borg-settings.json that make things weaker. Enforced,
+# the file can only make them stricter: each counts only while a person
+# switched it on at the daemon (`brain authority switch NAME on`, code).
+_AUTH_SWITCHES = {"droneSandbox": "sandboxOff", "allowUnmeteredDrones": "unmeteredDrones",
+                  "allowRepositories": "repositories", "allowHarnessSource": "harnessSource"}
+
+
+def authority_snapshot_file():
+    """Enforced and the daemon unreachable: the limits it last published
+    (world-readable, written by the daemon user in its socket directory), or
+    None. Only a file owned by the configured daemon user, writable by
+    nobody else and not a link is read."""
+    import pwd
+    cfg = authority_config()
+    if not cfg or "invalid" in cfg:
+        return None
+    path = os.path.join(os.path.dirname(cfg["socket"]), "snapshot.json")
     try:
-        st = authority_status()
-    except AuthorityUnavailable as e:
-        for pool in ("global", "queen"):
-            broken[pool] = f"authorization cannot be verified ({e})"
-            out.update({f"{pool}MaxCostUsdPerDay": 0.0, f"{pool}MaxTokensPerDay": 1})
-        out.update(maxTokens=1, maxCostUsd=0.0, claudeMode=False, claudeSession=None, internetAccess=False)
-        return
-    if st is None:
-        return
-    ceiling = st.get("ceiling") or {}
+        want = pwd.getpwnam(cfg["daemonUser"]).pw_uid
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != want or st.st_mode & 0o022:
+                return None
+            snap = json.loads(f.read(_AUTH_MAX_LINE).decode("utf-8"))
+    except (KeyError, OSError, ValueError, UnicodeDecodeError):
+        return None
+    return snap if isinstance(snap, dict) and isinstance(snap.get("ceiling"), dict) else None
+
+
+def _authority_apply_ceiling(out, ceiling):
     for key in _AUTH_HARD_LIMITS:
         out[key] = _authority_stricter(key, out[key], ceiling.get(key))
     for key in _AUTH_RUN_LIMITS:
         cap = ceiling.get(key)
         out[key] = _authority_stricter(key, out[key], _BORG_DEFAULTS[key] if cap is None else cap)
+
+
+def _authority_clamp_settings(out, broken):
+    """Enforced: the limits the settings file gives are capped by what a
+    person allowed at the daemon (a raise written into the file is not
+    honoured); Claude mode, internet access and the security switches
+    (droneSandbox "off", allowUnmeteredDrones, allowRepositories,
+    allowHarnessSource) count only while the daemon says a person switched
+    them on; subscriptionProviders is narrowed to those a person allowed.
+    Not verifiable: every switch is off, nothing is free; drones are refused
+    provider calls (everything is held anyway); the Queen's own chat goes on
+    within the limits the daemon last published (its snapshot), or the
+    file's when there is none (docs/security/AUTHORITY.md)."""
+    try:
+        st = authority_status()
+    except AuthorityUnavailable as e:
+        broken["global"] = f"authorization cannot be verified ({e})"
+        out.update(globalMaxCostUsdPerDay=0.0, globalMaxTokensPerDay=1, maxTokens=1, maxCostUsd=0.0)
+        snap = authority_snapshot_file()
+        if snap:
+            _authority_apply_ceiling(out, snap["ceiling"])
+        else:
+            for key in _AUTH_RUN_LIMITS:
+                out[key] = _authority_stricter(key, out[key], _BORG_DEFAULTS[key])
+        out.update(claudeMode=False, claudeSession=None, internetAccess=False, subscriptionProviders=[],
+                   allowUnmeteredDrones=False, allowRepositories=False, allowHarnessSource=False)
+        if out.get("droneSandbox") == "off":
+            out["droneSandbox"] = "auto"
+        return
+    if st is None:
+        return
+    _authority_apply_ceiling(out, st.get("ceiling") or {})
     feats = st.get("features") or {}
     claude = feats.get("claude") or {}
     if not claude.get("on"):
@@ -4973,6 +5078,29 @@ def _authority_clamp_settings(out, broken):
         out["claudeSession"] = claude["session"]
     if not (feats.get("internet") or {}).get("on"):
         out["internetAccess"] = False
+    for key, switch in _AUTH_SWITCHES.items():
+        if (feats.get(switch) or {}).get("on"):
+            continue
+        if key == "droneSandbox":
+            if out.get(key) == "off":
+                out[key] = "auto"
+        else:
+            out[key] = False
+    allowed = st.get("providers")
+    allowed = set(allowed) if isinstance(allowed, list) else set(_BORG_DEFAULTS["subscriptionProviders"])
+    out["subscriptionProviders"] = [x for x in out.get("subscriptionProviders") or [] if x in allowed]
+
+
+def authority_switch_on(switch):
+    """Enforced: is this security switch on at the daemon? False when it
+    cannot be verified. Level 0: None (the settings file decides)."""
+    if not authority_enforced():
+        return None
+    try:
+        st = authority_status()
+    except AuthorityUnavailable:
+        return False
+    return bool(((st or {}).get("features") or {}).get(switch, {}).get("on"))
 
 
 def _authority_limit_changes(store, changes):
@@ -8889,7 +9017,7 @@ def queen_meter_reserve(store, sid, task_id, attempt, prompt_tokens, completion_
                 return no("stopped", "drone", "this drone no longer owns its task")
             if sw.get("stopRequested") or task.get("cancelRequested"):
                 return no("stopped", "drone", "stopped by operator")
-            held = authority_held(sw.get("cwd"), sid)
+            held = _authority_stop_check(store, sw) or authority_held(sw.get("cwd"), sid)
             if held:
                 return no("stopped", "drone", held)
             st = borg_settings(store)
@@ -9922,7 +10050,8 @@ def _queen_run_subprocess(sw, task, prompt_path, result_path=None, store=None, l
             pass
         return proc
     if _queen_executor(sw, store) == "unimatrix":
-        argv = [sys.executable, str(Path(__file__).resolve().parent.parent / "bin" / "unimatrix"), "drone",
+        # Isolated (-I) as this process is: bin/brain and bin/unimatrix run python3 -I.
+        argv = [sys.executable, *(["-I"] if sys.flags.isolated else []), str(Path(__file__).resolve().parent.parent / "bin" / "unimatrix"), "drone",
                 "--prompt-file", prompt_path, "--role", str(task.get("role") or "builder"),
                 "--cwd", str(sw.get("cwd") or "."), "--swarm", str(sw.get("id")), "--task", str(task.get("id")),
                 "--attempt", str(int(task.get("attempts") or 0)), "--store", str(store or swarm_store_dir())]
@@ -10463,6 +10592,16 @@ def queen_hold(store, cwd, single=False, reading=False):
     without a mission); then only a stop or halt that is not hers holds."""
     replaces = None
     cwd = _workspace(cwd)
+    for p in sorted(Path(store).glob("*.json")) if authority_enforced() and Path(store).is_dir() else []:
+        try:
+            old = json.loads(p.read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(old, dict) and isinstance(old.get("authorityStopPending"), dict) \
+                and _nested_workspace(old.get("cwd"), cwd):
+            why = authority_unconfirmed_stop(old)   # recorded now: the daemon's stop holds below
+            if why:
+                return why, None
     held = authority_held(cwd)
     if held:
         return held, None
@@ -10554,8 +10693,8 @@ def ungranted(sw, status=None):
             or (status is not None and not _authority_repo_in(status, sw, r))]
 
 
-def _grant_wait(sw):
-    names = ", ".join(str(r.get("path")) for r in ungranted(sw))
+def _grant_wait(sw, status=None):
+    names = ", ".join(terminal_safe(str(r.get("path")))[0] for r in ungranted(sw, status))
     return f"the mission waits until a person grants or declines read access to {names}" if names else None
 
 
@@ -10732,13 +10871,14 @@ def queen_dispatch(store, sid, agent="task", task_text="", timeout=None, run_sto
                 return 2, {"ok": False, "reason": f"no swarm '{sid}'"}
             if sw.get("halted") or not sw.get("active"):
                 return 3, {"ok": False, "reason": sw.get("haltReason") or "swarm not active"}
+            unconfirmed = _authority_stop_check(store, sw)
             auth = _authority_snapshot()
-            held = auth.get("held") or authority_held(sw.get("cwd"), sid, auth.get("status"))
+            held = unconfirmed or auth.get("held") or authority_held(sw.get("cwd"), sid, auth.get("status"))
             if held:
                 return 3, {"ok": False, "refused": True, "reason": held}
             _reset_stale_running(sw, store)
             if ungranted(sw, auth.get("status")):
-                return 3, {"ok": False, "refused": True, "reason": _grant_wait(sw)}
+                return 3, {"ok": False, "refused": True, "reason": _grant_wait(sw, auth.get("status"))}
             refusal = _queen_refusal(sw, role, store)
             if refusal:
                 if refusal.kind in ("tokens", "cost", "dispatches", "breaker") and not refusal.transient \
@@ -10899,8 +11039,9 @@ def _queen_run_loop(store, sid, timeout, stop, on_event, layout):
                     return 2, {"ok": False, "reason": f"no swarm '{sid}'"}
                 if sw.get("halted") or not sw.get("active") or sw.get("stopRequested"):
                     break
+                unconfirmed = _authority_stop_check(store, sw)
                 auth = _authority_snapshot()
-                held = auth.get("held") or authority_held(sw.get("cwd"), sid, auth.get("status"))
+                held = unconfirmed or auth.get("held") or authority_held(sw.get("cwd"), sid, auth.get("status"))
                 if held:
                     # Nothing starts; the store is left as it is (the daemon's
                     # stop, or its absence, is the authority, not this copy).
@@ -10911,7 +11052,7 @@ def _queen_run_loop(store, sid, timeout, stop, on_event, layout):
                 if not (1 <= cur <= len(waves)):
                     break
                 if ungranted(sw, auth.get("status")):
-                    sw["lastCheckpoint"] = _grant_wait(sw)
+                    sw["lastCheckpoint"] = _grant_wait(sw, auth.get("status"))
                     _save_swarm(store, sw)
                     break
                 wave = waves[cur - 1]
@@ -11054,15 +11195,34 @@ def queen_stop(store, sid, reason="stopped by operator", by="operator"):
             sw["verification"] = _queen_verification(sw)
             running = [t.get("id") for _w, t in _all_tasks(sw) if t.get("status") == "running"]
             sw["lastCheckpoint"] = f"Stopped: {sw['haltReason']}" + (f"; terminating {', '.join(running)}" if running else "")
+            pending = None
+            if by != "queen" and authority_enforced():
+                # Marked unconfirmed first: until the daemon has it, every
+                # check sends it again and holds (fail closed).
+                pending = {"mission": sid, "workspace": _workspace(sw.get("cwd") or "/"), "reason": str(reason)[:200],
+                           "at": _iso_now()}
+                sw["authorityStopPending"] = pending
             _save_swarm(store, sw)
             out = {"ok": True, "id": sid, "terminating": running, "state": _swarm_summary(sw)}
-            if by != "queen" and authority_enforced():
-                # Anyone may record a stop; only a person with the code lifts it.
-                out["authority"] = "stop recorded" if authority_stop(sid, _workspace(sw.get("cwd") or "/"), reason) \
-                    else "stop NOT recorded (service unreachable); stopped here, and held while it is unreachable"
-            return 0, out
     except _QueenLockUnavailable as e:
         return 3, {"ok": False, "refused": True, "reason": str(e)}
+    if pending:
+        # Anyone may record a stop; only a person with the code lifts it.
+        # Outside the store lock: the daemon may be busy for a while.
+        if authority_stop(pending["mission"], pending["workspace"], pending["reason"]):
+            out["authority"] = "stop recorded"
+            try:
+                with _SwarmLock(store):
+                    sw = _load_swarm(store, sid)
+                    if sw is not None and sw.get("authorityStopPending") == pending:
+                        sw.pop("authorityStopPending", None)
+                        _save_swarm(store, sw)
+            except _QueenLockUnavailable:
+                pass  # the next check finds the daemon has it and clears the mark
+        else:
+            out["authority"] = ("stop NOT recorded (the authorization service is busy or unreachable); stopped here, "
+                                "sent again at every check, and everything in this workspace is held until it is recorded")
+    return 0, out
 
 
 def queen_resume(store, sid, reset_failures=False):
@@ -11267,7 +11427,8 @@ def _cli_layout():
 
 def _authority_ask(req):
     """Show the daemon's own words for what is decided, then read the code."""
-    print(f"Authorization request {req['id']}: {req['description']}", file=sys.stderr)
+    print(f"Authorization request {terminal_safe(str(req.get('id')))[0]}: "
+          f"{terminal_safe(str(req.get('description')))[0]}", file=sys.stderr)
     return _authority_read_code()
 
 
@@ -11629,18 +11790,30 @@ def _authority_command(a):
             return say({"ok": False, "enforced": True, "level": None, "label": authority_label(), "reason": str(e)}, 3)
         return say({**st, "enforced": True, "label": authority_label()})
     if a.au_cmd == "held":
-        why = authority_held(a.workspace, a.mission)
+        why = None
+        if enforced and a.mission:
+            # A stop of this mission not yet recorded at the daemon: sent again,
+            # held meanwhile. Read without the store lock (OMP may hold it while
+            # it asks); a locked check clears the mark later.
+            try:
+                sw = _load_swarm(swarm_store_dir(), a.mission)
+            except (OSError, ValueError):
+                sw = None
+            why = authority_unconfirmed_stop(sw) if sw else None
+        why = why or authority_held(a.workspace, a.mission)
         return say({"ok": True, "enforced": enforced, "held": bool(why), "reason": why,
                     "label": AUTHORITY_NOT_ENFORCED if not enforced else None})
     if not enforced:
         return say({"ok": False, "enforced": False, "reason": AUTHORITY_NOT_ENFORCED}, 2)
-    if a.au_cmd in ("request", "decide") and os.environ.get("BORG_DRONE") == "1":
+    if a.au_cmd in ("request", "decide", "switch", "providers-add") and os.environ.get("BORG_DRONE") == "1":
         return say({"ok": False, "refused": True, "reason": "a drone files no authorization requests"}, 3)
     try:
         if a.au_cmd == "request":
             params = json.loads(a.params) if a.params else None
             fields = {"kind": a.kind, "mission": a.mission, "task": a.task, "workspace": a.workspace and _workspace(a.workspace),
-                      "digest": a.digest, "labels": a.label or [], "summary": a.summary, "params": params, "ttl": a.ttl}
+                      "digest": a.digest, "labels": a.label or [], "params": params, "ttl": a.ttl,
+                      "command": a.command,
+                      "summary": a.summary and terminal_safe(a.summary)[0][:500]}
             out = authority_call("request", **{k: v for k, v in fields.items() if v is not None})
         elif a.au_cmd == "decide":
             code = a.code
@@ -11654,8 +11827,32 @@ def _authority_command(a):
         elif a.au_cmd == "stop":
             if not (a.mission or a.workspace):
                 return say({"ok": False, "reason": "give --mission, --workspace or both"}, 2)
-            out = authority_call("stop", mission=a.mission, workspace=a.workspace and _workspace(a.workspace),
-                                 reason=a.reason)
+            ws = a.workspace and _workspace(a.workspace)
+            ok = authority_stop(a.mission, ws, a.reason, patience=a.patience)   # tries again while the daemon is busy
+            out = {"ok": ok, **({} if ok else {"reason": "the stop is not recorded: the authorization service is busy "
+                                                          "or unreachable, or refused it; stopped locally, held"})}
+            if not ok and a.mission:
+                try:   # every later check sends it again and holds until the daemon has it
+                    store = swarm_store_dir()
+                    with _SwarmLock(store):
+                        sw = _load_swarm(store, a.mission)
+                        if sw is not None:
+                            sw["authorityStopPending"] = {"mission": a.mission, "workspace": ws,
+                                                          "reason": str(a.reason)[:200], "at": _iso_now()}
+                            _save_swarm(store, sw)
+                except _QueenLockUnavailable:
+                    pass
+        elif a.au_cmd == "switch":
+            if a.state == "off":
+                out = authority_call("feature-off", feature=a.name)
+            else:
+                kind = {"claude": "claude-on", "internet": "internet-on"}.get(a.name, "switch-on")
+                params = {} if kind == "internet-on" else {"session": None} if kind == "claude-on" else {"switch": a.name}
+                rc, out = authority_human_act({"kind": kind, "params": params}, ask=_authority_ask)
+                return say(out, rc)
+        elif a.au_cmd == "providers-add":
+            rc, out = authority_human_act({"kind": "providers-add", "params": {"providers": a.names}}, ask=_authority_ask)
+            return say(out, rc)
         elif a.au_cmd == "audit":
             out = authority_call("audit", last=a.last)
         else:
@@ -11926,7 +12123,7 @@ def main(argv=None):
     p.add_argument("--workspace"); p.add_argument("--mission")
     p = au_sub.add_parser("request", help="file a request for a human decision (JSON)")
     p.add_argument("--kind", required=True)
-    for opt in ("--mission", "--task", "--workspace", "--digest", "--summary", "--params"):
+    for opt in ("--mission", "--task", "--workspace", "--digest", "--summary", "--params", "--command"):
         p.add_argument(opt)
     p.add_argument("--label", action="append")
     p.add_argument("--ttl", type=float)
@@ -11939,8 +12136,14 @@ def main(argv=None):
     for opt in ("--mission", "--task", "--workspace", "--digest"):
         p.add_argument(opt)
     p.add_argument("--label", action="append")
+    p = au_sub.add_parser("switch", help="switch a security setting on (needs the code) or off (anyone)")
+    p.add_argument("name", choices=("claude", "internet", "sandboxOff", "unmeteredDrones", "repositories", "harnessSource"))
+    p.add_argument("state", choices=("on", "off"))
+    p = au_sub.add_parser("providers-add", help="count these providers as subscription (no cost per token); needs the code")
+    p.add_argument("names", nargs="+")
     p = au_sub.add_parser("stop", help="record a stop (anyone may)")
     p.add_argument("--mission"); p.add_argument("--workspace"); p.add_argument("--reason", default="stopped by operator")
+    p.add_argument("--patience", type=float, default=None, help="seconds to keep trying while the service is busy")
     p = au_sub.add_parser("audit", help="last entries of the daemon's audit log")
     p.add_argument("--last", type=int, default=50)
     au_sub.add_parser("verify", help="check the audit log's hash chain")

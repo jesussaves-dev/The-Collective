@@ -538,6 +538,11 @@ class WebApp:
             return None
         code = body.get("code") if isinstance(body, dict) else None
         rc, out = brain.authority_human_act(fields, code=str(code) if code else None)
+        for req in (out.get("request"),):   # what the page shows: escaped, whatever the daemon sent
+            if isinstance(req, dict) and isinstance(req.get("description"), str):
+                req["description"] = brain.terminal_safe(req["description"])[0]
+        if isinstance(out.get("reason"), str):
+            out["reason"] = brain.terminal_safe(out["reason"])[0]
         if rc == 4:
             raise ApiError(428, out["reason"], {"needsCode": True, "request": out["request"]})
         if rc:

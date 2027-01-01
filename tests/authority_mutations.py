@@ -1,6 +1,7 @@
 """Mutation spot-check for the authorization tests: each entry removes one
 check, runs the test that should catch it, and restores the file. Run as
-root from a clean tree: python3 tests/authority_mutations.py [name filter...]."""
+root from a clean tree: python3 tests/authority_mutations.py [name filter...].
+A selector that matches no test counts as SURVIVED (pytest exits 5)."""
 import subprocess, sys, pathlib
 R = pathlib.Path(__file__).resolve().parents[1]
 M = [
@@ -20,10 +21,10 @@ M = [
  ("brain: boundary does not spend at daemon", "brain/brain.py", "            if t is not None and authority_enforced():\n", "            if False:\n", "py", "forged_store_approval"),
  ("brain: dispatch ignores daemon approvals", "brain/brain.py", "            if any(t.get(\"requiresApproval\") and not authority_task_approved(sw, t, auth.get(\"status\"))\n                   for t in wave.get(\"tasks\") or []):\n                return 3", "            if any(t.get(\"requiresApproval\") and not t.get(\"approved\")\n                   for t in wave.get(\"tasks\") or []):\n                return 3", "py", "forged_store_approval"),
  ("brain: resume without daemon", "brain/brain.py", "            if authority_enforced():\n                held = authority_held(sw.get(\"cwd\"), sid)\n", "            if False:\n                held = authority_held(sw.get(\"cwd\"), sid)\n", "py", "daemon_down_fails_closed"),
- ("brain: deploy ignores daemon stop", "brain/brain.py", "    held = authority_held(cwd)\n    if held:\n        return 2, {\"ok\": False, \"refused\": True, \"needsCode\": True,", "    held = None\n    if held:\n        return 2, {\"ok\": False, \"refused\": True, \"needsCode\": True,", "py", "deploy_over_stop"),
- ("brain: dispatch ignores daemon stop", "brain/brain.py", "            held = auth.get(\"held\") or authority_held(sw.get(\"cwd\"), sid, auth.get(\"status\"))\n            if held:\n                return 3", "            held = None\n            if held:\n                return 3", "py", "operator_stop_is_recorded"),
- ("brain: run loop ignores daemon stop", "brain/brain.py", "                held = auth.get(\"held\") or authority_held(sw.get(\"cwd\"), sid, auth.get(\"status\"))\n                if held:\n                    # Nothing starts", "                held = None\n                if held:\n                    # Nothing starts", "py", "run_loop"),
- ("brain: drone calls ignore daemon stop", "brain/brain.py", "            held = authority_held(sw.get(\"cwd\"), sid)\n            if held:\n                return no(\"stopped\"", "            held = None\n            if held:\n                return no(\"stopped\"", "py", "run_loop"),
+ ("brain: deploy ignores daemon stop", "brain/brain.py", "    held = authority_held(cwd)\n    if held:\n        return 2, {\"ok\": False, \"refused\": True, \"needsCode\": True,", "    held = None\n    if held:\n        return 2, {\"ok\": False, \"refused\": True, \"needsCode\": True,", "pyr", "deploy_is_refused_while"),
+ ("brain: dispatch ignores daemon stop", "brain/brain.py", "            held = unconfirmed or auth.get(\"held\") or authority_held(sw.get(\"cwd\"), sid, auth.get(\"status\"))\n            if held:\n                return 3", "            held = unconfirmed or auth.get(\"held\")\n            if held:\n                return 3", "py", "operator_stop_is_recorded"),
+ ("brain: run loop ignores daemon stop", "brain/brain.py", "                held = unconfirmed or auth.get(\"held\") or authority_held(sw.get(\"cwd\"), sid, auth.get(\"status\"))\n                if held:\n                    # Nothing starts", "                held = unconfirmed or auth.get(\"held\")\n                if held:\n                    # Nothing starts", "pyr", "run_loop_itself"),
+ ("brain: drone calls ignore daemon stop", "brain/brain.py", "            held = _authority_stop_check(store, sw) or authority_held(sw.get(\"cwd\"), sid)\n            if held:\n                return no(\"stopped\"", "            held = _authority_stop_check(store, sw)\n            if held:\n                return no(\"stopped\"", "py", "run_loop"),
  ("brain: hold ignores daemon", "brain/brain.py", "    held = authority_held(cwd)\n    if held:\n        return held, None\n", "", "py", "operator_stop_is_recorded"),
  ("brain: limits not capped", "brain/brain.py", "    if authority_enforced():\n        _authority_clamp_settings(out, broken)\n", "", "py", "limit_raise"),
  ("brain: forged allowance counted", "brain/brain.py", "        out = kept\n", "", "py", "limit_raise"),
@@ -36,6 +37,59 @@ M = [
  ("ts: spawn ignores daemon stop", "omp-extension/borg/drones.ts", "      const authHeld = authorityHeld(curSw.cwd, curSw.id);\n      if (authHeld) {", "      const authHeld = null;\n      if (authHeld) {", "node", "stop is recorded"),
  ("ts: recover without daemon", "omp-extension/borg/drones.ts", "        if (authorityEnforced() && (sw.stopRequested || sw.halted || authorityHeld(sw.cwd, sw.id))) {", "        if (false) {", "node", "stop is recorded"),
  ("ts: stop not recorded", "omp-extension/borg/drones.ts", "        const recorded = authorityEnforced()\n", "        const recorded = false\n", "node", "stop is recorded"),
+ # ---- review S1/S2 (tests/test_authority_review.py: kind "pyr"; OMP: "node")
+ ("daemon: control characters accepted", "authority/authority.py", "        if h and c not in allow:\n", "        if False:\n", "pyr", "ansi"),
+ ("daemon: mismatching digest accepted", "authority/authority.py", "                if r[\"digest\"] and r[\"digest\"] != mine:\n", "                if False:\n", "pyr", "binds_and_shows or poc1_store_edit"),
+ ("daemon: digest not computed from the command", "authority/authority.py", "                r[\"digest\"] = mine\n", "                pass\n", "pyr", "binds_and_shows"),
+ ("daemon: approve consume ignores workspace", "authority/authority.py", "                if g.get(\"workspace\") != ws:\n                    continue\n", "", "pyr", "another_workspace"),
+ ("daemon: deploy-over-stop consume ignores workspace", "authority/authority.py", "            elif g[\"workspace\"] != ws:\n                continue\n", "", "pyr", "consume_is_bound_for"),
+ ("daemon: resume consume ignores mission", "authority/authority.py", "                if g[\"mission\"] != mission:\n                    continue\n", "                pass\n", "pyr", "consume_is_bound_for"),
+ ("daemon: humanUids not enforced", "authority/authority.py", "        if cfg[\"humanUids\"] and peer[\"uid\"] not in cfg[\"humanUids\"] and peer[\"uid\"] != os.geteuid():\n", "        if False:\n", "pyr", "only_configured_humans"),
+ ("daemon: later stop lifted", "authority/authority.py", "            out[\"cleared\"] = self._clear(r.get(\"clears\") or [])\n", "            out[\"cleared\"] = self._clear([s for s, x in self.s[\"stops\"].items() if nested(x.get(\"workspace\"), r.get(\"workspace\"), self.homes) or x.get(\"mission\") == r.get(\"mission\")])\n", "pyr", "later_stop"),
+ ("daemon: resume lifts workspace stops", "authority/authority.py", "                elif touches:\n                    stays.append(sid)\n", "                elif touches:\n                    clears.append(sid)\n", "pyr", "resume_does_not"),
+ ("daemon: nesting ignores / and homes", "authority/authority.py", "    if _broad(a, homes) or _broad(b, homes):\n        return False\n", "", "pyr", "nesting"),
+ ("daemon: TTLs not capped", "authority/authority.py", "    return float(min(max(v, lo), hi))", "    return float(v)", "pyr", "ttls"),
+ ("daemon: no rollback after a failed write", "authority/authority.py", "        self.s = json.loads(before)\n        self._rows = []\n        raise Refused(", "        self._rows = []\n        raise Refused(", "pyr", "state_write_failure"),
+ ("daemon: torn audit write left", "authority/authority.py", "                except OSError:\n                    self._truncate(fd, size0)\n                    raise\n", "                except OSError:\n                    raise\n", "pyr", "torn"),
+ ("daemon: every refusal logged", "authority/authority.py", "        if last and t - last[0] < REFUSAL_ROW_EVERY:\n", "        if False:\n", "pyr", "refused_consumes"),
+ ("daemon: decides with a broken chain", "authority/authority.py", "        broken = self.s.get(\"auditBroken\") or self.damaged\n", "        broken = None\n", "pyr", "broken_chain"),
+ ("daemon: no disk reserve", "authority/authority.py", "        if err.errno in (errno.ENOSPC, errno.EDQUOT) and op in ESSENTIAL and self._release_reserve():\n", "        if False:\n", "pyr", "disk_full"),
+ ("daemon: a success resets all failures", "authority/authority.py", "        self.s[\"failures\"], self.s[\"lockouts\"] = 0, 0      # failuresTotal", "        self.s[\"failures\"], self.s[\"lockouts\"], self.s[\"failuresTotal\"] = 0, 0, 0      # failuresTotal", "pyr", "freeze"),
+ ("daemon: never frozen", "authority/authority.py", "        if self.s.get(\"frozenAt\"):\n", "        if False:\n", "pyr", "freeze"),
+ ("daemon: no reserved slots", "authority/authority.py", "            if uid in self.humans:\n                if self.total >= MAX_CONNECTIONS:", "            if False:\n                if self.total >= MAX_CONNECTIONS:", "pyr", "slots"),
+ ("daemon: no per-uid connection cap", "authority/authority.py", "                if self.per_uid.get(uid, 0) >= PER_UID_CONNECTIONS or self.general", "                if self.general", "pyr", "slots"),
+ ("daemon: pending unlimited per uid", "authority/authority.py", "PER_UID_PENDING = 20 ", "PER_UID_PENDING = 10 ** 6 ", "pyr", "pending_requests_are_capped"),
+ ("authority.py: PATH python, not isolated", "authority/authority.py", "#!/usr/bin/python3 -I\n", "#!/usr/bin/env python3\n", "pyr", "runs_isolated"),
+ ("brain: ask prints raw text", "brain/brain.py", "    print(f\"Authorization request {terminal_safe(str(req.get('id')))[0]}: \"\n          f\"{terminal_safe(str(req.get('description')))[0]}\", file=sys.stderr)", "    print(f\"Authorization request {req.get('id')}: {req.get('description')}\", file=sys.stderr)", "pyr", "stop_with_control"),
+ ("brain: command words not sent", "brain/brain.py", "            **({\"command\": shown} if whole else {}),\n", "", "pyr", "poc1_store_edit"),
+ ("brain: stop not retried", "brain/brain.py", "    deadline = time.monotonic() + (AUTHORITY_STOP_PATIENCE if patience is None else patience)\n", "    deadline = time.monotonic()\n", "pyr", "retried"),
+ ("brain: unconfirmed stop not sent again", "brain/brain.py", "    had = isinstance(sw.get(\"authorityStopPending\"), dict)\n    why = authority_unconfirmed_stop(sw)\n", "    had = False\n    why = None\n", "pyr", "daemon_is_down"),
+ ("brain: switches taken from the file", "brain/brain.py", "        if (feats.get(switch) or {}).get(\"on\"):\n            continue\n", "        continue\n", "pyr", "security_switches"),
+ ("brain: providers not narrowed", "brain/brain.py", "    out[\"subscriptionProviders\"] = [x for x in out.get(\"subscriptionProviders\") or [] if x in allowed]\n", "", "pyr", "security_switches"),
+ ("brain: queen chat clamped when the daemon is down", "brain/brain.py", "        broken[\"global\"] = f\"authorization cannot be verified ({e})\"\n", "        broken[\"global\"] = broken[\"queen\"] = f\"authorization cannot be verified ({e})\"\n        out.update(queenMaxTokensPerDay=1, queenMaxCostUsdPerDay=0.0)\n", "pyr", "daemon_down_queen"),
+ ("brain: snapshot owner not checked", "brain/brain.py", "            if not stat.S_ISREG(st.st_mode) or st.st_uid != want or st.st_mode & 0o022:\n", "            if not stat.S_ISREG(st.st_mode):\n", "pyr", "daemon_down_queen"),
+ ("brain: dispatch ignores daemon repo grants", "brain/brain.py", "            if ungranted(sw, auth.get(\"status\")):\n                return 3", "            if ungranted(sw):\n                return 3", "pyr", "dispatch_needs_the_daemons_repository"),
+ ("brain: resume does not spend a resume grant", "brain/brain.py", "                ok, why = authority_consume(\"resume\", mission=sid)\n", "                ok, why = True, None\n", "pyr", "resume_spends"),
+ ("brain: run loop ignores daemon approvals", "brain/brain.py", "                if any(t.get(\"requiresApproval\") and not authority_task_approved(sw, t, auth.get(\"status\"))", "                if any(t.get(\"requiresApproval\") and not t.get(\"approved\")", "pyr", "run_loop_needs"),
+ ("brain: extend without daemon", "brain/brain.py", "    if authority_enforced():\n        return _extend_authorized(a, store)\n", "", "pyr", "extend_needs"),
+ ("drone: mount ignores daemon repo grant", "harness/drone.py", "        if repo.get(\"granted\") is not True or (granted is not None and not granted(record, repo)):\n", "        if repo.get(\"granted\") is not True:\n", "pyr", "drone_mounts"),
+ ("web: description not escaped", "harness/web.py", "                req[\"description\"] = brain.terminal_safe(req[\"description\"])[0]\n", "                pass\n", "pyr", "trusted_client_and_web"),
+ ("web: feature switch without code", "harness/web.py", "                self._authorize({\"kind\": \"internet-on\"}, body)\n", "                pass\n", "pyr", "web_feature_switch"),
+ ("web: limit raise without code", "harness/web.py", "            if raise_:\n                self._authorize(", "            if False:\n                self._authorize(", "pyr", "web_feature_switch"),
+ ("cli: claude/internet on without code", "harness/cli.py", "    rc, out = brain.authority_human_act(fields, ask=brain._authority_ask)\n", "    rc, out = 0, {}\n", "pyr", "harness_cli_switches"),
+ ("sandbox: socket directory not hidden", "harness/sandbox.py", "    out += [install / \"index\", install / \"vault\", *authority_hidden_paths()]\n", "    out += [install / \"index\", install / \"vault\"]\n", "pyr", "cannot_reach_the_daemon"),
+ ("sandbox: BORG_SANDBOX=off honoured when enforced", "harness/sandbox.py", "    if setting == \"off\" and os.path.lexists(AUTHORITY_CONFIG) and not _authority_allows_sandbox_off():\n", "    if False:\n", "pyr", "security_switches"),
+ ("bin/brain: not isolated", "bin/brain", "exec python3 -I -c", "exec python3 -c", "pyr", "entry_points"),
+ ("bin/unimatrix: not isolated", "bin/unimatrix", "#!/usr/bin/env -S python3 -I\n", "#!/usr/bin/env python3\n", "pyr", "entry_points"),
+ ("setup: installs from the checkout", "scripts/authority/setup.sh", "run install -o root -g root -m 0755 \"$stage/authority.py\"", "run install -o root -g root -m 0755 \"$HERE/authority/authority.py\"", "pyr", "setup_verifies"),
+ ("setup: no hash check", "scripts/authority/setup.sh", "if [ \"$got\" != \"$want_auth\" ]; then", "if false; then", "pyr", "setup_verifies"),
+ ("ts: spawn peek ignores daemon approval", "omp-extension/borg/drones.ts", "        if (authorityEnforced() && !authorityTaskApproved(sw, t.id)) continue;\n", "", "node", "a spawn peeks"),
+ ("ts: drone tool calls ignore daemon stop", "omp-extension/borg/drones.ts", "      const authHeld = authorityHeld(sw.cwd, sw.id);\n      if (authHeld) return authHeld;\n", "", "node", "drone tool call is refused"),
+ ("ts: limits not capped", "omp-extension/borg/drones.ts", "    const c = authorityCeiling(key);\n    if (c === undefined) return value;\n", "    return value;\n", "node", "run limits"),
+ ("ts: forged allowance counted", "omp-extension/borg/drones.ts", "      if (authorityEnforced()) {\n        // Only allowances a person approved at the daemon, as it recorded them.", "      if (false) {\n        // Only allowances a person approved at the daemon, as it recorded them.", "node", "forged budget"),
+ ("ts: unmetered drones from the file alone", "omp-extension/borg/drones.ts", "      out.allowUnmeteredDrones = raw.allowUnmeteredDrones === true &&\n", "      out.allowUnmeteredDrones = raw.allowUnmeteredDrones === true || false &&\n", "node", "forged budget"),
+ ("ts: exit status ignored", "omp-extension/borg/drones.ts", "    if (out && r.status === 0) return out;\n", "    if (out) return out;\n", "node", "exit status"),
+ ("ts: command words not sent", "omp-extension/borg/drones.ts", "            ...(whole ? [\"--command\", words] : [\"--summary\", terminalSafe(`task: ${target.title}`).text.slice(0, 500)])];", "            \"--summary\", words.slice(0, 500)];", "node", "S2-4"),
 ]
 only = sys.argv[1:]
 res = []
@@ -46,21 +100,25 @@ for name, f, old, new, kind, sel in M:
     orig = p.read_text()
     if orig.count(old) != 1:
         res.append((name, f"PATTERN COUNT {orig.count(old)}")); continue
+    mode = p.stat().st_mode
     p.write_text(orig.replace(old, new))
+    p.chmod(mode)
     try:
-        if kind == "py":
+        if kind in ("py", "pyr"):
+            target = "tests/test_authority.py" if kind == "py" else "tests/test_authority_review.py"
             try:
-                r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-x", "tests/test_authority.py", "-k", sel], cwd=R, capture_output=True, text=True, timeout=120)
+                r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider", target, "-k", sel], cwd=R, capture_output=True, text=True, timeout=300)
                 last = (r.stdout.strip().splitlines() or ["(no output)"])[-1]
-                failed = r.returncode != 0
+                failed = r.returncode not in (0, 5)   # 5: no test matched the selector
             except subprocess.TimeoutExpired:
                 last, failed = "TIMEOUT (hang)", True
         else:
             r = subprocess.run(["node", "--test", "--test-name-pattern", sel, "tests/test_authority_omp.mjs"], cwd=R, capture_output=True, text=True, timeout=600)
             last = [l for l in r.stdout.splitlines() if l.startswith("# fail") or l.startswith("# pass")]
-            failed = r.returncode != 0
+            failed = r.returncode != 0 and "# fail 0" not in last   # at least one matching test failed
         res.append((name, ("CAUGHT" if failed else "SURVIVED") + f"  [{sel}] {last}"))
     finally:
         p.write_text(orig)
 for n, s in res:
-    print(f"{n:45s} {s}")
+    print(f"{n:50s} {s}")
+print(f"{sum(s.startswith('CAUGHT') for _n, s in res)} caught of {len(res)}")
