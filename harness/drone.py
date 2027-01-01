@@ -35,11 +35,14 @@ while it still can.
 from __future__ import annotations
 
 import argparse
+import errno
+import io
 import json
 import math
 import os
 import re
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -180,6 +183,81 @@ class DroneContext:
             raise PermissionError(f"credential-shaped file is never read or written by drones: {rel}")
         return real
 
+    # -- opening what resolve() checked --------------------------------------
+    # resolve() checks the real path; opening it again by name would walk the
+    # path anew, and another drone's shell in the same workspace can swap a
+    # directory on it for a link out of the workspace in between. So the
+    # checked path is opened one component at a time from the workspace,
+    # following no link: if anything on it changed, the open fails.
+    _NOFOLLOW_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+    def _parts(self, real: Path) -> list:
+        if real != self.cwd and self.cwd not in real.parents:
+            raise PermissionError(f"path escapes the drone workspace: {real}")
+        return [] if real == self.cwd else list(real.relative_to(self.cwd).parts)
+
+    def open_dir(self, real: Path, *, create: bool = False) -> int:
+        """A descriptor of the checked directory `real`; `create` makes
+        missing directories on the way (each opened without following)."""
+        fd = os.open(self.cwd, self._NOFOLLOW_DIR)
+        try:
+            for name in self._parts(real):
+                if create:
+                    try:
+                        os.mkdir(name, 0o777, dir_fd=fd)
+                    except FileExistsError:
+                        pass
+                try:
+                    nxt = os.open(name, self._NOFOLLOW_DIR, dir_fd=fd)
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                        raise PermissionError(f"path changed while it was opened (a link?): {real.name}") from None
+                    raise
+                os.close(fd)
+                fd = nxt
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
+    def open_file(self, real: Path):
+        """The checked regular file `real`, open for reading (binary)."""
+        dfd = self.open_dir(real.parent)
+        try:
+            try:
+                fd = os.open(real.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dfd)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise PermissionError(f"path changed while it was opened (a link?): {real.name}") from None
+                raise
+        finally:
+            os.close(dfd)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):  # a pipe or device swapped in
+            os.close(fd)
+            raise ValueError(f"not a file: {real.name}")
+        os.set_blocking(fd, True)
+        return os.fdopen(fd, "rb")
+
+    def write_text(self, real: Path, content: str) -> None:
+        """Replace the checked file `real` atomically, inside the directory
+        descriptor that was checked, never through a link."""
+        dfd = self.open_dir(real.parent, create=True)
+        try:
+            tmp = f".drone-{uuid4().hex}"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dfd)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(content)
+                os.replace(tmp, real.name, src_dir_fd=dfd, dst_dir_fd=dfd)
+            except BaseException:
+                try:
+                    os.unlink(tmp, dir_fd=dfd)
+                except OSError:
+                    pass
+                raise
+        finally:
+            os.close(dfd)
+
     def hidden_paths(self) -> list:
         """What the shell sandbox makes invisible: the mission store (so a
         drone cannot grant itself an approval by editing it), the vault and
@@ -296,11 +374,13 @@ def register_drone_tools(registry: ToolRegistry, ctx: DroneContext, read_only: b
         target = ctx.resolve(path)
         if not target.is_dir():
             raise ValueError(f"not a directory: {path}")
-        entries = []
-        for child in sorted(target.iterdir(), key=lambda c: c.name)[:500]:
-            if child.name in PROTECTED_DIRS:
-                continue
-            entries.append(child.name + ("/" if child.is_dir() else ""))
+        fd = ctx.open_dir(target)
+        try:
+            with os.scandir(fd) as it:
+                children = sorted(it, key=lambda c: c.name)[:500]
+            entries = [c.name + ("/" if c.is_dir() else "") for c in children if c.name not in PROTECTED_DIRS]
+        finally:
+            os.close(fd)
         return json.dumps({"path": path, "entries": entries})
 
     def read_file(path: str, offset: int = 0, limit: int = 400):
@@ -311,7 +391,7 @@ def register_drone_tools(registry: ToolRegistry, ctx: DroneContext, read_only: b
         target = ctx.resolve(path)
         if not target.is_file():  # a pipe would block for ever
             raise ValueError(f"not a file: {path}")
-        with open(target, "rb") as f:
+        with ctx.open_file(target) as f:
             data = f.read(MAX_FILE + 1)
         partial = f"\n[only the first {MAX_FILE} bytes of this file can be read]" if len(data) > MAX_FILE else ""
         data = data[:MAX_FILE]
@@ -363,12 +443,12 @@ def register_drone_tools(registry: ToolRegistry, ctx: DroneContext, read_only: b
             if set(rel.split("/")) & set(PROTECTED_DIRS) or SECRET_FILE.search(rel) or "node_modules" in rel:
                 continue
             try:
-                ctx.resolve(str(f))  # a link may lead out of the workspace
-                if f.stat().st_size > MAX_FILE:
-                    large.append(rel)
-                    continue
-                text = f.read_text(encoding="utf-8")
-            except (OSError, UnicodeError):
+                with ctx.open_file(ctx.resolve(str(f))) as fh:  # a link may lead out of the workspace
+                    if os.fstat(fh.fileno()).st_size > MAX_FILE:
+                        large.append(rel)
+                        continue
+                    text = io.TextIOWrapper(fh, encoding="utf-8").read()
+            except (OSError, UnicodeError, ValueError):
                 continue
             lines = text.splitlines()
             secret = _in_private_key(lines)
@@ -449,16 +529,13 @@ def register_drone_tools(registry: ToolRegistry, ctx: DroneContext, read_only: b
         if ctx.brain.find_secrets(content):
             raise PermissionError("refusing to write content the secret scanner flags")
         target = ctx.resolve(path, write=True)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=str(target.parent), prefix=".drone-")
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(content)
-        os.replace(tmp, target)
+        ctx.write_text(target, content)
         return json.dumps({"written": path, "bytes": len(content.encode("utf-8"))})
 
     def replace_in_file(path: str, old: str, new: str):
         target = ctx.resolve(path, write=True)
-        text = target.read_text(encoding="utf-8")
+        with ctx.open_file(target) as f:
+            text = io.TextIOWrapper(f, encoding="utf-8").read()  # universal newlines, as read_text()
         count = text.count(old) if old else 0
         if count != 1:
             raise ValueError(f"'old' must match exactly once (matched {count} times)")
