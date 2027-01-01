@@ -378,6 +378,12 @@ def _coerce_param(template, key, value):
 
 
 def _contract_from_args(args):
+    contract = _read_contract(args)
+    C.check_briefs(contract)
+    return contract
+
+
+def _read_contract(args):
     has_file = bool(getattr(args, "file", None))
     has_workflow = bool(getattr(args, "workflow", None))
     if has_file == has_workflow:

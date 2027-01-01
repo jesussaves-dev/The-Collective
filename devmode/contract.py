@@ -581,3 +581,15 @@ def brief(contract, task_id, role, *, findings=None, digest=None):
     if len(text) > 8000:
         _fail("brief", "brief exceeds 8000 characters; refusing rather than truncating")
     return text
+
+
+def check_briefs(contract):
+    """Refuse a contract with a task that some role cannot be told about: the later briefs say more than the
+    implementer's, and are written only after it has been paid."""
+    for task in contract["tasks"]:
+        for role in _ROLES:
+            try:
+                brief(contract, task["id"], role)
+            except DevError as exc:
+                _fail(exc.code, f"task {task['id']}: the {role}'s {exc}; shorten the goals or the acceptance, "
+                                "or split the task")

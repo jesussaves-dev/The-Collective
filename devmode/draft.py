@@ -364,6 +364,7 @@ def draft(host, registry, *, goal, repository, base, out, budget=None, timeout=1
                 candidate = _override(raw, repository=str(repo_path), base=base_commit,
                                       budget=effective_budget)
                 validated = C.validate(candidate)
+                C.check_briefs(validated)
                 host.preflight([check["argv"] for check in validated["checks"]])
             except DevError as exc:
                 error = _clean(f"{exc.code}: {exc}", multiline=True)

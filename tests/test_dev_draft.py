@@ -9,6 +9,7 @@ import pytest
 
 from devmode import DevError
 from devmode import draft as D
+from devmode import contract as C
 from devmode import models as M
 
 
@@ -221,6 +222,20 @@ def test_refused_check_argv_goes_back_as_error(tmp_path, patched_models):
     result = call_draft(host, repo, tmp_path)
     assert result["contract"]["checks"][0]["argv"][0] == "python3"
     assert "check refused-marker is not allowed" in host.prompts[1]
+
+
+def test_a_contract_too_long_for_its_reviewer_goes_back_as_error(tmp_path, patched_models):
+    repo, base = make_repo(tmp_path)
+    long = valid_contract(base=base, repository=str(repo), budget={"maxTokens": 400000, "maxUsd": None, "maxAttempts": 8})
+    long["version"] = 1
+    accept = long["tasks"][0]["acceptance"]
+    accept += [f"{n} " + "x" * 1900 for n in range(3)]
+    spare = 8000 - len(C.brief(long, "fix-a", "implementer"))
+    accept.append("y" * (spare - 100))
+    C.brief(long, "fix-a", "implementer")  # fits; what the corrector and the reviewer are told does not
+    host = FakeHost([{"text": json.dumps(long)}, {"text": json.dumps(valid_contract())}])
+    assert len(call_draft(host, repo, tmp_path)["contract"]["tasks"][0]["acceptance"]) == 1
+    assert "brief exceeds 8000 characters" in host.prompts[1] and "split the task" in host.prompts[1]
 
 
 def test_quota_moves_to_another_model(tmp_path, patched_models):

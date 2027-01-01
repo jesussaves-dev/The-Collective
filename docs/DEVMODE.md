@@ -48,6 +48,8 @@ no OpenFactory code is included.
   entries, or > 2 dependencies → moderate; else routine. A contract author cannot lower a class, only raise it.
 - `brief(contract, task_id, role, *, findings=None, digest=None) -> str`: the complete prompt for `implementer`,
   `corrector` or `reviewer`; deterministic; at most 8000 characters (refuse rather than truncate).
+- `check_briefs(contract)`: `plan`, `create` and `draft` refuse a contract with a task whose brief would be too long
+  for any role, before a worker is paid.
 
 ## Workflows (`workflow.py`)
 
