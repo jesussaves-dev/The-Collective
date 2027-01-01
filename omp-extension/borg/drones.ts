@@ -202,12 +202,18 @@ function allTasks(sw: SwarmState): Array<Record<string, unknown>> {
   return (Array.isArray(sw.waves) ? sw.waves : []).flatMap(w => (Array.isArray(w?.tasks) ? w.tasks : []) as unknown as Array<Record<string, unknown>>);
 }
 
-/** Finished work of a mission whose independent reviewer has not run (brain.py _queen_unaudited). */
+/** Has a drone ever worked on this task (brain.py _queen_dispatched)? A stopped or cancelled drone goes back to pending, but what it changed in the workspace stays. */
+function workedOn(t: Record<string, unknown>): boolean {
+  return ["running", "done", "failed", "blocked"].includes(String(t.status)) || Number(t.attempts ?? 0) > 0 ||
+    ["startedAt", "finishedAt", "usage", "result", "jobId", "interrupted", "agentName"].some(k => Boolean(t[k]));
+}
+
+/** Work of a mission whose independent reviewer has not run, finished or not (brain.py _queen_unaudited). */
 function unauditedWork(sw: SwarmState): string[] {
   const tasks = allTasks(sw);
   const reviewers = tasks.filter(t => REVIEW_ROLES.has(String(t.role)));
   return tasks
-    .filter(t => !REVIEW_ROLES.has(String(t.role)) && t.status === "done")
+    .filter(t => !REVIEW_ROLES.has(String(t.role)) && workedOn(t))
     .filter(t => !reviewers.some(r => r.status === "done" &&
       (!Array.isArray(r.reviews) || r.reviews.length === 0 || r.reviews.includes(t.id))))
     .map(t => String(t.id));

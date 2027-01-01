@@ -218,3 +218,24 @@ test("the main agent's shell cannot deploy over a mission the operator stopped, 
     t.cleanup();
   }
 });
+
+test('/drones deploy --new does not leave a stopped builder\'s partial work unaudited (R1-1, TS side)', async () => {
+  const t = setupHarness();
+  try {
+    const ctx = t.makeCtx();
+    await t.commands.drones.handler('deploy --concurrency 3 --budget 9 partial', ctx);
+    const [old] = t.records();
+    // what a cancelled OMP drone leaves: the task is pending again, but a drone ran on it
+    for (const w of old.waves) for (const task of w.tasks) if (task.role === 'builder') { task.status = 'pending'; task.agentName = 'drone-1'; }
+    t.writeRecord(old);
+    await tick();
+
+    await t.commands.drones.handler('deploy --new replacement', ctx);
+    assert.equal(t.notices.at(-1).level, 'warning');
+    assert.match(t.notices.at(-1).msg, /audit/i);
+    assert.deepEqual(t.files(), [`${old.id}.json`]);
+    assert.equal(t.record(old.id).active, true);
+  } finally {
+    t.cleanup();
+  }
+});
