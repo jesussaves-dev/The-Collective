@@ -2,11 +2,14 @@
 import concurrent.futures, io, json, os, shutil, sqlite3, sys, tempfile, unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "brain"))
 import brain as B
 
 class BrainTest(unittest.TestCase):
     def setUp(self):
+        env = patch.dict(os.environ); env.start(); self.addCleanup(env.stop)
+        os.environ.pop("BRAIN_NO_METRICS", None)  # these tests read the metrics they cause
         self.tmp = Path(tempfile.mkdtemp(prefix="brain-test-"))
         B.VAULT = self.tmp / "vault"; B.DB = self.tmp / "index" / "brain.db"
         B.LOCK = B.VAULT / ".brain" / "write.lock"

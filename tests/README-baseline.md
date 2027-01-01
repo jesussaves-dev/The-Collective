@@ -9,13 +9,14 @@ Adaptations vs upstream (only these):
 
 1. `test_brain.py` setUp adds `B.ROOT = self.tmp` so tests that probe
    `B.ROOT / "nonexistent-dir-xyz"` never touch the install root.
-2. Nothing else. No path substitutions (upstream tests contain zero
+2. Its setUp also unsets `BRAIN_NO_METRICS` (see below).
+3. Nothing else. No path substitutions (upstream tests contain zero
    hardcoded `~/collective` strings; fake `demo-linux` cwd
    inference works via the port's built-in PROJECT_DIRS fallback and
    `project-registry.json` repoDirs).
 
-Run WITHOUT `BRAIN_NO_METRICS=1`: three `test_brain.py` tests require
-metrics logging enabled (upstream behaviour). Harness tests strip
+`test_brain.py` reads the metrics it causes, so its setUp removes
+`BRAIN_NO_METRICS`; the suite gives the same result with and without it. Harness tests strip
 `BRAIN_*`/`GIT_*` themselves. Unset `UNIMATRIX_ROOT/VAULT/DB` when running
 the full suite (they are part of the port's configuration surface).
 
