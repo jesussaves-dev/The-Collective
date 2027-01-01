@@ -1,0 +1,32 @@
+# Changelog
+
+## Unreleased: first public beta
+
+Everything below is new compared with the earlier `main` snapshot.
+
+### Added
+
+- **Unimatrix standalone harness**: `unimatrix chat`, a local web UI
+  (`unimatrix web`), provider setup, token and cost reporting. It uses the
+  same vault, index and missions as `brain` and the OMP extension.
+- **Missions in every interface**: one shared mission store, global limits,
+  recovery after an interruption, and a sandbox for drone shells
+  (`bwrap` or `unshare`).
+- **Development mode** (`brain dev`, `unimatrix dev`): a contract, an
+  inexpensive implementer, sandboxed checks, an independent reviewer, bounded
+  corrections and a human decision. Nothing is merged or pushed for you.
+- **Optional approval broker** for hosts where the agent's shell must not be
+  able to approve its own actions. Off by default.
+- `install.sh` with `--check`, `--dry-run` and `--uninstall`.
+- User guide, troubleshooting, contributor guide and security policy.
+
+### Changed
+
+- An approval is single-use and bound to the exact command that was shown.
+  Approvals recorded by older versions no longer count; approve again.
+- Interrupted missions wait for a person instead of restarting on their own.
+
+### Known limits
+
+See "Security model and honest limits" in the [README](README.md) and
+[SECURITY.md](SECURITY.md).

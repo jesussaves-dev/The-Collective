@@ -1,0 +1,60 @@
+name: Bug report
+description: Report a defect in The Collective or Unimatrix.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Report facts only. Name the exact commit you tested.
+
+        **Never paste vault contents, note bodies, provider keys, access
+        tokens, web UI URLs with tokens, or unredacted logs.** Remove note
+        text, credentials and absolute home paths before you paste anything.
+
+        For a security vulnerability, do not use this form. Use private
+        vulnerability reporting instead:
+        https://github.com/jesussaves-dev/The-Collective/security/advisories/new
+
+        First check [TROUBLESHOOTING.md](https://github.com/jesussaves-dev/The-Collective/blob/main/docs/TROUBLESHOOTING.md).
+        The fix may already be documented there.
+  - type: input
+    id: version
+    attributes:
+      label: Version tested
+      description: Output of `brain version`, plus the output of `brain doctor` with vault paths removed.
+      placeholder: "brain protocol=2.0 schema=3 ..."
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: The command you ran, the output you got, and what you expected instead. Redact secrets and note contents.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Numbered steps against a synthetic or scratch vault. Do not reproduce against your real vault.
+      placeholder: |
+        1. Create a scratch root.
+        2. Run ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Operating system, Python version, and whether the sandbox backend works. Test with `unshare --user --map-root-user --mount true && echo ok` and report the result. Do not include hostnames, usernames or home paths.
+    validations:
+      required: false
+  - type: textarea
+    id: extra
+    attributes:
+      label: Anything else
+      description: Related messages from the code, verbatim if they contain no secrets. State whether troubleshooting steps changed anything.
+    validations:
+      required: false
