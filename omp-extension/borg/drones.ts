@@ -513,10 +513,22 @@ function flattenSteps(raw: unknown): string {
  * in-memory copy must never erase: a stop request, a human approval or
  * rejection, a spent approval, a cancel request, and usage counters. Each
  * only ever moves one way, so merging them is safe without a full reload.
+ * A halt is one of them (a spending limit, the circuit breaker or a blocked
+ * wave recorded by another process): only an explicit resume (`resumed`, the
+ * operator's recover) lifts it. Dispatch and failure counts never go back
+ * either, except that a resume starts the failure count again.
  */
-export function mergeMonotonicFacts(ours: SwarmState, disk: SwarmState): void {
+export function mergeMonotonicFacts(ours: SwarmState, disk: SwarmState, resumed = false): void {
   const o = ours as unknown as Record<string, unknown>;
   const d = disk as unknown as Record<string, unknown>;
+  if (d.halted === true && !resumed && o.halted !== true) {
+    o.active = false;
+    o.halted = true;
+    for (const k of ["haltReason", "haltKind", "haltedAt", "verification"]) if (d[k] !== undefined) o[k] = d[k];
+  }
+  const count = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.floor(v) : 0);
+  o.dispatchesUsed = Math.max(count(o.dispatchesUsed), count(d.dispatchesUsed));
+  if (!resumed) o.failures = Math.max(count(o.failures), count(d.failures));
   if (d.stopRequested === true) {
     o.stopRequested = true;
     if (d.halted === true) { // stopped and settled: only a resume, never a stale copy, reopens it
@@ -1673,7 +1685,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
       withStoreLock(() => {
         const disk = loadDiskSwarmById(swarm.id);
         if (disk && resumed) delete disk.stopRequested;
-        if (disk) mergeMonotonicFacts(swarm, disk);
+        if (disk) mergeMonotonicFacts(swarm, disk, resumed);
         persistSwarmToDisk(swarm);
       });
     }
@@ -1840,14 +1852,19 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     if (from && wrote.has(bare(from)) && to) wrote.add(bare(to));
     // Only count drone/subagent role retries against swarm failure budget, not lead-model retries.
     if (!role || role === "default") return;
-    const sw = currentSwarm(ctx);
-    if (sw?.active) {
+    const cached = currentSwarm(ctx);
+    if (!cached) return;
+    // Counted on the store's copy: another process may have halted the
+    // mission or counted dispatches and failures since this one was read.
+    withStoreLock(() => {
+      const sw = reloadSwarmFromDisk(sessionKey(ctx), cached);
+      if (!sw.active) return;
       sw.failures += 1;
       if (sw.failures >= sw.maxFailures) {
         markHalted(sw, "breaker", `Swarm circuit breaker tripped after ${sw.failures}/${sw.maxFailures} failures. Run /drones recover or /drones stop.`);
       }
       persistSwarm(ctx, sw);
-    }
+    });
   });
 
   // --- Contained execution for drones ----------------------------------------

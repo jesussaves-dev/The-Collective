@@ -110,3 +110,31 @@ test('B-2: a running task this process owns but no drone slot holds is not kept 
     t.cleanup();
   }
 });
+
+test('B-3: a drone model fallback keeps a halt and the counts another process recorded', async () => {
+  const t = setupEnv();
+  try {
+    const ctx = t.ctxFor();
+    await t.emit('session_start', {}, ctx);
+    await t.commands.drones.handler('deploy "stale retry"', ctx);
+    const sw = t.disk();
+    Object.assign(sw, { active: false, halted: true, haltKind: 'cost', haltReason: 'Daily spending limit reached', dispatchesUsed: 11, failures: 3 });
+    t.writeDisk(sw);
+    await t.emit('retry_fallback_applied', { from: 'opencode-go/hy4-flash', to: 'opencode-go/muse-ember-1.1', role: 'scout' }, ctx);
+    let now = t.disk();
+    assert.deepEqual([now.active, now.halted, now.haltKind, now.dispatchesUsed, now.failures], [false, true, 'cost', 11, 3]);
+    // Any persist of a stale copy keeps them too: the merge makes a halt one-way.
+    const stale = hydrateSwarm({ ...now, active: true, halted: false, haltKind: null, haltReason: null, haltedAt: null, dispatchesUsed: 2, failures: 0 }, t.cwd);
+    mergeMonotonicFacts(stale, hydrateSwarm(now, t.cwd));
+    assert.deepEqual([stale.active, stale.halted, stale.haltKind, stale.dispatchesUsed, stale.failures], [false, true, 'cost', 11, 3]);
+    const resumed = hydrateSwarm({ ...now, active: true, halted: false, haltKind: null, haltReason: null, haltedAt: null, failures: 0 }, t.cwd);
+    mergeMonotonicFacts(resumed, hydrateSwarm(now, t.cwd), true);
+    assert.deepEqual([resumed.active, resumed.halted, resumed.failures], [true, false, 0]);
+    // Only the operator's recover lifts it.
+    await t.commands.drones.handler('recover', ctx);
+    now = t.disk();
+    assert.deepEqual([now.active, now.halted, now.failures, now.dispatchesUsed], [true, false, 0, 11]);
+  } finally {
+    t.cleanup();
+  }
+});
