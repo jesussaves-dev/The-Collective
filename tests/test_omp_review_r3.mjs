@@ -12,7 +12,7 @@ const diskFile = t => join(t.swarmDir, readdirSync(t.swarmDir).find(n => n.endsW
 const disk = t => JSON.parse(readFileSync(diskFile(t), 'utf8'));
 const writeDisk = (t, sw) => writeFileSync(diskFile(t), JSON.stringify(sw, null, 2));
 
-test('R3-1: an auditor of an earlier wave does not cover a later builder; a later one does', async () => {
+test('R3-1/R3-7: an auditor of an earlier wave does not cover a later builder; a later one does', async () => {
   const t = setupEnv();
   try {
     const ctx = t.makeCtx();
@@ -32,7 +32,8 @@ test('R3-1: an auditor of an earlier wave does not cover a later builder; a late
     const refused = t.notices.at(-1);
     assert.equal(refused.level, 'warning', refused.msg);
     assert.match(refused.msg, new RegExp(build.id));
-    assert.match(refused.msg, /no auditor has reviewed/);
+    assert.match(refused.msg, /work no auditor has reviewed/);
+    assert.doesNotMatch(refused.msg, /finished work no auditor/); // R3-7: partial work is not "finished"
     assert.equal(readdirSync(t.swarmDir).filter(n => n.endsWith('.json')).length, 1);
 
     // A later-wave auditor that finished before the builder's last activity covers nothing either.

@@ -2957,7 +2957,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
         if (refuseWhileAtWork(ctx, `/drones ${sub}`)) return;
         // A-1 (brain.py queen_hold): a replacement never silently displaces a
         // mission whose drones (of any interface or process) are at work, or
-        // whose finished work no auditor has reviewed. Only the operator's
+        // whose work no auditor has reviewed. Only the operator's
         // explicit --supersede does, and it stops the drones in flight.
         if (sub === "deploy" && !supersede) {
           const ws = workspaceOf(cwdOf(ctx));
@@ -2968,7 +2968,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
             if (!running.length && !unaudited.length) continue;
             const why = [
               running.length ? `drone(s) still at work (${running.join(", ")})` : "",
-              unaudited.length ? `finished work no auditor has reviewed (${unaudited.join(", ")})` : "",
+              unaudited.length ? `work no auditor has reviewed (${unaudited.join(", ")})` : "",
             ].filter(Boolean).join(" and ");
             notify(ctx, `/drones deploy refused: mission ${old.id} in this workspace has ${why}; a new mission would displace it. ` +
               `Let it finish, stop it with /drones stop, or replace it anyway with /drones deploy --supersede <goal> ` +
