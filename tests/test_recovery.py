@@ -155,7 +155,7 @@ def test_shutdown_marks_every_mission_before_it_stops_one(tmp_path):
             raise B._QueenLockUnavailable("held")
     hub.brain = Kernel()
     hub.shutdown()
-    assert log == ["park a", "park b", "stop a", "stop b"]
+    assert log == ["park a", "park b", "stop a", "stop b", "park a", "park b"]
 
 
 @pytest.mark.parametrize("settings, starts", [

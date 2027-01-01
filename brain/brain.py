@@ -10775,7 +10775,9 @@ def queen_run(store, sid, timeout=None, run_stop=None, on_event=None, layout=Non
         cut = _queen_stop.is_set() or bool(out.get("locked"))
         return code, out
     finally:
-        _queen_mark_runner(store, sid, False, cut=cut)
+        for _ in range(3):  # a held lock must not lose the mark
+            if not _queen_mark_runner(store, sid, False, cut=cut):
+                break
 
 
 def _queen_mark_runner(store, sid, running, restart=False, ticket=None, cut=False):
@@ -10808,9 +10810,8 @@ def _queen_mark_runner(store, sid, running, restart=False, ticket=None, cut=Fals
                 if cut and sw.get("active") and not sw.get("halted") and not sw.get("stopRequested"):
                     sw["parked"] = {"at": _iso_now(), "reason": "its run was interrupted"}
             _save_swarm(store, sw)
-    except _QueenLockUnavailable:
-        if running:  # cannot tell who drives it: do not risk a second runner
-            return f"mission {sid}: the mission store is locked, so its runner cannot be checked; try again"
+    except _QueenLockUnavailable:  # cannot tell who drives it: do not risk a second runner
+        return f"mission {sid}: the mission store is locked, so its runner cannot be checked; try again"
     return None
 
 
@@ -11576,6 +11577,8 @@ class _DevHost:
         Logs in with the operator's default OMP profile, or BORG_DEV_PROFILE."""
         if self.is_drone:
             raise self._error("authorization", "a drone starts no workers")
+        if borg_settings(self.store_dir)["droneSandbox"] == "off":
+            raise self._error("sandbox", "droneSandbox is off in borg-settings.json; development workers run only in the sandbox")
         profile = os.environ.get("BORG_DEV_PROFILE")
         argv = ["omp", *(["--profile", profile] if profile else []), "--untrusted-project", "--no-extensions",
                 "-e", str(ROOT / "omp-extension" / "second-brain.ts"), "--no-skills", "--no-session",
