@@ -211,14 +211,30 @@ function workedOn(t: Record<string, unknown>): boolean {
 
 /** Work of a mission whose independent reviewer has not run: finished work, and any work a drone began in a role that may change files (brain.py _queen_unaudited counts a reader's too; here the operator can still --supersede). */
 function unauditedWork(sw: SwarmState): string[] {
-  const tasks = allTasks(sw);
-  const reviewers = tasks.filter(t => REVIEW_ROLES.has(String(t.role)));
-  return tasks
-    .filter(t => !REVIEW_ROLES.has(String(t.role)) &&
+  const placed = (Array.isArray(sw.waves) ? sw.waves : []).flatMap((w, wave) =>
+    ((Array.isArray(w?.tasks) ? w.tasks : []) as unknown as Array<Record<string, unknown>>).map(t => ({ t, wave })));
+  const reviewers = placed.filter(p => REVIEW_ROLES.has(String(p.t.role)));
+  return placed
+    .filter(({ t }) => !REVIEW_ROLES.has(String(t.role)) &&
       (t.status === "done" || (workedOn(t) && (WRITER_ROLES as Record<string, boolean>)[String(t.role)] !== false)))
-    .filter(t => !reviewers.some(r => r.status === "done" &&
-      (!Array.isArray(r.reviews) || r.reviews.length === 0 || r.reviews.includes(t.id))))
-    .map(t => String(t.id));
+    .filter(p => !reviewers.some(r => reviewedAfter(r.t, r.wave, p.t, p.wave)))
+    .map(({ t }) => String(t.id));
+}
+
+/** The latest time a drone is recorded working on this task, or NaN (brain.py _queen_last_activity). */
+function lastActivity(t: Record<string, unknown>): number {
+  const times = ["finishedAt", "startedAt", "heartbeatAt"]
+    .map(k => (typeof t[k] === "string" ? Date.parse(t[k] as string) : NaN)).filter(n => !Number.isNaN(n));
+  return times.length ? Math.max(...times) : NaN;
+}
+
+/** Does finished reviewer `r` (wave `rw`) cover task `t` (wave `tw`)? Only a review that came after the work: a later wave and, where both are recorded, finished after the task's last activity (brain.py _queen_reviewed). An auditor that ran before the builder reviewed none of its change. */
+function reviewedAfter(r: Record<string, unknown>, rw: number, t: Record<string, unknown>, tw: number): boolean {
+  if (r.status !== "done" || rw <= tw) return false;
+  if (Array.isArray(r.reviews) && r.reviews.length > 0 && !r.reviews.includes(t.id)) return false;
+  const done = typeof r.finishedAt === "string" ? Date.parse(r.finishedAt) : NaN;
+  const last = lastActivity(t);
+  return Number.isNaN(done) || Number.isNaN(last) || done > last;
 }
 
 /** Does the mission govern this session's subagents? One the operator ended with `/drones stop` stays halted in the store, which holds the Queen, but releases the session. */

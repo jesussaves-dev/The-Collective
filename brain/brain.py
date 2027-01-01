@@ -9133,17 +9133,38 @@ def _queen_dispatched(t):
         or any(t.get(k) for k in ("startedAt", "finishedAt", "usage", "result", "jobId", "interrupted", "agentName"))
 
 
+def _queen_last_activity(t):
+    """The latest time a drone is recorded working on this task, or None."""
+    times = [_parse_iso(t.get(k)) for k in ("finishedAt", "startedAt", "heartbeatAt")]
+    times = [x for x in times if x is not None]
+    return max(times) if times else None
+
+
+def _queen_reviewed(r, r_wave, t, t_wave):
+    """Does finished reviewer `r` (in wave `r_wave`) cover task `t` (in wave
+    `t_wave`)? Only a review that came after the work: a later wave, and,
+    where both are recorded, finished after the task's last activity. An
+    auditor that ran before the builder reviewed none of the builder's change."""
+    if r.get("status") != "done" or r_wave <= t_wave:
+        return False
+    if r.get("reviews") and t.get("id") not in r.get("reviews"):
+        return False
+    done, last = _parse_iso(r.get("finishedAt")), _queen_last_activity(t)
+    return done is None or last is None or done > last
+
+
 def _queen_unaudited(sw):
     """Work of a mission whose independent reviewer has not run: every task
     a drone worked on, finished or not (a stopped builder may have changed
-    files). Replacing the mission would leave that change unreviewed."""
-    reviewers = [t for _w, t in _all_tasks(sw) if t.get("role") in _QUEEN_REVIEW_ROLES]
+    files), that no reviewer finished reviewing after it. Replacing the
+    mission would leave that change unreviewed."""
+    placed = [(i, t) for i, w in enumerate(sw.get("waves") or []) for t in (w.get("tasks") or [])]
+    reviewers = [(i, t) for i, t in placed if t.get("role") in _QUEEN_REVIEW_ROLES]
     out = []
-    for _w, t in _all_tasks(sw):
+    for i, t in placed:
         if t.get("role") in _QUEEN_REVIEW_ROLES or not _queen_dispatched(t):
             continue
-        covering = [r for r in reviewers if not r.get("reviews") or t.get("id") in (r.get("reviews") or [])]
-        if not any(r.get("status") == "done" for r in covering):
+        if not any(_queen_reviewed(r, ri, t, i) for ri, r in reviewers):
             out.append(str(t.get("id")))
     return out
 

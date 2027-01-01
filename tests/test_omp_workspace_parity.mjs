@@ -164,7 +164,9 @@ test('/drones deploy --new does not silently leave finished work unaudited; --su
     const ctx = t.makeCtx();
     await t.commands.drones.handler('deploy --concurrency 3 --budget 9 unaudited', ctx);
     const [old] = t.records();
-    for (const w of old.waves) for (const task of w.tasks) if (task.role === 'builder') task.status = 'done';
+    // The implementation wave's builder. (w3-verify, a builder-role task that runs
+    // beside the auditor in wave 3, is not reviewed by it: R3-1, see test_omp_review_r3.mjs.)
+    for (const w of old.waves) for (const task of w.tasks) if (task.id === 'w2-build') task.status = 'done';
     t.writeRecord(old);
     await tick();
 
