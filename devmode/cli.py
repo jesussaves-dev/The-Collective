@@ -1080,9 +1080,8 @@ def _cmd_draft(host, args):
     from .draft import draft as _draft
     registry = _load_registry(host)
     goal = args.goal if args.goal is not None else _read_text(args.goal_file)
-    budget = None
-    if args.max_tokens is not None or args.max_usd is not None:
-        budget = {"maxTokens": args.max_tokens, "maxUsd": args.max_usd}
+    budget = {key: value for key, value in
+              (("maxTokens", args.max_tokens), ("maxUsd", args.max_usd)) if value is not None}
     def tell(line):
         print(_clean(line, multiline=True), file=sys.stderr)
     result = _draft(host, registry, goal=goal, repository=args.repository, base=args.base,

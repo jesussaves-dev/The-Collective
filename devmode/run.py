@@ -578,7 +578,8 @@ def _apply_checks(state, event):
 
 
 def _apply_review(state, event, at):
-    if state["status"] != "active":
+    # A paused run starts nothing, but the verdict of a review already under way counts.
+    if state["status"] not in ("active", "paused"):
         _fail("state", f"run is {state['status']}, not active")
     if not isinstance(event["attemptId"], str):
         _corrupt("attemptId must be a string")

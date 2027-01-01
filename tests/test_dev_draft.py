@@ -286,3 +286,16 @@ def test_no_model_is_a_dev_error_with_empty_rounds(tmp_path, patched_models, mon
     assert caught.value.code == "no-model"
     assert caught.value.coordination == {"version": 1, "rounds": []}
     assert host.models == []
+
+
+def test_rounds_are_priced_and_a_link_is_replaced(tmp_path, patched_models):
+    repo, _base = make_repo(tmp_path)
+    kept = tmp_path / "kept"
+    kept.write_text("mine")
+    (tmp_path / "contract.json").symlink_to(kept)
+    host = FakeHost([{"text": json.dumps(valid_contract()),
+                      "usage": {"input": 1000, "cachedInput": 0, "output": 500}}])
+    result = call_draft(host, repo, tmp_path)
+    assert result["coordination"]["rounds"][0]["usage"]["usd"] == pytest.approx(0.002)
+    assert kept.read_text() == "mine"
+    assert json.loads((tmp_path / "contract.json").read_text()) == result["contract"]

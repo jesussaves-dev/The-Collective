@@ -66,31 +66,18 @@ def _report_size(report):
 
 
 def _clip_report(report):
-    def shrink(items):
-        if len(items) > 1:
-            items.pop()
-        elif items:
-            first = items[0]
-            if isinstance(first, dict) and isinstance(first.get("problem"), str) \
-                    and len(first["problem"]) > 40:
-                first = dict(first)
-                first["problem"] = first["problem"][:len(first["problem"]) // 2]
-                items[0] = first
-            elif isinstance(first, str) and len(first) > 40:
-                items[0] = first[:len(first) // 2]
-            else:
-                items.pop()
-        return bool(items)
-    while _report_size(report) > _REPORT_LIMIT:
-        if any(shrink(t["findings"]) for t in report["tasks"] if t["findings"]):
-            continue
-        if shrink(report["notes"]):
-            continue
-        usage = report["usage"]
-        if usage["byModel"] or usage["byRole"] or usage["byTier"]:
-            usage["byModel"] = usage["byRole"] = usage["byTier"] = {}
-            continue
-        break
+    """Drop detail until the report fits; the counts and the command stay."""
+    for keep in (3, 1, 0):
+        if _report_size(report) <= _REPORT_LIMIT:
+            break
+        report["notes"] = report["notes"][:keep + 1]
+        for task in report["tasks"]:
+            task["findings"] = task["findings"][:keep]
+            files = task["files"]
+            if len(files) > 3 * keep:
+                task["files"] = files[:3 * keep] + [f"and {len(files) - 3 * keep} more"]
+        if not keep:
+            report["usage"].update(byModel={}, byRole={}, byTier={})
     return report
 
 
@@ -148,8 +135,10 @@ class _Driver:
 
     def _premium_command(self, state, extra):
         by_id = {m["id"]: m for m in self.registry["models"]}
+        gated = self.registry["policy"]["disabledFamilies"]
         families = list(dict.fromkeys(by_id[e["id"]]["family"] for e in extra["considered"]
-            if e["id"] in by_id and by_id[e["id"]]["tier"] == "premium"))
+            if e["id"] in by_id and (by_id[e["id"]]["tier"] == "premium"
+                                       or by_id[e["id"]]["family"] in gated)))
         budget = state["contract"]["budget"]
         max_tokens = self._remaining_tokens(state) or budget["maxTokens"] or DEFAULT_RESERVE_TOKENS
         command = (f"brain dev decide {self.run_id} premium --families {','.join(families)} "
@@ -315,8 +304,12 @@ class _Driver:
         task, role = step["task"], step["role"]
         state = self._state()
         remaining = self._remaining_tokens(state)
-        if remaining is None:
+        if state["contract"]["budget"]["maxTokens"] is None:
             reserve, cap = DEFAULT_RESERVE_TOKENS, 4 * DEFAULT_RESERVE_TOKENS
+        elif remaining is None:
+            self._stop(task, "budget", self._status_command(),
+                       "what is left of the token budget is unknown")
+            return False
         else:
             excess = sum(j["max_tokens"] - j["reserved"] for j in self.running.values())
             free = remaining - excess
@@ -506,6 +499,9 @@ def drive(host, store, registry, run_id, *, parallel=2, timeout=1800,
     if parallel < 1: raise DevError("run", "parallel must be a positive integer")
     if timeout <= 0: raise DevError("run", "timeout must be a positive number")
     driver = _Driver(host, store, registry, run_id, parallel=parallel, timeout=timeout, tell=tell)
+    if any(t["kind"] == "investigate" for t in store.load(run_id)["contract"]["tasks"]):
+        raise DevError("run", "an investigate task has no change to check or review; "
+                              "run this contract step by step (brain dev next)")
     with store.lock_driver(run_id):
         driver._install_signals()
         try:

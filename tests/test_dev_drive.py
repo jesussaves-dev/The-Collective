@@ -598,3 +598,18 @@ def test_report_names_the_files_of_a_change_built_on_another_task(tmp_path, driv
     run_id, _payload = create_run(tmp_path, drive_host, contract)
     report, _notes = run_drive(drive_host, run_id)
     assert [t["files"] for t in report["tasks"]] == [["src/a.py"], ["src/a.py"]]
+
+
+def test_coordination_without_usage_keeps_the_budget_bounded():
+    from devmode import usage
+    rest = usage.remaining({"maxTokens": 100_000}, [], coordination=[{"model": "m", "usage": None}])
+    assert rest["tokens"] == 40_000
+
+
+def test_an_investigation_is_refused(tmp_path, drive_host):
+    repo, base = make_repo(tmp_path)
+    look = {**task("t1", "a"), "kind": "investigate", "owns": [], "checks": []}
+    run_id, _payload = create_run(tmp_path, drive_host,
+                                  make_contract(repo, base, [look], [check_for("a")]))
+    with pytest.raises(DevError, match="investigate"):
+        run_drive(drive_host, run_id)

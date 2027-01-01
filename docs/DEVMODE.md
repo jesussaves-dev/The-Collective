@@ -211,6 +211,8 @@ below is code; no model is asked what to do next.
   from a reviewer that inspected nothing: `transport`.
 - A worker may spend at most four reservations, and never more than the run's
   budget has left once the limits of the workers already running are set aside.
+  A budget whose remainder is unknown starts nothing.
+- A contract with an `investigate` task is refused: it has no change to check.
 - A refusal from `start` (`no-model`, `budget`, `needs-premium-approval`) ends
   that task, not the others. The driver never grants anything.
 - SIGINT and SIGTERM end the workers, settle them `interrupted` and exit.

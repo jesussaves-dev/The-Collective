@@ -177,6 +177,11 @@ def _bucket_out(bucket):
             "unknownTokens": bucket["unknownTokens"], "unknownUsd": bucket["unknownUsd"]}
 
 
+# What a drafting round that reported no usage is assumed to have used, so the
+# run's remaining budget stays known; the same as an attempt's reservation.
+_UNKNOWN_ROUND_TOKENS = 60_000
+
+
 def _coordination_entries(coordination):
     """Coordination rounds count like settled attempts, but are not attempts."""
     if coordination is None:
@@ -194,7 +199,7 @@ def _coordination_entries(coordination):
         if not isinstance(model, str) or not model:
             _refuse("coordination.model", "must be a non-empty string")
         out.append({"role": "coordinator", "model": model, "tier": None,
-                    "status": "submitted", "reservedTokens": None,
+                    "status": "submitted", "reservedTokens": _UNKNOWN_ROUND_TOKENS,
                     "usage": normalize(entry.get("usage")),
                     "hasUsage": entry.get("usage") is not None})
     return out

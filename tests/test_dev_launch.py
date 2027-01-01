@@ -123,3 +123,11 @@ def test_a_drone_starts_no_workers(bench, monkeypatch):
     bench.host.is_drone = True
     with pytest.raises(bench.error):
         bench.launch({"events": []})
+
+
+def test_no_worker_without_the_sandbox(bench):
+    bench.host.store_dir.mkdir()
+    (bench.tmp / "borg-settings.json").write_text('{"droneSandbox": "off"}')
+    with pytest.raises(bench.error) as refused:
+        bench.launch({"events": []})
+    assert refused.value.code == "sandbox" and not bench.records

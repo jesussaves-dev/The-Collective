@@ -139,7 +139,7 @@ Rules for working here:
 Contract schema (exact fields; no others):
 {{"version":1,"id":"slug","title":"...","goal":"...",
 "repository":"/abs/path","base":"<40 hex>",
-"tasks":[{{"id":"slug","kind":"implement|test|docs|refactor|fix|investigate",
+"tasks":[{{"id":"slug","kind":"implement|test|docs|refactor|fix",
 "goal":"...","owns":["src/a.py","docs/"],"reads":["src/b.py"],
 "dependsOn":[],"nonGoals":[],"acceptance":["..."],"checks":["unit"],
 "risk":"low|medium|high","sensitive":[]}}],
@@ -151,15 +151,19 @@ Contract schema (exact fields; no others):
 Code sets version, repository, base, budget and review.independence; your
 values for those are ignored. Set review.maxCorrections (0-3) if you care.
 
+Keep it small: one task unless parts can be proven on their own, and then
+tasks that can run at the same time; at most 5 acceptance entries per task;
+each says what is observable, not how to write the code.
+
 Limits and rules validation enforces:
 - Slugs: [a-z0-9][a-z0-9-]{{0,47}}. Strings up to 2000 chars, goal up to 4000.
 - 1-16 tasks; 1-10 checks in the contract; 1-10 acceptance entries per task.
 - Tasks: kind as above; risk low|medium|high; reads, dependsOn, nonGoals and
   sensitive may be omitted (default empty); risk defaults to low.
-- owns: 1-50 entries, none for investigate. Paths are relative POSIX paths in
+- owns: 1-50 entries. Paths are relative POSIX paths in
   normal form; a trailing / owns a directory. Refused: absolute paths, .., .,
   empty parts, backslash, glob characters (*?[]{{}}), and any .git part.
-- Every task except investigate needs at least one check; task checks must
+- Every task needs at least one check; task checks must
   name contract checks. Checks: unique slug id, argv a non-empty list of
   strings, timeoutSeconds an integer 1-600.
 - Dependencies must exist and be acyclic. Two tasks whose owns overlap
@@ -230,16 +234,18 @@ def _override(raw, *, repository, base, budget):
     return raw
 
 
-def _normalize_usage(raw):
-    try:
-        return U.normalize(raw)
-    except DevError:
-        return None
 
 
 def _write_json(path, payload):
-    target = Path(path)
-    target.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    """Replaces a link at `path` rather than writing through it."""
+    fd, tmp = tempfile.mkstemp(dir=Path(path).parent, prefix=".draft-")
+    try:
+        with open(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
 
 
 def _usage_path(out):
@@ -323,7 +329,7 @@ def draft(host, registry, *, goal, repository, base, out, budget=None, timeout=1
             mark = f"dev-draft-{uuid.uuid4().hex}"
             result = _launch(host, model_id, workspace, prompt_path, mark,
                              max_tokens=max_tokens, timeout=timeout)
-            rounds.append({"model": model_id, "usage": _normalize_usage(result.get("usage"))})
+            rounds.append({"model": model_id, "usage": U.price(result["usage"], model)})
             failure, text = result["failure"], result["text"]
 
             if failure:
@@ -337,11 +343,11 @@ def draft(host, registry, *, goal, repository, base, out, budget=None, timeout=1
                         give_up(failure,
                                 f"coordinator model {_clean(model_id)} failed ({failure}): {reason}; "
                                 f"escalation failed: {_clean(str(exc))}")
-                    next_model = decision["model"]
-                    if next_model:
+                    if decision["model"]:
+                        model = decision["model"]
                         tell(f"drafting contract: {_clean(failure)} from {_clean(model_id)}, "
-                             f"retrying with {_clean(next_model['id'])}")
-                        model_id = next_model["id"]
+                             f"retrying with {_clean(model['id'])}")
+                        model_id = model["id"]
                         retry_prompt = None
                         continue
                     give_up(failure,

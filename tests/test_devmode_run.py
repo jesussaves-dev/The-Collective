@@ -790,3 +790,21 @@ def test_modes_are_private(tmp_path):
     digest = hashlib.sha256(b"p").hexdigest()
     assert oct((root / "patches" / f"{digest}.patch").stat().st_mode)[-3:] == "600"
     assert os.access(root, os.W_OK)
+
+
+def test_a_review_under_way_still_counts_when_the_run_pauses(tmp_path):
+    store = make_store(tmp_path)
+    run_id = store.create(contract(max_corrections=0))["id"]
+    digests = {}
+    for tid, ok in (("t1", True), ("t2", False)):
+        attempt = store.start_attempt(run_id, tid, "implementer", decision(), 1000)
+        store.finish_attempt(run_id, attempt["id"], "submitted", usage(), patch=tid.encode())
+        digests[tid] = hashlib.sha256(tid.encode()).hexdigest()
+        if ok:
+            store.record_checks(run_id, tid, digests[tid], check_results(True))
+            review = store.start_attempt(run_id, tid, "reviewer", decision("p/rev", "fam-r"), 500)
+    state = store.record_checks(run_id, "t2", digests["t2"], check_results(False))
+    assert state["status"] == "paused"
+    state = store.record_review(run_id, review["id"], digests["t1"], "fail", ["broken"], usage())
+    assert state["status"] == "paused" and state["tasks"]["t1"]["status"] == "blocked"
+    assert state["tasks"]["t1"]["review"]["verdict"] == "fail"
