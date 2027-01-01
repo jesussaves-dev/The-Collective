@@ -131,3 +131,11 @@ def test_no_worker_without_the_sandbox(bench):
     with pytest.raises(bench.error) as refused:
         bench.launch({"events": []})
     assert refused.value.code == "sandbox" and not bench.records
+
+
+@pytest.mark.parametrize("command", ["drive", "draft"])
+def test_the_driver_refuses_before_it_spends_an_attempt(bench, monkeypatch, capsys, command):
+    (bench.tmp / "borg-settings.json").write_text('{"droneSandbox": "off"}')
+    monkeypatch.setenv("BORG_SWARM_DIR", str(bench.host.store_dir))
+    assert bench.brain._dev_command([command, "anything"]) == 2
+    assert "droneSandbox" in capsys.readouterr().err

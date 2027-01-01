@@ -140,6 +140,25 @@ def test_a_failed_run_is_an_interruption_and_a_finished_or_web_stopped_one_is_no
     assert "parked" not in load(env, sid)
 
 
+def test_a_run_ended_by_shutdown_is_marked_even_when_the_store_was_locked(env, monkeypatch):
+    sid = deploy(env, n=1)
+    stop = threading.Event()
+    stop.interrupted = True  # as MissionHub.shutdown
+    stop.set()
+    B.queen_run(env["store"], sid, run_stop=stop)
+    assert load(env, sid)["parked"]
+
+    real = B._queen_mark_runner
+    monkeypatch.setattr(B, "_queen_mark_runner", lambda store, sid, running, *a, **k:
+                        real(store, sid, running, *a, **k) if running else "the store is locked")
+    B.queen_run(env["store"], sid, run_stop=stop, restart=True)
+    monkeypatch.setattr(B, "_queen_mark_runner", real)
+    assert "parked" not in load(env, sid)
+    code, out = B.queen_run(env["store"], sid)
+    assert code == 3 and "interrupted" in out["reason"]
+    assert B.queen_run(env["store"], sid, restart=True)[0] == 0
+
+
 def test_shutdown_marks_every_mission_before_it_stops_one(tmp_path):
     from harness.missions import MissionHub
     hub, log = MissionHub(tmp_path), []
@@ -155,7 +174,7 @@ def test_shutdown_marks_every_mission_before_it_stops_one(tmp_path):
             raise B._QueenLockUnavailable("held")
     hub.brain = Kernel()
     hub.shutdown()
-    assert log == ["park a", "park b", "stop a", "stop b", "park a", "park b"]
+    assert log == ["park a", "park b", "stop a", "stop b"]
 
 
 @pytest.mark.parametrize("settings, starts", [

@@ -426,22 +426,19 @@ class MissionHub:
             self._closed = True
             self._pending_restarts.clear()
             runners = [(sid, th, stop) for sid, (th, stop) in self._runners.items() if th.is_alive()]
-        # Marked before anything stops: a runner that ends first drops its own
-        # record, and the process may be killed before the next one is joined.
-        unmarked = [sid for sid, _th, _stop in runners if not self._park(sid)]
+        for _sid, _th, stop in runners:
+            stop.interrupted = True  # queen_run: an end by this stop leaves the mission marked
+        # Marked before anything stops too: the process may be killed while
+        # it waits for a runner.
+        for sid, _th, _stop in runners:
+            try:
+                self.brain.queen_park(self.store, sid, "interface shut down")
+            except self.brain._QueenLockUnavailable:
+                pass  # its runner marks it, or leaves its record, which then names a dead process
         for _sid, _th, stop in runners:
             stop.set()
         for _sid, th, _stop in runners:
             th.join(timeout=15)
-        for sid in unmarked:  # the store was locked; its runner may have ended cleanly since
-            self._park(sid)
-
-    def _park(self, sid: str) -> bool:
-        try:
-            self.brain.queen_park(self.store, sid, "interface shut down")
-            return True
-        except self.brain._QueenLockUnavailable:
-            return False
 
     def recover(self) -> list:
         """Clean up missions whose runner ended (crash, shutdown, machine

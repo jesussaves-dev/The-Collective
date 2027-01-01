@@ -7479,6 +7479,7 @@ _QUEEN_ROLE_AGENT = {"gatherer": "scout", "mechanic": "sonic", "analyst": "analy
 _queen_children = set()
 _queen_children_lock = threading.Lock()
 _queen_stop = threading.Event()
+_queen_unmarked = set()  # missions whose interrupted run here could not be marked in the store
 
 
 def _iso_now():
@@ -10772,12 +10773,14 @@ def queen_run(store, sid, timeout=None, run_stop=None, on_event=None, layout=Non
     cut = True  # an exception: the run ended, the mission did not
     try:
         code, out = _queen_run_loop(store, sid, timeout, stop, on_event, layout)
-        cut = _queen_stop.is_set() or bool(out.get("locked"))
+        # An interface that shuts down sets `interrupted` on its stop event.
+        cut = _queen_stop.is_set() or getattr(stop, "interrupted", False) or bool(out.get("locked"))
         return code, out
     finally:
-        for _ in range(3):  # a held lock must not lose the mark
-            if not _queen_mark_runner(store, sid, False, cut=cut):
-                break
+        # If the lock stays held, the record stays: it names this process, and
+        # _queen_unmarked tells this process that it is not driving any more.
+        if _queen_mark_runner(store, sid, False, cut=cut) and cut:
+            _queen_unmarked.add(sid)
 
 
 def _queen_mark_runner(store, sid, running, restart=False, ticket=None, cut=False):
@@ -10794,7 +10797,7 @@ def _queen_mark_runner(store, sid, running, restart=False, ticket=None, cut=Fals
                 cur = sw.get("runner")
                 if isinstance(cur, dict) and cur.get("pid") != os.getpid() and _same_live_process(cur):
                     return f"mission {sid} is already driven by a live runner (pid {cur.get('pid')})"
-                if _interrupted(sw):
+                if _interrupted(sw) or sid in _queen_unmarked:
                     if not restart:
                         return _restart_refusal(sid)
                     if _approval_broker_required(store):
@@ -10803,6 +10806,7 @@ def _queen_mark_runner(store, sid, running, restart=False, ticket=None, cut=Fals
                         if not ok:
                             return why
                     _release_dead_runner(sw, store)
+                _queen_unmarked.discard(sid)
                 sw["runner"] = {**_process_identity(os.getpid()), "at": _iso_now()}
                 sw.pop("parked", None)
             elif isinstance(sw.get("runner"), dict) and sw["runner"].get("pid") == os.getpid():
@@ -11069,6 +11073,7 @@ def queen_resume(store, sid, reset_failures=False, ticket=None):
             sw["halted"] = False
             sw["haltReason"] = None
             sw.pop("parked", None)
+            _queen_unmarked.discard(sid)
             _release_dead_runner(sw, store)
             _reset_stale_running(sw, store)
             for _w, t in _all_tasks(sw):
@@ -11670,7 +11675,13 @@ def _dev_command(argv):
     if str(ROOT) not in sys.path:
         sys.path.append(str(ROOT))
     from devmode import DevError, cli
-    return cli.main(argv, _DevHost(DevError))
+    host = _DevHost(DevError)
+    if argv[:1] in (["drive"], ["draft"]) and borg_settings(host.store_dir)["droneSandbox"] == "off":
+        # Before a run records an attempt and its budget; launch() refuses too.
+        print(f"brain dev {argv[0]}: droneSandbox is off in borg-settings.json; "
+              "development workers run only in the sandbox", file=sys.stderr)
+        return 2
+    return cli.main(argv, host)
 
 
 def _receipt_args(p):
