@@ -24,7 +24,7 @@ _ATTEMPT_RE = re.compile(r"a[0-9]+")
 _TIERS = ("economy", "standard", "premium")
 _ROLES = ("implementer", "corrector", "reviewer")
 _OUTCOMES = ("submitted", "failed", "refused")
-_FAILURES = ("quality", "transport", "quota", "budget")
+_FAILURES = ("quality", "transport", "quota", "budget", "interrupted")
 _VERDICTS = ("pass", "fail")
 _SEVERITIES = ("high", "medium", "low")
 _FINDING_FIELDS = frozenset(("severity", "file", "line", "problem"))
@@ -41,6 +41,7 @@ _EVENT_FIELDS = {
     "integration_recorded": frozenset(("digest", "results")),
     "human_decision": frozenset(("decision", "digest", "identity")),
     "premium_granted": frozenset(("grant", "identity", "digest")),
+    "coordination_recorded": frozenset(("model", "usage")),
 }
 _BASE_FIELDS = frozenset(("seq", "at", "prev", "type"))
 
@@ -252,7 +253,8 @@ def _check_usd_cap(cap, committed, estimate, what):
 
 def _check_run_budget(state, reserved, estimate):
     budget = state["contract"]["budget"]
-    rem = _usage_module().remaining(budget, state["attempts"])
+    rem = _usage_module().remaining(budget, state["attempts"],
+                                    coordination=state.get("coordination") or ())
     exhausted = set(rem.get("exhausted") or ())
     if "attempts" in exhausted or (rem.get("attempts") is not None and rem["attempts"] <= 0):
         _fail("budget", "attempt budget exhausted")
@@ -261,7 +263,9 @@ def _check_run_budget(state, reserved, estimate):
     if rem.get("tokens") is not None and reserved > rem["tokens"]:
         _fail("budget", "reserved tokens exceed remaining token budget")
     if budget.get("maxUsd") is not None:
-        _check_usd_cap(budget["maxUsd"], [_committed_usd(a) for a in state["attempts"]], estimate, "run")
+        committed = [_committed_usd(a) for a in state["attempts"]]
+        committed += [(c.get("usage") or {}).get("usd") for c in state.get("coordination") or ()]
+        _check_usd_cap(budget["maxUsd"], committed, estimate, "run")
 
 
 def _check_grant(state, family, reserved, estimate):
@@ -416,6 +420,7 @@ def reduce(events):
             state = {"id": run_id, "status": "active", "contract": contract,
                      "contractDigest": contract_digest, "createdAt": at, "tasks": tasks,
                      "attempts": [], "grant": None, "integration": None,
+                     "coordination": [],
                      "decision": None, "decisions": [], "pausedReason": None}
         else:
             if state is None:
@@ -449,6 +454,14 @@ def reduce(events):
                 _apply_integration(state, event)
             elif kind == "human_decision":
                 _apply_decision(state, event, at)
+            elif kind == "coordination_recorded":
+                if state["attempts"]:
+                    _fail("state", "coordination can only be recorded before any attempt")
+                model = event["model"]
+                if not isinstance(model, str) or not model:
+                    _corrupt("coordination model must be a non-empty string")
+                usage = _normalize_usage(event["usage"], code="corrupt")
+                state.setdefault("coordination", []).append({"model": model, "usage": usage})
             elif kind == "premium_granted":
                 if state["status"] not in ("active", "paused", "awaiting-human"):
                     _fail("state", f"cannot grant premium while {state['status']}")
@@ -923,14 +936,9 @@ class RunStore:
             if _sha(b"".join(data_chunks)) != digest:
                 _corrupt(f"patch {digest} does not match its digest")
 
-    def _write_patch(self, run_id, digest, data):
-        run_dir = self._run_dir(run_id)
-        patches = self._patches_dir(run_dir, create=True)
-        final = patches / f"{digest}.patch"
-        if _lstat_no_symlink(final, "patch file") is not None:
-            # same content-addressed name: still rewrite via replace so bytes are proven
-            pass
-        tmp = patches / f".tmp-{os.getpid()}-{secrets.token_hex(8)}"
+    def _atomic_write(self, path, data):
+        path = Path(path)
+        tmp = path.parent / f".tmp-{os.getpid()}-{secrets.token_hex(8)}"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         try:
             os.fchmod(fd, 0o600)
@@ -946,13 +954,95 @@ class RunStore:
                 pass
             raise
         os.close(fd)
-        if _lstat_no_symlink(final, "patch file") is not None and stat.S_ISLNK(
-                os.lstat(final).st_mode):
-            os.unlink(tmp)
+        os.replace(tmp, path)
+        os.chmod(path, 0o600)
+        _fsync_dir(path.parent)
+
+    def _write_patch(self, run_id, digest, data):
+        run_dir = self._run_dir(run_id)
+        patches = self._patches_dir(run_dir, create=True)
+        final = patches / f"{digest}.patch"
+        info = _lstat_no_symlink(final, "patch file")
+        if info is not None and stat.S_ISLNK(info.st_mode):
             _corrupt("patch file is a symlink")
-        os.replace(tmp, final)
-        os.chmod(final, 0o600)
-        _fsync_dir(patches)
+        self._atomic_write(final, data)
+
+    def _launch_dir(self, run_dir, create=False):
+        path = run_dir / "launch"
+        info = _lstat_no_symlink(path, "launch directory")
+        if info is None:
+            if not create:
+                return path
+            os.mkdir(path, 0o700)
+            os.chmod(path, 0o700)
+            _fsync_dir(run_dir)
+            return path
+        if not stat.S_ISDIR(info.st_mode):
+            _corrupt("launch path is not a directory")
+        return path
+
+    def launch_path(self, run_id, attempt):
+        attempt_id = _attempt_id(attempt)
+        run_dir = self._run_dir(run_id)
+        return self._launch_dir(run_dir) / f"{attempt_id}.json"
+
+    def write_launch(self, run_id, attempt, record):
+        attempt_id = _attempt_id(attempt)
+        if not isinstance(record, dict):
+            _fail("run", "launch record must be an object")
+        try:
+            data = _canonical(record) + b"\n"
+        except (TypeError, ValueError):
+            _fail("run", "launch record must be JSON-serializable")
+        run_dir = self._run_dir(run_id)
+        launch = self._launch_dir(run_dir, create=True)
+        path = launch / f"{attempt_id}.json"
+        info = _lstat_no_symlink(path, "launch record")
+        if info is not None and stat.S_ISLNK(info.st_mode):
+            _corrupt("launch record is a symlink")
+        self._atomic_write(path, data)
+        return path
+
+    def read_launch(self, run_id, attempt):
+        path = self.launch_path(run_id, attempt)
+        info = _lstat_no_symlink(path, "launch record")
+        if info is None:
+            return None
+        try:
+            raw = path.read_bytes()
+            record = json.loads(raw.decode("utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            raise DevError("corrupt", f"cannot read launch record: {exc}")
+        if not isinstance(record, dict):
+            raise DevError("corrupt", "launch record must be an object")
+        return record
+
+    @contextmanager
+    def lock_driver(self, run_id):
+        run_dir = self._run_dir(run_id)
+        path = run_dir / "drive.lock"
+        info = _lstat_no_symlink(path, "drive lock file")
+        if info is not None and not stat.S_ISREG(info.st_mode):
+            _corrupt("drive lock path is not a regular file")
+        try:
+            fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        except OSError as exc:
+            raise DevError("corrupt", f"cannot open drive lock: {exc.strerror or exc}")
+        try:
+            os.fchmod(fd, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                if exc.errno in (11, 13):
+                    _fail("busy", f"another driver is running run {run_id}")
+                raise DevError("corrupt", f"cannot lock drive lock: {exc.strerror or exc}")
+            yield path
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(fd)
 
     # -- locking -----------------------------------------------------------
     def _load_from_fd(self, fd, run_dir):
@@ -1136,6 +1226,14 @@ class RunStore:
         normalized = _normalize_usage(usage)
         fields = {"type": "review_recorded", "attemptId": attempt, "digest": digest,
                   "verdict": verdict, "findings": checked_findings, "usage": normalized}
+        with self._locked(run_id) as locked:
+            return locked.commit(fields)
+
+    def record_coordination(self, run_id, model, usage):
+        if not isinstance(model, str) or not model:
+            _fail("run", "coordination model must be a non-empty string")
+        normalized = _normalize_usage(usage)
+        fields = {"type": "coordination_recorded", "model": model, "usage": normalized}
         with self._locked(run_id) as locked:
             return locked.commit(fields)
 

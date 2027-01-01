@@ -123,6 +123,14 @@ def digest(patch):
     return hashlib.sha256(_patch_bytes(patch)).hexdigest()
 
 
+def patch_files(patch):
+    """Paths a stored patch changes, as git reads it (no repository needed)."""
+    with tempfile.TemporaryDirectory(prefix="devmode-patch-") as tmp:
+        rows = _git_ok(["apply", "--numstat", "-z", "-"], env=_base_env(), cwd=tmp,
+                       stdin_data=_patch_bytes(patch))
+    return sorted(os.fsdecode(row.split(b"\t", 2)[2]) for row in rows.split(b"\0") if row)
+
+
 def create(repo, base, dest, patches=()):
     """Independent clone at detached base with patches applied; the source is never written."""
     base = _validate_base(base)

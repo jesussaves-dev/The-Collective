@@ -9775,8 +9775,9 @@ class _OmpReport:
     def __init__(self, stream, contained=True):
         self.stream, self.trusted = stream, contained
         self.started, self.seen, self.inspected = {}, set(), 0
-        self.prompt = self.completion = self.steps = 0
-        self.text = self.model = self.provider = None
+        self.prompt = self.cached = self.completion = self.steps = 0
+        self.text = self.model = self.provider = self.error = None
+        self.models = set()
         self.first, self.ended = True, False
         self.sandbox = re.compile(r"'?" + re.escape(str(Path(__file__).resolve().parents[1] / "bin" / "borg-sandbox"))
                                   + r"'? -c '[^']*'\Z")
@@ -9837,8 +9838,11 @@ class _OmpReport:
                 u = m.get("usage") if isinstance(m.get("usage"), dict) else {}
                 self.steps += 1
                 self.prompt += sum(_ledger_num(u.get(k)) for k in ("input", "cacheRead", "cacheWrite"))
+                self.cached += _ledger_num(u.get("cacheRead"))
                 self.completion += _ledger_num(u.get("output"))
                 self.model, self.provider = m.get("model"), m.get("provider")
+                self.models.add(f"{self.provider}/{self.model}")
+                self.error = str(m.get("errorMessage") or "unknown error") if m.get("stopReason") == "error" else None
                 self.text = "\n".join(str(b.get("text")) for b in m.get("content") or [] if isinstance(b, dict)
                                       and b.get("type") == "text") if m.get("stopReason") == "stop" else None
 
@@ -10194,11 +10198,11 @@ def _queen_install_signal_handler():
                     pass
     try:
         signal.signal(signal.SIGTERM, _handler)
+        signal.signal(signal.SIGINT, _handler)  # as an exception it would wait for the drones
     except (ValueError, OSError):
         pass
 
 
-        signal.signal(signal.SIGINT, _handler)  # as an exception it would wait for the drones
 def _queen_id():
     n = int(time.time() * 1000)
     digits = "0123456789abcdefghijklmnopqrstuvwxyz"
@@ -10765,13 +10769,13 @@ def queen_run(store, sid, timeout=None, run_stop=None, on_event=None, layout=Non
     why = _queen_mark_runner(store, sid, True, restart, ticket)
     if why:
         return 3, {"ok": False, "refused": True, "reason": why}
+    cut = True  # an exception: the run ended, the mission did not
     try:
         code, out = _queen_run_loop(store, sid, timeout, stop, on_event, layout)
         cut = _queen_stop.is_set() or bool(out.get("locked"))
         return code, out
     finally:
         _queen_mark_runner(store, sid, False, cut=cut)
-    cut = True  # an exception: the run ended, the mission did not
 
 
 def _queen_mark_runner(store, sid, running, restart=False, ticket=None, cut=False):
@@ -10801,12 +10805,12 @@ def _queen_mark_runner(store, sid, running, restart=False, ticket=None, cut=Fals
                 sw.pop("parked", None)
             elif isinstance(sw.get("runner"), dict) and sw["runner"].get("pid") == os.getpid():
                 sw.pop("runner", None)
+                if cut and sw.get("active") and not sw.get("halted") and not sw.get("stopRequested"):
+                    sw["parked"] = {"at": _iso_now(), "reason": "its run was interrupted"}
             _save_swarm(store, sw)
     except _QueenLockUnavailable:
         if running:  # cannot tell who drives it: do not risk a second runner
             return f"mission {sid}: the mission store is locked, so its runner cannot be checked; try again"
-                if cut and sw.get("active") and not sw.get("halted") and not sw.get("stopRequested"):
-                    sw["parked"] = {"at": _iso_now(), "reason": "its run was interrupted"}
     return None
 
 
@@ -11049,16 +11053,16 @@ def queen_resume(store, sid, reset_failures=False, ticket=None):
             if not reset_failures and any(t.get("status") == "failed" for _w, t in _all_tasks(sw)):
                 return 3, {"ok": False, "refused": True,
                            "reason": "tasks have failed; resume with reset_failures to run them again"}
-            if reset_failures:
-                sw["failures"] = 0
-            for k in ("haltKind", "haltedAt", "verification", "checkpoint", "stoppedBy", "routingReleased"):
-                sw.pop(k, None)
             if _approval_broker_required(store):  # last: a refused resume spends no ticket
                 ok, why = verify_approval_ticket(ticket, "resume", sid, None,
                                                   "reset-failures:1" if reset_failures else "reset-failures:0", store,
                                                   spend_at_broker=True)
                 if not ok:
                     return 3, {"ok": False, "refused": True, "reason": why}
+            if reset_failures:
+                sw["failures"] = 0
+            for k in ("haltKind", "haltedAt", "verification", "checkpoint", "stoppedBy", "routingReleased"):
+                sw.pop(k, None)
             sw.pop("stopRequested", None)
             sw["active"] = True
             sw["halted"] = False
@@ -11520,7 +11524,7 @@ class _DevHost:
         self.store_dir = swarm_store_dir()
         self.registry_path = self.store_dir.parent / "dev-models.json"
         self.is_drone = os.environ.get("BORG_DRONE") == "1"
-        self._sandbox = str(ROOT / "bin" / "borg-sandbox")
+        self.sandbox_path = str(ROOT / "bin" / "borg-sandbox")
         # BORG_SANDBOX=off is the operator's opt-out for drones; checks run
         # code a model has just written and have none.
         self._env = {k: v for k, v in os.environ.items() if k != "BORG_SANDBOX"}
@@ -11531,7 +11535,7 @@ class _DevHost:
             if reasons:
                 raise self._error("authorization", f"check {shlex.join(argv)[:200]!r} is not allowed: {'; '.join(reasons)}")
         try:
-            probe = subprocess.run([self._sandbox, "--probe"], env=self._env, stdin=subprocess.DEVNULL,
+            probe = subprocess.run([self.sandbox_path, "--probe"], env=self._env, stdin=subprocess.DEVNULL,
                                    capture_output=True, timeout=30)
         except (OSError, subprocess.SubprocessError) as exc:
             raise self._error("sandbox", f"the sandbox cannot be run: {exc}") from exc
@@ -11541,7 +11545,7 @@ class _DevHost:
     def run_command(self, argv, cwd, timeout):
         self.preflight([argv])
         cap = 16 * 1024 * 1024
-        proc = subprocess.Popen([self._sandbox, "--workspace", str(cwd), "--timeout", str(timeout), "-c", shlex.join(argv)],
+        proc = subprocess.Popen([self.sandbox_path, "--workspace", str(cwd), "--timeout", str(timeout), "-c", shlex.join(argv)],
                                 cwd=str(cwd), env=self._env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, start_new_session=True)
         late = threading.Timer(timeout + 15, lambda: os.killpg(proc.pid, signal.SIGKILL))
@@ -11559,6 +11563,84 @@ class _DevHost:
                 pass
             proc.stdout.close()
             proc.wait()
+
+    def launch(self, model, workspace, prompt_path, *, mark, max_tokens, timeout, record, stop=None):
+        """Run one headless OMP worker to its end. It is a drone: shell only
+        through bin/borg-sandbox, files only under `workspace`, no mission and
+        so no approval it could spend. Ends it, and all it started, once its
+        uncached input plus output exceeds `max_tokens`, after `timeout`
+        seconds, or when `stop.is_set()`. `record(identity)` is called before
+        the start and again with the pid, so `end_orphan` can end a worker
+        whose driver died.
+
+        Logs in with the operator's default OMP profile, or BORG_DEV_PROFILE."""
+        if self.is_drone:
+            raise self._error("authorization", "a drone starts no workers")
+        profile = os.environ.get("BORG_DEV_PROFILE")
+        argv = ["omp", *(["--profile", profile] if profile else []), "--untrusted-project", "--no-extensions",
+                "-e", str(ROOT / "omp-extension" / "second-brain.ts"), "--no-skills", "--no-session",
+                "--tools=read,grep,glob,edit,write,bash", "--cwd", str(workspace), f"--model={model}",
+                "--mode", "json", "-p", f"@{prompt_path}"]
+        env = {k: v for k, v in self._env.items() if k not in ("BORG_SWARM_ID", "BORG_TASK_ID")}
+        env.update({"BORG_DRONE": "1", _DRONE_MARK: mark, "BORG_SWARM_DIR": str(self.store_dir), "BORG_SANDBOX": "auto"})
+        ident = {"mark": mark, "boot": _boot_id()}
+        record(ident)
+        try:
+            proc = subprocess.Popen(argv, cwd="/", env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, start_new_session=True)
+        except OSError as exc:
+            raise self._error("launch", f"omp cannot be started: {exc}") from exc
+        report = _OmpReport(proc.stdout)
+        failure = reason = None
+        end = time.monotonic() + timeout
+        try:
+            record({**ident, "pid": proc.pid, "start": _proc_start(proc.pid), "pgid": proc.pid})
+            while proc.poll() is None:
+                if report.prompt - report.cached + report.completion > max_tokens:
+                    failure, reason = "budget", f"stopped after more than {max_tokens} tokens"
+                elif time.monotonic() > end:
+                    failure, reason = "budget", f"stopped after {timeout} s"
+                elif stop is not None and stop.is_set():
+                    failure, reason = "interrupted", "the driver was stopped"
+                if failure:
+                    break
+                time.sleep(0.2)
+        finally:
+            _terminate_drone(proc)
+            code = proc.wait()
+            report.thread.join(timeout=5)
+        text = (report.text or "").strip()
+        if failure is None:
+            if report.error and re.search(r"(?i)\b(402|429)\b|quota|rate.?limit|usage limit|credit|insufficient", report.error):
+                failure, reason = "quota", report.error
+            elif report.models - {model}:
+                failure, reason = "transport", f"another model answered: {', '.join(sorted(report.models))}"
+            elif report.error or code or not report.ended or not text:
+                failure, reason = "transport", report.error or f"omp ended with status {code} and no final report"
+            elif find_secrets(text):
+                failure, reason, text = "transport", "the secret scanner flagged the final report", ""
+        if reason and find_secrets(reason):
+            reason = "the provider's error was withheld by the secret scanner"
+        usage = {"input": int(report.prompt), "cachedInput": int(report.cached), "output": int(report.completion)}
+        return {"failure": failure, "reason": _clip(reason, 300) if reason else None, "text": text,
+                "inspected": report.inspected if report.trusted else 0, "usage": usage if usage["input"] else None}
+
+    def end_orphan(self, ident):
+        """End a worker whose driver died: the recorded process if it is still
+        that one, and whatever else bears its mark."""
+        if ident.get("boot") != _boot_id():
+            return
+        _reap_orphan_drone({"drone": ident})
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            left = [int(e.name) for e in os.scandir("/proc") if e.name.isdigit() and _bears_drone_mark(e.name, ident["mark"])]
+            if not left:
+                return
+            for pid in left:
+                try:
+                    os.kill(pid, sig)
+                except OSError:
+                    pass
+            time.sleep(0.5)
 
     def authorize(self, decision, run_id, digest):
         """A person at a terminal, and the approval broker where it is required."""

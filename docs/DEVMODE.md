@@ -178,6 +178,71 @@ review, and `blocked`. Run states: `active`, `paused`, `awaiting-human`, `accept
   the integrated change for accept and reject, the granted amounts for premium. Accepting records the decision; it does
   not merge, push or install anything.
 
+## Driver (`drive.py`)
+
+`drive` runs a contract without a model in charge. It repeats: read
+`next_steps`, do each step, until nothing is left that code may do. Everything
+below is code; no model is asked what to do next.
+
+| Step | What the driver does |
+|---|---|
+| implement, correct | start, checkout, launch, submit; the worker's usage is settled from its own event stream |
+| check | the task's checks, in a fresh clone, sandboxed |
+| review | start, checkout with the change as `DEV-CHANGE.patch`, launch, record the verdict |
+| integrate | all patches together, every check |
+| reconcile | only for attempts the driver itself launched: end the orphan, settle it `interrupted` |
+| decide, paused | stop: a person decides |
+
+- One driver per run (`flock` on `drive.lock` in the run's directory). Up to
+  `--parallel` workers; checks and integration run one at a time. The store is
+  only written from the main thread.
+- Launch records are `launch/<attempt>.json` in the run's directory, written
+  before the worker starts. An open attempt without one was started by someone
+  else: the driver leaves it and stops with `needs: reconcile`.
+- Failures. `transport` and `quota`: `start` picks another model of the tier.
+  `interrupted`: the same model may be used again. `budget` (token or time
+  limit): retried once per task and role, then the task stops. Work that
+  `collect` refuses (no change, a file outside the contract, a symlink):
+  `quality`, and the refusal is added to the next worker's prompt. More
+  quality failures in a row than `maxCorrections`, or four failures of any
+  kind in a row for one task and role, stop the task (`needs: attention`).
+- A reviewer's verdict is the last JSON object in its final text with exactly
+  `verdict` and `findings`. No such object, one the store refuses, or a pass
+  from a reviewer that inspected nothing: `transport`.
+- A worker may spend at most four reservations, and never more than the run's
+  budget has left once the limits of the workers already running are set aside.
+- A refusal from `start` (`no-model`, `budget`, `needs-premium-approval`) ends
+  that task, not the others. The driver never grants anything.
+- SIGINT and SIGTERM end the workers, settle them `interrupted` and exit.
+- It ends with a report for the senior reviewer, at most 6 KiB as JSON:
+  `run, status, needs, command, tasks[], integration, usage, notes[]`. `needs`
+  is one of `decision`, `premium-approval`, `reconcile`, `no-model`, `budget`,
+  `attention`, `null`; `command` is the exact command for it. Each task has
+  `id, status, models, attempts, corrections, files, findings` (findings
+  clipped). Patches are never in it: `brain dev patch` shows them.
+
+Host interface: `launch(model, workspace, prompt_path, *, mark, max_tokens,
+timeout, record, stop) -> {failure, reason, text, inspected, usage}` and
+`end_orphan(identity)`.
+
+## Drafting a contract (`draft.py`)
+
+`draft --goal TEXT --repository DIR --base REV --out FILE` lets an inexpensive
+model (role `coordinator`, class `routine`) write the contract. It reads a
+disposable checkout of the base and answers with the contract as JSON. Code
+then sets `version`, `repository`, `base`, `budget` (from flags or the
+defaults) and `review` (independence `family`); the model cannot. An answer
+that does not validate, or names a check the host refuses, goes back with the
+error, at most twice. Every check also runs once on the base; the results are
+shown, not judged, since a check may name a test still to be written.
+
+`FILE.usage.json` keeps what drafting cost; `create FILE --coordination
+FILE.usage.json` records it in the run (`coordination_recorded`), where it
+counts towards the budget and the totals.
+
+The senior reviewer reads two things: the contract before `create`, and the
+report with the patch before a person decides.
+
 ## Command line (`cli.py`)
 
 OMP and the standalone harness use the same command, `brain dev`, and the same store (`<swarm store>/dev/`).

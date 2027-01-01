@@ -13,7 +13,7 @@ OUTPUT_SHARE = 0.2
 
 TIERS = ("economy", "standard", "premium")
 _TIER_RANK = {tier: rank for rank, tier in enumerate(TIERS)}
-ROLES = ("implementer", "corrector", "reviewer")
+ROLES = ("implementer", "corrector", "reviewer", "coordinator")
 TASK_CLASSES = ("routine", "moderate", "complex", "sensitive")
 _START_TIER = {"routine": "economy", "moderate": "economy", "complex": "standard", "sensitive": "standard"}
 FAILURES = ("quality", "transport", "quota", "budget", "refused")

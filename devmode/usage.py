@@ -177,17 +177,43 @@ def _bucket_out(bucket):
             "unknownTokens": bucket["unknownTokens"], "unknownUsd": bucket["unknownUsd"]}
 
 
-def totals(attempts):
-    """Sum known values; unknown token/cost attempts are counted, not added as zero."""
+def _coordination_entries(coordination):
+    """Coordination rounds count like settled attempts, but are not attempts."""
+    if coordination is None:
+        return []
+    if not isinstance(coordination, (list, tuple)):
+        _refuse("coordination", "coordination must be a list")
+    out = []
+    for entry in coordination:
+        if not isinstance(entry, dict):
+            _refuse("coordination", "each coordination entry must be an object")
+        unknown = set(entry) - {"model", "usage"}
+        if unknown:
+            _refuse("coordination", f"unknown field(s) {sorted(unknown)}")
+        model = entry.get("model")
+        if not isinstance(model, str) or not model:
+            _refuse("coordination.model", "must be a non-empty string")
+        out.append({"role": "coordinator", "model": model, "tier": None,
+                    "status": "submitted", "reservedTokens": None,
+                    "usage": normalize(entry.get("usage")),
+                    "hasUsage": entry.get("usage") is not None})
+    return out
+
+
+def totals(attempts, coordination=()):
+    """Sum known values; unknown token/cost entries are counted, not added as zero."""
     total, by_model, by_role, by_tier = _empty_bucket(), {}, {}, {}
-    for attempt in _attempts(attempts):
+    parsed = [(attempt, True) for attempt in _attempts(attempts)]
+    parsed += [(entry, False) for entry in _coordination_entries(coordination)]
+    for attempt, is_attempt in parsed:
         groups = (
             (by_model, _group_key(attempt["model"])),
             (by_role, _group_key(attempt["role"])),
             (by_tier, _group_key(attempt["tier"])),
         )
         for bucket in (total,) + tuple(b.setdefault(k, _empty_bucket()) for b, k in groups):
-            bucket["attempts"] += 1
+            if is_attempt:
+                bucket["attempts"] += 1
             bucket["tokens"] += partial_tokens(attempt["usage"])
             bucket["cachedTokens"] += attempt["usage"].get("cachedInput") or 0
             if committed_tokens(attempt["usage"]) is None:
@@ -238,9 +264,10 @@ def _effective_tokens(attempt):
     return partial, False  # incomplete: counted, but cannot prove what remains
 
 
-def remaining(budget, attempts):
+def remaining(budget, attempts, coordination=()):
     max_tokens, max_usd, max_attempts = _budget(budget)
-    parsed = _attempts(attempts)
+    attempt_count = len(_attempts(attempts))
+    parsed = _attempts(attempts) + _coordination_entries(coordination)
     spent_tokens, spent_usd, tokens_unknown, usd_unknown = 0, Decimal(0), False, False
     for attempt in parsed:
         effective, proven = _effective_tokens(attempt)
@@ -256,14 +283,14 @@ def remaining(budget, attempts):
         exhausted.append("tokens")
     if max_usd is not None and spent_usd >= max_usd:
         exhausted.append("usd")
-    if max_attempts is not None and len(parsed) >= max_attempts:
+    if max_attempts is not None and attempt_count >= max_attempts:
         exhausted.append("attempts")
 
     return {
         "tokens": None if max_tokens is None or tokens_unknown else max_tokens - spent_tokens,
         # Unknown costs cannot prove a USD remainder, so it stays None rather than a partial sum.
         "usd": None if max_usd is None or usd_unknown else float(max_usd - spent_usd),
-        "attempts": None if max_attempts is None else max_attempts - len(parsed),
+        "attempts": None if max_attempts is None else max_attempts - attempt_count,
         "exhausted": exhausted,
     }
 

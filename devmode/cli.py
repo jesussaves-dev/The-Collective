@@ -16,7 +16,7 @@ from . import workflow as WF
 from . import workspace as WS
 from .run import RunStore, decision_digest, next_steps as run_next_steps
 
-__all__ = ["main"]
+__all__ = ["main", "call"]
 
 DEFAULT_RESERVE_TOKENS = 60_000
 _TIERS = ("economy", "standard", "premium")
@@ -305,6 +305,11 @@ def _remaining_usd(state):
         if committed is None:
             return None
         total += float(committed)
+    for entry in state.get("coordination") or ():
+        usd = (entry.get("usage") or {}).get("usd")
+        if usd is None:
+            return None
+        total += float(usd)
     return max(float(cap) - total, 0.0)
 
 
@@ -398,8 +403,7 @@ def _contract_from_args(args):
     return C.validate(_read_json(args.file, "contract"))
 
 
-def _cmd_plan(host, args):
-    contract = _contract_from_args(args)
+def _plan_lines(host, contract):
     path = _registry_path(host)
     registry_missing = path is None or not path.exists()
     registry = None if registry_missing else _load_registry(host)
@@ -434,16 +438,54 @@ def _cmd_plan(host, args):
                          f"tier={row['tier']}")
         else:
             lines.append(f"{row['id']}: class={row['class']} no model ({row['refusal']})")
-    return _emit(args, {"contract": contract, "digest": C.digest(contract), "tasks": rows}, lines)
+    return rows, lines
+
+
+def _cmd_plan(host, args):
+    contract = _contract_from_args(args)
+    rows, lines = _plan_lines(host, contract)
+    return ({"contract": contract, "digest": C.digest(contract), "tasks": rows}, lines, True)
+
+
+def _coordination_from_file(path):
+    raw = _read_json(path, "coordination")
+    if not isinstance(raw, dict):
+        _fail("coordination", "coordination file must be an object")
+    if set(raw) - {"version", "rounds"}:
+        _fail("coordination", f"coordination has unknown field(s) {sorted(set(raw) - {'version', 'rounds'})}")
+    if raw.get("version", 1) != 1 or isinstance(raw.get("version", 1), bool):
+        _fail("coordination", "coordination.version must be 1")
+    rounds = raw.get("rounds")
+    if not isinstance(rounds, list) or not rounds:
+        _fail("coordination", "coordination.rounds must be a non-empty list")
+    out = []
+    for entry in rounds:
+        if not isinstance(entry, dict) or set(entry) - {"model", "usage"}:
+            _fail("coordination", "each coordination round needs model and usage")
+        model = entry.get("model")
+        if not isinstance(model, str) or not model:
+            _fail("coordination", "each coordination round needs a model")
+        try:
+            usage = U.normalize(entry.get("usage"))
+        except DevError as exc:
+            _fail("coordination", str(exc))
+        out.append({"model": model, "usage": usage})
+    return out
 
 
 def _cmd_create(host, args):
     _require_writable(host)
     contract = _contract_from_args(args)
+    coordination = _coordination_from_file(args.coordination) if getattr(args, "coordination", None) else []
     _preflight(host, [check["argv"] for check in contract["checks"]])
-    state = _store(host).create(contract)
-    return _emit(args, {"id": state["id"], "run": state["id"], "state": state},
-                 f"run: {state['id']}")
+    store = _store(host)
+    state = store.create(contract)
+    for entry in coordination:
+        state = store.record_coordination(state["id"], entry["model"], entry["usage"])
+    payload = {"id": state["id"], "run": state["id"], "state": state}
+    if coordination:
+        payload["coordination"] = coordination
+    return (payload, f"run: {state['id']}", True)
 
 
 def _cmd_next(host, args):
@@ -462,7 +504,7 @@ def _cmd_next(host, args):
         lines.append(" ".join(bits))
     if not lines:
         lines.append("none")
-    return _emit(args, {"run": state["id"], "steps": steps}, lines)
+    return ({"run": state["id"], "steps": steps}, lines, True)
 
 
 def _cmd_start(host, args):
@@ -499,6 +541,8 @@ def _cmd_start(host, args):
     same_role = [a for a in task_attempts if a["role"] == role]
     last_same = same_role[-1] if same_role else None
     transport = None
+    interrupted = bool(last_same and last_same.get("status") == "failed"
+                       and last_same.get("failure") == "interrupted")
     if last_same and last_same.get("status") == "failed" \
             and last_same.get("failure") in ("transport", "quota"):
         transport = last_same["failure"]
@@ -507,7 +551,9 @@ def _cmd_start(host, args):
     kwargs = {"needed_tokens": needed, "max_usd": max_usd, "exclude_models": exclude_models,
               "exclude_families": exclude_families, "grant": grant, "outcomes": outcomes}
     reached = _reached_tier(state, args.task, role)
-    if transport:
+    if interrupted:
+        decision = M.select(registry, role, task_class, min_tier=reached, **kwargs)
+    elif transport:
         decision = M.escalate(registry, role, task_class, transport, last_same["model"], **kwargs)
     elif role == "corrector" and (task_state.get("corrections") or 0) >= 2:
         impl = [a for a in task_attempts if a["role"] in ("implementer", "corrector")]
@@ -527,7 +573,7 @@ def _cmd_start(host, args):
                "task": args.task, "taskClass": task_class, "neededTokens": needed}
     human = (f"attempt: {attempt['id']} task={args.task} role={role} "
              f"model={attempt['model']} tier={attempt['tier']} reserved={needed}")
-    return _emit(args, payload, human)
+    return (payload, human, True)
 
 
 def _cmd_brief(host, args):
@@ -550,8 +596,8 @@ def _cmd_brief(host, args):
             findings = [f"check {r['id']} failed (exit {r.get('exit')}): {(r.get('tail') or '')[-200:]}"
                         for r in task_state["checks"] if not r.get("ok")]
     text = C.brief(state["contract"], args.task, role, findings=findings, digest=digest)
-    return _emit(args, {"brief": text, "role": role, "task": args.task,
-                        "attempt": attempt["id"]}, text)
+    return ({"brief": text, "role": role, "task": args.task,
+             "attempt": attempt["id"]}, text, True)
 
 
 def _cmd_checkout(host, args):
@@ -573,7 +619,7 @@ def _cmd_checkout(host, args):
     WS.create(state["contract"]["repository"], state["contract"]["base"], dest, patches=blobs)
     payload = {"dir": str(dest), "task": args.task, "role": attempt["role"],
                "attempt": attempt["id"], "patches": digests}
-    return _emit(args, payload, f"checkout: {args.dir} ({attempt['role']})")
+    return (payload, f"checkout: {args.dir} ({attempt['role']})", True)
 
 
 def _settle_attempt(store, state, attempt, *, outcome, failure, usage_value, patch, files,
@@ -622,8 +668,8 @@ def _cmd_submit(host, args):
         reconcile=bool(args.reconcile), registry=registry)
     payload = {"attempt": settled, "outcome": outcome, "failure": failure,
                "files": files, "patchDigest": settled.get("patchDigest")}
-    return _emit(args, payload,
-                 f"attempt {settled['id']}: {outcome}" + (f" files={','.join(files)}" if files else ""))
+    return (payload,
+            f"attempt {settled['id']}: {outcome}" + (f" files={','.join(files)}" if files else ""), True)
 
 
 def _check_table(results):
@@ -653,8 +699,8 @@ def _cmd_check(host, args):
                             blobs, checks, host.run_command, Path(tmp) / "verify")
     store.record_checks(args.run, args.task, task_state["digest"], results)
     passed = all(r.get("ok") for r in results)
-    return _emit(args, {"task": args.task, "digest": task_state["digest"], "results": results},
-                 _check_table(results), ok=passed)
+    return ({"task": args.task, "digest": task_state["digest"], "results": results},
+            _check_table(results), passed)
 
 
 def _load_verdict(value):
@@ -699,7 +745,7 @@ def _cmd_review(host, args):
     lines = [f"review: {verdict} task={attempt['task']} digest={digest}"]
     for finding in findings:
         lines.append(f"- {_clean(finding if isinstance(finding, str) else json.dumps(finding, sort_keys=True), multiline=True)}")
-    return _emit(args, payload, lines)
+    return (payload, lines, True)
 
 
 def _combined_patch(state, blobs, tmp):
@@ -731,7 +777,7 @@ def _cmd_integrate(host, args):
                "integration": new_state.get("integration")}
     lines = [f"integration: {'pass' if passed else 'FAIL'} digest={digest}",
              f"files: {', '.join(files) if files else 'none'}"] + _check_table(results)
-    return _emit(args, payload, lines, ok=passed)
+    return (payload, lines, passed)
 
 
 def _cmd_patch(host, args):
@@ -755,11 +801,11 @@ def _cmd_patch(host, args):
             Path(args.out).write_bytes(data)
         except OSError as exc:
             _fail("input", f"cannot write {args.out}: {exc}")
-        return _emit(args, {"digest": digest, "bytes": len(data), "out": args.out, "for": label},
-                     f"patch: {label} digest={digest} bytes={len(data)} -> {args.out}")
+        return ({"digest": digest, "bytes": len(data), "out": args.out, "for": label},
+                f"patch: {label} digest={digest} bytes={len(data)} -> {args.out}", True)
     if getattr(args, "json", False):
-        return _emit(args, {"digest": digest, "bytes": len(data), "for": label,
-                            "patch": data.decode("utf-8", "replace")}, "")
+        return ({"digest": digest, "bytes": len(data), "for": label,
+                 "patch": data.decode("utf-8", "replace")}, "", True)
     buffer = getattr(sys.stdout, "buffer", None)
     if sys.stdout.isatty():
         # A person reads this before accepting: control characters must show.
@@ -828,14 +874,15 @@ def _cmd_decide(host, args):
     except Exception as exc:  # the human gate raises to refuse
         _fail("authorize", _clean(str(exc)) or type(exc).__name__)
     record = (new_state.get("decisions") or [{}])[-1]
-    return _emit(args, {"decision": decision, "record": record, "status": new_state["status"],
-                        "run": new_state["id"]},
-                 f"decision: {decision} run={args.run} status={new_state['status']}")
+    return ({"decision": decision, "record": record, "status": new_state["status"],
+             "run": new_state["id"]},
+            f"decision: {decision} run={args.run} status={new_state['status']}", True)
 
 
 def _budget_lines(state):
-    totals = U.totals(state["attempts"])
-    rem = U.remaining(state["contract"]["budget"], state["attempts"])
+    totals = U.totals(state["attempts"], coordination=state.get("coordination") or ())
+    rem = U.remaining(state["contract"]["budget"], state["attempts"],
+                      coordination=state.get("coordination") or ())
     budget = state["contract"]["budget"]
     lines = []
     if budget.get("maxTokens") is None:
@@ -896,7 +943,7 @@ def _cmd_status(host, args):
                 lines.append(f"{row['id']} {row['status']} {row['tasks']} {row['attempts']}")
         if not rows:
             lines.append("none")
-        return _emit(args, {"runs": entries}, lines)
+        return ({"runs": entries}, lines, True)
     state = store.load(args.run)
     payload = _status_payload(state)
     rows = payload["tasks"]
@@ -922,7 +969,7 @@ def _cmd_status(host, args):
         lines.append("next: none")
     if state.get("pausedReason"):
         lines.append(f"paused: {_clean(state['pausedReason'])}")
-    return _emit(args, payload, lines)
+    return (payload, lines, True)
 
 
 def _run_summaries(store):
@@ -948,8 +995,9 @@ def _cmd_usage(host, args):
     store = _store(host)
     if args.run:
         state = store.load(args.run)
-        totals = U.totals(state["attempts"])
-        rem = U.remaining(state["contract"]["budget"], state["attempts"])
+        totals = U.totals(state["attempts"], coordination=state.get("coordination") or ())
+        rem = U.remaining(state["contract"]["budget"], state["attempts"],
+                          coordination=state.get("coordination") or ())
         role_steps = [s["role"] for s in run_next_steps(state) if s.get("role")]
         forecast = U.forecast(state["attempts"], role_steps) if role_steps else None
         lines = [f"run: {state['id']}",
@@ -971,8 +1019,8 @@ def _cmd_usage(host, args):
         else:
             lines.append(f"forecast: tokens={forecast['tokens']} usd={_fmt_usd(forecast['usd'])} "
                          f"basis={forecast['basis']} samples={forecast['samples']}")
-        return _emit(args, {"run": state["id"], "totals": totals, "remaining": rem,
-                            "forecast": forecast}, lines)
+        return ({"run": state["id"], "totals": totals, "remaining": rem,
+                 "forecast": forecast}, lines, True)
     summaries = _run_summaries(store)
     effectiveness = U.effectiveness(summaries)
     all_attempts = [a for s in summaries for a in s["attempts"]]
@@ -988,7 +1036,7 @@ def _cmd_usage(host, args):
              f"corrections: {effectiveness['corrections']}",
              "savings: none claimed (no baseline)"]
     lines.extend(f"note: {_clean(note)}" for note in effectiveness["notes"])
-    return _emit(args, {"effectiveness": effectiveness, "totals": totals}, lines)
+    return ({"effectiveness": effectiveness, "totals": totals}, lines, True)
 
 
 def _fmt_price(value):
@@ -1003,12 +1051,54 @@ def _cmd_models(host, args):
         lines.append(f"{model['id']} {model['family']} {model['tier']} {model['billing']} "
                      f"{_fmt_price(price.get('input'))},{_fmt_price(price.get('cachedInput'))},"
                      f"{_fmt_price(price.get('output'))}")
-    return _emit(args, {"registry": registry, "models": registry["models"]}, lines)
+    return ({"registry": registry, "models": registry["models"]}, lines, True)
 
 
 def _cmd_workflows(host, args):
     names = WF.builtin_names()
-    return _emit(args, {"workflows": names}, names or ["none"])
+    return ({"workflows": names}, names or ["none"], True)
+
+
+def _cmd_drive(host, args):
+    _require_writable(host)
+    from . import drive as _drive
+    store = _store(host)
+    registry = _load_registry(host)
+    def tell(line):
+        print(_clean(line, multiline=True), file=sys.stderr)
+    report = _drive.drive(host, store, registry, args.run,
+                          parallel=args.parallel, timeout=args.timeout, tell=tell)
+    interrupted = bool(report.get("interrupted"))
+    payload = {"run": args.run, "report": report}
+    human = json.dumps(report, sort_keys=True, ensure_ascii=False)
+    rc = _emit(args, payload, human, ok=not interrupted)
+    return 130 if interrupted else rc
+
+
+def _cmd_draft(host, args):
+    _require_writable(host)
+    from .draft import draft as _draft
+    registry = _load_registry(host)
+    goal = args.goal if args.goal is not None else _read_text(args.goal_file)
+    budget = None
+    if args.max_tokens is not None or args.max_usd is not None:
+        budget = {"maxTokens": args.max_tokens, "maxUsd": args.max_usd}
+    def tell(line):
+        print(_clean(line, multiline=True), file=sys.stderr)
+    result = _draft(host, registry, goal=goal, repository=args.repository, base=args.base,
+                    out=args.out, budget=budget, tell=tell,
+                    max_tokens=args.max_tokens if args.max_tokens is not None else 300000)
+    contract = result["contract"]
+    baseline = result["baseline"]
+    _rows, lines = _plan_lines(host, contract)
+    for row in baseline:
+        lines.append(f"baseline {row.get('id')}: {'pass' if row.get('ok') else 'FAIL'} "
+                     f"exit={row.get('exit')} seconds={row.get('seconds')}")
+        if row.get("tail"):
+            lines.append(_clean(str(row["tail"]), multiline=True).rstrip())
+    payload = {"contract": contract, "digest": C.digest(contract),
+               "baseline": baseline, "coordination": result["coordination"]}
+    return _emit(args, payload, lines)
 
 
 def _positive_int(text):
@@ -1051,6 +1141,8 @@ _SUBCOMMAND_HELP = {
     "usage": "Show token and cost usage (read-only)",
     "models": "List registered models (read-only)",
     "workflows": "List builtin workflows (read-only)",
+    "drive": "Run a contract to its decision without a model in charge",
+    "draft": "Draft a contract with a coordinator model",
 }
 
 
@@ -1073,6 +1165,8 @@ def _parser():
         p.add_argument("--workflow", help="builtin workflow name")
         p.add_argument("--param", action="append", default=[], metavar="K=V",
                        help="workflow parameter (repeatable)")
+        if name == "create":
+            p.add_argument("--coordination", help="coordination usage JSON file")
     p = sub("next")
     p.add_argument("run")
     p.add_argument("--recovering", action="store_true")
@@ -1093,7 +1187,7 @@ def _parser():
     p.add_argument("attempt")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--workspace", help="checkout directory to collect")
-    mode.add_argument("--failed", choices=("quality", "transport", "quota", "budget"))
+    mode.add_argument("--failed", choices=("quality", "transport", "quota", "budget", "interrupted"))
     mode.add_argument("--refused", action="store_true")
     p.add_argument("--usage", help="usage JSON, or @file")
     p.add_argument("--reconcile", action="store_true")
@@ -1123,6 +1217,19 @@ def _parser():
         p.add_argument("run", nargs="?")
     sub("models")
     sub("workflows")
+    p = sub("drive")
+    p.add_argument("run")
+    p.add_argument("--parallel", type=_positive_int, default=2)
+    p.add_argument("--timeout", type=_positive_int, default=1800)
+    p = sub("draft")
+    source = p.add_mutually_exclusive_group(required=True)
+    source.add_argument("--goal")
+    source.add_argument("--goal-file")
+    p.add_argument("--repository", required=True)
+    p.add_argument("--base", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--max-tokens", type=_positive_int)
+    p.add_argument("--max-usd", type=_nonnegative_float)
     return parser
 
 
@@ -1132,7 +1239,24 @@ _HANDLERS = {
     "check": _cmd_check, "review": _cmd_review, "integrate": _cmd_integrate,
     "patch": _cmd_patch, "decide": _cmd_decide, "status": _cmd_status,
     "usage": _cmd_usage, "models": _cmd_models, "workflows": _cmd_workflows,
+    "drive": _cmd_drive, "draft": _cmd_draft,
 }
+
+
+def call(host, argv):
+    """Run one command without printing; return its payload (``ok`` included)."""
+    try:
+        args = _parser().parse_args(list(argv))
+    except SystemExit as exc:
+        raise _UsageError("invalid arguments") from exc
+    handler = _HANDLERS.get(args.command)
+    if handler is None:
+        raise _UsageError(f"unknown command {args.command!r}")
+    result = handler(host, args)
+    if isinstance(result, tuple):
+        payload, _human, ok = result
+        return {"ok": ok, **payload}
+    return {"ok": result == 0}
 
 
 def main(argv, host):
@@ -1145,7 +1269,11 @@ def main(argv, host):
         handler = _HANDLERS.get(args.command)
         if handler is None:
             raise _UsageError(f"unknown command {args.command!r}")
-        return handler(host, args)
+        result = handler(host, args)
+        if isinstance(result, tuple):
+            payload, human, ok = result
+            return _emit(args, payload, human, ok=ok)
+        return result
     except _UsageError as exc:
         message = _clean(str(exc))
         if args is not None and getattr(args, "json", False):
