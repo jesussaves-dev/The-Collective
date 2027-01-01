@@ -220,7 +220,8 @@ class DroneContext:
                     self.blocked.append(r)
             if self.blocked_command is None:
                 self.blocked_command = self.scrub(command[:500], "blocked command")
-                self.blocked_command_digest = self.brain.sentinel_command_digest(command)
+                digest = getattr(self.brain, "sentinel_command_digest", None)
+                self.blocked_command_digest = digest(command) if digest else None
             self.cancel.set()
             raise DroneBlocked(reasons)
         self.approvals_spent.append({"task": spent, "reasons": reasons})
