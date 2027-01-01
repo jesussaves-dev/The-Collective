@@ -444,6 +444,20 @@ def test_the_person_sees_what_a_grant_buys_before_confirming(capsys, tmp_path):
     assert "reserve 120000 tokens, more than the 60000" in shown("fam-c,fam-d", "120000")
 
 
+def test_the_grant_preview_names_no_reviewer_who_already_worked_on_the_task(capsys, tmp_path):
+    repo, base = make_repo(tmp_path)
+    gated = FakeHost(tmp_path, [model("fake/eco", "fam-e"), model("fake/prem", "fam-c", tier="premium")])
+    run_id = create_run(capsys, tmp_path, gated, single_contract(repo, base))
+    attempt = start(capsys, gated, run_id, "t1")["attempt"]
+    assert attempt["model"] == "fake/eco"
+    rc, _out, err = run_json(capsys, gated, "submit", run_id, attempt["id"], "--failed", "quota")
+    assert rc == 0, err
+    rc, _out, err = run_json(capsys, gated, "decide", run_id, "premium", "--families", "fam-c",
+                             "--max-tokens", "200000")
+    assert rc == 0, err
+    assert "work=fake/prem review=none" in err and "could review independently" in err
+
+
 def test_a_low_forecast_does_not_refuse_a_start_under_a_grant(capsys, tmp_path, monkeypatch):
     repo, base = make_repo(tmp_path)
     gated = FakeHost(tmp_path, [model("fake/prem", "fam-c", tier="premium")])

@@ -425,7 +425,7 @@ def _grant_outlook(registry, worker, reviewer, left, *, done=False):
         return picks, "a premium grant would pay for work that no configured model could review independently"
     gated = _gated_models(registry)
     need = DEFAULT_RESERVE_TOKENS * ((not done and worker["id"] in gated) + (reviewer["id"] in gated))
-    if need > left:
+    if need and need > left:
         return picks, f"work and review under the grant reserve {need} tokens, more than the {max(0, left)} available"
     return picks, None
 
@@ -440,14 +440,16 @@ def _grant_lines(store, registry, state, grant):
         work = [a for a in _task_attempts(state, task["id"]) if a["role"] in ("implementer", "corrector")]
         done = bool(work) and (status in ("submitted", "verified") or work[-1]["status"] == "open")
 
-        def pick(role):
-            return _choose(store, registry, state, task, role, DEFAULT_RESERVE_TOKENS, grant)["model"]
+        def pick(role, at):
+            return _choose(store, registry, at, task, role, DEFAULT_RESERVE_TOKENS, grant)["model"]
         if done:
-            worker, reviewer = {"id": work[-1]["model"], "family": work[-1]["family"]}, pick("reviewer")
+            worker, reviewer = {"id": work[-1]["model"]}, pick("reviewer", state)
         else:
-            worker = pick("corrector" if status in ("correcting", "blocked") else "implementer")
-            reviewer = worker and _plan_reviewer(registry, state["contract"], C.classify(task)["class"],
-                                                 worker, grant)["model"]
+            role = "corrector" if status in ("correcting", "blocked") else "implementer"
+            worker = pick(role, state)
+            reviewer = worker and pick("reviewer", {**state, "attempts": state["attempts"] + [
+                {"task": task["id"], "role": role, "model": worker["id"], "family": worker["family"],
+                 "estimateUsd": 0}]})  # as if the work were handed in
         picks, warning = _grant_outlook(registry, worker, reviewer, left, done=done)
         lines.append(f"{task['id']}: {picks}" + (f"\n{task['id']}: WARNING: {warning}" if warning else ""))
     return lines
