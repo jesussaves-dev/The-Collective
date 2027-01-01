@@ -118,7 +118,7 @@ Motivating regressions: swarm `myafexkc` unrecoverable after session loss (branc
 
 ## 5. Reference Baseline for Future Standalone Borg Harness
 
-This qualified `main` revision (tagged `borg-v1.0.0-qualified`) is preserved as the **reference baseline** for a future standalone Borg harness. Standalone migration is **not started**.
+This qualified `main` revision (tagged `borg-v1.0.0-qualified`) is preserved as the **reference baseline** for the standalone harness, which has since been built: see `harness/` and [ASCENSION.md](ASCENSION.md).
 
 Key reusable contracts preserved at this baseline:
 - **Storage & CLI contract (`brain/brain.py`):** stdlib-only Python CLI over canonical Markdown + rebuildable SQLite FTS5/graph projections, secret/triage gates, conflict preservation, and in-place `checkpoint: true` updates with `history.git` provenance.

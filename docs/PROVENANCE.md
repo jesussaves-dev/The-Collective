@@ -62,6 +62,16 @@ Sanitization applied to the standalone snapshots (standalone repo untouched):
   file). The implemented OP03 web UI is `harness/webui/` on
   `candidate/unimatrix-op03-web-ui` — a distinct artifact.
 
+## Frontend prototype removed for 1.0.0-beta.1
+
+The file at `frontend/prototype/test.html` came from Google AI Studio as
+`~/test.html` and was imported in `351d6e1`. No author, prompt record or
+licence for it was found in the repository or local records, so its MIT
+licensing cannot be established. It is therefore removed from
+1.0.0-beta.1, and the web UI passages derived from it rewritten. The file
+still exists in earlier commits and older branches, where no MIT claim is
+made for it by this release.
+
 Not included, by design: `vault/` contents (except tracked
 `vault/_meta/schema.md`), `vault/.brain/history.git`, `index/`, `backups/`,
 `~/.omp` profile/config, installed skill/CLI links, session histories.

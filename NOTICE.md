@@ -1,7 +1,6 @@
 # Notice — licensing and attribution
 
-`LICENSE` (MIT) covers this repo's own code, documentation, tests, and the
-frontend prototype in `frontend/prototype/test.html`.
+`LICENSE` (MIT) covers this repo's own code, documentation and tests.
 
 The standalone Unimatrix harness (`harness/`, `harness/webui/`,
 `bin/unimatrix`, its tests and `docs/unimatrix/`) was integrated from the

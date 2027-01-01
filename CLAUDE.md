@@ -21,7 +21,6 @@ devmode/              development mode (`brain dev`, `unimatrix dev`)
 omp-extension/        OMP integration: second-brain.ts and borg/*.ts
 skills/               agent skills
 install.sh            links the commands, registers the OMP extension and skill
-frontend/prototype/   standalone mock-up, not wired to anything
 vault/_meta/schema.md the only tracked vault file
 tests/                suites on disposable synthetic vaults
 docs/README.md        index of current and historical documents
