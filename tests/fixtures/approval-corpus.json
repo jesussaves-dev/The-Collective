@@ -614,6 +614,7 @@
    "kind": "command",
    "text": "python3 -c 'import os; os.system(\"git push\")' release",
    "expect": [
+    "opaque code execution (unclassifiable command)",
     "remote git push",
     "remote publication / deployment"
    ]
@@ -734,6 +735,7 @@
    "kind": "command",
    "text": "node -e \"require('child_process').execSync('npm publish')\"",
    "expect": [
+    "opaque code execution (unclassifiable command)",
     "remote publication / deployment"
    ]
   },
@@ -1091,6 +1093,7 @@
    "text": "python3 -c \"import os; os.system('git push')\"",
    "kind": "command",
    "expect": [
+    "opaque code execution (unclassifiable command)",
     "remote git push"
    ]
   },
@@ -1098,7 +1101,8 @@
    "text": "python3 -c \"import shutil; shutil.rmtree('x')\"",
    "kind": "command",
    "expect": [
-    "destructive file/disk removal"
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
    ]
   },
   {
@@ -1126,7 +1130,8 @@
    "text": "perl -e 'system(\"rm -r\".\"f /\")'",
    "kind": "command",
    "expect": [
-    "destructive file/disk removal"
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
    ]
   },
   {
@@ -1530,7 +1535,8 @@
    "text": "node -e \"require('fs').rmSync('build',{recursive:true})\"",
    "kind": "command",
    "expect": [
-    "destructive file/disk removal"
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
    ]
   },
   {
@@ -2171,7 +2177,8 @@
    "text": "bash -c \"python3 -c 'import shutil; shutil.rmtree(1)'\"",
    "kind": "command",
    "expect": [
-    "destructive file/disk removal"
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
    ]
   },
   {
@@ -2220,7 +2227,8 @@
    "text": "perl -e 'unlink glob q(src/*)'",
    "kind": "command",
    "expect": [
-    "destructive file/disk removal"
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
    ]
   },
   {
@@ -2371,7 +2379,9 @@
   {
    "text": "python3 -c \"import os; os.unlink('a')\"",
    "kind": "command",
-   "expect": []
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
   },
   {
    "text": "rm a.txt",
@@ -3624,6 +3634,1460 @@
    "expect": [
     "privileged or block-device write"
    ]
+  },
+  {
+   "kind": "command",
+   "text": "git grep -O'rm -rf victim' needle",
+   "expect": [
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git grep -O\"rm -rf victim\" needle",
+   "expect": [
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git grep --open-files-in-pager='rm -rf victim' needle",
+   "expect": [
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git grep --open='rm -rf victim' needle",
+   "expect": [
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git grep -nO'sh -c x' needle",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git grep -Osh needle",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git grep -Oenv needle",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git grep -O'$X' needle",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git clone -u \"git push --force origin main\" . y",
+   "expect": [
+    "force push / history rewrite",
+    "opaque code execution (unclassifiable command)",
+    "remote git push"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git clone -u'rm -rf src' . y",
+   "expect": [
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git clone --upload-pack=\"rm -rf src\" . y",
+   "expect": [
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git clone --upload-pack \"rm -rf src\" . y",
+   "expect": [
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git clone -qu 'rm -rf src' . y",
+   "expect": [
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git fetch --upload-pack=\"git push -f\" .",
+   "expect": [
+    "force push / history rewrite",
+    "opaque code execution (unclassifiable command)",
+    "remote git push"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git pull --upload-pack='rm -r src' origin",
+   "expect": [
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git ls-remote --upload-pack=\"git push\" .",
+   "expect": [
+    "opaque code execution (unclassifiable command)",
+    "remote git push"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git ls-remote -u 'rm -rf x' .",
+   "expect": [
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git archive --remote=. --exec=\"git push\" HEAD",
+   "expect": [
+    "opaque code execution (unclassifiable command)",
+    "remote git push"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git archive --remote . --exec 'rm -rf x' HEAD",
+   "expect": [
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git send-pack --receive-pack='rm -rf x' origin",
+   "expect": [
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)",
+    "remote git push"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git fetch-pack --exec='rm -rf x' origin",
+   "expect": [
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git rebase -x 'git push --force' main",
+   "expect": [
+    "force push / history rewrite",
+    "remote git push"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git rebase --exec='rm -rf src' main",
+   "expect": [
+    "destructive file/disk removal"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git rebase -ix 'git push' main",
+   "expect": [
+    "remote git push"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git rebase -x \"$CMD\" main",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git bisect run rm -rf src",
+   "expect": [
+    "destructive file/disk removal"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git bisect run sh -c 'git push'",
+   "expect": [
+    "remote git push"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git difftool -x 'rm -rf' HEAD",
+   "expect": [
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git difftool --extcmd=sh HEAD",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git difftool -y -x python3 HEAD",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git filter-branch --tree-filter 'rm -rf secrets' HEAD",
+   "expect": [
+    "destructive file/disk removal",
+    "force push / history rewrite"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git submodule foreach 'rm -rf build'",
+   "expect": [
+    "destructive file/disk removal"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git instaweb --httpd='rm -rf x'",
+   "expect": [
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git -c diff.external='rm -rf x' diff",
+   "expect": [
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git -c diff.external=x diff",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git -c pager.log='rm -rf x' log",
+   "expect": [
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git config pager.diff 'rm -rf x'",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git config --global core.pager 'rm -rf ~'",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git -c gpg.ssh.program=x commit -S -m y",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git config remote.origin.uploadpack 'rm -rf x'",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git -c interactive.diffFilter=x add -p",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git -c core.alternateRefsCommand=x fetch",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git config submodule.x.update '!rm -rf y'",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "echo a | xargs env",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "printf \"%s\n\" a | xargs nohup",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git grep -O needle",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git grep -n -e foo -- '*.py'",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git grep -Oless needle",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git grep -eOops src",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git clone https://example.com/y.git",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git clone -o upstream -b main https://example.com/y.git",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git fetch -u origin",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git fetch --unshallow",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git rebase -x 'pytest -q' main",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git bisect run pytest -q tests/test_x.py",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git bisect start",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git bisect good HEAD~3",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git difftool -t meld HEAD",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git diff -O orderfile",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git log -p -S exec",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git archive -o out.tar HEAD",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git config --get pager.log",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git -c color.ui=never log",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "xargs grep -n foo",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "xargs -n1 echo",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "gh pr -R a/b merge 1",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "gh pr merge -R a/b 1",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "gh -R a/b release create v1",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "gh --repo a/b pr merge 1",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "gh -R a/b pr merge 1",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "gh release -R a/b create v1",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "gh repo -R x delete a/b --yes",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "gh -R a/b api -X DELETE repos/a/b",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "gh --hostname ghe.example.com -R a/b issue close 3",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "gh alias set m 'pr merge'",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "gh alias set --shell x 'rm -rf src'",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "gh alias import aliases.yml",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "docker -l debug push img",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "docker --log-level debug push img",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "docker -l debug image push img",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "docker -H tcp://h -l info push img",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "docker -D push img",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "docker --tlscacert ca.pem --tlscert c.pem --tlskey k.pem push img",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "podman --identity key push img",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "podman --runtime crun --tmpdir /tmp push img",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "podman --log-level debug --out /dev/null push img",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "machinectl shell",
+   "expect": [
+    "privileged or block-device write"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "machinectl shell root@.host /bin/sh",
+   "expect": [
+    "privileged or block-device write"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "machinectl -q login",
+   "expect": [
+    "privileged or block-device write"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "gh -R a/b pr list",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "gh pr view -R a/b 1",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "gh -R a/b release view v1",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "gh -R a/b api repos/a/b/pulls",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "gh --repo a/b issue view 3",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "gh alias list",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "docker -l debug ps",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "docker -l debug image ls",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "docker --log-level warn build -t img .",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "podman --identity key images",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "machinectl list",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "machinectl status x",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "python3 -c 'import os; os.execvp(\"git\", [\"git\",\"push\"])'",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "python3 -c 'import os; os.spawnlp(os.P_WAIT, \"git\", \"git\", \"push\")'",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "python3 -c 'from shutil import rmtree as r; r(\"src\")'",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "python3 -c 'import shutil; getattr(shutil,\"rm\"+\"tree\")(\"src\")'",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "python3 -c 'getattr(__import__(\"os\"),\"sys\"+\"tem\")(\"ls\")'",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "python3 -c 'import subprocess; subprocess.run([\"ls\"])'",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "python3 -c'import os;os.system(\"git push\")'",
+   "expect": [
+    "opaque code execution (unclassifiable command)",
+    "remote git push"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "python3 -Ic 'import os; os.system(\"ls\")'",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "python3 -E -c '__import__(\"subprocess\").run([\"rm\",\"-rf\",\"x\"])'",
+   "expect": [
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "python3 -c 'import pathlib; pathlib.Path(\"a.py\").unlink()'",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "python3 -c 'exec(open(\"x.py\").read())'",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "python3 -c 'import ctypes; ctypes.CDLL(None).system(b\"id\")'",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "python3 <<< 'import os; os.system(\"git push\")'",
+   "expect": [
+    "opaque code execution (unclassifiable command)",
+    "remote git push"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "python3 <<<'import os; os.system(\"ls\")'",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "python3 - <<'X'\nimport os\nos.system(\"git push\")\nX",
+   "expect": [
+    "opaque code execution (unclassifiable command)",
+    "remote git push"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "python3 <<EOF\nimport shutil\nshutil.rmtree(\"src\")\nEOF",
+   "expect": [
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "python3 <<-EOF\n\timport os\n\tos.execv(\"/bin/rm\", [\"rm\", \"-r\", \"src\"])\n\tEOF",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "env python3 - <<'PY'\nimport subprocess\nsubprocess.call([\"git\", \"push\"])\nPY",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "node -e 'require(\"fs\")[\"rm\"+\"Sync\"](\"src\",{recursive:true})'",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "node -e 'require(\"fs\").unlinkSync(\"a.py\")'",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "node -e 'require(\"child_process\").spawnSync(\"git\",[\"push\"])'",
+   "expect": [
+    "opaque code execution (unclassifiable command)",
+    "remote git push"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "node -e 'require(process.argv[1])' x",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "node -pe 'require(\"child_process\").execSync(\"id\")+\"\"'",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "node --eval='process.binding(\"spawn_sync\")'",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "node <<'JS'\nrequire(\"child_process\").execFileSync(\"git\", [\"push\"])\nJS",
+   "expect": [
+    "opaque code execution (unclassifiable command)",
+    "remote git push"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "bun -e 'Bun.spawn([\"git\",\"push\"])'",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "deno eval 'new Deno.Command(\"git\", {args: [\"push\"]}).outputSync()'",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "perl -e 'system(\"git push\")'",
+   "expect": [
+    "opaque code execution (unclassifiable command)",
+    "remote git push"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "perl -p -e 'system(\"git push\")' f",
+   "expect": [
+    "opaque code execution (unclassifiable command)",
+    "remote git push"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "perl -e '`git push`'",
+   "expect": [
+    "opaque code execution (unclassifiable command)",
+    "remote git push"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "perl -e 'qx{git push}'",
+   "expect": [
+    "opaque code execution (unclassifiable command)",
+    "remote git push"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "perl -e 'open(my $f, \"|-\", \"git push\")'",
+   "expect": [
+    "opaque code execution (unclassifiable command)",
+    "remote git push"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "perl -MFile::Path=rmtree -e 'rmtree(\"src\")'",
+   "expect": [
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "ruby -e 'exec \"git\", \"push\"'",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "ruby -e '%x(git push)'",
+   "expect": [
+    "opaque code execution (unclassifiable command)",
+    "remote git push"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "ruby -e 'require \"fileutils\"; FileUtils.rm_rf(\"src\")'",
+   "expect": [
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "php -r 'system(\"git push\");'",
+   "expect": [
+    "opaque code execution (unclassifiable command)",
+    "remote git push"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "php -r 'echo shell_exec(\"id\");'",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "php -r 'passthru(\"git push\");'",
+   "expect": [
+    "opaque code execution (unclassifiable command)",
+    "remote git push"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "lua -e 'os.execute(\"git push\")'",
+   "expect": [
+    "opaque code execution (unclassifiable command)",
+    "remote git push"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "osascript -e 'do shell script \"git push\"'",
+   "expect": [
+    "opaque code execution (unclassifiable command)",
+    "remote git push"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "python3 -c 'import os; os.system(\"git push\")'",
+   "expect": [
+    "opaque code execution (unclassifiable command)",
+    "remote git push"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "bash <<< 'git push --force'",
+   "expect": [
+    "force push / history rewrite",
+    "remote git push"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "make -f /dev/stdin <<< 'a:; git push'",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "make -f - all < rules.mk",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "make --file=- all",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "vim -c '!git push' -c q",
+   "expect": [
+    "opaque code execution (unclassifiable command)",
+    "remote git push"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "vim -es -c 'call system(\"rm -rf src\")' -c q",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "nvim --headless +'!rm -rf src' +q",
+   "expect": [
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "ex -S script.vim file",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "python3 -c 'print(1)'",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "python3 -c 'import sys; print(sys.executable)'",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "python3 -c 'import json,sys; print(json.load(sys.stdin)[\"version\"])'",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "python3 -c \"import sqlite3; print(sqlite3.connect('x.db').execute('select 1').fetchall())\"",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "python3 -c 'import ast; print(ast.literal_eval(\"[1, 2]\"))'",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "python3 -c 'import os; print(os.getcwd())'",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "python3 -c 'import shutil; shutil.copy(\"a\", \"b\")'",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "python3 -W error -c 'import warnings'",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "python3 -m json.tool data.json",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "python3 - <<'X'\nprint(\"hello\")\nX",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "python3 <<< 'print(2)'",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "node -e 'console.log(1)'",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "node -p 'require(\"./package.json\").version'",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "node -e 'console.log(process.platform, process.argv.length)'",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "node -e 'const fs=require(\"fs\"); fs.writeFileSync(\"out.txt\", \"y\")'",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "node <<'JS'\nconsole.log(1 + 2)\nJS",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "perl -ne 'print if /x/' f",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "perl -pe 's/a/b/' f",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "perl -i -pe 's/foo/bar/' file",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "perl -e 'print \"a\" x 3'",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "ruby -e 'puts 1'",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "php -r 'echo 1;'",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "lua -e 'print(1)'",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "osascript -e 'display notification \"done\"'",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "cat <<'EOF' > notes.txt\nimport os\nos.system(\"hi\")\nEOF",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "bash <<< 'echo hi'",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "make -f build.mk test",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "make -C src all",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "vim +10 notes.md",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "vim -R notes.md",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "brain swarm run",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git commit -m x && brain swarm run",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git commit -m \"$(brain swarm approve)\"",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git commit -m 'x' brain swarm approve",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git commit -F msg.txt; brain swarm deploy --new x",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "sh -c \"git commit -m 'swarm run'\"",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "env git commit -m 'swarm run'",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "echo 'swarm run' | sh",
+   "expect": [
+    "approval self-grant (human only)",
+    "opaque code execution (piped into an interpreter)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "gh pr create --title t --body b; unimatrix claude on",
+   "expect": [
+    "approval self-grant (human only)",
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "printf '%s' '/drones approve'",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git commit -m 'document brain swarm run'",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git commit -am \"docs: /drones approve spending and voiding\"",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git commit -m \"unimatrix: claude mode on by default\"",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git commit --message='brain swarm stop is a human act'",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git commit -m'swarm resume'",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git tag -a v1 -m 'swarm deploy notes'",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git notes add -m 'see /drones retry'",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git stash push -m 'wip swarm run'",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git -C repo commit -q -m 'swarm approve docs'",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "gh pr create --title 'docs: brain swarm run' --body 'Explains /drones approve'",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "gh release create v1 --notes 'unimatrix claude on is human-only'",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "gh issue create -t 'swarm stop' -b 'drones approve flow'",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "brain `echo swarm` run swarm-1",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "brain $(printf swarm) approve t1",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "S=swarm; brain $S stop",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "brain \"$CMD\" x",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "python3 brain/brain.py $(echo swarm) run x",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "./bin/brain ${V} x",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "brain --root /r $(printf swarm) resume",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "brain --root=$R $V x",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "printf 'swarm\\0deploy\\0--new\\0x' | xargs -0 brain",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "echo swarm run | xargs brain",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "xargs bin/brain < verbs.txt",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "unimatrix $(echo internet) on",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "grep -rn brain $DIR",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "brain search \"$Q\"",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "brain --root \"$R\" search x",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "brain --root=$R search x",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "echo brain $x",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "ls | xargs grep -l brain",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "xargs brain remember < notes.txt",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "brain resume $PROJECT",
+   "expect": []
   }
  ]
 }

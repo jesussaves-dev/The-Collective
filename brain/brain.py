@@ -4724,21 +4724,26 @@ _S_SAFE_GIT_READ_SUBCMDS = frozenset({
     "ls-files", "ls-tree", "blame", "cat-file", "merge-base", "shortlog",
     "grep",
 })
+_S_SG_HEAD_FORMS = (r"|(?:^|[|;&\n])[ \t]*(?:python[0-9.]*[ \t]+)?(?:[\w./-]*/)?(?:brain(?:\.py)?|unimatrix)(?:[ \t]+--(?:root|vault|db)(?:=[^ \t\n\r\f\v|;&]*|[ \t]+[^ \t\n\r\f\v|;&]+))*[ \t]+(?!-)[^ \t\n\r\f\v|;&]*[`$]|(?:^|[|;&\n])[ \t]*xargs(?:[ \t]+-[^ \t\n\r\f\v|;&]*)*[ \t]+(?:python[0-9.]*[ \t]+)?(?:[\w./-]*/)?(?:brain(?:\.py)?|unimatrix)[ \t]*(?:<[^|;&\n]*)?(?=$|[|;&\n])")
 _S_SELF_GRANT_RE = _lazy_re(r"\bswarm\s+(?:approve|reject|resume|recover|deploy|run|dispatch|stop|cancel|extend|set-limits)\b|\bbudget-grants\b|\bborg-settings\b|\bunimatrix\b[^|;&\n]*\b(?:internet|claude)\b[^|;&\n]*(?:\bon\b|--s)|\bdrones?\s+approve\b"
                               r"|/drones\s+(?:approve|reject|resume|stop|cancel|retry)\b|\bswarm\s+\$"
                               # a mission verb the shell builds at run time: substitution, glob, brace, xargs
-                              r"|\bbrain\b[^|;&\n]*\bswarm\s+[^\s|;&]*[`$*?\[{]|\bxargs\b[^|;&\n]*\bswarm\b", re.I)
+                              r"|\bbrain\b[^|;&\n]*\bswarm\s+[^\s|;&]*[`$*?\[{]|\bxargs\b[^|;&\n]*\bswarm\b"
+                              # brain/unimatrix whose subcommand is built at run time or comes from xargs
+                              + _S_SG_HEAD_FORMS, re.I)
 _S_QUOTES_RE = _lazy_re(r"[\"'\\]")
 
 
 _S_SELF_GRANT_SIMPLE = _lazy_re(r"\bswarm\s+(?:approve|reject|resume|recover|deploy|run|dispatch|stop|cancel|extend"
                                 r"|set-limits)\b|\bbudget-grants\b|\bborg-settings\b|\bdrones?\s+approve\b"
-                                r"|/drones\s+(?:approve|reject|resume|stop|cancel|retry)\b|\bswarm\s+\$", re.I | re.A)
+                                r"|/drones\s+(?:approve|reject|resume|stop|cancel|retry)\b|\bswarm\s+\$" + _S_SG_HEAD_FORMS,
+                                re.I | re.A)
 _S_SG_UNIMATRIX = _lazy_re(r"\bunimatrix\b", re.I | re.A)
 _S_SG_NET = _lazy_re(r"\b(?:internet|claude)\b", re.I | re.A)
 _S_SG_ON = _lazy_re(r"\bon\b|--s", re.I | re.A)
 _S_SG_BRAIN = _lazy_re(r"\bbrain\b", re.I | re.A)
-_S_SG_SWARM_DYN = _lazy_re(r"\bswarm\s+[^\s|;&]*[`$*?\[{]", re.I | re.A)
+_S_SG_SWARM_WORD = _lazy_re(r"\bswarm", re.I | re.A)
+_S_SG_SWARM_DYN_AT = _lazy_re(r"swarm\s+[^\s|;&]*[`$*?\[{]", re.I | re.A)
 _S_SG_XARGS = _lazy_re(r"\bxargs\b", re.I | re.A)
 _S_SG_SWARM = _lazy_re(r"\bswarm\b", re.I | re.A)
 
@@ -4762,11 +4767,13 @@ def _s_self_grant_once(text):
         if x is not None and _S_SG_SWARM.search(x):
             return True
         # brain ... swarm VERB: the verb after swarm may follow a newline.
+        # Each `swarm` of this segment is tried in place (match, not search),
+        # so no search runs on into the rest of the text: linear overall.
         b = _S_SG_BRAIN.search(seg)
         if b:
-            m = _S_SG_SWARM_DYN.search(text, start + b.end())
-            if m and m.start() < end:
-                return True
+            for m in _S_SG_SWARM_WORD.finditer(seg, b.end()):
+                if _S_SG_SWARM_DYN_AT.match(text, start + m.start()):
+                    return True
         start = end + 1
     return False
 
@@ -4775,6 +4782,63 @@ def _s_self_grant(text):
     """Mission control in a command, also when quoting hides the verb
     (`brain swarm "recover"`, `re''cover`). Mirrors router.ts selfGrant."""
     return _s_self_grant_once(text) or _s_self_grant_once(_S_QUOTES_RE.sub("", text))
+
+
+_S_GIT_MESSAGE_SUBS = frozenset({"commit", "tag", "notes", "stash", "merge"})
+_S_GH_TEXT_OPTS = frozenset({"-t", "--title", "-b", "--body", "-n", "--notes", "-d", "--description"})
+
+
+def _s_without_messages(s):
+    """The command with the words that are only text for a person (git
+    commit/tag/notes/stash/merge -m MSG; gh --title/--body/--notes TEXT)
+    taken out, for the self-grant check. Mirrors router.ts withoutMessages."""
+    ops = []
+    segs = sentinel_split_segments(s, ops)
+    changed = False
+    out = []
+    for seg in segs:
+        if "$" in seg or "`" in seg or not ("git" in seg or "gh" in seg):
+            out.append(seg)
+            continue
+        tokens = _s_tokenize(seg.strip())
+        i = 0
+        while i < len(tokens) and _S_ENV_ASSIGN.match(tokens[i]):
+            i += 1
+        exe = _s_exe_base(tokens[i] if i < len(tokens) else "")
+        args = tokens[i + 1:]
+        drop = set()
+        if exe == "git":
+            sub_idx = (_s_operand_indices(args, _S_GIT_VALUE_OPTS) or [-1])[0]
+            if sub_idx >= 0 and args[sub_idx] in _S_GIT_MESSAGE_SUBS:
+                j = sub_idx + 1
+                while j < len(args):
+                    a = args[j]
+                    if a == "--":
+                        break
+                    if a == "--message" or re.match(r"^-[a-zA-Z]*m\Z", a):
+                        drop.add(j + 1)
+                        j += 1
+                    elif a.startswith("--message=") or re.match(r"^-m.", a, re.S):
+                        drop.add(j)
+                    j += 1
+        elif exe == "gh":
+            j = 0
+            while j < len(args):
+                a = args[j]
+                if a == "--":
+                    break
+                if a in _S_GH_TEXT_OPTS:
+                    drop.add(j + 1)
+                    j += 1
+                elif re.match(r"^--(?:title|body|notes|description)=", a):
+                    drop.add(j)
+                j += 1
+        if not drop:
+            out.append(seg)
+            continue
+        changed = True
+        out.append(" ".join(tokens[:i + 1] + [a for k, a in enumerate(args) if k not in drop]))
+    return "".join(ops[k] + x for k, x in enumerate(out)) if changed else s
 
 
 def _s_push(reasons, label):
@@ -4926,7 +4990,7 @@ def _s_safe_read_git(argv: list) -> bool:
         return False
     sub = argv[i]
     rest = argv[i + 1:]
-    if _s_dangerous_git_flag(rest):
+    if _s_dangerous_git_flag(rest) or _s_git_command_values(sub, rest):
         return False
     if sub in _S_SAFE_GIT_READ_SUBCMDS:
         return True
@@ -5314,7 +5378,14 @@ _S_PKG_VALUE_OPTS = frozenset({"--prefix", "-C", "--dir", "--cwd", "--workspace"
                                "-H", "--host", "--log-level", "--tlscacert", "--tlscert", "--tlskey", "--url",
                                "--connection", "--root", "--runroot", "--storage-driver", "--directory", "--project",
                                "--manifest-path", "-Z", "--otp", "-f", "--file", "-s", "--settings", "-pl",
-                               "--projects", "-b", "--build-file", "-p", "--project-dir"})
+                               "--projects", "-b", "--build-file", "-p", "--project-dir",
+                               # docker -l LEVEL; podman's global options that take a value.
+                               "-l", "--cgroup-manager", "--conmon", "--events-backend", "--hooks-dir", "--identity",
+                               "--imagestore", "--module", "--network-cmd-path", "--network-config-dir", "--out",
+                               "--runtime", "--runtime-flag", "--ssh", "--storage-opt", "--tmpdir", "--volumepath",
+                               "--db-backend", "--cdi-spec-dir"})
+# gh options before a command word that take a separate value.
+_S_GH_VALUE_OPTS = frozenset({"-R", "--repo", "--hostname"})
 _S_KUBE_VALUE_OPTS = frozenset({"--context", "--namespace", "-n", "--kubeconfig", "--cluster", "--user", "-s", "--server",
                                 "--token", "--as", "--as-group", "--request-timeout", "--certificate-authority",
                                 "--client-certificate", "--client-key", "--cache-dir", "-v", "--kube-context",
@@ -5324,10 +5395,81 @@ _S_SSH_VALUE_FLAGS = "bceilmopBDEFIJLOQRSwW"
 _S_SSH_LOCAL_COMMAND = _lazy_re(r"^\s*(?:proxycommand|localcommand|knownhostscommand|remotecommand|permitlocalcommand)",
                                 re.I)
 _S_RM_LONG_DANGEROUS = _lazy_re(r"^--(?:r|re|rec|recu|recur|recurs|recursi|recursiv|recursive|no-preserve-root)$")
-_S_GIT_EXEC_CONFIG = _lazy_re(r"^(?:alias\.|core\.(?:hookspath|fsmonitor|sshcommand|pager|editor|askpass|gitproxy|worktree)"
+_S_GIT_EXEC_CONFIG = _lazy_re(r"^(?:alias\.|core\.(?:hookspath|fsmonitor|sshcommand|pager|editor|askpass|gitproxy|worktree"
+                                r"|alternaterefscommand)"
                                 r"|include\.|includeif\.|url\.|uploadpack\.|receivepack\.|protocol\.|credential\."
-                                r"|sequence\.editor|gpg\.program|filter\.|diff\.[^.=]+\.(?:textconv|command)"
-                                r"|merge\.[^.=]+\.driver|[^=]*\.(?:helper|command|cmd)(?:=|$))", re.I)
+                                r"|sequence\.editor|gpg\.(?:[^.=]+\.)?(?:program|defaultkeycommand)|filter\."
+                                r"|diff\.(?:external|[^.=]+\.(?:textconv|command))"
+                                r"|merge\.[^.=]+\.driver|pager\.|remote\.[^=]*\.(?:uploadpack|receivepack)|sendemail\.[^=]*cmd"
+                                r"|interactive\.difffilter|web\.browser|imap\.tunnel|init\.templatedir|instaweb\.(?:httpd|browser)"
+                                r"|submodule\.[^=]*\.update|(?:diff|merge)tool\.[^.=]+\.path|(?:browser|man)\.[^.=]+\.path"
+                                r"|[^=]*\.(?:helper|command|cmd)(?:=|$))", re.I | re.A)
+# Options whose value git runs as a command, by subcommand (router.ts
+# GIT_CMD_OPTS): long/short option -> git appends arguments of its own;
+# stop: short options whose value is the rest of the word; optional: the
+# value is only ever attached.
+_S_GIT_CMD_OPTS = {
+    "grep": ({"open-files-in-pager": True}, {"O": True}, "ABCefm", True),
+    "clone": ({"upload-pack": True}, {"u": True}, "objc", False),
+    "ls-remote": ({"upload-pack": True, "exec": True}, {"u": True}, "o", False),
+    "fetch": ({"upload-pack": True}, {}, "o", False),
+    "pull": ({"upload-pack": True}, {}, "osX", False),
+    "fetch-pack": ({"upload-pack": True, "exec": True}, {}, "", False),
+    "push": ({"receive-pack": True, "exec": True}, {}, "o", False),
+    "send-pack": ({"receive-pack": True, "exec": True}, {}, "", False),
+    "archive": ({"exec": True}, {}, "o", False),
+    "rebase": ({"exec": False}, {"x": False}, "sSXC", False),
+    "difftool": ({"extcmd": True}, {"x": True}, "t", False),
+    "filter-branch": ({"env-filter": False, "tree-filter": False, "index-filter": False, "parent-filter": False,
+                       "msg-filter": False, "commit-filter": False, "tag-name-filter": False}, {}, "", False),
+    "instaweb": ({"httpd": True, "browser": True}, {"d": True, "b": True}, "mp", False),
+}
+
+
+def _s_git_command_values(sub, sub_args):
+    """The commands git runs from its subcommand's options: [(command,
+    appended)], and `git bisect run CMD...`. Mirrors router.ts gitCommandValues."""
+    out = []
+    if sub == "bisect":
+        k = next((n for n, a in enumerate(sub_args) if not a.startswith("-")), -1)
+        if k >= 0 and sub_args[k] == "run" and k + 1 < len(sub_args):
+            out.append((" ".join(sub_args[k + 1:]), False))
+        return out
+    spec = _S_GIT_CMD_OPTS.get(sub)
+    if spec is None:
+        return out
+    long_opts, short_opts, stop, optional = spec
+    j = 0
+    while j < len(sub_args):
+        a = sub_args[j]
+        if a == "--":
+            break
+        if a.startswith("--"):
+            eq = a.find("=")
+            name = a[2:eq] if eq >= 0 else a[2:]
+            opt = next((o for o in long_opts if o.startswith(name)), None) if name else None
+            if opt is not None:
+                if eq >= 0:
+                    out.append((a[eq + 1:], long_opts[opt]))
+                elif not optional and j + 1 < len(sub_args):
+                    j += 1
+                    out.append((sub_args[j], long_opts[opt]))
+            j += 1
+            continue
+        if len(a) >= 2 and a[0] == "-":
+            for k in range(1, len(a)):
+                if a[k] in short_opts:
+                    rest = a[k + 1:]
+                    if rest:
+                        out.append((rest, short_opts[a[k]]))
+                    elif not optional and j + 1 < len(sub_args):
+                        j += 1
+                        out.append((sub_args[j], short_opts[a[k]]))
+                    break
+                if a[k] in stop:
+                    break
+        j += 1
+    return out
 _S_GH_MUTATING_HOSTS = frozenset({"pr", "issue", "release", "repo", "label", "secret", "variable", "workflow", "run",
                                   "gist", "cache", "ruleset", "project", "codespace", "ssh-key", "gpg-key", "extension"})
 _S_GH_MUTATING_VERB = _lazy_re(r"^(?:create|merge|close|comment|edit|upload|review|ready|reopen|delete|lock|unlock"
@@ -5347,6 +5489,9 @@ _S_MAKE_VALUE_OPTS = frozenset({"-C", "-f", "-I", "-j", "-l", "-o", "-W", "--dir
                                 "--include-dir", "--jobs", "--load-average", "--old-file", "--assume-old", "--what-if",
                                 "--new-file", "--assume-new"})
 _S_MAX_TAILS = 16
+_S_VIM_EXES = frozenset({"vi", "vim", "nvim", "ex", "view", "gvim", "rvim", "evim", "vimdiff", "nvi", "vis"})
+_S_MAKE_STDIN = _lazy_re(r"^(?:-|/dev/stdin|/dev/fd/\d+|<\(.*)\Z", re.A | re.S)
+_S_MAKE_STDIN_ATTACHED = _lazy_re(r"^(?:-f|--file=|--makefile=)(?:-|/dev/stdin|/dev/fd/\d+|<\(.*)\Z", re.A | re.S)
 _S_CMD_STRING_RUNNERS = frozenset({"parallel", "tmux", "byobu", "screen"})
 _S_KEYSTROKE_CMDS = frozenset({"send-keys", "send", "send-prefix", "paste-buffer", "pasteb", "stuff"})
 _S_DOCKER_GROUPS = frozenset({"image", "container", "buildx", "manifest", "volume", "system", "network", "plugin",
@@ -5570,6 +5715,7 @@ def _s_classify_tokens(tokens, depth, tail=False):
     privileged = False
     escalates = False
     appended = False
+    wrapped_appended = False
     while True:
         if i >= len(tokens) or not tokens[i]:
             break
@@ -5616,6 +5762,8 @@ def _s_classify_tokens(tokens, depth, tail=False):
         p = _s_peel_wrapper(tokens, i)
         if p is None:
             break
+        if appended:
+            wrapped_appended = True
         nxt, priv, inner, unclassifiable, esc = p
         if priv:
             privileged = True
@@ -5635,6 +5783,9 @@ def _s_classify_tokens(tokens, depth, tail=False):
         push(SENTINEL_LABEL_PRIVILEGED)
     exe = _s_exe_base(tokens[i] if i < len(tokens) else "").lower()
     args = tokens[i + 1:]
+    # `xargs env`, `xargs nohup`: the program itself is an appended word.
+    if not exe and wrapped_appended:
+        push(SENTINEL_LABEL_UNCLASSIFIABLE)
     if not exe:
         return reasons
     if appended and exe in _S_SENSITIVE_EXES:
@@ -5723,6 +5874,16 @@ def _s_classify_tokens(tokens, depth, tail=False):
                 push(SENTINEL_LABEL_UNCLASSIFIABLE)
         if any(_S_GIT_EXEC_ENV.match(a) for a in assigns):
             push(SENTINEL_LABEL_UNCLASSIFIABLE)
+        # A command git runs from an option is judged as a command line of
+        # its own; where git appends arguments to it, as xargs' command is.
+        for cmd, appended in _s_git_command_values(sub, sub_args):
+            if not appended:
+                for r in _s_classify_segments(cmd, depth + 1):
+                    push(r)
+            else:
+                for seg in sentinel_split_segments(cmd):
+                    for r in _s_classify_tokens(["xargs"] + _s_normalize_segment(_s_tokenize(seg.strip())), depth + 1):
+                        push(r)
         if sub == "config" and not any(re.match(r"^(?:--get|--get-all|--get-regexp|--list|-l|--show-origin)$", a)
                                        for a in sub_args) and any(_S_GIT_EXEC_CONFIG.search(a) for a in sub_args):
             push(SENTINEL_LABEL_UNCLASSIFIABLE)
@@ -5780,13 +5941,21 @@ def _s_classify_tokens(tokens, depth, tail=False):
                 push(r)
         return reasons
     if exe == "gh":
-        host = first_non_flag
-        verb = " ".join([a for a in args if not a.startswith("-")][1:])
-        if _S_DYNAMIC_WORD.search(host) or (host != "api" and _S_DYNAMIC_WORD.search(verb.split(" ")[0])):
-            push(SENTINEL_LABEL_UNCLASSIFIABLE)
-        if host in _S_GH_MUTATING_HOSTS and _S_GH_MUTATING_VERB.match(verb):
-            push(SENTINEL_LABEL_PUBLICATION)
-        if host == "api":
+        # The command words read both ways: every non-flag word, and with the
+        # values of options that take one skipped (`gh -R a/b release create`).
+        for idx in (_s_operand_indices(args, frozenset()), _s_operand_indices(args, _S_GH_VALUE_OPTS)):
+            words = [args[k] for k in idx]
+            host = words[0] if words else ""
+            verb = " ".join(words[1:])
+            if _S_DYNAMIC_WORD.search(host) or (host != "api" and _S_DYNAMIC_WORD.search(verb.split(" ")[0])):
+                push(SENTINEL_LABEL_UNCLASSIFIABLE)
+            if host in _S_GH_MUTATING_HOSTS and _S_GH_MUTATING_VERB.match(verb):
+                push(SENTINEL_LABEL_PUBLICATION)
+            # An alias runs whatever it was set to (`gh alias set m 'pr merge'`).
+            if host == "alias" and len(words) > 1 and words[1] in ("set", "import"):
+                push(SENTINEL_LABEL_UNCLASSIFIABLE)
+            if host != "api":
+                continue
             mi = next((j for j, a in enumerate(args) if a in ("-X", "--method")), -1)
             if mi >= 0:
                 method = args[mi + 1] if mi + 1 < len(args) else ""
@@ -5960,6 +6129,30 @@ def _s_classify_tokens(tokens, depth, tail=False):
         if any(not _S_ENV_ASSIGN.match(args[k]) and _S_DYNAMIC_WORD.search(args[k])
                for k in _s_operand_indices(args, _S_MAKE_VALUE_OPTS)):
             push(SENTINEL_LABEL_UNCLASSIFIABLE)
+        # A makefile read from stdin or a substitution: its recipes are not visible.
+        if any((a in ("-f", "--file", "--makefile") and k + 1 < len(args) and _S_MAKE_STDIN.match(args[k + 1]))
+               or _S_MAKE_STDIN_ATTACHED.match(a) for k, a in enumerate(args)):
+            push(SENTINEL_LABEL_UNCLASSIFIABLE)
+        return reasons
+    if exe in _S_VIM_EXES:
+        # Editor commands on the command line (-c/--cmd CMD, +CMD, -S FILE)
+        # may run a shell: unclassifiable, and what follows a ! is judged too.
+        j = 0
+        while j < len(args):
+            a = args[j]
+            cmd = None
+            if a in ("-c", "--cmd", "-S"):
+                j += 1
+                cmd = args[j] if j < len(args) else ""
+            elif a.startswith("+") and not re.match(r"^\+\d*\Z", a, re.A):
+                cmd = a[1:]
+            if cmd is not None:
+                push(SENTINEL_LABEL_UNCLASSIFIABLE)
+                bang = cmd.find("!")
+                if bang >= 0:
+                    for r in _s_classify_segments(cmd[bang + 1:], depth + 1):
+                        push(r)
+            j += 1
         return reasons
     if exe == "rm":
         flaggy = [a for a in args if a.startswith("-")]
@@ -5991,6 +6184,8 @@ def _s_classify_tokens(tokens, depth, tail=False):
         return reasons
     if exe in ("flash", "sudoedit"):
         push(SENTINEL_LABEL_PRIVILEGED)  # sudoedit: a file edited as root
+    if exe == "machinectl" and any(a in ("shell", "login") for a in args):
+        push(SENTINEL_LABEL_PRIVILEGED)  # a shell in a machine, the host's own by default (root@.host)
     if exe == "delete" and args and args[0] in ("branch", "vault", "backup", "repo"):
         push(SENTINEL_LABEL_DELETE)
     if exe.endswith("deploy.sh") or exe == "deploy":
@@ -6080,7 +6275,126 @@ def _s_command_substitutions(raw):
     return [x for x in out if x.strip()]
 
 
-def _s_segment_opacity(tokens, reasons, depth, piped=False):
+# Letters of the short options whose value is inline program code, by
+# interpreter (router.ts CODE_FLAG_LETTERS).
+_S_CODE_FLAG_LETTERS = {"python": "c", "node": "ep", "bun": "ep", "perl": "eE", "ruby": "e", "php": "rBRE", "lua": "e",
+                        "osascript": "e"}
+# Interpreter code that names a way to run a program or delete files which a
+# text classifier cannot follow, or a name looked up at run time (router.ts
+# CODE_RUNS_PROGRAM); string concatenation is joined first. Code obfuscated
+# further (escapes, encodings, arithmetic on names) is not visible to it.
+_S_CODE_RUNS_PROGRAM = _lazy_re(
+    r"(?<![A-Za-z0-9])(?:exec(?!ut)|spawn|[pP]open|subprocess|child_process|ctypes|dlopen|rmtree|remove_tree|unlink"
+    r"|rm[A-Za-z]*Sync|rm_rf?(?![A-Za-z0-9])|remove_dir|remove_entry|removedirs|rimraf|passthru|proc_open|[oO]pen3)"
+    r"|(?<![A-Za-z0-9])(?<!platform\.)system(?![A-Za-z0-9])|(?<![A-Za-z0-9_])eval(?![A-Za-z0-9])|\bos\.execute\b"
+    r"|\bFunction[ \t]*\(|\bDeno\.(?:run|Command|remove)\b|\bBun\.\$|\bdo[ \t]+shell[ \t]+script\b"
+    r"|\brunIn(?:New|This)?Context\b|\bgetattr\b|__import__|\bimportlib\b|__builtins__|__dict__|\bglobals[ \t]*\("
+    r"|\bvars[ \t]*\(|\brequire[ \t]*\([ \t]*[^\"'` \t)]|\bglobalThis\b|\bReflect\.|\bconstructor\b"
+    r"|\b(?:public_)?send[ \t]*\(|\bconst_get\b|\bcall_user_func", re.A)
+# Perl/Ruby/PHP shell-outs: backticks, qx/%x, a piped open.
+_S_SHELL_OUT_SYNTAX = _lazy_re(r"`|(?<![A-Za-z0-9_])(?:qx|%x)[^A-Za-z0-9_ \t\n]|(?<![A-Za-z0-9_])open[ \t]*\(?[^;\n]*\|",
+                               re.A)
+_S_CONCAT = _lazy_re(r"[\"'`][ \t]*\+?[ \t]*[\"'`]")
+
+
+def _s_interpreter_family(exe):
+    return "python" if exe.startswith("python") else exe
+
+
+def _s_interpreter_codes(exe, args):
+    """Inline program code an interpreter is given on its command line.
+    Mirrors router.ts interpreterCodes."""
+    fam = _s_interpreter_family(exe)
+    letters = _S_CODE_FLAG_LETTERS.get(fam, "")
+    out = []
+    j = 0
+    while j < len(args):
+        a = args[j]
+        if a == "<<<":
+            if j + 1 < len(args):
+                j += 1
+                out.append(args[j])
+            j += 1
+            continue
+        if a.startswith("<<<"):
+            out.append(a[3:])
+            j += 1
+            continue
+        if re.match(r"^--(?:eval|print)(?:=|\Z)", a):
+            eq = a.find("=")
+            if eq >= 0:
+                out.append(a[eq + 1:])
+            elif j + 1 < len(args):
+                j += 1
+                out.append(args[j])
+            j += 1
+            continue
+        if fam == "deno" and a == "eval":
+            out.extend(b for b in args[j + 1:] if not b.startswith("-"))
+            break
+        if len(a) >= 2 and a[0] == "-" and a[1] != "-":
+            for k in range(1, len(a)):
+                if a[k] not in letters:
+                    continue
+                rest = a[k + 1:]
+                if rest and any(ch not in letters for ch in rest):
+                    out.append(rest)
+                elif j + 1 < len(args):
+                    j += 1
+                    out.append(args[j])
+                break
+        j += 1
+    return out
+
+
+def _s_heredoc_delimiter(args):
+    for j, a in enumerate(args):
+        if not a.startswith("<<") or a.startswith("<<<"):
+            continue
+        rest = a[2:]
+        strip = rest.startswith("-")
+        if strip:
+            rest = rest[1:]
+        return (rest or (args[j + 1] if j + 1 < len(args) else ""), strip)
+    return None
+
+
+def _s_heredoc_body(s, start_at, delim, strip):
+    """(lines of the here-document whose command ends at start_at, where its
+    delimiter line ends). Mirrors router.ts heredocBody."""
+    nl = s.find("\n", start_at)
+    if nl < 0:
+        return "", len(s)
+    start = nl + 1
+    while True:
+        e = s.find("\n", start)
+        line = s[start:len(s) if e < 0 else e]
+        if (line.lstrip("\t") if strip else line) == delim:
+            return s[nl + 1:start], (len(s) if e < 0 else e)
+        if e < 0:
+            return s[nl + 1:], len(s)
+        start = e + 1
+
+
+def sentinel_code_runs_programs(code, exe):
+    src = _S_CONCAT.sub("", str(code or ""))
+    return bool(_S_CODE_RUNS_PROGRAM.search(src)) or (
+        _s_interpreter_family(exe) in ("perl", "ruby", "php") and bool(_S_SHELL_OUT_SYNTAX.search(src)))
+
+
+def _s_judge_inline_code(code, exe, reasons, depth):
+    for r in sentinel_authorize_eval(code, depth + 1):
+        _s_push(reasons, r)
+    for r in sentinel_inline_code_reasons(code):
+        _s_push(reasons, r)
+    for m in re.finditer(r"""(["'])((?:(?!\1)[^\\]|\\.)*)\1""", code):
+        for r in sentinel_authorize_command(m.group(2), depth + 1):
+            _s_push(reasons, r)
+    if sentinel_code_runs_programs(code, exe):
+        _s_push(reasons, SENTINEL_LABEL_UNCLASSIFIABLE)
+
+
+def _s_segment_opacity(tokens, reasons, depth, piped=False, body_of=None):
     opaque = False
     i = 0
     while i < len(tokens) and _S_ENV_ASSIGN.match(tokens[i]):
@@ -6144,33 +6458,51 @@ def _s_segment_opacity(tokens, reasons, depth, piped=False):
     if exe == "find":
         if "-delete" in args:
             _s_push(reasons, SENTINEL_LABEL_REMOVAL)
-        for j, a in enumerate(args):
-            if a in ("-exec", "-execdir", "-ok", "-okdir"):
+        j = 0
+        while j < len(args):
+            if args[j] in ("-exec", "-execdir", "-ok", "-okdir"):
                 rest = []
-                for k in range(j + 1, len(args)):
-                    if args[k] in (";", "\\;", "+"):
-                        break
+                k = j + 1
+                while k < len(args) and args[k] not in (";", "\\;", "+"):
                     rest.append(args[k])
+                    k += 1
                 if rest and _s_exe_base(rest[0]).lower() in ("rm", "unlink", "rimraf"):
                     _s_push(reasons, SENTINEL_LABEL_REMOVAL)
                 for r in sentinel_authorize_command(" ".join(rest), depth + 1):
                     _s_push(reasons, r)
                 opaque = True
+                # An -exec among those words belongs to that command (judged
+                # in the call above), not to this find: linear, not one call
+                # per -exec. Mirrors router.ts.
+                j = k
+            j += 1
     if exe == "git" and any((a == "-c" and j + 1 < len(args)) or a.startswith("--config-env") or a.startswith("--exec-path")
                             for j, a in enumerate(args)):
         opaque = True
-    if exe in _S_INTERPRETERS or re.match(r"^python3\.\d+$", exe):
-        ci = next((j for j, a in enumerate(args) if a in ("-c", "-e", "--eval", "-p", "--print", "-E")), -1)
-        if ci >= 0:
-            code = args[ci + 1] if ci + 1 < len(args) else ""
-            for r in sentinel_authorize_eval(code, depth + 1):
-                _s_push(reasons, r)
-            for r in sentinel_inline_code_reasons(code):
-                _s_push(reasons, r)
-            for m in re.finditer(r"""(["'])((?:(?!\1)[^\\]|\\.)*)\1""", code):
-                for r in sentinel_authorize_command(m.group(2), depth + 1):
+    if exe in ("git", "hub"):
+        sub_idx = (_s_operand_indices(args, _S_GIT_VALUE_OPTS) or [-1])[0]
+        if sub_idx >= 0:
+            for cmd, _appended in _s_git_command_values(args[sub_idx], args[sub_idx + 1:]):
+                for r in sentinel_authorize_command(cmd, depth + 1):
                     _s_push(reasons, r)
+    if exe in _S_INTERPRETERS or re.match(r"^python3\.\d+$", exe):
+        # Inline code: -c/-e/-r..., a here-string, or a here-document (its
+        # lines are the program: `python3 - <<'X'`, `node <<EOF`).
+        codes = _s_interpreter_codes(exe, args)
+        hd = _s_heredoc_delimiter(args)
+        body = body_of(*hd) if hd and body_of else None
+        if body is not None:
+            codes.append(body)
+        for code in codes:
+            _s_judge_inline_code(code, exe, reasons, depth)
             opaque = True
+    # A shell's here-string is a command line (`bash <<< 'git push'`).
+    if exe in _S_SHELLS:
+        for j, a in enumerate(args):
+            code = (args[j + 1] if j + 1 < len(args) else None) if a == "<<<" else (a[3:] if a.startswith("<<<") else None)
+            if code is not None:
+                for r in sentinel_authorize_command(code, depth + 1):
+                    _s_push(reasons, r)
     if exe in _S_SHELLS and not any(_S_SHELL_C_FLAG.match(a) for a in args) and any(not a.startswith("-") for a in args):
         opaque = True
     if exe in _S_SAFE_READ_ONLY_CMDS and _s_dangerous_ro_flag(exe, args):
@@ -6203,15 +6535,41 @@ def sentinel_inline_code_reasons(code):
     return out
 
 
+# Longest command (UTF-8 bytes) the classifier reads. A longer one is
+# unclassifiable outright: its verdict is never empty, the linear self-grant
+# check still runs on it (so length cannot hide mission control) and nothing
+# else does, so no input blocks the caller for long. Mirrors router.ts.
+SENTINEL_MAX_CLASSIFIED_BYTES = 64 * 1024
+
+
+def _s_over_cap(s):
+    if len(s) > SENTINEL_MAX_CLASSIFIED_BYTES:  # UTF-8 bytes >= code points
+        return True
+    if len(s) * 4 <= SENTINEL_MAX_CLASSIFIED_BYTES:  # <= 4 bytes a code point
+        return False
+    # router.ts measures UTF-8 of UTF-16 units: a lone surrogate is 3 bytes
+    # (U+FFFD) there and here, a pair (one code point) is 4 in both.
+    return len(s.encode("utf-8", "surrogatepass")) > SENTINEL_MAX_CLASSIFIED_BYTES
+
+
+def _s_over_cap_verdict(s):
+    reasons = [SENTINEL_LABEL_UNCLASSIFIABLE]
+    if _s_self_grant(s):
+        reasons.append(SENTINEL_SELF_GRANT)
+    return reasons
+
+
 def sentinel_authorize_command(raw, depth=0):
     """AUTHORITATIVE verdict (list of reasons; empty = allowed) for a shell
     command at the tool-execution boundary. Mirrors router.ts authorizeCommand."""
     s = str(raw or "")
+    if _s_over_cap(s):
+        return _s_over_cap_verdict(s)
     simple = sentinel_parse_simple(s)
     if simple and _s_safe_read_only(simple):
         return []
     reasons = list(sentinel_classify_command(s))
-    if _s_self_grant(s):
+    if _s_self_grant(_s_without_messages(s)):
         _s_push(reasons, SENTINEL_SELF_GRANT)
     # Judged both as written and as the shell joins its continuation lines.
     joined = sentinel_join_continuations(s)
@@ -6241,9 +6599,25 @@ def sentinel_authorize_command(raw, depth=0):
     ops = []
     segments = sentinel_split_segments(s, ops)
     git_env = False
+    # Where each segment ends in s, and how far here-documents already read
+    # reach: a segment inside one is data, not the start of another.
+    pos = 0
+    consumed = [0]
     for k, seg in enumerate(segments):
+        pos += len(ops[k])
+        start = pos
+        pos += len(seg)
+        end = pos
+
+        def body_of(delim, strip, start=start, end=end):
+            if start < consumed[0]:
+                return None
+            text, stop = _s_heredoc_body(s, end, delim, strip)
+            consumed[0] = stop
+            return text
+
         toks = _s_normalize_segment(_s_tokenize(seg.strip()))
-        if _s_segment_opacity(toks, reasons, depth, ops[k] == "|"):
+        if _s_segment_opacity(toks, reasons, depth, ops[k] == "|", body_of):
             opaque = True
         # export GIT_SSH_COMMAND=... / GIT_CONFIG_COUNT=1; git fetch: config set
         # in one command for the git of another.
@@ -6269,6 +6643,8 @@ _S_NONLITERAL_EXEC = [
 def sentinel_authorize_eval(code, depth=0):
     """AUTHORITATIVE verdict for eval-style code. Mirrors router.ts authorizeEval."""
     src = str(code or "")
+    if _s_over_cap(src):
+        return _s_over_cap_verdict(src)
     reasons = list(sentinel_classify_eval(src))
     if _s_self_grant(src):
         _s_push(reasons, SENTINEL_SELF_GRANT)
