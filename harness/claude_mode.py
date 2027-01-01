@@ -584,6 +584,9 @@ def register_claude_tools(registry: Any, hub: Any, session_id: Optional[str], ca
 
     def claude_plan(task: str, deploy: bool = True):
         st = hub.settings()
+        held = deploy and brain.queen_hold(hub.store, str(hub.workspace))[0]
+        if held:  # before Claude is asked for a plan that could not start
+            return {"error": held}
         prompt = _PLANNER.format(concurrency=st["maxConcurrency"], waves=min(st["maxWaves"], 6), starts=st["maxDispatches"],
                                  brief=brain._BRIEF_MAX, task=str(task or "").strip())
         try:

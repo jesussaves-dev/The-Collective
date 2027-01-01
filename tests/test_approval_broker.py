@@ -58,7 +58,9 @@ def broker_env(tmp_path, monkeypatch):
 
 
 def issue(env, action="approve", swarm="m1", task="t1", digest="sha256:abc", passphrase=PASSPHRASE,
-          code="abcdef", nonce="abcdef0123456789abcdef01", extra_env=None):
+          code=None, nonce="abcdef0123456789abcdef01", extra_env=None):
+    if code is None:
+        code = nonce[:6]
     payload = {"action": action, "swarm": swarm, "task": task, "digest": digest,
                "ledger": str(env["ledger"])}
     run_env = dict(os.environ)

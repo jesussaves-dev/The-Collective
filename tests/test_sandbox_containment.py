@@ -159,7 +159,7 @@ def test_scratch_cleanup_cannot_reach_the_workspace_through_a_mount_over_tmp(box
     assert (box["work"] / "src" / "a.py").read_text() == "uncommitted work\n", out
 
 
-def test_a_host_mount_that_cannot_be_made_read_only_refuses_the_command(tmp_path, box):
+def test_a_host_mount_that_cannot_be_made_read_only_refuses_the_command(tmp_path, box, monkeypatch):
     """C-3 fail-closed branch, behaviorally: the generated outer script
     remounts every inherited mount read-only; when that remount fails for
     a mount that exists, the script must exit 125 and the inner command
@@ -178,6 +178,9 @@ def test_a_host_mount_that_cannot_be_made_read_only_refuses_the_command(tmp_path
         "case \" $* \" in *\" remount,bind,ro \"*) exit 1;; esac\n"
         "exit 0\n")
     mount_stub.chmod(0o755)
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    monkeypatch.setattr(S, "_staging_dir", lambda workspace: stage)
     argv = S.unshare_argv(f"touch {marker}", box["work"], [])
     script = argv[-1]
     env = dict(os.environ)

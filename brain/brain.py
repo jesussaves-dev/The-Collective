@@ -10402,30 +10402,9 @@ def queen_deploy(store, goal, cwd=None, plan=None, new=False, budget=None, concu
             return 2, {"ok": False, "reason": "max_tokens must be a positive integer"}
     with _SwarmLock(store):
         if origin == "queen" or single:
-            # The Queen (a model) may start new work, but never displace a
-            # mission a human stopped or that halted on its limits: resuming
-            # or clearing that is the operator's call.
-            replaces = None
-            for p in store.glob("*.json") if store.is_dir() else []:
-                try:
-                    old = json.loads(p.read_text())
-                except (OSError, ValueError):
-                    continue
-                if isinstance(old, dict) and old.get("cwd") == cwd and (old.get("halted") or old.get("stopRequested")) \
-                        and (old.get("active") or old.get("halted")) \
-                        and (old.get("origin") != "queen-drone" or old.get("stopRequested")):
-                    if not _queen_may_replace(old):
-                        return 2, {"ok": False, "reason": f"mission {old.get('id')} in this workspace is stopped or halted; "
-                                                          "an operator must resume or clear it before a new one"}
-                    # Not only live ones: what a lost drone ran into is unknown.
-                    if any(t.get("status") == "running" for _w, t in _all_tasks(old)):
-                        return 2, {"ok": False, "reason": f"the drones of mission {old.get('id')} have not ended yet; "
-                                                          "deploy again in a few seconds"}
-                    if old.get("origin") != "queen-drone":
-                        if single:
-                            return 2, {"ok": False, "reason": f"you stopped mission {old.get('id')}; deploy the one that "
-                                                              "replaces it first"}
-                        replaces = old.get("id")
+            why, replaces = queen_hold(store, cwd, single)
+            if why:
+                return 2, {"ok": False, "reason": why}
         if not new:
             store.mkdir(parents=True, exist_ok=True)
             for p in store.glob("*.json"):
@@ -10845,7 +10824,7 @@ def queen_resume(store, sid, reset_failures=False, ticket=None):
                            "reason": "tasks have failed; resume with reset_failures to run them again"}
             if reset_failures:
                 sw["failures"] = 0
-            for k in ("haltKind", "haltedAt", "verification", "checkpoint", "stoppedBy"):
+            for k in ("haltKind", "haltedAt", "verification", "checkpoint", "stoppedBy", "routingReleased"):
                 sw.pop(k, None)
             sw.pop("stopRequested", None)
             sw["active"] = True
