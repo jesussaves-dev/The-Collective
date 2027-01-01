@@ -161,8 +161,10 @@ review, and `blocked`. Run states: `active`, `paused`, `awaiting-human`, `accept
 
 OMP and the standalone harness use the same command, `brain dev`, and the same store (`<swarm store>/dev/`).
 `main(argv, host) -> exit code`; `host` is supplied by `brain.py` and has `store_dir`, `registry_path`, `is_drone`,
-`run_command(argv, cwd, timeout) -> (exit, bytes)` (authorized and sandboxed) and `authorize(decision, run_id, digest)
--> identity` (the human gate). Every command takes `--json`. Exit codes: 0 done, 1 refused or failed, 2 usage.
+`preflight(argvs)` (raises when a check is not authorized or there is no sandbox; called before a contract is created
+and before anything is verified, so a broken environment never counts as a failed check), `run_command(argv, cwd,
+timeout) -> (exit, bytes)` (authorized and sandboxed, also with `BORG_SANDBOX=off`) and `authorize(decision, run_id,
+digest) -> identity` (the human gate: a terminal, plus the approval broker where required). Every command takes `--json`. Exit codes: 0 done, 1 refused or failed, 2 usage.
 
 | Command | Does |
 |---|---|

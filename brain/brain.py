@@ -11485,6 +11485,84 @@ def _swarm_command(a):
     return 0
 
 
+class _DevHost:
+    """What devmode gets from the Collective: where its records live, checks
+    that are authorized and sandboxed like a drone's commands, and the human
+    gate. devmode itself imports nothing from here."""
+
+    def __init__(self, error):
+        self._error = error
+        self.store_dir = swarm_store_dir()
+        self.registry_path = self.store_dir.parent / "dev-models.json"
+        self.is_drone = os.environ.get("BORG_DRONE") == "1"
+        self._sandbox = str(ROOT / "bin" / "borg-sandbox")
+        # BORG_SANDBOX=off is the operator's opt-out for drones; checks run
+        # code a model has just written and have none.
+        self._env = {k: v for k, v in os.environ.items() if k != "BORG_SANDBOX"}
+
+    def preflight(self, argvs):
+        for argv in argvs:
+            reasons = sentinel_authorize_command(shlex.join(argv))
+            if reasons:
+                raise self._error("authorization", f"check {shlex.join(argv)[:200]!r} is not allowed: {'; '.join(reasons)}")
+        try:
+            probe = subprocess.run([self._sandbox, "--probe"], env=self._env, stdin=subprocess.DEVNULL,
+                                   capture_output=True, timeout=30)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise self._error("sandbox", f"the sandbox cannot be run: {exc}") from exc
+        if probe.returncode:
+            raise self._error("sandbox", "checks need the sandbox (bubblewrap or unprivileged user namespaces); none works here")
+
+    def run_command(self, argv, cwd, timeout):
+        self.preflight([argv])
+        cap = 16 * 1024 * 1024
+        proc = subprocess.Popen([self._sandbox, "--workspace", str(cwd), "--timeout", str(timeout), "-c", shlex.join(argv)],
+                                cwd=str(cwd), env=self._env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, start_new_session=True)
+        late = threading.Timer(timeout + 15, lambda: os.killpg(proc.pid, signal.SIGKILL))
+        late.start()
+        try:
+            output = proc.stdout.read(cap + 1)
+            if len(output) > cap:
+                raise self._error("check", "the check printed more than 16 MiB")
+            return proc.wait(), output
+        finally:
+            late.cancel()
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.stdout.close()
+            proc.wait()
+
+    def authorize(self, decision, run_id, digest):
+        """A person at a terminal, and the approval broker where it is required."""
+        if self.is_drone or not (sys.stdin.isatty() and sys.stdout.isatty()):
+            raise self._error("authorization", "a decision is a human act: run `brain dev decide` in an interactive terminal")
+        print(f"Decision: {decision}\nRun:      {run_id}\nDigest:   {digest}", file=sys.stderr)
+        try:
+            typed = input(f"Type the run id to {decision}: ").strip()
+        except EOFError:
+            typed = ""
+        if typed != run_id:
+            raise self._error("authorization", "confirmation did not match")
+        store, task = self.store_dir, f"dev:{decision}"
+        ticket, problem = _cli_approval_ticket("approve", run_id, task, digest, store)
+        if not problem and (ticket is not None or _approval_broker_required(store)):
+            ok, why = verify_approval_ticket(ticket, "approve", run_id, task, digest, store, spend_at_broker=True)
+            problem = "" if ok else why
+        if problem:
+            raise self._error("authorization", problem)
+        return {"uid": os.getuid(), "via": "broker" if ticket is not None else "terminal"}
+
+
+def _dev_command(argv):
+    if str(ROOT) not in sys.path:
+        sys.path.append(str(ROOT))
+    from devmode import DevError, cli
+    return cli.main(argv, _DevHost(DevError))
+
+
 def _receipt_args(p):
     p.add_argument("--evidence", action="append", metavar='PATH:LINE "WORDS"',
                    help="exact words from a source file; refused when they are not there (repeatable)")
@@ -11548,6 +11626,9 @@ def main(argv=None):
     p.add_argument("--budget", type=int, default=400, help="estimated tokens (text only)")
     p.add_argument("--json", action="store_true", help="Graphify node-link JSON, not budget packed")
     p.add_argument("--validate", action="store_true", help="check JSON with installed Graphify")
+    # No option prefix: every argument, --help included, is for devmode's own parser.
+    dev = sub.add_parser("dev", add_help=False, prefix_chars="\0", help="development mode: contract, attempts, checks, review, human decision (docs/DEVMODE.md)")
+    dev.add_argument("dev_args", nargs="*")
     um = sub.add_parser("unimatrix", help="explore project knowledge relationships, dependencies, paths, and gaps")
     um_sub = um.add_subparsers(dest="um_cmd", required=True)
     p = um_sub.add_parser("status", help="graph enrollment, freshness, and private HTML export status")
@@ -11878,6 +11959,7 @@ def main(argv=None):
                       objective=a.objective, held=a.held, as_json=a.json)
     if a.cmd == "feedback": return feedback(a.kind, a.note, a.project)
     if a.cmd == "metrics": metrics_report(a.days, a.json); return 0
+    if a.cmd == "dev": return _dev_command(a.dev_args)
     if a.cmd == "doctor":
         ensure_index(); db = connect()
         stats = {
