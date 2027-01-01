@@ -1282,7 +1282,13 @@ class RunStore:
             fields = {"type": "human_decision", "decision": decision, "digest": bound,
                       "identity": identity}
         with self._locked(run_id) as locked:
+            if decision == "resume" and _blocked(locked.state) != _blocked(snapshot):
+                _fail("stale", "another task was blocked meanwhile; look at the run and decide again")
             return locked.commit(fields)
+
+
+def _blocked(state):
+    return {tid for tid, task in state["tasks"].items() if task["status"] == "blocked"}
 
 
 def _attempt_id(value):

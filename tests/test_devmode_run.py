@@ -805,6 +805,12 @@ def test_a_review_under_way_still_counts_when_the_run_pauses(tmp_path):
             review = store.start_attempt(run_id, tid, "reviewer", decision("p/rev", "fam-r"), 500)
     state = store.record_checks(run_id, "t2", digests["t2"], check_results(False))
     assert state["status"] == "paused"
-    state = store.record_review(run_id, review["id"], digests["t1"], "fail", ["broken"], usage())
+
+    def late(_action, _run, _digest):
+        store.record_review(run_id, review["id"], digests["t1"], "fail", ["broken"], usage())
+        return "alice"
+    with pytest.raises(DevError, match="blocked meanwhile"):  # the person saw only t2
+        store.decide(run_id, "resume", None, late)
+    state = store.load(run_id)
     assert state["status"] == "paused" and state["tasks"]["t1"]["status"] == "blocked"
     assert state["tasks"]["t1"]["review"]["verdict"] == "fail"
