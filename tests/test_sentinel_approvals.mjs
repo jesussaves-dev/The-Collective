@@ -21,6 +21,29 @@ const spawnFactory = (t, ctx) => {
 };
 const contained = c => `${SANDBOX_BIN} -c '${c}'`;
 
+test('broker mode directs approval and recovery to the ticketed CLI', async () => {
+  const t = setupEnv();
+  const previous = process.env.BORG_REQUIRE_APPROVAL_BROKER;
+  try {
+    process.env.BORG_REQUIRE_APPROVAL_BROKER = '1';
+    const ctx = t.makeCtx();
+    await t.emit('session_start', {}, ctx);
+    await t.commands.drones.handler('deploy --concurrency 4 "approval policy"', ctx);
+    await t.commands.drones.handler('wave add task "npm publish" --files package.json', ctx);
+    await t.commands.drones.handler('status', ctx);
+    await t.commands.drones.handler('approve w1-t3', ctx);
+    assert.match(t.notices.at(-1).msg, /broker-issued ticket.*brain swarm approve/);
+    const task = disk(t).waves[0].tasks.find(x => x.id === 'w1-t3');
+    assert.ok(task.requiresApproval && !task.approved);
+    await t.commands.drones.handler('recover', ctx);
+    assert.match(t.notices.at(-1).msg, /broker-issued ticket.*brain swarm resume/);
+  } finally {
+    if (previous === undefined) delete process.env.BORG_REQUIRE_APPROVAL_BROKER;
+    else process.env.BORG_REQUIRE_APPROVAL_BROKER = previous;
+    t.cleanup();
+  }
+});
+
 test('B-4 a drone working on task A cannot spend the approval a human gave task B', { skip: !SANDBOX_AVAILABLE }, async () => {
   const t = setupEnv();
   try {

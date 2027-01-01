@@ -366,10 +366,25 @@ def test_concurrent_broker_consume_is_atomic(broker_env):
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                               env=dict(os.environ))
              for _ in range(8)]
-    results = []
-    for proc in procs:
-        out, err = proc.communicate(json.dumps(payload) + "\n", timeout=60)
-        results.append(proc.returncode)
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    start = Barrier(len(procs))
+    request = json.dumps(payload) + "\n"
+
+    def consume(proc):
+        start.wait(timeout=10)
+        proc.communicate(request, timeout=30)
+        return proc.returncode
+
+    try:
+        with ThreadPoolExecutor(max_workers=len(procs)) as pool:
+            results = list(pool.map(consume, procs))
+    finally:
+        for proc in procs:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
     assert results.count(0) == 1, results
     assert results.count(3) == 7, results
 

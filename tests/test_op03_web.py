@@ -170,6 +170,20 @@ def test_mission_gated_task_then_human_approval(web):
     _request(web["base"], f"/api/missions/{sid}/stop", token=t, method="POST", body={})
 
 
+def test_broker_required_web_token_is_not_an_approval(web, monkeypatch):
+    monkeypatch.setenv("BORG_REQUIRE_APPROVAL_BROKER", "1")
+    sid = _deploy(web, "approval policy", [
+        {"name": "build", "tasks": [{"id": "b1", "role": "builder", "title": "npm publish the release"}]}])
+    path = f"/api/missions/{sid}"
+    for action in ("tasks/b1/approve", "resume"):
+        status, body = _request(web["base"], f"{path}/{action}", token=web["token"],
+                                method="POST", body={})
+        assert status == 409 and "broker ticket" in body, body
+    status, body = _request(web["base"], path, token=web["token"])
+    task = json.loads(body)["waves"][0]["tasks"][0]
+    assert status == 200 and task["requiresApproval"] and not task["approved"]
+
+
 def test_mission_watch_long_poll_sees_other_interfaces(web):
     t = web["token"]
     status, body = _request(web["base"], "/api/missions/watch?seq=0&stamp=0", token=t)
