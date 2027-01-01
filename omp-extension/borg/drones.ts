@@ -2562,8 +2562,11 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     const opens = typeof input.input === "string" ? input.input.split("\n").filter(l => /^(@@:open|\*\*\* |\[)/.test(l)) : [];
     if (classifyDroneTool(toolName.toLowerCase(), input) === "write") {
       const named = [...dronePathArgs(input), ...opens];
-      if (named.some(p => /budget-grants\.jsonl|borg-settings\.json/i.test(p)) || named.some(p => inMissionStore(p, ctx))) {
-        return { block: true, reason: "Budgets, mission settings and the mission store are a human act: `brain swarm extend`, `brain swarm set-limits`, /drones (stop, resume, approve...) or an editor of your own." };
+      if (named.some(p => /budget-grants\.jsonl|borg-settings\.json/i.test(p))) {
+        return { block: true, reason: "Budgets and mission settings are a human act: `brain swarm extend`, `brain swarm set-limits` or an editor of your own." };
+      }
+      if (named.some(p => inMissionStore(p, ctx))) {
+        return { block: true, reason: "The mission store is the operator's: stopping, resuming, approving or clearing a mission is a human act (/drones, or `brain swarm` in a terminal of their own)." };
       }
     }
     if (!sw || !engaged(sw)) {
