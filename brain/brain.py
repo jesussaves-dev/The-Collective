@@ -4731,10 +4731,50 @@ _S_SELF_GRANT_RE = _lazy_re(r"\bswarm\s+(?:approve|reject|resume|recover|deploy|
 _S_QUOTES_RE = _lazy_re(r"[\"'\\]")
 
 
+_S_SELF_GRANT_SIMPLE = _lazy_re(r"\bswarm\s+(?:approve|reject|resume|recover|deploy|run|dispatch|stop|cancel|extend"
+                                r"|set-limits)\b|\bbudget-grants\b|\bborg-settings\b|\bdrones?\s+approve\b"
+                                r"|/drones\s+(?:approve|reject|resume|stop|cancel|retry)\b|\bswarm\s+\$", re.I | re.A)
+_S_SG_UNIMATRIX = _lazy_re(r"\bunimatrix\b", re.I | re.A)
+_S_SG_NET = _lazy_re(r"\b(?:internet|claude)\b", re.I | re.A)
+_S_SG_ON = _lazy_re(r"\bon\b|--s", re.I | re.A)
+_S_SG_BRAIN = _lazy_re(r"\bbrain\b", re.I | re.A)
+_S_SG_SWARM_DYN = _lazy_re(r"\bswarm\s+[^\s|;&]*[`$*?\[{]", re.I | re.A)
+_S_SG_XARGS = _lazy_re(r"\bxargs\b", re.I | re.A)
+_S_SG_SWARM = _lazy_re(r"\bswarm\b", re.I | re.A)
+
+
+def _s_rest_after(text, rx):
+    m = rx.search(text) if text is not None else None
+    return text[m.end():] if m else None
+
+
+def _s_self_grant_once(text):
+    """_S_SELF_GRANT_RE in linear time (mirrors router.ts selfGrantOnce)."""
+    if _S_SELF_GRANT_SIMPLE.search(text):
+        return True
+    start = 0
+    for seg in re.split(r"[|;&\n]", text):
+        end = start + len(seg)
+        v = _s_rest_after(_s_rest_after(seg, _S_SG_UNIMATRIX), _S_SG_NET)
+        if v is not None and _S_SG_ON.search(v):
+            return True
+        x = _s_rest_after(seg, _S_SG_XARGS)
+        if x is not None and _S_SG_SWARM.search(x):
+            return True
+        # brain ... swarm VERB: the verb after swarm may follow a newline.
+        b = _S_SG_BRAIN.search(seg)
+        if b:
+            m = _S_SG_SWARM_DYN.search(text, start + b.end())
+            if m and m.start() < end:
+                return True
+        start = end + 1
+    return False
+
+
 def _s_self_grant(text):
     """Mission control in a command, also when quoting hides the verb
     (`brain swarm "recover"`, `re''cover`). Mirrors router.ts selfGrant."""
-    return bool(_S_SELF_GRANT_RE.search(text) or _S_SELF_GRANT_RE.search(_S_QUOTES_RE.sub("", text)))
+    return _s_self_grant_once(text) or _s_self_grant_once(_S_QUOTES_RE.sub("", text))
 
 
 def _s_push(reasons, label):
@@ -5245,7 +5285,10 @@ _S_GH_MUTATING_VERB = _lazy_re(r"^(?:create|merge|close|comment|edit|upload|revi
                                  r"|disable|rerun|cancel|add|install|upgrade|clone-template|deploy-key)")
 
 
-def _s_classify_tokens(tokens, depth):
+_S_MAX_TAILS = 16
+
+
+def _s_classify_tokens(tokens, depth, tail=False):
     """Port of router.ts classifyTokens (argv-position classifier)."""
     reasons = []
     push = lambda r: _s_push(reasons, r)
@@ -5328,16 +5371,21 @@ def _s_classify_tokens(tokens, depth):
         push(SENTINEL_LABEL_UNCLASSIFIABLE)
     # An executable without rules of its own may still run a sensitive one
     # from its arguments: classify every such tail, apply the keyword rules.
-    if (exe not in _S_UNDERSTOOD_EXES and not exe.startswith("mkfs.") and not exe.endswith("deploy.sh")
+    # A tail is classified without scanning its own tails again: the scan at
+    # this level already visits every sensitive word, so the work stays linear.
+    if (not tail and exe not in _S_UNDERSTOOD_EXES and not exe.startswith("mkfs.") and not exe.endswith("deploy.sh")
             and exe not in _S_NON_EXEC_EXES and exe not in _S_SAFE_READ_ONLY_CMDS):
-        hit = False
+        hits = 0
         for j in range(i + 1, len(tokens)):
             if _s_exe_base(tokens[j]).lower() not in _S_SENSITIVE_EXES:
                 continue
-            hit = True
-            for r in _s_classify_tokens(tokens[j:], depth + 1):
+            hits += 1
+            if hits > _S_MAX_TAILS:
+                push(SENTINEL_LABEL_UNCLASSIFIABLE)
+                break
+            for r in _s_classify_tokens(tokens[j:], depth + 1, True):
                 push(r)
-        if hit:
+        if hits:
             text = " ".join(tokens)
             for rx, label in _S_OPAQUE_FALLBACK:
                 if rx.search(text):
@@ -5647,7 +5695,7 @@ def _s_segment_opacity(tokens, reasons, depth):
         p = _s_peel_wrapper(tokens, i)
         if p is None:
             break
-        for k in range(i + 1, p[0]):
+        for k in range(i + 1, min(p[0], len(tokens))):  # a trailing value option reads past the end
             if _S_LOADER_ENV.match(tokens[k]):
                 opaque = True
         # A command line the wrapper runs (su -c, env -S, flock -c...) is judged whole.

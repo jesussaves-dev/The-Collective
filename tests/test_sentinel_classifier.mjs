@@ -5,7 +5,7 @@
 // classifiers are also pinned to tests/fixtures/approval-corpus.json.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { authorizeCommand } from '../omp-extension/borg/router.ts';
+import { authorizeCommand, SELF_GRANT_RE, SELF_GRANT_LABEL } from '../omp-extension/borg/router.ts';
 import { setupEnv, SANDBOX_BIN, SANDBOX_AVAILABLE } from './fixtures/borg_env.mjs';
 
 const GATED = [
@@ -63,4 +63,30 @@ test('B-1 main session and drones are blocked on wrapped consequential commands'
   } finally {
     t.cleanup();
   }
+});
+
+test('round 2: classification stays linear in the number of words', () => {
+  for (const [w, n] of [['git', 20000], ['bash', 5000], ['python', 5000], ['xargs', 5000], ['unimatrix internet', 3000]]) {
+    const c = 'parallel ' + Array(n).fill(w).join(' ');
+    const t0 = performance.now();
+    const r = authorizeCommand(c).reasons;
+    const ms = performance.now() - t0;
+    assert.ok(ms < 2000, `${w} x${n}: ${ms.toFixed(0)} ms`);
+    if (w !== 'unimatrix internet' && w !== 'xargs') assert.ok(r.length > 0, `${w}: fails closed`);
+  }
+});
+
+test('round 2: the linear self-grant check decides as the reference regex does', () => {
+  const words = ['unimatrix', 'internet', 'claude', 'on', '--s', 'brain', 'swarm', 'approve', '$x', '*', '{', 'xargs',
+    '|', ';', '&', '\n', ' ', '\t', 'x', 'drones', '/drones', 'stop', 'budget-grants', 'borg-settings', 'onx', '"', "'"];
+  let seed = 7;
+  const rnd = n => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n; };
+  const bad = [];
+  for (let k = 0; k < 5000; k++) {
+    let t = '';
+    for (let j = 1 + rnd(9); j > 0; j--) t += words[rnd(words.length)] + (rnd(2) ? ' ' : '');
+    const want = SELF_GRANT_RE.test(t) || SELF_GRANT_RE.test(t.replace(/["'\\]/g, ''));
+    if (authorizeCommand(t).reasons.includes(SELF_GRANT_LABEL) !== want) bad.push(t);
+  }
+  assert.deepEqual(bad, []);
 });

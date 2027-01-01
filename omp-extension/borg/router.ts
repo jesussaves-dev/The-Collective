@@ -1232,7 +1232,10 @@ const GIT_EXEC_CONFIG = /^(?:alias\.|core\.(?:hookspath|fsmonitor|sshcommand|pag
 const GH_MUTATING_HOSTS = new Set(["pr", "issue", "release", "repo", "label", "secret", "variable", "workflow", "run", "gist", "cache", "ruleset", "project", "codespace", "ssh-key", "gpg-key", "extension"]);
 const GH_MUTATING_VERB = /^(?:create|merge|close|comment|edit|upload|review|ready|reopen|delete|lock|unlock|transfer|pin|unpin|develop|archive|unarchive|rename|fork|sync|set|remove|run|enable|disable|rerun|cancel|add|install|upgrade|clone-template|deploy-key)/;
 
-function classifyTokens(tokens: string[], depth: number): string[] {
+/** Tails of an unknown executable classified before failing closed (linear bound). */
+const MAX_TAILS = 16;
+
+function classifyTokens(tokens: string[], depth: number, tail = false): string[] {
   const reasons: string[] = [];
   const push = (r: string) => {
     if (!reasons.includes(r)) reasons.push(r);
@@ -1306,15 +1309,17 @@ function classifyTokens(tokens: string[], depth: number): string[] {
   // An executable without rules of its own may still run a sensitive one
   // from its arguments (setsid, strace, parallel, an unknown wrapper):
   // classify every such tail and apply the conservative keyword rules.
-  if (!UNDERSTOOD_EXES.has(exe) && !exe.startsWith("mkfs.") && !exe.endsWith("deploy.sh") &&
+  // A tail is classified without scanning its own tails again: the scan at
+  // this level already visits every sensitive word, so the work stays linear.
+  if (!tail && !UNDERSTOOD_EXES.has(exe) && !exe.startsWith("mkfs.") && !exe.endsWith("deploy.sh") &&
       !NON_EXEC_EXES.has(exe) && !Object.hasOwn(SAFE_READ_ONLY_CMDS, exe)) {
-    let hit = false;
+    let hits = 0;
     for (let j = i + 1; j < tokens.length; j++) {
       if (!SENSITIVE_EXES.has(exeBase(tokens[j]).toLowerCase())) continue;
-      hit = true;
-      for (const r of classifyTokens(tokens.slice(j), depth + 1)) push(r);
+      if (++hits > MAX_TAILS) { push(LABEL_UNCLASSIFIABLE); break; }
+      for (const r of classifyTokens(tokens.slice(j), depth + 1, true)) push(r);
     }
-    if (hit) {
+    if (hits) {
       const text = tokens.join(" ");
       for (const [re, label] of OPAQUE_FALLBACK_RULES) if (re.test(text)) push(label);
       if (exe === "parallel") push(LABEL_UNCLASSIFIABLE); // its ::: arguments complete the command
@@ -1574,10 +1579,42 @@ export const SELF_GRANT_LABEL = "approval self-grant (human only)";
 // Approving is a human act; mission control (deploy/run/dispatch/stop/
 // resume/reject/cancel) from inside a session shell would let a drone steer
 // its own mission or start a competing Queen, so it is human-only too.
-const SELF_GRANT_RE = /\bswarm\s+(?:approve|reject|resume|recover|deploy|run|dispatch|stop|cancel|extend|set-limits)\b|\bbudget-grants\b|\bborg-settings\b|\bunimatrix\b[^|;&\n]*\b(?:internet|claude)\b[^|;&\n]*(?:\bon\b|--s)|\bdrones?\s+approve\b|\/drones\s+(?:approve|reject|resume|stop|cancel|retry)\b|\bswarm\s+\$|\bbrain\b[^|;&\n]*\bswarm\s+[^\s|;&]*[`$*?[{]|\bxargs\b[^|;&\n]*\bswarm\b/i;
+/** Reference form of the self-grant rule; selfGrantOnce matches it in linear time. */
+export const SELF_GRANT_RE = /\bswarm\s+(?:approve|reject|resume|recover|deploy|run|dispatch|stop|cancel|extend|set-limits)\b|\bbudget-grants\b|\bborg-settings\b|\bunimatrix\b[^|;&\n]*\b(?:internet|claude)\b[^|;&\n]*(?:\bon\b|--s)|\bdrones?\s+approve\b|\/drones\s+(?:approve|reject|resume|stop|cancel|retry)\b|\bswarm\s+\$|\bbrain\b[^|;&\n]*\bswarm\s+[^\s|;&]*[`$*?[{]|\bxargs\b[^|;&\n]*\bswarm\b/i;
+const SELF_GRANT_SIMPLE = /\bswarm\s+(?:approve|reject|resume|recover|deploy|run|dispatch|stop|cancel|extend|set-limits)\b|\bbudget-grants\b|\bborg-settings\b|\bdrones?\s+approve\b|\/drones\s+(?:approve|reject|resume|stop|cancel|retry)\b|\bswarm\s+\$/i;
+/** The rest of `text` after the first match of `re`, or null. */
+function restAfter(text: string, re: RegExp): string | null {
+  const m = re.exec(text);
+  return m ? text.slice(m.index + m[0].length) : null;
+}
+/** SELF_GRANT_RE in linear time: its segment-scoped forms (a word, then
+ * later in the same | ; & newline segment another) are matched from the
+ * first occurrence of each word, which leaves the longest rest. */
+function selfGrantOnce(text: string): boolean {
+  if (SELF_GRANT_SIMPLE.test(text)) return true;
+  let start = 0;
+  for (const seg of text.split(/[|;&\n]/)) {
+    const end = start + seg.length;
+    const u = restAfter(seg, /\bunimatrix\b/i);
+    const v = u === null ? null : restAfter(u, /\b(?:internet|claude)\b/i);
+    if (v !== null && /\bon\b|--s/i.test(v)) return true;
+    const x = restAfter(seg, /\bxargs\b/i);
+    if (x !== null && /\bswarm\b/i.test(x)) return true;
+    // brain … swarm VERB: the verb after swarm may follow a newline.
+    const b = /\bbrain\b/i.exec(seg);
+    if (b) {
+      const re = /\bswarm\s+[^\s|;&]*[`$*?[{]/gi;
+      re.lastIndex = start + b.index + b[0].length;
+      const m = re.exec(text);
+      if (m && m.index < end) return true;
+    }
+    start = end + 1;
+  }
+  return false;
+}
 /** Mission control in a command, also when quoting hides the verb. Mirrors brain.py _s_self_grant. */
 function selfGrant(text: string): boolean {
-  return SELF_GRANT_RE.test(text) || SELF_GRANT_RE.test(text.replace(/["'\\]/g, ""));
+  return selfGrantOnce(text) || selfGrantOnce(text.replace(/["'\\]/g, ""));
 }
 
 const LOADER_ENV = /^(?:LD_[A-Z_]+|DYLD_[A-Z_]+|PYTHONPATH|PYTHONSTARTUP|PYTHONHOME|NODE_OPTIONS|NODE_PATH|PERL5LIB|PERL5OPT|RUBYOPT|RUBYLIB|PATH|BASH_ENV|ENV|GIT_SSH|GIT_SSH_COMMAND|GIT_EXEC_PATH|GIT_EDITOR|GIT_PAGER|EDITOR|VISUAL|PAGER)=/;

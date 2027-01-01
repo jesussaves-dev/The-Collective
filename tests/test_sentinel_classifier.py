@@ -74,3 +74,42 @@ def test_continuation_lines_are_judged_as_the_shell_joins_them():
     # An escaped backslash before a newline is no continuation.
     assert B.sentinel_join_continuations("echo a\\\\\nb") is None
     assert "force push / history rewrite" in B.sentinel_authorize_command("echo a\\\\\ngit push --force")
+
+
+# -- linear-time classification (fix/review-classifier) -------------------------
+
+@pytest.mark.parametrize("word,n", [("git", 20000), ("bash", 5000), ("python", 5000), ("xargs", 5000),
+                                    ("unimatrix internet", 3000)])
+def test_round2_classification_stays_linear(word, n):
+    # In a child process with a deadline: a superlinear classifier must fail
+    # this test, not hang the suite (6bf6919 takes >100 s on `parallel bash x200`).
+    code = ("import sys, time; sys.path.insert(0, sys.argv[1]); from harness.memory import load_brain_module; "
+            "B = load_brain_module(); c = 'parallel ' + ' '.join([sys.argv[2]] * int(sys.argv[3])); "
+            "t = time.monotonic(); r = B.sentinel_authorize_command(c); print(time.monotonic() - t, len(r))")
+    try:
+        out = subprocess.run([sys.executable, "-c", code, str(REPO), word, str(n)], capture_output=True, text=True,
+                             timeout=30, check=True).stdout.split()
+    except subprocess.TimeoutExpired:
+        pytest.fail(f"{word} x{n}: no verdict within 30 s")
+    assert float(out[0]) < 2.0, (word, n, out)
+    if word not in ("unimatrix internet", "xargs"):
+        assert int(out[1]) > 0, word  # fails closed
+
+
+def test_self_grant_linear_form_matches_the_reference_regex():
+    import random
+    import re
+    ref = re.compile(B._S_SELF_GRANT_RE.pattern, re.I | re.A)
+    words = ["unimatrix", "internet", "claude", "on", "--s", "brain", "swarm", "approve", "$x", "*", "{", "xargs",
+             "|", ";", "&", "\n", " ", "\t", "x", "drones", "/drones", "stop", "budget-grants", "borg-settings", "onx"]
+    rnd = random.Random(7)
+    for _ in range(20000):
+        t = "".join(rnd.choice(words) + rnd.choice(["", " "]) for _ in range(rnd.randint(1, 9)))
+        assert bool(ref.search(t)) == B._s_self_grant_once(t), t
+
+
+@pytest.mark.parametrize("cmd", ["sudo -u", "sudo -i -C", "sudo -i --user", "env -u", "timeout -s", "flock -w",
+                                 "nice -n", "strace -o", "runuser -u", "sudo -u root -p"])
+def test_a_trailing_value_option_never_raises(cmd):
+    # 6bf6919: IndexError in _s_segment_opacity (the wrapper's value read past the end).
+    assert isinstance(B.sentinel_authorize_command(cmd), list)
