@@ -62,7 +62,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { dirname, join, resolve as resolvePath } from "node:path";
-import { lstatSync, readlinkSync } from "node:fs";
+import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 const USAGE_MAX_AGE_MS = 2 * 60_000;
@@ -136,6 +136,64 @@ export function haltKindForRefusal(reason: string): HaltKind | null {
   if (/token limit/i.test(reason)) return "tokens";
   if (/spending limit/i.test(reason)) return "cost";
   return null;
+}
+
+/**
+ * Where an absolute path leads, the way the kernel resolves it, one component
+ * at a time: `..` applies to where a link led, and a link is followed even if
+ * its target does not exist yet, since a write would create it there. null
+ * for a link loop.
+ */
+function kernelPath(p: string): string | null {
+  const todo = p.split("/");
+  let at = "/";
+  for (let links = 0; todo.length > 0;) {
+    const seg = todo.shift() as string;
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      at = dirname(at);
+      continue;
+    }
+    const next = join(at, seg);
+    let link: string | null = null;
+    try {
+      link = readlinkSync(next);
+    } catch {
+      // Not a link, or not there.
+    }
+    if (link === null) {
+      at = next;
+      continue;
+    }
+    if (++links > 40) return null;
+    if (link.startsWith("/")) at = "/";
+    todo.unshift(...link.split("/"));
+  }
+  return at;
+}
+
+/**
+ * The one spelling of a workspace that missions are kept and compared by, in
+ * both interfaces (brain.py `_workspace`: realpath(expanduser(cwd))): `ws/`,
+ * `ws/../ws` and a link to ws are the same directory, so no spelling escapes
+ * an operator's stop or opens a second mission beside the first.
+ */
+export function workspaceOf(cwd: string): string {
+  let p = String(cwd);
+  if (p === "~" || p.startsWith("~/")) p = homedir() + p.slice(1);
+  if (!p.startsWith("/")) p = `${process.cwd()}/${p}`;
+  try {
+    return realpathSync.native(p);
+  } catch {
+    // Not there (yet), or a loop: resolve what exists, as Python's realpath does.
+  }
+  return kernelPath(p) ?? resolvePath(p);
+}
+
+/** Does a stored mission's cwd (older records: any spelling) name workspace `cwd`? */
+export function sameWorkspace(stored: unknown, cwd: string): boolean {
+  return typeof stored === "string" && stored !== "" && !stored.includes("\0") &&
+    (stored === cwd || workspaceOf(stored) === workspaceOf(cwd));
 }
 
 /** Does the mission govern this session's subagents? One the operator ended with `/drones stop` stays halted in the store, which holds the Queen, but releases the session. */
@@ -621,8 +679,9 @@ export function mergeMonotonicFacts(ours: SwarmState, disk: SwarmState, resumed 
 
 export function hydrateSwarm(raw: unknown, cwd: string): SwarmState | null {
   const d = rec(raw);
-  if (d.cwd !== cwd || typeof d.id !== "string" || typeof d.goal !== "string") return null;
+  if (!sameWorkspace(d.cwd, cwd) || typeof d.id !== "string" || typeof d.goal !== "string") return null;
   if (!Array.isArray(d.waves)) return null;
+  cwd = workspaceOf(cwd); // an older record is rewritten in the one spelling
   const pol = typeof d.policy === "string" && Object.hasOwn(VALID_POLICIES, d.policy) ? (d.policy as SwarmPolicy) : "go-first";
   return {
     id: d.id,
@@ -803,7 +862,8 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
   }
 
   function loadDiskSwarmForCwd(cwd: string, includeHalted = false): SwarmState | null {
-    return readDiskSwarms().find(s => s.cwd === cwd && (s.active || (includeHalted && s.halted))) ?? null;
+    const ws = workspaceOf(cwd);
+    return readDiskSwarms().find(s => s.cwd === ws && (s.active || (includeHalted && s.halted))) ?? null;
   }
 
   function loadDiskSwarmById(id: string): SwarmState | null {
@@ -1788,7 +1848,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     swarms.set(key, swarm);
     if (swarm) swarm.updatedAt = new Date().toISOString();
     try {
-      pi.appendEntry(SWARM_TYPE, swarm ? { ...swarm } : { cwd: cwdOf(ctx), cleared: true });
+      pi.appendEntry(SWARM_TYPE, swarm ? { ...swarm } : { cwd: workspaceOf(cwdOf(ctx)), cleared: true });
     } catch {
       // Minimal hosts may omit appendEntry.
     }
@@ -1812,7 +1872,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
   function loadSwarmFromBranch(ctx: unknown, resetInFlight: boolean, fromEvent = true): SwarmState | null {
     const key = sessionKey(ctx);
     if (isMain(ctx)) currentKey = key;
-    const cwd = cwdOf(ctx);
+    const cwd = workspaceOf(cwdOf(ctx));
     const branch = branchOf(ctx);
     const prev = swarms.get(key) ?? null;
     if (prev && workingCount(key) > 0) {
@@ -1832,7 +1892,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
       }
       if (entry.type !== "custom" || entry.customType !== SWARM_TYPE) continue;
       const data = rec(entry.data);
-      if (data.cleared === true && data.cwd === cwd) {
+      if (data.cleared === true && sameWorkspace(data.cwd, cwd)) {
         found = null;
         sawCleared = true;
         break;
@@ -1871,7 +1931,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
   function currentSwarm(ctx: unknown): SwarmState | null {
     const key = sessionKey(ctx);
     const cached = swarms.get(key);
-    if (cached && cached.cwd === cwdOf(ctx)) return cached;
+    if (cached && cached.cwd === workspaceOf(cwdOf(ctx))) return cached;
     return loadSwarmFromBranch(ctx, true, false);
   }
 
@@ -2018,35 +2078,9 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
   }
 
   function realOrSelf(p: string): string {
-    // The way the kernel resolves it, one component at a time: `..` applies to
-    // where a link led, and a link is followed even if its target does not
-    // exist yet, since a write would create it there.
-    const todo = p.split("/");
-    let at = "/";
-    for (let links = 0; todo.length > 0;) {
-      const seg = todo.shift() as string;
-      if (!seg || seg === ".") continue;
-      if (seg === "..") {
-        at = dirname(at);
-        continue;
-      }
-      const next = join(at, seg);
-      let link: string | null = null;
-      try {
-        link = readlinkSync(next);
-      } catch {
-        // Not a link, or not there.
-      }
-      if (link === null) {
-        at = next;
-        continue;
-      }
-      if (++links > 40) return "/dev/null"; // a loop: refused for reads and writes
-      if (link.startsWith("/")) at = "/";
-      todo.unshift(...link.split("/"));
-    }
-    return at;
+    return kernelPath(p) ?? "/dev/null"; // a loop: refused for reads and writes
   }
+
 
   // Cross-interface stop/cancel for drones running in this process. OMP gives
   // an extension no handle to abort a subagent, so the boundary does it: once
@@ -2780,7 +2814,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
         const sw: SwarmState = {
           id: `swarm-${Date.now().toString(36)}`,
           goal,
-          cwd: cwdOf(ctx),
+          cwd: workspaceOf(cwdOf(ctx)),
           // Autonomy controls auto-progression only; deploy always activates routing+guardrails.
           active: sub === "deploy",
           halted: false,
@@ -3000,7 +3034,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
             notify(ctx, `No swarm '${recoverId}' found in the shared store (${swarmDirOf()}). Nothing was created.`, "warning");
             return;
           }
-          if (sw.cwd !== cwdOf(ctx)) {
+          if (sw.cwd !== workspaceOf(cwdOf(ctx))) {
             notify(ctx, `Swarm '${recoverId}' belongs to ${sw.cwd}, not ${cwdOf(ctx)}; refusing cross-directory recovery. Nothing was changed.`, "warning");
             return;
           }
@@ -3068,7 +3102,8 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
       if (sub === "stop" || sub === "halt") {
         const cached = currentSwarm(ctx);
         const mine = cached ? loadDiskSwarmById(cached.id) ?? cached : null;
-        const here = readDiskSwarms().filter(s => s.cwd === cwdOf(ctx) && (s.active || s.halted));
+        const ws = workspaceOf(cwdOf(ctx));
+        const here = readDiskSwarms().filter(s => s.cwd === ws && (s.active || s.halted));
         const key = sessionKey(ctx);
         const atWork = workingCount(key);
         // The one whose drones run in this session; else one at work before one that has ended, and a mission before a reading job.
