@@ -241,6 +241,12 @@ times out or is killed by anything but a stop or cancel request has failed,
 and counts toward `taskRetries` and `maxFailures`. A refusal that passes when
 other drones settle does not halt; the runner waits.
 
+While a halted mission stands, the Queen can start nothing else in that
+workspace. One exception: a mission she planned and stopped herself
+(`stoppedBy`) she may replace once to correct her plan, if none of its tasks
+had failed, was blocked or waited for a human. The new one records what it
+`replaces` and cannot be replaced in turn.
+
 `verification` says whether the work was independently verified: `verified`
 only if every reviewer of the last wave has recorded tool use and its report
 ends with the line `VERDICT: PASS`; `rejected` after a `FAIL`; otherwise `unverified`. For

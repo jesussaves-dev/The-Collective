@@ -356,13 +356,13 @@ class MissionHub:
                 return self.get(sid)
             time.sleep(min(0.25, remaining))
 
-    def stop(self, sid: str, reason: str = "stopped by operator") -> tuple[int, dict]:
+    def stop(self, sid: str, reason: str = "stopped by operator", by: str = "operator") -> tuple[int, dict]:
         with self._lock:
             self._pending_restarts.discard(sid)
             r = self._runners.get(sid)
             if r:
                 r[1].set()
-        code, out = self.brain.queen_stop(self.store, sid, reason)
+        code, out = self.brain.queen_stop(self.store, sid, reason, by)
         if code == 0:
             self._emit(sid, {"type": "stopped"})
         return code, out
@@ -497,8 +497,13 @@ def register_mission_tools(registry: Any, hub: MissionHub, live: Optional[Any] =
             return {"error": out.get("reason") or "deploy refused"}
         if start:
             hub.start(out["id"])
+        view = hub.get(out["id"]) or {}
+        # The review that is added to a plan without one must be visible, or
+        # the Queen stops the mission to add it herself.
         return {"mission": out["id"], "started": bool(start), "state": (out.get("state") or {}).get("state"),
-                "approvals_needed": (hub.get(out["id"]) or {}).get("approvals")}
+                "plan": [[f"{t.get('id')} ({t.get('role')})" for t in w.get("tasks") or []]
+                         for w in view.get("waves") or []],
+                "approvals_needed": view.get("approvals")}
 
     def drone_run(task: str, role: str = "gatherer", files: Optional[list] = None, acceptance: Optional[list] = None,
                   seconds: int = 300):
@@ -534,7 +539,9 @@ def register_mission_tools(registry: Any, hub: MissionHub, live: Optional[Any] =
         return _brief(hub.wait(mission_id, float(max(1, min(int(seconds), 300))), cancel))
 
     def mission_stop(mission_id: str, reason: str = "stopped by the Queen"):
-        code, out = hub.stop(mission_id, reason)
+        code, out = hub.stop(mission_id, reason, by="queen")
+        if code == 0:
+            hub.wait(mission_id, 20, cancel)  # its drones end at their next heartbeat
         return out
 
     source = HarnessSource(hub.brain)
@@ -602,7 +609,8 @@ def register_mission_tools(registry: Any, hub: MissionHub, live: Optional[Any] =
     register_workspace_tools(registry, hub)
     registry.register("mission_deploy",
                       "Deploy (and by default start) a drone mission for multi-step work. Waves run in order; "
-                      "tasks in a wave run in parallel, as far as maxConcurrency allows. End with an independent auditor.",
+                      "tasks in a wave run in parallel, as far as maxConcurrency allows. End with an independent "
+                      "auditor; a plan without one gets one added, as the returned plan shows.",
                       {"type": "object", "properties": {
                           "goal": {"type": "string"},
                           "waves": {"type": "array", "items": {"type": "object", "properties": {
@@ -625,7 +633,9 @@ def register_mission_tools(registry: Any, hub: MissionHub, live: Optional[Any] =
                                                         "seconds": {"type": "integer"}},
                        "required": ["mission_id"]}, mission_wait)
     register_claude_tools(registry, hub, session_id, cancel)
-    registry.register("mission_stop", "Stop a mission (in-flight drones are terminated and checkpointed).",
+    registry.register("mission_stop", "Stop a mission (in-flight drones are terminated and checkpointed). You may "
+                      "replace a mission you stopped to correct its plan once, if nothing in it had failed or waits "
+                      "for the human; otherwise only the human can resume or clear it.",
                       {"type": "object", "properties": {"mission_id": {"type": "string"},
                                                         "reason": {"type": "string"}},
                        "required": ["mission_id"]}, mission_stop, changes=True)

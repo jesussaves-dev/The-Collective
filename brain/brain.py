@@ -8136,6 +8136,17 @@ def _queen_require_audit(waves, goal, budget):
                          f"budget is {budget}. Reduce the plan or request a sufficient budget.")
 
 
+def _queen_may_replace(sw):
+    """May the Queen plan anew where she stopped this mission herself? Only to
+    correct a plan that had met no obstacle: a failure, a refusal or a question
+    to the human stays his to clear. Once only, as a new mission starts with
+    fresh limits."""
+    own = sw.get("stoppedBy") == "queen" and sw.get("origin") in ("queen", "queen-drone")
+    return own and not sw.get("replaces") and not sw.get("failures") and not any(
+        t.get("status") in ("failed", "blocked") or t.get("requiresApproval") or t.get("held")
+        or t.get("rejected") or t.get("cancelRequested") for _w, t in _all_tasks(sw))
+
+
 # ---- Python API (shared by the brain CLI, the standalone harness and its web UI)
 
 def _repositories(paths):
@@ -8251,6 +8262,7 @@ def queen_deploy(store, goal, cwd=None, plan=None, new=False, budget=None, concu
             # The Queen (a model) may start new work, but never displace a
             # mission a human stopped or that halted on its limits: resuming
             # or clearing that is the operator's call.
+            replaces = None
             for p in store.glob("*.json") if store.is_dir() else []:
                 try:
                     old = json.loads(p.read_text())
@@ -8259,8 +8271,14 @@ def queen_deploy(store, goal, cwd=None, plan=None, new=False, budget=None, concu
                 if isinstance(old, dict) and old.get("cwd") == cwd and (old.get("halted") or old.get("stopRequested")) \
                         and (old.get("active") or old.get("halted")) \
                         and (old.get("origin") != "queen-drone" or old.get("stopRequested")):
-                    return 2, {"ok": False, "reason": f"mission {old.get('id')} in this workspace is stopped or halted; "
-                                                      "an operator must resume or clear it before a new one"}
+                    if not _queen_may_replace(old):
+                        return 2, {"ok": False, "reason": f"mission {old.get('id')} in this workspace is stopped or halted; "
+                                                          "an operator must resume or clear it before a new one"}
+                    if _live_running_count(old):
+                        return 2, {"ok": False, "reason": f"the drones of mission {old.get('id')} are still ending; "
+                                                          "deploy again in a few seconds"}
+                    if old.get("origin") != "queen-drone":
+                        replaces = old.get("id")
         if not new:
             store.mkdir(parents=True, exist_ok=True)
             for p in store.glob("*.json"):
@@ -8290,6 +8308,8 @@ def queen_deploy(store, goal, cwd=None, plan=None, new=False, budget=None, concu
               "usage": _usage_totals({}), "createdAt": _iso_now(), "reviewRequired": origin == "queen",
               "currentWave": 1, "waves": waves, "objective": None, "lastCheckpoint": None,
               "updatedAt": _iso_now()}
+        if origin == "queen" and replaces:
+            sw["replaces"] = replaces
         if executor in _BORG_EXECUTORS:
             sw["droneExecutor"] = executor
         if sources:
@@ -8612,15 +8632,20 @@ def queen_cancel(store, sid, task_id):
         return 3, {"ok": False, "refused": True, "reason": str(e)}
 
 
-def queen_stop(store, sid, reason="stopped by operator"):
+def queen_stop(store, sid, reason="stopped by operator", by="operator"):
     """Halt a mission from any interface: no new dispatches; owners terminate
-    their in-flight drones on the next heartbeat (graceful checkpoint)."""
+    their in-flight drones on the next heartbeat (graceful checkpoint).
+    `by` is "queen" for her own tool: see _queen_may_replace."""
     store = Path(store)
     try:
         with _SwarmLock(store):
             sw = _load_swarm(store, sid)
             if sw is None:
                 return 2, {"ok": False, "reason": f"no swarm '{sid}'"}
+            if by != "queen":
+                sw.pop("stoppedBy", None)
+            elif sw.get("active") and not sw.get("halted") and not sw.get("stopRequested"):
+                sw["stoppedBy"] = "queen"  # never over a stop or halt that was there before
             sw["stopRequested"] = True
             sw["active"] = False
             sw["halted"] = True
@@ -8653,7 +8678,7 @@ def queen_resume(store, sid, reset_failures=False):
                            "reason": "tasks have failed; resume with reset_failures to run them again"}
             if reset_failures:
                 sw["failures"] = 0
-            for k in ("haltKind", "haltedAt", "verification", "checkpoint"):
+            for k in ("haltKind", "haltedAt", "verification", "checkpoint", "stoppedBy"):
                 sw.pop(k, None)
             sw.pop("stopRequested", None)
             sw["active"] = True

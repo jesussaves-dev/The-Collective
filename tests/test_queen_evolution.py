@@ -251,6 +251,51 @@ def test_a_reading_job_displaces_no_mission_and_passes_no_halt(hub):
     assert code == 2 and "operator must resume" in out["reason"]
 
 
+def _edit_mission(hub, sid, **fields):
+    path = hub.store / f"{sid}.json"
+    sw = json.loads(path.read_text())
+    sw.update(fields)
+    path.write_text(json.dumps(sw))
+
+
+def test_the_queen_sees_the_added_auditor_and_may_correct_her_own_plan_once(hub):
+    reg = ToolRegistry()
+    register_mission_tools(reg, hub)
+    plan = [{"tasks": [{"id": "b1", "role": "builder", "title": "fix it"}]}]
+    first = _call(reg, "mission_deploy", goal="fix", waves=plan, start=False)
+    assert first["plan"] == [["b1 (builder)"], ["audit-1 (auditor)"]]
+    _call(reg, "mission_stop", mission_id=first["mission"])
+    second = _call(reg, "mission_deploy", goal="fix better", waves=plan, start=False)
+    assert hub.get(second["mission"])["state"] == "ACTIVE"
+    _call(reg, "mission_stop", mission_id=second["mission"])  # not again and again: limits start afresh each time
+    assert "operator must resume" in _call(reg, "mission_deploy", goal="third", waves=plan, start=False)["error"]
+
+
+@pytest.mark.parametrize("case", ["human first", "human after", "human's mission", "failure", "approval", "held", "limit"])
+def test_the_queen_cannot_clear_a_halt_that_is_not_her_own(hub, case):
+    reg = ToolRegistry()
+    register_mission_tools(reg, hub)
+    plan = [{"tasks": [{"id": "b1", "role": "builder", "title": "fix it"}]}]
+    sid = _call(reg, "mission_deploy", goal="fix", waves=plan, start=False)["mission"]
+    waves = json.loads((hub.store / f"{sid}.json").read_text())["waves"]
+    if case == "human first":
+        hub.stop(sid, "the human said stop")
+    elif case == "human's mission":
+        _edit_mission(hub, sid, origin="unimatrix-web")
+    elif case == "failure":
+        _edit_mission(hub, sid, failures=1)
+    elif case == "limit":
+        _edit_mission(hub, sid, active=False, halted=True, haltKind="tokens")
+    elif case in ("approval", "held"):
+        waves[0]["tasks"][0]["requiresApproval" if case == "approval" else "held"] = True
+        _edit_mission(hub, sid, waves=waves)
+    _call(reg, "mission_stop", mission_id=sid)
+    if case == "human after":
+        hub.stop(sid, "the human said stop")
+    for tool, args in (("mission_deploy", {"goal": "again", "waves": plan}), ("drone_run", {"task": "look"})):
+        assert "operator must resume" in _call(reg, tool, **args)["error"]
+
+
 # -- what the Queen may read --------------------------------------------------
 
 def test_queen_reads_the_workspace_and_nothing_else(hub, tmp_path):

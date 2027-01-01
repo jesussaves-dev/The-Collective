@@ -42,7 +42,7 @@ class _RaceBrain:
     def queen_resume(self, store, sid, reset_failures):
         return 0, {"ok": True}
 
-    def queen_stop(self, store, sid, reason="x"):
+    def queen_stop(self, store, sid, reason="x", by="operator"):
         return 0, {"ok": True}
 
     def queen_run(self, store, sid, timeout=None, run_stop=None, on_event=None, layout=None):

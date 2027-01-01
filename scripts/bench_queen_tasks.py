@@ -74,7 +74,7 @@ def _sequence_check(expected):
             if len(vals) > len(expected):
                 vals = vals[-len(expected):]
             hits = sum(1 for i, exp in enumerate(expected)
-                       if i < len(vals) and vals[i] == exp)
+                       if i < len(vals) and vals[i].removesuffix("%").strip() == exp)  # "20%" is as right as "20"
             score = hits / len(expected) if expected else 0.0
             return score, f"{hits}/{len(expected)} steps correct"
         except Exception as exc:
