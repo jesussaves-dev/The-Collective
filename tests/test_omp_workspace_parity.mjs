@@ -227,6 +227,8 @@ test('/drones deploy --new does not leave a stopped builder\'s partial work unau
     const [old] = t.records();
     // what a cancelled OMP drone leaves: the task is pending again, but a drone ran on it
     for (const w of old.waves) for (const task of w.tasks) if (task.role === 'builder') { task.status = 'pending'; task.agentName = 'drone-1'; }
+    // a reader that began is not a change to review (a finished one still counts, as before)
+    for (const w of old.waves) for (const task of w.tasks) if (task.role === 'gatherer') { task.status = 'pending'; task.agentName = 'drone-0'; }
     t.writeRecord(old);
     await tick();
 

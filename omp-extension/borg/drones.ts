@@ -9,6 +9,7 @@
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import {
   BORG_RANGES,
+  WRITER_ROLES,
   DEFAULT_MAX_CONCURRENCY,
   DEFAULT_MAX_DISPATCHES,
   DEFAULT_MAX_FAILURES,
@@ -208,12 +209,13 @@ function workedOn(t: Record<string, unknown>): boolean {
     ["startedAt", "finishedAt", "usage", "result", "jobId", "interrupted", "agentName"].some(k => Boolean(t[k]));
 }
 
-/** Work of a mission whose independent reviewer has not run, finished or not (brain.py _queen_unaudited). */
+/** Work of a mission whose independent reviewer has not run: finished work, and any work a drone began in a role that may change files (brain.py _queen_unaudited counts a reader's too; here the operator can still --supersede). */
 function unauditedWork(sw: SwarmState): string[] {
   const tasks = allTasks(sw);
   const reviewers = tasks.filter(t => REVIEW_ROLES.has(String(t.role)));
   return tasks
-    .filter(t => !REVIEW_ROLES.has(String(t.role)) && workedOn(t))
+    .filter(t => !REVIEW_ROLES.has(String(t.role)) &&
+      (t.status === "done" || (workedOn(t) && (WRITER_ROLES as Record<string, boolean>)[String(t.role)] !== false)))
     .filter(t => !reviewers.some(r => r.status === "done" &&
       (!Array.isArray(r.reviews) || r.reviews.length === 0 || r.reviews.includes(t.id))))
     .map(t => String(t.id));

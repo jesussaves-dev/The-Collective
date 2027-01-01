@@ -441,8 +441,10 @@ test('/drones orchestrates waves, routes OpenCode Go-first, enforces human appro
     assert.ok(t.notices.at(-1)?.msg.includes('Verify Borg swarm'));
 
     // Fail-closed budget halt: deploy a 1-dispatch swarm, exhaust budget, verify BOTH 2nd AND 3rd spawns are blocked
-    // (--new: a plain deploy now resumes the existing swarm instead of replacing it)
-    await t.commands.drones.handler('deploy --new --budget 1 "Budget cap test"', ctx);
+    // (--new: a plain deploy now resumes the existing swarm instead of replacing it;
+    // --supersede: the builder above began work no auditor has finished reviewing, so the
+    // operator must say explicitly that it may be replaced unreviewed)
+    await t.commands.drones.handler('deploy --supersede --budget 1 "Budget cap test"', ctx);
     const d1 = await spawnTask('scout', 'First dispatch', ['antigravity-cli/gemini-4-hydrogen:low']);
     assert.equal(d1?.block, undefined);
     const first = `tc-${callSeq}`;
