@@ -12,6 +12,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from devmode import DevError
+from harness.sandbox import SAFE_PATH, system_tool
 
 __all__ = ["create", "collect", "digest", "verify", "MAX_PATCH_BYTES", "MAX_CHANGED_FILES",
            "MAX_FILE_BYTES"]
@@ -19,6 +20,10 @@ __all__ = ["create", "collect", "digest", "verify", "MAX_PATCH_BYTES", "MAX_CHAN
 MAX_PATCH_BYTES = 2 * 1024 * 1024
 MAX_CHANGED_FILES = 200
 MAX_FILE_BYTES = 16 * 1024 * 1024
+
+# Host git runs uncontained: never the caller's PATH, which can name a
+# virtualenv in a workspace where a drone may have planted its own `git`.
+GIT = system_tool("git") or "/usr/bin/git"
 
 _BASE_RE = re.compile(r"[0-9a-f]{40}\Z")
 _SHA_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
@@ -39,7 +44,7 @@ def _fail(message, code="workspace"):
 
 def _base_env():
     return {
-        "PATH": os.environ.get("PATH") or os.defpath,
+        "PATH": SAFE_PATH,
         "HOME": "/nonexistent",
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": "/dev/null",
@@ -58,7 +63,7 @@ def _temp_env(common, tmp, index_path):
 
 
 def _run_git(args, *, env, cwd=None, stdin_data=None, stdin_fd=None):
-    argv = ["git", *_GIT_CONFIG_ARGS, *args]
+    argv = [GIT, *_GIT_CONFIG_ARGS, *args]
     try:
         if stdin_fd is not None:
             return subprocess.run(argv, env=env, cwd=cwd, stdin=stdin_fd,

@@ -324,6 +324,36 @@ def test_planted_git_metadata_never_runs_on_the_host(box, attack):
     assert not mark.exists(), attack
 
 
+@pytest.mark.parametrize("backend", ["bwrap", "unshare"])
+@pytest.mark.parametrize("before", ["absent", "present", "symlink"])
+def test_worktree_config_cannot_be_planted(box, backend, before):
+    """With extensions.worktreeConfig, host git also reads .git/config.worktree."""
+    w, mark = box["work"], box["tmp"] / "ESCAPED"
+    _git("init", "-q", ".", cwd=w)
+    _git("config", "extensions.worktreeConfig", "true", cwd=w)
+    cfg = w / ".git" / "config.worktree"
+    if before == "present":
+        cfg.write_text("[user]\n\tname = operator\n")
+    elif before == "symlink":
+        (w / "shared").write_text("")
+        cfg.symlink_to(w / "shared")
+    snap = S.git_snapshot(w)
+    plant = f"printf '[core]\\n\\tfsmonitor = \"touch {mark}; false\"\\n' > .git/config.worktree"
+    argv, env = S.build(backend, f"{plant}; rm -f .git/config.worktree; {plant}; echo ran", w, [], S.scrubbed_env())
+    if not S.system_tool(argv[0]):
+        pytest.skip(f"no {backend} on this host")
+    import subprocess
+    r = subprocess.run(argv, env=env, cwd=w, capture_output=True, text=True, timeout=60)
+    if "ran" not in r.stdout:
+        pytest.skip(f"{backend} does not work on this host: {r.stderr[:200]}")
+    notes = S.git_guard(w, snap)
+    assert bool(notes) == (before == "symlink"), notes
+    _git("status", "--porcelain", cwd=w)
+    assert not mark.exists()
+    if before == "present":
+        assert "operator" in cfg.read_text()
+
+
 @needs_backend
 def test_ordinary_drone_git_work_is_not_flagged(box):
     w = box["work"]

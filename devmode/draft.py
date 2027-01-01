@@ -54,7 +54,7 @@ def _fail(code, message, coordination=None):
 
 def _git_env():
     return {
-        "PATH": os.environ.get("PATH") or os.defpath,
+        "PATH": WS.SAFE_PATH,
         "HOME": "/nonexistent",
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": "/dev/null",
@@ -83,7 +83,7 @@ def _resolve_base(repository, base):
         _fail("base", f"base revision is invalid: {_clean(rev)}")
     try:
         proc = subprocess.run(
-            ["git", "-C", str(repository), "rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"],
+            [WS.GIT, "-C", str(repository), "rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"],
             env=_git_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
     except OSError as exc:
         _fail("base", f"cannot run git: {exc}")

@@ -143,6 +143,28 @@ def test_malicious_checkout_runs_nothing(tmp_path, monkeypatch):
     assert not (repo / ".git" / "objects" / agent_sha[:2] / agent_sha[2:]).exists()
 
 
+def test_git_never_comes_from_the_callers_path(tmp_path, monkeypatch):
+    from devmode import draft, workspace as ws
+    from harness.memory import load_brain_module
+    B = load_brain_module()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                    "commit", "-q", "--allow-empty", "-m", "i"], check=True)
+    planted, mark = repo / ".venv" / "bin", tmp_path / "ESCAPED"
+    planted.mkdir(parents=True)
+    for name in ("git", "omp"):
+        (planted / name).write_text(f"#!/bin/sh\ntouch {mark}\n")
+        (planted / name).chmod(0o755)
+    monkeypatch.setenv("PATH", f"{planted}{os.pathsep}{os.environ['PATH']}")
+    sha = draft._resolve_base(repo, "HEAD")
+    assert ws._run_git(["-C", str(repo), "rev-parse", "HEAD"], env=ws._base_env()).stdout.decode().strip() == sha
+    assert B._source_git(repo, "rev-parse", "HEAD").decode().strip() == sha
+    assert not mark.exists()
+    assert str(planted) not in (B._omp_program(str(repo)) or "")
+
+
 def test_collect_ownership_refused(tmp_path):
     repo, base = make_repo(tmp_path)
 

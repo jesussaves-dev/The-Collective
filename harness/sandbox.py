@@ -57,7 +57,7 @@ def _dedupe(paths: Iterable[Optional[Path]]) -> list[Path]:
     return out
 
 
-GIT_CONTROL = (".git/config", ".git/hooks", ".git/info", ".git/modules", ".git/worktrees", ".git/commondir")
+GIT_CONTROL = (".git/config", ".git/config.worktree", ".git/hooks", ".git/info", ".git/modules", ".git/worktrees", ".git/commondir")
 STAGING_CANDIDATES = ("/dev/shm", "/run/user", "/var/tmp", "/tmp")
 # Where the launcher's own helpers come from. Never the caller's PATH: an
 # activated virtualenv or node_modules/.bin inside the workspace would let a
@@ -580,8 +580,9 @@ def _sub_git_fingerprint(path: Path) -> str:
 
 def git_snapshot(workspace: Path) -> dict:
     """The git metadata a contained command must leave as it found it.
-    Missing control directories are created first (empty) so the sandbox can
-    make them read-only: a drone cannot add hooks to a repo that had none."""
+    Missing control directories and an absent config.worktree are created
+    first (empty) so the sandbox can make them read-only: a drone cannot add
+    hooks, or per-worktree configuration, to a repo that had none."""
     ws = Path(workspace)
     git = ws / ".git"
     snap = {"git": git.is_dir() and not git.is_symlink(), "gitfile": git.is_file(), "commondir": False,
@@ -592,10 +593,22 @@ def git_snapshot(workspace: Path) -> dict:
                 (git / d).mkdir(exist_ok=True)
             except OSError:
                 pass
+        try:  # "x" follows no symlink and never touches an existing file
+            open(git / "config.worktree", "x").close()
+        except OSError:
+            pass
+        snap["worktreeconfig"] = _worktree_config(git)
         snap["commondir"] = (git / "commondir").exists()
         for p in _index_gitlinks(git):
             snap["gitlinks"][p] = _sub_git_fingerprint(ws / p)
     return snap
+
+
+def _worktree_config(git: Path) -> Optional[bytes]:
+    try:
+        return (git / "config.worktree").read_bytes()
+    except OSError:
+        return None
 
 
 def _quarantine(path: Path) -> str:
@@ -609,7 +622,8 @@ def git_guard(workspace: Path, before: dict) -> list:
     """After a contained command: find git metadata the drone planted that
     host git would run code from, move it aside, and say what was done.
     Covers a new or replaced repository at the workspace root, a commondir
-    redirect, and nested repositories registered as gitlinks (host
+    redirect, a changed config.worktree (where it could not be made read-only,
+    e.g. a symlink), and nested repositories registered as gitlinks (host
     `git status` and `git diff` descend into those)."""
     ws = Path(workspace)
     git = ws / ".git"
@@ -622,6 +636,9 @@ def git_guard(workspace: Path, before: dict) -> list:
             cd = git / "commondir"
             if not before["commondir"] and (cd.exists() or cd.is_symlink()):
                 notes.append(f"a commondir redirect appeared in .git; moved to {_quarantine(cd)}")
+            wc = git / "config.worktree"
+            if _worktree_config(git) != before["worktreeconfig"] and (wc.exists() or wc.is_symlink()):
+                notes.append(f"config.worktree in .git changed; moved to {_quarantine(wc)}")
             for p in _index_gitlinks(git):
                 sub_ = ws / p
                 fp = _sub_git_fingerprint(sub_)

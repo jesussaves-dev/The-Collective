@@ -1240,6 +1240,89 @@
    ]
   },
   {
+   "text": "git checkout -B main",
+   "kind": "command",
+   "expect": [
+    "destructive git reset/clean/discard"
+   ]
+  },
+  {
+   "text": "git checkout -Bmain abc123",
+   "kind": "command",
+   "expect": [
+    "destructive git reset/clean/discard"
+   ]
+  },
+  {
+   "text": "git checkout -qB main abc123",
+   "kind": "command",
+   "expect": [
+    "destructive git reset/clean/discard"
+   ]
+  },
+  {
+   "text": "git checkout -qf main",
+   "kind": "command",
+   "expect": [
+    "destructive git reset/clean/discard"
+   ]
+  },
+  {
+   "text": "git checkout --forc main",
+   "kind": "command",
+   "expect": [
+    "destructive git reset/clean/discard"
+   ]
+  },
+  {
+   "text": "git checkout ./",
+   "kind": "command",
+   "expect": [
+    "destructive git reset/clean/discard"
+   ]
+  },
+  {
+   "text": "git checkout -bfix-B",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "git checkout -qb feature",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "git switch -Cmain abc123",
+   "kind": "command",
+   "expect": [
+    "destructive git reset/clean/discard"
+   ]
+  },
+  {
+   "text": "git switch -qC main abc123",
+   "kind": "command",
+   "expect": [
+    "destructive git reset/clean/discard"
+   ]
+  },
+  {
+   "text": "git switch --discard main",
+   "kind": "command",
+   "expect": [
+    "destructive git reset/clean/discard"
+   ]
+  },
+  {
+   "text": "git switch -cfix-C",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "git switch --detach main",
+   "kind": "command",
+   "expect": []
+  },
+  {
    "text": "git switch --discard-changes main",
    "kind": "command",
    "expect": [

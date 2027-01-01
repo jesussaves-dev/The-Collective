@@ -1276,6 +1276,11 @@ const KUBE_VALUE_OPTS = new Set(["--context", "--namespace", "-n", "--kubeconfig
 const SSH_VALUE_FLAGS = "bceilmopBDEFIJLOQRSwW";
 const SSH_LOCAL_COMMAND = /^\s*(?:proxycommand|localcommand|knownhostscommand|remotecommand|permitlocalcommand)/i;
 const RM_LONG_DANGEROUS = /^--(?:r|re|rec|recu|recur|recurs|recursi|recursiv|recursive|no-preserve-root)$/;
+// Short options may be joined (-qB) or carry their value (-Bname); the letters
+// allowed before B, C or f take no value, so `-bfix-B` stays a plain create.
+// Git also accepts any unambiguous start of a long option.
+const CHECKOUT_DISCARD = /^(?:\.{1,2}\/?$|:\/$|--f|-[qltdmp23]*[Bf])/;
+const SWITCH_DISCARD = /^(?:--f|--di|-[qtdm]*[Cf])/;
 const GIT_EXEC_CONFIG = /^(?:alias\.|core\.(?:hookspath|fsmonitor|sshcommand|pager|editor|askpass|gitproxy|worktree|alternaterefscommand)|include\.|includeif\.|url\.|uploadpack\.|receivepack\.|protocol\.|credential\.|sequence\.editor|gpg\.(?:[^.=]+\.)?(?:program|defaultkeycommand)|filter\.|diff\.(?:external|[^.=]+\.(?:textconv|command))|merge\.[^.=]+\.driver|pager\.|remote\.[^=]*\.(?:uploadpack|receivepack)|sendemail\.[^=]*cmd|interactive\.difffilter|web\.browser|imap\.tunnel|init\.templatedir|instaweb\.(?:httpd|browser)|submodule\.[^=]*\.update|(?:diff|merge)tool\.[^.=]+\.path|(?:browser|man)\.[^.=]+\.path|[^=]*\.(?:helper|command|cmd)(?:=|$))/i;
 /** Options whose value git runs as a command, by subcommand. long/short map
  * an option (long options also by any prefix, as git takes them) to whether
@@ -1678,8 +1683,8 @@ function classifyTokens(tokens: string[], depth: number, tail = false): string[]
     } else if ((sub === "subtree" && subArgs.includes("push")) || sub === "send-pack") push("remote git push");
     else if (sub === "filter-branch" || sub === "filter-repo") push(LABEL_FORCE);
     else if (sub === "rm" && !subArgs.includes("--cached")) push(LABEL_REMOVAL); // deletes the working-tree files
-    else if (sub === "checkout" && subArgs.some(a => a === "." || a === "-f" || a === "--force")) push(LABEL_DESTRUCTIVE_GIT);
-    else if (sub === "switch" && subArgs.some(a => a === "--discard-changes" || a === "-f" || a === "--force" || a === "-C" || a === "--force-create")) push(LABEL_DESTRUCTIVE_GIT);
+    else if (sub === "checkout" && subArgs.some(a => CHECKOUT_DISCARD.test(a))) push(LABEL_DESTRUCTIVE_GIT);
+    else if (sub === "switch" && subArgs.some(a => SWITCH_DISCARD.test(a))) push(LABEL_DESTRUCTIVE_GIT);
     else if (sub === "update-ref" && subArgs.some(a => a === "-d" || a === "--stdin")) push(LABEL_DESTRUCTIVE_GIT);
     else if (sub === "reflog" && subArgs.some(a => a === "expire" || a === "delete")) push(LABEL_DESTRUCTIVE_GIT);
     else if ((sub === "gc" && subArgs.some(a => a.startsWith("--prune"))) || sub === "prune") push(LABEL_DESTRUCTIVE_GIT);

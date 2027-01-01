@@ -1858,11 +1858,18 @@ def atomic_write(path: Path, content: str):
 # ---------- local history ----------
 def history_dir(): return VAULT / ".brain" / "history.git"
 
+# Git runs uncontained here, so neither it nor its helpers come from the
+# caller's PATH: a virtualenv inside a workspace is a place drones can write.
+_GIT_PATH = "/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin:/run/current-system/sw/bin"
+
+def _git_program():
+    return shutil.which("git", path=_GIT_PATH) or "/usr/bin/git"
+
 def _git(*args, data=None):
     # Ignore the caller's repository and personal config (hooks, signing, filters).
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
-    return subprocess.run(["git", "--git-dir", str(history_dir()), *args], input=data, env=env,
+    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", PATH=_GIT_PATH)
+    return subprocess.run([_git_program(), "--git-dir", str(history_dir()), *args], input=data, env=env,
                           capture_output=True, check=True, timeout=30).stdout
 
 def history_changes():
@@ -2010,9 +2017,9 @@ def _source_git(root, *args, data=None):
     personal configuration, no monitor program, no fetching. None on failure."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1",
-               GIT_TERMINAL_PROMPT="0")
+               GIT_TERMINAL_PROMPT="0", PATH=_GIT_PATH)
     try:
-        r = subprocess.run(["git", "-c", "core.fsmonitor=false", "-c", "protocol.allow=never", "-C", str(root), *args],
+        r = subprocess.run([_git_program(), "-c", "core.fsmonitor=false", "-c", "protocol.allow=never", "-C", str(root), *args],
                            env=env, input=data, capture_output=True, timeout=5)
     except (OSError, subprocess.SubprocessError):
         return None
@@ -5595,6 +5602,11 @@ _S_SSH_VALUE_FLAGS = "bceilmopBDEFIJLOQRSwW"
 _S_SSH_LOCAL_COMMAND = _lazy_re(r"^\s*(?:proxycommand|localcommand|knownhostscommand|remotecommand|permitlocalcommand)",
                                 re.I)
 _S_RM_LONG_DANGEROUS = _lazy_re(r"^--(?:r|re|rec|recu|recur|recurs|recursi|recursiv|recursive|no-preserve-root)$")
+# Short options may be joined (-qB) or carry their value (-Bname); the letters
+# allowed before B, C or f take no value, so `-bfix-B` stays a plain create.
+# Git also accepts any unambiguous start of a long option.
+_S_CHECKOUT_DISCARD = _lazy_re(r"^(?:\.{1,2}/?$|:/$|--f|-[qltdmp23]*[Bf])")
+_S_SWITCH_DISCARD = _lazy_re(r"^(?:--f|--di|-[qtdm]*[Cf])")
 _S_GIT_EXEC_CONFIG = _lazy_re(r"^(?:alias\.|core\.(?:hookspath|fsmonitor|sshcommand|pager|editor|askpass|gitproxy|worktree"
                                 r"|alternaterefscommand)"
                                 r"|include\.|includeif\.|url\.|uploadpack\.|receivepack\.|protocol\.|credential\."
@@ -6107,9 +6119,9 @@ def _s_classify_tokens(tokens, depth, tail=False):
             push(SENTINEL_LABEL_FORCE)
         elif sub == "rm" and "--cached" not in sub_args:
             push(SENTINEL_LABEL_REMOVAL)  # deletes the working-tree files
-        elif sub == "checkout" and any(a in (".", "-f", "--force") for a in sub_args):
+        elif sub == "checkout" and any(_S_CHECKOUT_DISCARD.match(a) for a in sub_args):
             push(SENTINEL_LABEL_DESTRUCTIVE_GIT)
-        elif sub == "switch" and any(a in ("--discard-changes", "-f", "--force", "-C", "--force-create") for a in sub_args):
+        elif sub == "switch" and any(_S_SWITCH_DISCARD.match(a) for a in sub_args):
             push(SENTINEL_LABEL_DESTRUCTIVE_GIT)
         elif sub == "update-ref" and any(a in ("-d", "--stdin") for a in sub_args):
             push(SENTINEL_LABEL_DESTRUCTIVE_GIT)
@@ -9750,11 +9762,22 @@ def _queen_prompt_path(sw, task, prompt_text):
     return path
 
 
+def _omp_program(cwd):
+    """OMP as the operator installed it: a copy inside the workspace, where
+    drones can write, is never run. None when there is no other."""
+    ws = Path(os.path.realpath(cwd or os.getcwd()))
+    dirs = [d for d in (os.environ.get("PATH") or os.defpath).split(os.pathsep)
+            if os.path.isabs(d) and not any(p == ws or ws in p.parents
+                                            for p in (Path(os.path.abspath(d)), Path(os.path.realpath(d))))]
+    found = shutil.which("omp", path=os.pathsep.join(dirs))
+    return None if found and ws in Path(os.path.realpath(found)).parents else found
+
+
 def _queen_executor(sw, store=None):
     ex = sw.get("droneExecutor") or borg_settings(store).get("droneExecutor")
     if ex in _BORG_EXECUTORS:
         return ex
-    return "omp" if shutil.which("omp") else "unimatrix"
+    return "omp" if _omp_program(sw.get("cwd")) else "unimatrix"
 
 
 _OMP_LINE_MAX = 8 * 1024 * 1024
@@ -9929,7 +9952,10 @@ def _queen_run_subprocess(sw, task, prompt_path, result_path=None, store=None, l
     # --untrusted-project, started outside it: nothing in the workspace, which
     # an earlier drone may have written, configures OMP or is run by it (MCP
     # servers, language servers, extensions, .env).
-    argv = ["omp", "--profile", os.environ.get("BORG_DRONE_PROFILE", "borgqual"),
+    omp = _omp_program(cwd)
+    if omp is None:
+        raise FileNotFoundError("the omp program is not installed outside the workspace")
+    argv = [omp, "--profile", os.environ.get("BORG_DRONE_PROFILE", "borgqual"),
             "--untrusted-project", "--no-extensions", "-e", str(ext), "--cwd", cwd or os.getcwd(),
             "--mode", "json", "-p", f"@{prompt_path}"]
     # The OMP session is itself the drone: the extension then requires every
