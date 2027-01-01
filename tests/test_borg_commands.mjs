@@ -835,6 +835,33 @@ test('recover preserves live foreign-owned running tasks; stale owners reset and
   }
 });
 
+test('an interrupted mission starts no drone until a person recovers it', async () => {
+  for (const mark of [{ parked: { at: '2027-01-01T00:00:00Z', reason: 'interface shut down' } },
+    { runner: { pid: 2147483647, boot: 'an-earlier-boot', start: '1' } }]) {
+    const t = setupEnv();
+    try {
+      const ctx = t.makeCtx();
+      await t.commands.drones.handler('deploy interrupted probe goal', ctx);
+      const p = join(t.swarmDir, readdirSync(t.swarmDir).find(x => x.endsWith('.json')));
+      writeFileSync(p, JSON.stringify({ ...JSON.parse(readFileSync(p, 'utf8')), ...mark }));
+      const spawn = async id => {
+        await t.emit('tool_call', { toolCallId: id, toolName: 'task', input: { tasks: [{ agent: 'scout', task: 'probe gather' }] } }, ctx);
+        return t.emit('before_subagent_spawn', { agent: 'scout', patterns: ['antigravity-cli/gemini-4-hydrogen:low'], parentToolCallId: id, itemIndex: 0 }, ctx);
+      };
+      const blocked = await spawn('int-1');
+      assert.equal(blocked?.block, true);
+      assert.match(blocked.reason, /interrupted/);
+      assert.ok(Object.keys(mark).every(k => JSON.parse(readFileSync(p, 'utf8'))[k]));
+      await t.commands.drones.handler('recover', ctx);
+      const sw = JSON.parse(readFileSync(p, 'utf8'));
+      assert.equal(sw.parked ?? sw.runner, undefined);
+      assert.equal((await spawn('int-2'))?.block, undefined);
+    } finally {
+      t.cleanup();
+    }
+  }
+});
+
 test('nested drone bash may spend a matching single-use approval exactly once', async () => {
   const t = setupEnv();
   try {

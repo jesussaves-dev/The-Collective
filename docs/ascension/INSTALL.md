@@ -110,8 +110,9 @@ Without a remote that has the autonomy-repair branch, name the local one with
 New settings after migration (all optional): `globalMaxCostUsdPerDay`,
 `globalMaxTokensPerDay`, `queenMaxCostUsdPerDay`, `queenMaxTokensPerDay`, `queenWarnTokensPerDay`, `queenWarnCostUsdPerDay`, `allowUnmeteredDrones`, `autoResumeMissions`,
 `allowHarnessSource`, `allowRepositories`, `claudeMode`, `claudeSession`, `subscriptionProviders`, `tokenPrices` (see ARCHITECTURE.md). `brain swarm limits` shows every limit, `brain swarm set-limits` changes them one by one; no token or cost limit is set by default. `brain swarm extend` allows more
-than a daily limit once (a person, in a terminal). `brain swarm recover [--run]` lists or continues
-missions whose runner ended.
+than a daily limit once (a person, in a terminal). `brain swarm recover [--run]` lists or restarts
+missions whose runner ended; they no longer restart by themselves when the web UI starts unless
+`autoResumeMissions` is `true`.
 
 `unimatrix timeouts` shows and changes the provider timeouts, `unimatrix internet on|off|check` the internet tools.
 `unimatrix usage` shows tokens, cache hits, cost and waiting time. `unimatrix claude on|off|status` switches Claude mode, which

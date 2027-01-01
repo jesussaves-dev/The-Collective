@@ -49,6 +49,7 @@ def test_service_mode_keeps_the_token_out_of_logs_and_sigterm_parks(tmp_path):
     sw = json.loads((store / f"{sid}.json").read_text())
     sw["runner"] = {"pid": 999999, "boot": "an-earlier-boot", "start": "1"}
     (store / f"{sid}.json").write_text(json.dumps(sw))
+    (root / "index" / "borg-settings.json").write_text('{"autoResumeMissions": true}')  # the operator's opt-in
     url_file = tmp_path / "cfg" / "unimatrix" / "web-url"
     proc = subprocess.Popen([sys.executable, str(REPO / "bin" / "unimatrix"), "web", "--root", str(root), "--port", "0",
                              "--url-file", str(url_file)], env=env, cwd=str(tmp_path),

@@ -499,3 +499,24 @@ def test_precreated_marker_from_interruption_counts_as_consumed(broker_env):
     ran = _broker_consume(_consume_payload(ticket))
     assert ran.returncode == 3 and "already consumed" in ran.stderr, ran.stderr
     assert B.queen_consume_approval(broker_env["store"], "m1", [LABEL_REASON], "t1") is None
+
+
+def test_restarting_an_interrupted_mission_spends_a_recover_run_ticket(broker_env, monkeypatch):
+    """The kernel asks for the ticket itself, whichever front end calls it."""
+    store = broker_env["store"]
+    monkeypatch.setenv("BORG_REQUIRE_APPROVAL_BROKER", "1")
+    parked = {"id": "m1", "active": True, "parked": {"at": "x", "reason": "x"}, "waves": []}
+    (store / "m1.json").write_text(json.dumps(parked))
+    other = ticket_from(issue(broker_env, action="resume", task=None, digest="reset-failures:0",
+                              nonce="c0ffee00c0ffee00c0ffee21"))
+    for ticket in (None, other):
+        rc, out = B.queen_run(store, "m1", restart=True, ticket=ticket)
+        assert rc == 3 and out["refused"], out
+        assert json.loads((store / "m1.json").read_text())["parked"]
+    good = ticket_from(issue(broker_env, action="recover-run", task=None, digest="",
+                             nonce="c0ffee00c0ffee00c0ffee22"))
+    assert B.queen_run(store, "m1", ticket=good)[0] == 3  # a ticket is no restart request
+    assert B.queen_run(store, "m1", restart=True, ticket=good)[0] == 0
+    (store / "m1.json").write_text(json.dumps(parked))
+    rc, out = B.queen_run(store, "m1", restart=True, ticket=good)
+    assert rc == 3 and "spent" in out["reason"], out

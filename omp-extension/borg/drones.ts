@@ -548,7 +548,7 @@ export type DronesDeps = {
   stateFor: (ctx: unknown) => SessionState;
   checkpointViaCli: (ctx: unknown, objective: string, summary: string, source?: string) => Promise<{ ok: boolean; detail: string }>;
   /** Shared on-disk swarm store (OMP extension and standalone `brain swarm` read the same files). */
-  swarmDir?: string;
+  swarmDir: string;
   /** The `brain` command, which compares quoted evidence with its source. */
   brainBin?: string;
   /** The contained executor (bin/borg-sandbox); tests may point elsewhere. */
@@ -726,7 +726,15 @@ export function mergeMonotonicFacts(ours: SwarmState, disk: SwarmState, resumed 
   }
   const count = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.floor(v) : 0);
   o.dispatchesUsed = Math.max(count(o.dispatchesUsed), count(d.dispatchesUsed));
-  if (!resumed) o.failures = Math.max(count(o.failures), count(d.failures));
+  if (!resumed) {
+    o.failures = Math.max(count(o.failures), count(d.failures));
+    // Who drives the mission, and whether it waits for a person, is the
+    // store's to say: a copy read earlier neither clears nor restores it.
+    for (const k of ["runner", "parked"]) {
+      if (d[k] === undefined) delete o[k];
+      else o[k] = d[k];
+    }
+  }
   if (d.stopRequested === true) {
     o.stopRequested = true;
     if (d.halted === true) { // stopped and settled: only a resume, never a stale copy, reopens it
@@ -914,12 +922,14 @@ function sharedExtensionFields(d: Record<string, unknown>): Partial<SwarmState> 
   };
   const runner = ident(d.runner);
   if (runner) (out as Record<string, unknown>).runner = runner;
-  if (d.parked && typeof d.parked === "object") {
+  if (d.parked) {
     const pk = rec(d.parked);
     (out as Record<string, unknown>).parked = {
       at: typeof pk.at === "string" ? pk.at.slice(0, 40) : new Date().toISOString(),
       reason: typeof pk.reason === "string" ? pk.reason.slice(0, 160) : "parked",
     };
+  } else if (d.runner !== undefined && d.runner !== null && !runner) {
+    (out as Record<string, unknown>).parked = { at: new Date().toISOString(), reason: "unreadable runner record" };
   }
   if (d.usage && typeof d.usage === "object") {
     const u = rec(d.usage);
@@ -978,7 +988,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
   // Unimatrix (`brain swarm`). Every persist also writes `<swarmDir>/<id>.json`
   // atomically so OMP and the brain CLI share one recoverable state.
   function swarmDirOf(): string {
-    return deps.swarmDir ?? process.env.BORG_SWARM_DIR ?? join(homedir(), "collective", "index", "swarms");
+    return deps.swarmDir;
   }
 
   function persistSwarmToDisk(swarm: SwarmState): void {
@@ -1060,6 +1070,27 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     } catch (e) {
       return rec(e).code === "EPERM";
     }
+  }
+
+  /** The runner brain.py recorded, if that very process still runs (mirrors `_same_live_process`). */
+  function runnerAlive(runner: Record<string, unknown>): boolean {
+    const pid = runner.pid;
+    if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return false;
+    if (!existsSync("/proc/self/stat")) return pidAlive(pid);
+    try {
+      const boot = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+      if (runner.boot && boot && runner.boot !== boot) return false; // the machine restarted since
+      const fields = readFileSync(`/proc/${pid}/stat`, "utf8").split(")").pop()!.trim().split(/\s+/);
+      return !runner.start || runner.start === fields[19];
+    } catch {
+      return false;
+    }
+  }
+
+  /** Its runner ended before the mission did, and no person restarted it since (mirrors `_interrupted`). */
+  function interrupted(sw: SwarmState): boolean {
+    const s = sw as unknown as Record<string, unknown>;
+    return sw.active && (Boolean(s.parked) || (s.runner !== undefined && !runnerAlive(rec(s.runner))));
   }
 
   function startLockHeartbeat(): void {
@@ -2980,6 +3011,11 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
         notify(ctx, `Drones BLOCKED spawn (${agent}): ${reason}`, "warning");
         return { block: true, reason };
       }
+      if (interrupted(curSw)) {
+        const reason = `Mission ${curSw.id} was interrupted; starting it again is a human act: /drones recover${brokerRequired() ? " is refused here (approval broker), use `brain swarm recover --run` in a terminal" : ""}, or /drones stop.`;
+        notify(ctx, `Drones BLOCKED spawn (${agent}): ${reason}`, "warning");
+        return { block: true, reason };
+      }
       const shared = sharedStoreRefusal(curSw, globalLimits(curSw.id));
       if (shared) {
         const kind = haltKindForRefusal(shared);
@@ -3578,6 +3614,9 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
           delete sw.stoppedBy;
           releasing.delete(sessionKey(ctx));
           sw.active = true;
+          const store = sw as unknown as Record<string, unknown>;
+          delete store.parked;
+          if (store.runner !== undefined && !runnerAlive(rec(store.runner))) delete store.runner;
           // Reopen only genuinely orphaned "running" tasks: not live in this
           // session AND ownership not live in any process (fresh heartbeat
           // or alive owner pid). Genuinely active foreign tasks stay running.

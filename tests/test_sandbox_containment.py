@@ -199,3 +199,30 @@ def test_the_contained_command_holds_no_capabilities(box):
     out, _ = shell(box, "grep -E '^Cap(Eff|Prm|Bnd|Amb)' /proc/self/status")
     caps = dict(line.split(":") for line in out["output"].splitlines() if line.startswith("Cap"))
     assert caps and all(int(v.strip(), 16) == 0 for v in caps.values()), out
+
+
+# -- the operator's own temporary directory ----------------------------------
+
+@needs_backend
+def test_a_tmpdir_outside_tmp_is_hidden(box, monkeypatch):
+    temp = box["tmp"] / "scratch"
+    temp.mkdir()
+    (temp / "secret").write_text("OPERATOR-TEMP")
+    monkeypatch.setattr(S, "HIDE_ALWAYS", ())  # the test's own files lie under /tmp
+    monkeypatch.setenv("TMPDIR", str(temp))
+    argv, env = S.build(BACKEND, f"cat {temp}/secret; touch here && echo WROTE", box["work"], [])
+    out = subprocess.run(argv, env=env, cwd="/", capture_output=True, text=True, timeout=30)
+    assert "OPERATOR-TEMP" not in out.stdout and "WROTE" in out.stdout, out.stderr
+    assert (box["work"] / "here").exists()
+
+
+def test_a_tmpdir_that_cannot_be_hidden_is_refused_and_one_in_the_project_is_left(box, monkeypatch):
+    for value in ("/", str(box["work"])):
+        monkeypatch.setenv("TMPDIR", value)
+        assert S.install_refusal(box["work"])
+    inner = box["work"] / "tmp"
+    inner.mkdir()
+    monkeypatch.setenv("TMPDIR", str(inner))
+    assert S.install_refusal(box["work"]) is None
+    argv, _ = S.build("bwrap", "true", box["work"], [])
+    assert str(inner) not in argv

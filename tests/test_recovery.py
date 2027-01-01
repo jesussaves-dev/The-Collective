@@ -94,16 +94,23 @@ def test_crashed_runner_is_detected_orphans_are_ended_and_the_mission_finishes(e
     assert not any(alive(p) for p in orphans), "recovery must end orphaned drones"
     sw = load(env, sid)
     assert [t["status"] for t in sw["waves"][0]["tasks"]] == ["pending", "pending"]
-    assert "runner" not in sw
+    assert "runner" not in sw and sw["parked"]
     env["flag"].unlink()
-    rc, out = B.queen_run(env["store"], sid)
+    for act in (B.queen_run, B.queen_dispatch):  # neither is a person's restart
+        rc, out = act(env["store"], sid)
+        assert rc == 3 and out["refused"] and "human act" in out["reason"]
+    assert [t["status"] for t in load(env, sid)["waves"][0]["tasks"]] == ["pending", "pending"]
+    rc, out = B.queen_run(env["store"], sid, restart=True)
     assert rc == 0, out
     sw = load(env, sid)
     assert [t["status"] for t in sw["waves"][0]["tasks"]] == ["done", "done"]
     assert sw["lastCheckpoint"].startswith("All waves complete; unverified: no independent review")
 
 
-def test_graceful_shutdown_parks_and_the_next_interface_continues(env, tmp_path):
+@pytest.mark.parametrize("settings, starts", [
+    (None, False), ({"autoResumeMissions": False}, False), ({"autoResumeMissions": "yes"}, False),
+    ({"autoResumeMissions": True}, True), ({"autoResumeMissions": True, "requireApprovalBroker": True}, False)])
+def test_graceful_shutdown_parks_and_the_next_interface_waits_for_a_person(env, tmp_path, settings, starts):
     from harness.missions import MissionHub
     root = tmp_path / "root"
     (root / "index").mkdir(parents=True)
@@ -120,8 +127,39 @@ def test_graceful_shutdown_parks_and_the_next_interface_continues(env, tmp_path)
     env["flag"].unlink()
     hub2 = MissionHub(root)
     hub2.store = env["store"]
+    if settings is not None:
+        (env["store"].parent / "borg-settings.json").write_text(json.dumps(settings))
+    done = lambda: load(env, sid)["waves"][0]["tasks"][0]["status"] == "done"  # noqa: E731
     assert hub2.recover() == [sid]
-    assert wait_for(lambda: load(env, sid)["waves"][0]["tasks"][0]["status"] == "done", 20)
+    if not starts:
+        assert not hub2._runners and load(env, sid)["parked"]
+        assert not hub2.start(sid)["ok"]  # the Queen's tools start missions like this
+        clicked = hub2.start(sid, restart=True)
+        if (settings or {}).get("requireApprovalBroker"):
+            assert not clicked["ok"] and not hub2._runners  # a click carries no ticket
+            return
+        assert clicked["ok"]
+    assert wait_for(done, 20)
+
+
+@pytest.mark.parametrize("recovered", [False, True])
+def test_a_dead_runner_holds_the_mission_until_a_person_resumes_it(env, recovered):
+    """With or without `brain swarm recover` in between: recover alone used
+    to clear the record, and a plain run then started drones."""
+    sid = deploy(env, n=1)
+    sw = load(env, sid)
+    sw["runner"] = {"pid": 999999, "boot": "an-earlier-boot", "start": "1"}
+    sw["waves"][0]["tasks"][0].update(status="running", ownerPid=999999, heartbeatAt=B._iso_now())
+    (env["store"] / f"{sid}.json").write_text(json.dumps(sw))
+    if recovered:
+        assert B.queen_recover(env["store"]) == [sid] == B.queen_recover(env["store"])[:1]
+    assert B._swarm_summary(load(env, sid))["interrupted"] is True
+    assert B.queen_run(env["store"], sid)[0] == 3
+    assert not drone_pids(env)
+    assert B.queen_resume(env["store"], sid)[0] == 0
+    assert B._swarm_summary(load(env, sid))["interrupted"] is False
+    assert B.queen_run(env["store"], sid)[0] == 0
+    assert load(env, sid)["waves"][0]["tasks"][0]["status"] == "done"
 
 
 def test_a_mission_a_human_stopped_is_not_resumed(env):

@@ -557,7 +557,10 @@ class WebApp:
 
     def mission_start(self, sid: str) -> dict:
         self.mission(sid)
-        return self.mission_hub().start(sid)
+        out = self.mission_hub().start(sid, restart=True)  # a person's click
+        if not out.get("ok"):
+            raise ApiError(409, out.get("error") or "refused")
+        return out
 
     def mission_stop(self, sid: str, body: dict) -> dict:
         return self._mission_action(self.mission_hub().stop(sid, str(body.get("reason") or "stopped from the web UI")[:200]))
@@ -1301,10 +1304,11 @@ def run_web(app: WebApp, port: int = 8765, url_file: Optional[str] = None) -> in
             print(f"Unimatrix web listening on 127.0.0.1:{server.server_address[1]}; open the URL in {path}")
         else:
             print(f"Unimatrix web: {url}")
-        try:  # continue missions whose runner ended (crash, shutdown, machine restart)
+        try:  # missions whose runner ended (crash, shutdown, machine restart)
             recovered = app.mission_hub().recover()
             if recovered:
-                print(f"Continuing {len(recovered)} mission(s): {', '.join(recovered)}")
+                print(f"Continuing {len(recovered)} mission(s): {', '.join(recovered)}" if app.mission_hub().auto_resume()
+                      else f"{len(recovered)} interrupted mission(s) wait for you to start them: {', '.join(recovered)}")
         except KeyboardInterrupt:
             raise
         except Exception as exc:  # recovery must never keep the UI from starting

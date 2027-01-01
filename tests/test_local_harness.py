@@ -33,6 +33,9 @@ class _RaceBrain:
     def _load_swarm(self, store, sid):
         return {"id": sid, "active": True, "halted": False}
 
+    def _interrupted(self, sw):
+        return False
+
     def queen_approve(self, store, sid, task_id, actor="op", **_kw):
         return 0, {"ok": True}
 
@@ -45,7 +48,7 @@ class _RaceBrain:
     def queen_stop(self, store, sid, reason="x", by="operator"):
         return 0, {"ok": True}
 
-    def queen_run(self, store, sid, timeout=None, run_stop=None, on_event=None, layout=None):
+    def queen_run(self, store, sid, timeout=None, run_stop=None, on_event=None, layout=None, restart=False):
         self.calls.append(1)
         if len(self.calls) == 1:
             self.release.wait(10)

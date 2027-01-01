@@ -88,7 +88,25 @@ test('hydrateSwarm keeps standalone-Queen fields so OMP writes never drop them',
   const kept = hydrateSwarm({ ...raw, runner, parked: { at: '2026-12-30T00:00:01Z', reason: 'interface shut down' } }, '/x');
   assert.deepEqual(kept.runner, runner);
   assert.equal(kept.parked.reason, 'interface shut down');
-  assert.equal(hydrateSwarm({ ...raw, runner: { pid: 'x' } }, '/x').runner, undefined);
+  // A record nobody can check, and a bare marker, still hold the mission.
+  const bad = hydrateSwarm({ ...raw, runner: { pid: 'x' } }, '/x');
+  assert.equal(bad.runner, undefined);
+  assert.ok(bad.parked);
+  assert.ok(hydrateSwarm({ ...raw, parked: true }, '/x').parked);
+});
+
+test('a stale OMP copy neither clears nor restores the interrupted marker', async () => {
+  const { mergeMonotonicFacts } = await import('../omp-extension/borg/drones.ts');
+  const parked = { at: '2027-01-01T00:00:00Z', reason: 'x' };
+  const runner = { pid: 4242, boot: 'b' };
+  const stale = { ...base, waves: [] };
+  mergeMonotonicFacts(stale, { ...base, parked, runner, waves: [] });
+  assert.deepEqual([stale.parked, stale.runner], [parked, runner]);
+  mergeMonotonicFacts(stale, { ...base, waves: [] });
+  assert.equal('parked' in stale || 'runner' in stale, false);
+  const resumed = { ...base, waves: [] }; // a person's /drones recover
+  mergeMonotonicFacts(resumed, { ...base, parked, runner, waves: [] }, true);
+  assert.equal(resumed.parked, undefined);
 });
 
 test('a stale OMP copy never erases facts other processes recorded', async () => {

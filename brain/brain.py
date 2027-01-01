@@ -4621,6 +4621,7 @@ def _swarm_summary(s):
         "updatedAt": s.get("updatedAt"), "lastCheckpoint": s.get("lastCheckpoint"),
         "haltReason": s.get("haltReason"), "haltKind": s.get("haltKind"),
         "haltedAt": s.get("haltedAt"), "verification": ver, "rehearsal": s.get("rehearsal") is True,
+        "interrupted": _interrupted(s),
     }
 
 # --- Sentinel: deterministic authorization ----------------------------------
@@ -7696,6 +7697,37 @@ def _reap_orphan_drone(t):
             time.sleep(0.05)
 
 
+def _interrupted(sw):
+    """True if the mission's runner ended without finishing it (crash,
+    shutdown, restart) and no person has restarted it since. The `parked`
+    marker, or the record of a runner that no longer exists, says so; only
+    `queen_run(restart=True)` and `queen_resume` clear it."""
+    if not sw.get("active"):
+        return False
+    runner = sw.get("runner")
+    return bool(sw.get("parked")) or (runner is not None and not _same_live_process(runner))
+
+
+def _restart_refusal(sid):
+    return (f"mission {sid} was interrupted; starting it again is a human act: `brain swarm recover --run` or "
+            f"`brain swarm resume {sid}` in an interactive terminal, the web UI, or /drones recover in OMP")
+
+
+def _release_dead_runner(sw, store):
+    """Drop the record of a runner that no longer exists. Tasks it owned are
+    dead too, however fresh their last heartbeat looks."""
+    runner = sw.get("runner")
+    if runner is None or _same_live_process(runner):
+        return
+    dead = runner.get("pid") if isinstance(runner, dict) else None
+    for _w, t in _all_tasks(sw):
+        if dead is not None and t.get("status") == "running" and t.get("ownerPid") == dead:
+            t.pop("heartbeatAt", None)
+            t["ownerPid"] = -1
+    sw.pop("runner", None)
+    _reset_stale_running(sw, store)
+
+
 def _reset_stale_running(sw, store=None):
     """Running tasks whose owner is gone go back to pending, except that an
     operator cancel the dead owner never acted on is kept: the task is held,
@@ -7948,7 +7980,7 @@ def borg_settings(store=None):
         if v is None or (type(v) in kinds and math.isfinite(v) and v >= 0):
             out[key] = v or None
     out["allowUnmeteredDrones"] = raw.get("allowUnmeteredDrones") is True
-    out["autoResumeMissions"] = raw.get("autoResumeMissions") is not False
+    out["autoResumeMissions"] = raw.get("autoResumeMissions") is True
     # Operator opt-in: read-only web tools (harness/internet.py).
     out["internetAccess"] = raw.get("internetAccess") is True
     out["searxngUrl"] = raw["searxngUrl"] if _search_url_ok(raw.get("searxngUrl")) else None
@@ -10672,6 +10704,8 @@ def queen_dispatch(store, sid, agent="task", task_text="", timeout=None, run_sto
                 return 2, {"ok": False, "reason": f"no swarm '{sid}'"}
             if sw.get("halted") or not sw.get("active"):
                 return 3, {"ok": False, "reason": sw.get("haltReason") or "swarm not active"}
+            if _interrupted(sw):
+                return 3, {"ok": False, "refused": True, "reason": _restart_refusal(sid)}
             _reset_stale_running(sw, store)
             if ungranted(sw):
                 return 3, {"ok": False, "refused": True, "reason": _grant_wait(sw)}
@@ -10719,16 +10753,16 @@ def queen_dispatch(store, sid, agent="task", task_text="", timeout=None, run_sto
     return (0 if result.get("ok") else (5 if result.get("outcome") == "cancelled" else 4)), result
 
 
-def queen_run(store, sid, timeout=None, run_stop=None, on_event=None, layout=None):
+def queen_run(store, sid, timeout=None, run_stop=None, on_event=None, layout=None, restart=False, ticket=None):
     """Autonomously drive a mission: dispatch current-wave tasks up to the
-    cap, advance waves, stop at approval gates, limits, breaker or stop."""
+    cap, advance waves, stop at approval gates, limits, breaker or stop.
+    An interrupted mission is refused unless `restart`, which a caller sets
+    only for a person's own act; where the approval broker is required it
+    also needs a `recover-run` ticket, spent here."""
     store = Path(store)
     stop = run_stop or _queen_stop
-    dispatched = 0
-    other = _queen_mark_runner(store, sid, True)
-    if other:
-        why = (f"mission {sid} is already driven by a live runner (pid {other.get('pid')})" if other.get("pid")
-               else f"mission {sid}: the mission store is locked, so its runner cannot be checked; try again")
+    why = _queen_mark_runner(store, sid, True, restart, ticket)
+    if why:
         return 3, {"ok": False, "refused": True, "reason": why}
     try:
         return _queen_run_loop(store, sid, timeout, stop, on_event, layout)
@@ -10736,9 +10770,10 @@ def queen_run(store, sid, timeout=None, run_stop=None, on_event=None, layout=Non
         _queen_mark_runner(store, sid, False)
 
 
-def _queen_mark_runner(store, sid, running):
+def _queen_mark_runner(store, sid, running, restart=False, ticket=None):
     """Record which process drives a mission, so after a crash or restart the
-    next interface can tell a dead runner from a live one."""
+    next interface can tell a dead runner from a live one. Returns why this
+    process may not drive it, or None."""
     try:
         with _SwarmLock(store):
             sw = _load_swarm(store, sid)
@@ -10747,7 +10782,16 @@ def _queen_mark_runner(store, sid, running):
             if running:
                 cur = sw.get("runner")
                 if isinstance(cur, dict) and cur.get("pid") != os.getpid() and _same_live_process(cur):
-                    return cur  # someone else is driving it: do not start a second runner
+                    return f"mission {sid} is already driven by a live runner (pid {cur.get('pid')})"
+                if _interrupted(sw):
+                    if not restart:
+                        return _restart_refusal(sid)
+                    if _approval_broker_required(store):
+                        ok, why = verify_approval_ticket(ticket, "recover-run", sid, None, "", store,
+                                                         spend_at_broker=True)
+                        if not ok:
+                            return why
+                    _release_dead_runner(sw, store)
                 sw["runner"] = {**_process_identity(os.getpid()), "at": _iso_now()}
                 sw.pop("parked", None)
             elif isinstance(sw.get("runner"), dict) and sw["runner"].get("pid") == os.getpid():
@@ -10755,13 +10799,13 @@ def _queen_mark_runner(store, sid, running):
             _save_swarm(store, sw)
     except _QueenLockUnavailable:
         if running:  # cannot tell who drives it: do not risk a second runner
-            return {"pid": None, "reason": "store lock unavailable"}
+            return f"mission {sid}: the mission store is locked, so its runner cannot be checked; try again"
     return None
 
 
 def queen_park(store, sid, reason="interface shut down"):
-    """Mark a mission for continuation by the next interface that starts
-    (graceful shutdown). Unlike a stop, a parked mission resumes by itself."""
+    """Mark a mission as interrupted by a graceful shutdown. Its tasks are
+    kept; a person starts it again (see `_interrupted`)."""
     store = Path(store)
     with _SwarmLock(store):
         sw = _load_swarm(store, sid)
@@ -10772,16 +10816,17 @@ def queen_park(store, sid, reason="interface shut down"):
             return 0, {"ok": True, "id": sid, "skipped": "driven by another live runner"}
         if sw.get("active") and not sw.get("halted") and not sw.get("stopRequested"):
             sw["parked"] = {"at": _iso_now(), "reason": str(reason)[:160]}
-            sw["lastCheckpoint"] = f"Parked: {str(reason)[:120]}; continues when an interface starts"
+            sw["lastCheckpoint"] = f"Parked: {str(reason)[:120]}; waiting for a person to start it again"
             _save_swarm(store, sw)
         return 0, {"ok": True, "id": sid}
 
 
 def queen_recover(store):
-    """Missions to continue after a crash, shutdown or machine restart:
-    active, not halted, not stopped by a human, and either parked or driven
-    by a runner that no longer exists. Their stale tasks are reset (orphan
-    drones ended). Returns the mission ids; the caller starts runners."""
+    """Missions interrupted by a crash, shutdown or machine restart: active,
+    not halted, not stopped by a human, and either parked or driven by a
+    runner that no longer exists. Their stale tasks are reset (orphan drones
+    ended) and they stay marked until a person restarts them. Returns their
+    ids; nothing is started here."""
     store = Path(store)
     out = []
     if not store.is_dir():
@@ -10800,22 +10845,15 @@ def queen_recover(store):
                 runner = sw.get("runner")
                 if isinstance(runner, dict) and _same_live_process(runner):
                     continue  # still driven by a live process (parked or not)
-                dead_runner = isinstance(runner, dict)
-                if not (sw.get("parked") or dead_runner):
+                if not _interrupted(sw):
                     continue
-                if dead_runner:
-                    # Tasks owned by the dead runner are dead too, however
-                    # fresh their last heartbeat looks.
-                    for _w, t in _all_tasks(sw):
-                        if t.get("status") == "running" and t.get("ownerPid") == runner.get("pid"):
-                            t.pop("heartbeatAt", None)
-                            t["ownerPid"] = -1
+                if not isinstance(sw.get("parked"), dict):  # before the runner record goes
+                    sw["parked"] = {"at": _iso_now(), "reason": "its runner ended"}
+                _release_dead_runner(sw, store)
                 _reset_stale_running(sw, store)
                 if any(t.get("status") == "running" for _w, t in _all_tasks(sw)):
                     continue  # a live owner elsewhere still has work in flight
-                sw.pop("runner", None)
-                sw.pop("parked", None)
-                sw["lastCheckpoint"] = "Recovered after its runner ended; continuing"
+                sw["lastCheckpoint"] = "Interrupted: waiting for a person to start it again"
                 _save_swarm(store, sw)
                 out.append(sw["id"])
     except _QueenLockUnavailable:
@@ -11018,6 +11056,8 @@ def queen_resume(store, sid, reset_failures=False, ticket=None):
             sw["active"] = True
             sw["halted"] = False
             sw["haltReason"] = None
+            sw.pop("parked", None)
+            _release_dead_runner(sw, store)
             _reset_stale_running(sw, store)
             for _w, t in _all_tasks(sw):
                 t.pop("cancelRequested", None)
@@ -11313,20 +11353,6 @@ def _stopped_missions(store, cwd):
     return out
 
 
-def _park_unapproved(store, sid):
-    """Put a recovered mission back as it was found, so that a later
-    `recover --run` with a valid approval finds it again."""
-    try:
-        with _SwarmLock(store):
-            sw = _load_swarm(store, sid)
-            if sw and sw.get("active") and not sw.get("runner"):
-                sw["parked"] = True
-                sw["lastCheckpoint"] = "Recovered, not run: waiting for an approved `brain swarm recover --run`"
-                _save_swarm(store, sw)
-    except _QueenLockUnavailable:
-        pass
-
-
 def _queen_command(a, store):
     if a.sw_cmd == "deploy" and not (sys.stdin.isatty() and sys.stdout.isatty()) and _stopped_missions(store, a.cwd):
         # After a stop the Queen starts nothing until a person resumes: a
@@ -11386,24 +11412,13 @@ def _queen_command(a, store):
         out = {"ok": True, "recovered": sids}
         if a.run:
             out["runs"] = {}
-            unapproved = []
             for sid in sids:
                 ticket, problem = _cli_approval_ticket("recover-run", sid, None, "", store)
-                if not problem and ticket is not None:
-                    ok, why = verify_approval_ticket(ticket, "recover-run", sid, None, "", store,
-                                                     spend_at_broker=True)
-                    problem = "" if ok else why
-                if problem:
-                    unapproved.append(sid)
-                    out["runs"][sid] = {"ok": False, "refused": True, "reason": problem}
-                    _park_unapproved(store, sid)
-                    continue
-                out["runs"][sid] = queen_run(store, sid, layout=_cli_layout())[1]
-            refused = [sid for sid, r in out["runs"].items() if r.get("refused")]
+                out["runs"][sid] = ({"ok": False, "refused": True, "reason": problem} if problem else
+                                    queen_run(store, sid, layout=_cli_layout(), restart=True, ticket=ticket)[1])
+            refused = [f"{sid}: {r.get('reason') or 'refused'}" for sid, r in out["runs"].items() if r.get("refused")]
             if refused:
-                out.update(ok=False, refused=True, reason="; ".join(
-                    ([f"not run, no valid approval: {', '.join(unapproved)}"] if unapproved else [])
-                    + [f"{sid}: {out['runs'][sid].get('reason') or 'refused'}" for sid in refused if sid not in unapproved]))
+                out.update(ok=False, refused=True, reason="; ".join(refused))
         rc = 3 if out.get("refused") else 0
     elif a.sw_cmd == "extend":
         return _extend_command(a, store)
@@ -11816,8 +11831,8 @@ def main(argv=None):
     p.add_argument("--mission", help="give this mission an allowance of its own, outside the daily limit")
     p.add_argument("--hours", type=float, default=24, help="how long a mission's allowance is valid (default 24)")
     p.add_argument("--revoke", metavar="ID", help="end a grant now")
-    p = sw_sub.add_parser("recover", help="continue missions whose runner ended (crash, shutdown, reboot)")
-    p.add_argument("--run", action="store_true", help="drive the recovered missions in this process")
+    p = sw_sub.add_parser("recover", help="list missions whose runner ended (crash, shutdown, reboot)")
+    p.add_argument("--run", action="store_true", help="start them again in this process (interactive terminal only; human act)")
 
     a = ap.parse_args(argv)
     _root = a.root or os.environ.get("UNIMATRIX_ROOT") or os.environ.get("COLLECTIVE_ROOT") or None

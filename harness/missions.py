@@ -274,7 +274,13 @@ class MissionHub:
                         "whole conversation. Tokens for work are shared equally among the tasks still to run.")
         return out
 
-    def start(self, sid: str, timeout: Optional[float] = None) -> dict:
+    def start(self, sid: str, timeout: Optional[float] = None, restart: bool = False) -> dict:
+        """`restart`: a person asked for it, so an interrupted mission may
+        start again. Where the approval broker is required that takes a
+        ticket, which only the terminal can obtain."""
+        sw = self.brain._load_swarm(self.store, sid)
+        if sw and self.brain._interrupted(sw) and (not restart or self.brain._approval_broker_required(self.store)):
+            return {"ok": False, "error": self.brain._restart_refusal(sid)}
         with self._lock:
             if self._closed:
                 return {"ok": False, "error": "mission hub shut down"}
@@ -286,10 +292,13 @@ class MissionHub:
             stop = threading.Event()
 
             def runner():
+                again = restart
                 try:
                     while True:
                         self.brain.queen_run(self.store, sid, timeout=timeout, run_stop=stop,
-                                             on_event=lambda e: self._emit(sid, e), layout=self.layout())
+                                             on_event=lambda e: self._emit(sid, e), layout=self.layout(),
+                                             restart=again)
+                        again = False  # that person's act was for the one start
                         with self._lock:
                             if self._closed or sid not in self._pending_restarts:
                                 self._runners.pop(sid)
@@ -383,7 +392,9 @@ class MissionHub:
             self._emit(sid, {"type": "approved", "taskId": task_id})
             sw = self.brain._load_swarm(self.store, sid)
             if start and sw and sw.get("active") and not sw.get("halted"):
-                self.start(sid)
+                began = self.start(sid)
+                if not began["ok"]:  # approving a task is not restarting its mission
+                    out["note"] = began["error"]
         return code, out
 
     def reject(self, sid: str, task_id: str, reason: str, actor: str) -> tuple[int, dict]:
@@ -410,7 +421,7 @@ class MissionHub:
     def shutdown(self) -> None:
         """Graceful checkpoint on process exit: stop local runners (their
         drones are terminated and tasks return to pending) and park the
-        missions, so the next interface that starts continues them."""
+        missions until a person starts them again."""
         with self._lock:
             self._closed = True
             self._pending_restarts.clear()
@@ -422,16 +433,18 @@ class MissionHub:
             self.brain.queen_park(self.store, sid, "interface shut down")
 
     def recover(self) -> list:
-        """Continue missions whose runner ended (crash, shutdown, machine
-        restart). Missions a human stopped stay stopped. Opt out with
-        autoResumeMissions false in borg-settings.json."""
-        if self.settings().get("autoResumeMissions") is False:
-            return []
+        """Clean up missions whose runner ended (crash, shutdown, machine
+        restart); they wait for a person to start them. They start by
+        themselves only if the operator set autoResumeMissions to true and no
+        approval broker is required. Missions a human stopped stay stopped."""
         sids = self.brain.queen_recover(self.store)
-        for sid in sids:
+        for sid in sids if self.auto_resume() else ():
             self._emit(sid, {"type": "recovered"})
-            self.start(sid)
+            self.start(sid, restart=True)
         return sids
+
+    def auto_resume(self) -> bool:
+        return self.settings().get("autoResumeMissions") is True and not self.brain._approval_broker_required(self.store)
 
 
 def _reference(text: Any, limit: int = 1500) -> str:

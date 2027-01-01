@@ -1057,14 +1057,15 @@ function renderMissionDetail() {
 function missionControls(m) {
   const row = el("div", "btn-row");
   if ((m.state === "STAGED" || m.state === "ACTIVE") && !m.running_here) {
-    const label = m.state === "STAGED" ? "▸ START" : "▸ START RUNNER";
+    const label = m.state === "STAGED" ? "▸ START" : m.interrupted ? "▸ RESTART" : "▸ START RUNNER";
     const b = button(label, "btn", async () => {
       b.disabled = true;
       await guarded(null, async () => { await post("/api/missions/" + encodeURIComponent(m.id) + "/start"); toast("Mission " + m.id + " started"); });
       b.disabled = false;
       refreshFleet();
     });
-    if (m.state === "ACTIVE") b.title = "Active in the store with no runner in this UI process: it was deployed without starting, or another interface is driving it.";
+    if (m.interrupted) b.title = "Its runner ended before the mission did. It continues only when you start it.";
+    else if (m.state === "ACTIVE") b.title = "Active in the store with no runner in this UI process: it was deployed without starting, or another interface is driving it.";
     row.appendChild(b);
   }
   if (m.state === "ACTIVE" || m.running_here) {

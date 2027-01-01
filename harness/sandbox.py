@@ -66,6 +66,13 @@ SAFE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 INSTALL_ROOT = Path(__file__).resolve().parent.parent
 
 
+def _temp_root(env: dict) -> Optional[Path]:
+    """The caller's own temporary directory ($TMPDIR): other programs' files
+    lie there as they do in /tmp, so it is hidden the same way."""
+    value = env.get("TMPDIR") or ""
+    return Path(os.path.realpath(value)) if os.path.isabs(value) else None
+
+
 def system_tool(name: str) -> Optional[str]:
     return shutil.which(name, path=SAFE_PATH)
 
@@ -276,6 +283,11 @@ def install_refusal(workspace: Path) -> Optional[str]:
     home = Path(os.path.realpath(os.path.expanduser("~")))
     if workspace == Path("/") or _under(home, workspace):
         return f"the drone workspace {workspace} is or contains your home directory; give drones a project directory"
+    temp = _temp_root(os.environ)
+    if temp == Path("/"):
+        return "TMPDIR is the filesystem root, so it cannot be hidden from drones; set it to a directory of its own"
+    if workspace == temp:
+        return f"the drone workspace {workspace} is your temporary directory; give drones a project directory"
     for h in HIDE_ALWAYS:
         hp = Path(os.path.realpath(h))
         if workspace == hp or (h == "/run/user" and _under(workspace, hp)):
@@ -292,7 +304,8 @@ def build(backend: str, command: str, workspace: Path, hide: Iterable[Optional[P
     if why:
         raise SandboxRefused(why)
     home = Path(os.path.expanduser("~"))
-    hidden = _dedupe([home, *hide])
+    temp = _temp_root(os.environ)  # one inside the workspace is the project's own
+    hidden = _dedupe([home, None if temp and _under(temp, workspace) else temp, *hide])
     env = dict(env if env is not None else os.environ)
     if backend == "bwrap":
         argv = bwrap_argv(command, workspace, hidden)

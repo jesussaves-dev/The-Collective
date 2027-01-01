@@ -159,7 +159,7 @@ to defaults, never to "unlimited"):
 | `allowRepositories` | false | let a mission ask to read other repositories; each one waits for a person's grant |
 | `subscriptionProviders` | `["opencode-go"]` | providers without a per-token charge |
 | `tokenPrices` | none | `{"model": {"input": x, "output": y}}`, USD per million tokens, to estimate a cost the provider does not report |
-| `autoResumeMissions` | true | continue missions whose runner ended when an interface starts |
+| `autoResumeMissions` | false | let the web UI restart interrupted missions when it starts, without asking (never where the approval broker is required) |
 | `internetAccess` | false | the Queen and read-only drones may read public web pages (`unimatrix internet on`) |
 | `claudeMode` | false | Claude mode for every conversation (`unimatrix claude on`); `claudeSession` names a single one |
 | `searxngUrl` | none | a SearXNG server for general web search; `https://`, or `http://` on this machine or at a private network address |
@@ -352,12 +352,15 @@ OMP drones read the store at most once a second at each tool call and are
 refused every further call once their mission is stopped or their task
 cancelled.
 
-On start, the web UI (and `brain swarm recover --run`) continues missions
-that are active, not stopped by a human, and either parked by a graceful
-shutdown or driven by a runner that no longer exists. Orphan drones of a
+A mission that is active, not stopped by a human, and either parked by a
+graceful shutdown or driven by a runner that no longer exists is
+interrupted: only a person starts it again (`brain swarm recover --run`,
+`resume`, the web UI, `/drones recover`), unless they set
+`autoResumeMissions`. The web UI on start, and `brain swarm recover`, clean
+it up. Orphan drones of a
 dead runner are ended (only a process proven by its start time is
 signalled), their tasks go back to pending (a cancel the dead runner never
-acted on leaves the task held), and a runner starts. A mission whose runner
+acted on leaves the task held). A mission whose runner
 is alive is never given a second one; a busy store lock refuses rather than
 guesses. SIGTERM parks missions like Ctrl-C, so an init system's stop is a
 checkpoint.
