@@ -7766,7 +7766,10 @@ def _queen_run_subprocess(sw, task, prompt_path, result_path=None, store=None, l
         # and exits with its status; the trap is not inherited by the drone.
         proc = subprocess.Popen("trap exit TERM\n" + cmd, shell=True, cwd=cwd, env=env, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL, start_new_session=True)
-        proc.shell_wrapped = True
+        try:
+            proc.shell_wrapped = True
+        except AttributeError:  # a stand-in for Popen
+            pass
         return proc
     if _queen_executor(sw, store) == "unimatrix":
         argv = [sys.executable, str(Path(__file__).resolve().parent.parent / "bin" / "unimatrix"), "drone",
