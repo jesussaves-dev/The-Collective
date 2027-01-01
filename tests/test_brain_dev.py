@@ -103,11 +103,11 @@ class World:
         work = self.tmp / "work"
         self.ok("checkout", run, "fix", work)
         (work / "a.py").write_text("good\n")
-        self.ok("submit", run, attempt["id"], "--workspace", work, "--usage", '{"input": 100, "output": 10}')
+        submitted = self.ok("submit", run, attempt["id"], "--workspace", work, "--usage", '{"input": 100, "output": 10}')
         self.ok("check", run, "fix")
         reviewer = self.ok("start", run, "fix")["attempt"]
         assert reviewer["family"] != attempt["family"]
-        self.ok("review", run, reviewer["id"], "--verdict", "pass")
+        self.ok("review", run, reviewer["id"], "--digest", submitted["patchDigest"], "--verdict", "pass")
         self.ok("integrate", run)
         return run
 
@@ -172,6 +172,10 @@ def test_drones_cannot_write_runs(world):
     assert (code, out["code"]) == (1, "drone")
 
 
-def test_help_reaches_the_dev_parser(world):
-    ran = subprocess.run([sys.executable, str(BRAIN), "dev", "--help"], env=world.env(), capture_output=True, text=True)
+@pytest.mark.parametrize("program", [[sys.executable, str(BRAIN)], [sys.executable, str(ROOT / "bin" / "unimatrix")]])
+def test_both_programs_reach_the_same_runs(world, program):
+    ran = subprocess.run([*program, "dev", "--help"], env=world.env(), capture_output=True, text=True)
     assert ran.returncode == 0 and "brain dev" in ran.stdout
+    run = world.ok("create", world.contract(["true"]))["id"] if sandbox_works() else None
+    ran = subprocess.run([*program, "dev", "status", "--json"], env=world.env(), capture_output=True, text=True)
+    assert [r["id"] for r in json.loads(ran.stdout)["runs"]] == ([run] if run else [])

@@ -9,7 +9,7 @@ _TOKEN_FIELDS = ("input", "cachedInput", "output")
 _USAGE_FIELDS = frozenset(_TOKEN_FIELDS + ("usd", "basis", "source"))
 _BASIS = ("actual", "estimated", "subscription", "unknown")
 _SOURCES = ("ledger", "reported", "none")
-_ATTEMPT_STATUSES = ("open", "submitted", "failed", "refused", "unknown", "pass", "fail")
+_ATTEMPT_STATUSES = ("open", "submitted", "failed", "refused", "pass", "fail")
 _TIERS = ("economy", "standard", "premium")
 _REVIEWED_STATES = ("submitted", "verified", "approved", "accepted", "correcting", "blocked")
 
@@ -208,15 +208,17 @@ def _budget(budget):
 
 
 def _effective_tokens(attempt):
-    """Tokens already committed: open/unknown attempts hold their reservation."""
+    """Tokens already committed: open attempts hold their reservation."""
     known = _known_tokens(attempt["usage"])
     partial = _partial_tokens(attempt["usage"])
-    if attempt["status"] in ("open", "unknown") and attempt["reservedTokens"] is not None:
+    if attempt["status"] == "open" and attempt["reservedTokens"] is not None:
         return max(attempt["reservedTokens"], known if known is not None else partial), True
     if known is not None:
         return known, True
     if attempt["reservedTokens"] is not None:
-        return attempt["reservedTokens"], True
+        # A settled attempt with only one side reported commits at least its
+        # reservation and at least what was actually reported.
+        return max(attempt["reservedTokens"], partial), True
     return partial, False  # incomplete: counted, but cannot prove what remains
 
 

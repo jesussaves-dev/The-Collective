@@ -82,7 +82,8 @@ Operator-owned registry, `dev-models.json` beside `borg-settings.json`; no regis
   standard. Cheapest suitable tier first; within a tier: the role's `prefer` order, then expected cost per accepted
   result (known before unknown), then id. Acceptance rates count only from 5 recorded attempts. With `max_usd` set, a
   metered model with an unknown price is not eligible. A subscription model's marginal cost is 0 and labelled as such.
-- `outcomes` is `{id: {"attempts", "accepted"}}`.
+- `outcomes` is `{id: {"attempts", "accepted"}}`. A reviewer attempt counts as accepted when it delivered a
+  verdict, pass or fail alike, also when a later review replaced it, so reviewers are not rewarded for passing.
 - `grant` is `{"families": [...], "maxTokens": n, "maxUsd": n|None}`, recorded by a human gate. Without one, no premium
   model and no disabled family is ever returned: the refusal is `needs-premium-approval` if one would have qualified,
   else `no-model`.
@@ -111,11 +112,14 @@ A usage record: `{"input", "cachedInput", "output"}` token counts or None, `"usd
 - `create(repo, base, dest, patches=()) -> Path`: independent clone (`--no-hardlinks`, no remotes, no alternates) at
   detached `base` with `patches` applied. The source repository's working tree, index, refs, config and worktree list
   do not change.
-- `collect(repo, base, patches, checkout, owned) -> {"patch": bytes, "digest", "files": [...]}`: compares the files in
-  `checkout` with base + patches using only the trusted repository's git directory, a temporary index and a temporary
-  object directory. The checkout's own `.git`, attributes filters, hooks and config are never executed. `owned` is a
-  predicate; a change outside it is `DevError("ownership")`. Refused: gitlinks, submodules, nested `.git`, symlinks
-  pointing outside the tree, special files, patch > 2 MiB, > 200 files. Ignored files are reported, not collected.
+- `collect(repo, base, patches, checkout, owned, *, include_ignored=False) -> {"patch": bytes, "digest", "files": [...],
+  "ignored": [...], "binary": [...]}`: compares the files in `checkout` with base + patches using only the trusted
+  repository's git directory, a temporary index and a temporary object directory. The checkout's own `.git`,
+  attributes filters, hooks and config are never executed. `owned` is a predicate; a change outside it is
+  `DevError("ownership")`. Refused: gitlinks, submodules, nested `.git`, symlinks pointing outside the tree, special
+  files, patch > 2 MiB, > 200 files. Ignored files are reported, not collected, unless `include_ignored` is set (then
+  `ignored` is `[]`); `binary` lists the changed paths whose patch is binary. The combined patch used for integration
+  is collected with `include_ignored=True`, and the accept summary marks binary files as such.
 - `digest(patch) -> sha256 hex`.
 - `verify(repo, base, patches, checks, runner, dest) -> [{"id", "ok", "exit", "seconds", "outputSha256", "tail"}]`:
   runs each check in a fresh checkout. `runner(argv, cwd, timeout) -> (exit, output bytes)` is supplied by the caller,
@@ -137,7 +141,11 @@ review, and `blocked`. Run states: `active`, `paused`, `awaiting-human`, `accept
   launched. Refused when dependencies are not approved, the budget would be exceeded, the task has an open attempt, or
   the role does not match the task state. A reviewer's model must differ from that of every implementer and corrector of
   the task, and its family too under `independence: family`. Under a USD cap (run or grant) a start needs a known
-  estimate; an attempt counts as its known cost, else its estimate.
+  estimate; an attempt counts as its known cost, else its estimate. Grant caps differ: usage is self-reported by
+  the calling agent, so for grant enforcement each attempt is charged `max(effective tokens, reservedTokens)` and
+  `max(known usd, estimateUsd)` (unknown only when both are unknown), while the run budget keeps accepting reports
+  as known-else-estimate. A reviewer attempt cannot be settled as `failed`/`quality` (that would bypass the
+  correction count); its judgement goes through `review`, other failure kinds stay allowed.
 - `finish_attempt(id, attempt, outcome, usage, patch=None)`; outcome `submitted|failed|refused`, failure kind
   `quality|transport|quota|budget`.
 - `record_checks(id, task, digest, results)`; `record_review(id, attempt, digest, verdict, findings, usage)`: both must
@@ -145,7 +153,7 @@ review, and `blocked`. Run states: `active`, `paused`, `awaiting-human`, `accept
   `{"severity": "high|medium|low", "file", "line", "problem"}`, at most 50; a `pass` cannot carry a high finding.
 - After `maxCorrections` corrections a further failure pauses the run for a human; `resume` allows each blocked task one
   more. Corrections are never reset. Budgets are not extended: reject the run and plan a new one.
-- An attempt left open by a crash is `unknown`: it keeps its token reservation, counts as an attempt, is never repeated
+- An attempt left open by a crash is `open`: it keeps its token reservation, counts as an attempt, is never repeated
   automatically, and is settled by `reconcile(id, attempt, outcome, usage)`.
 - `next_steps(state) -> [{"action": "implement|check|review|correct|integrate|human|reconcile", "task", ...}]`: all
   steps that can go ahead now, so unordered tasks run in parallel.

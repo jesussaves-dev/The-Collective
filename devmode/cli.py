@@ -269,7 +269,13 @@ def _outcomes(store, role):
             bucket = outcomes.setdefault(attempt.get("model"),
                                           {"attempts": 0, "accepted": 0})
             bucket["attempts"] += 1
-            if attempt.get("patchDigest") and (attempt["task"], attempt["patchDigest"]) in accepted:
+            if role == "reviewer":
+                # A usable verdict counts, pass or fail. Only `review` settles a
+                # reviewer as submitted (pass) or failed/quality (fail).
+                if (attempt.get("status") == "submitted"
+                        or (attempt.get("status") == "failed" and attempt.get("failure") == "quality")):
+                    bucket["accepted"] += 1
+            elif attempt.get("patchDigest") and (attempt["task"], attempt["patchDigest"]) in accepted:
                 bucket["accepted"] += 1
     return {k: v for k, v in outcomes.items() if isinstance(k, str) and k}
 
@@ -288,12 +294,18 @@ def _needed_tokens(store, role, reserve):
 
 
 def _remaining_usd(state):
-    try:
-        rem = U.remaining(state["contract"]["budget"], state["attempts"])
-    except DevError:
+    # As run._check_run_budget: committed cost is known usd, else the estimate.
+    cap = (state.get("contract") or {}).get("budget", {}).get("maxUsd")
+    if cap is None:
         return None
-    usd = rem.get("usd")
-    return None if usd is None else max(float(usd), 0.0)
+    total = 0.0
+    for attempt in state.get("attempts") or ():
+        usd = (attempt.get("usage") or {}).get("usd")
+        committed = usd if usd is not None else attempt.get("estimateUsd")
+        if committed is None:
+            return None
+        total += float(committed)
+    return max(float(cap) - total, 0.0)
 
 
 def _grant_without_identity(state):
@@ -328,8 +340,9 @@ def _parse_usage(value, registry, model_id):
     else:
         raw = _parse_json(value, "usage", "--usage")
     normalized = U.normalize(raw)
-    if normalized["usd"] is None and any(normalized[f] is not None
-                                         for f in ("input", "cachedInput", "output")):
+    if normalized["usd"] is None:
+        # price() gives a subscription model 0.0/subscription even with no
+        # reported tokens; a metered model with missing tokens stays unknown.
         normalized = U.price(normalized, _registry_entry(registry, model_id))
     return normalized
 
@@ -673,7 +686,9 @@ def _cmd_review(host, args):
     # An investigate task has no patch and therefore no digest; its review binds None.
     digest = task_state.get("digest")
     if digest is not None:
-        digest = args.digest or digest
+        if not args.digest:
+            _fail("input", "review --digest is required when the task has a patch digest")
+        digest = args.digest
     verdict, findings = _load_verdict(args.verdict)
     registry = _load_registry(host, required=False)
     usage = _parse_usage(args.usage, registry, attempt.get("model"))
@@ -691,8 +706,8 @@ def _combined_patch(state, blobs, tmp):
     dest = Path(tmp) / "combined"
     WS.create(state["contract"]["repository"], state["contract"]["base"], dest, patches=blobs)
     result = WS.collect(state["contract"]["repository"], state["contract"]["base"],
-                        (), dest, lambda p: True)
-    return result["patch"], result["digest"], result["files"]
+                        (), dest, lambda p: True, include_ignored=True)
+    return result["patch"], result["digest"], result["files"], result["binary"]
 
 
 def _cmd_integrate(host, args):
@@ -709,10 +724,10 @@ def _cmd_integrate(host, args):
         results = WS.verify(state["contract"]["repository"], state["contract"]["base"],
                             blobs, state["contract"]["checks"], host.run_command,
                             Path(tmp) / "verify")
-        patch, digest, files = _combined_patch(state, blobs, tmp)
+        patch, digest, files, binary = _combined_patch(state, blobs, tmp)
     new_state = store.record_integration(args.run, digest, results)
     passed = all(r.get("ok") for r in results)
-    payload = {"digest": digest, "files": files, "results": results,
+    payload = {"digest": digest, "files": files, "binary": binary, "results": results,
                "integration": new_state.get("integration")}
     lines = [f"integration: {'pass' if passed else 'FAIL'} digest={digest}",
              f"files: {', '.join(files) if files else 'none'}"] + _check_table(results)
@@ -720,6 +735,8 @@ def _cmd_integrate(host, args):
 
 
 def _cmd_patch(host, args):
+    if args.out:
+        _require_writable(host)
     store = _store(host)
     state = store.load(args.run)
     if args.task:
@@ -731,7 +748,7 @@ def _cmd_patch(host, args):
         data = _patch_bytes(store, state["id"], digest)
         label = f"task {args.task}"
     else:
-        data, digest, _files = _integrated_patch(store, state)
+        data, digest, _files, _binary = _integrated_patch(store, state)
         label = "integration"
     if args.out:
         try:
@@ -762,10 +779,10 @@ def _integrated_patch(store, state):
         _fail("state", "no integration recorded; run integrate first")
     _, blobs = _all_patches(store, state)
     with tempfile.TemporaryDirectory(prefix="devmode-patch-") as tmp:
-        patch, digest, files = _combined_patch(state, blobs, tmp)
+        patch, digest, files, binary = _combined_patch(state, blobs, tmp)
     if digest != integration["digest"]:
         _fail("stale", "recomputed integration patch does not match the recorded digest")
-    return patch, digest, files
+    return patch, digest, files, binary
 
 
 def _cmd_decide(host, args):
@@ -777,7 +794,7 @@ def _cmd_decide(host, args):
     if decision == "premium":
         if not args.families or args.max_tokens is None:
             _fail("grant", "premium needs --families and --max-tokens")
-        families = [f.strip() for f in args.families.split(",") if f.strip()]
+        families = [f.strip().lower() for f in args.families.split(",") if f.strip()]
         if not families:
             _fail("grant", "premium needs --families")
         grant = {"families": families, "maxTokens": args.max_tokens, "maxUsd": args.max_usd}
@@ -788,8 +805,9 @@ def _cmd_decide(host, args):
     elif decision == "accept":
         digest = decision_digest(state, "accept")
         integration = state.get("integration") or {}
-        _patch, _digest, files = _integrated_patch(store, state)
-        files = [_clean(name) for name in files]
+        _patch, _digest, files, binary = _integrated_patch(store, state)
+        binary = set(binary)
+        files = [_clean(name) + (" (binary)" if name in binary else "") for name in files]
         checks = ", ".join(f"{r['id']}={'pass' if r.get('ok') else 'FAIL'}"
                            for r in integration.get("results") or []) or "none"
         print(f"decide accept: run={args.run} digest={integration.get('digest') or digest}\n"

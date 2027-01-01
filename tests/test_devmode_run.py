@@ -4,38 +4,10 @@ import itertools
 import multiprocessing as mp
 import os
 import sys
-import types
 
 import pytest
 
-# contract.py is a parallel module; stub it only if it has not landed yet.
-try:
-    import devmode.contract  # noqa: F401
-except ImportError:
-    import json as _json
-
-    _stub = types.ModuleType("devmode.contract")
-
-    def _validate(raw):
-        contract = copy.deepcopy(raw)
-        contract.setdefault("review", {"independence": "family", "maxCorrections": 1})
-        contract["budget"].setdefault("maxAttempts", 8)
-        for task in contract["tasks"]:
-            for key in ("reads", "dependsOn", "nonGoals", "sensitive"):
-                task.setdefault(key, [])
-            task.setdefault("risk", "low")
-            task.setdefault("owns", [])
-            task.setdefault("checks", [])
-        return contract
-
-    def _digest(contract):
-        canonical = _json.dumps(_validate(contract), sort_keys=True, separators=(",", ":"))
-        return hashlib.sha256(canonical.encode()).hexdigest()
-
-    _stub.validate = _validate
-    _stub.digest = _digest
-    sys.modules["devmode.contract"] = _stub
-
+import devmode.contract  # noqa: F401
 from devmode import DevError
 from devmode.run import RunStore, decision_digest, next_steps, reduce
 
@@ -290,6 +262,69 @@ def test_premium_requires_grant_and_respects_its_tokens(tmp_path):
     with pytest.raises(DevError) as caught:
         store.start_attempt(run_id, "t1", "implementer", premium, 200)  # 900 + 200 > 1000
     assert caught.value.code == "budget"
+
+
+def test_partial_usage_settled_attempt_blocks_start_reserving_the_rest(tmp_path):
+    store = make_store(tmp_path)
+    state = store.create(contract(tasks=[task("t1", ["src/a.py"])], max_tokens=1000))
+    run_id = state["id"]
+    attempt = store.start_attempt(run_id, "t1", "implementer", decision(), 100)
+    partial = {"input": 900, "cachedInput": None, "output": None, "usd": None,
+               "basis": "unknown", "source": "reported"}
+    store.finish_attempt(run_id, attempt["id"], "failed", partial, failure="transport")
+    with pytest.raises(DevError) as caught:
+        store.start_attempt(run_id, "t1", "implementer", decision(), 900)
+    assert caught.value.code == "budget"
+
+
+def test_grant_charges_reserved_and_estimate_not_zero_report(tmp_path):
+    store = make_store(tmp_path)
+    state = store.create(contract(tasks=[task("t1", ["src/a.py"])]))
+    run_id = state["id"]
+    store.decide(run_id, "premium", None, lambda a, r, d: "alice",
+                 grant={"families": ["fam-p"], "maxTokens": 1000, "maxUsd": None})
+    premium = decision("p/prem", "fam-p", "premium", estimate=0.01)
+    attempt = store.start_attempt(run_id, "t1", "implementer", premium, 800)
+    store.finish_attempt(run_id, attempt["id"], "failed", usage(0, 0, 0.0), failure="transport")
+    with pytest.raises(DevError) as caught:
+        store.start_attempt(run_id, "t1", "implementer", premium, 201)  # charged 800 reserved, not 0
+    assert caught.value.code == "budget"
+
+    store2 = RunStore(tmp_path / "usd-store", clock=clock())
+    state = store2.create(contract(tasks=[task("t1", ["src/a.py"])]))
+    run_id = state["id"]
+    store2.decide(run_id, "premium", None, lambda a, r, d: "alice",
+                 grant={"families": ["fam-p"], "maxTokens": 100000, "maxUsd": 1.0})
+    attempt = store2.start_attempt(run_id, "t1", "implementer",
+                                   decision("p/prem", "fam-p", "premium", estimate=0.9), 10)
+    store2.finish_attempt(run_id, attempt["id"], "failed", usage(0, 0, 0.0), failure="transport")
+    with pytest.raises(DevError) as caught:
+        store2.start_attempt(run_id, "t1", "implementer",
+                             decision("p/prem", "fam-p", "premium", estimate=0.2), 10)
+    assert caught.value.code == "budget"  # charged max(0.0 reported, 0.9 estimate)
+
+
+def test_reviewer_quality_failure_refused_but_transport_allowed(tmp_path):
+    store = make_store(tmp_path)
+    state = store.create(contract(tasks=[task("t1", ["src/a.py"])]))
+    run_id = state["id"]
+    attempt = store.start_attempt(run_id, "t1", "implementer", decision(), 1000)
+    digest = hashlib.sha256(b"patch-bytes").hexdigest()
+    store.finish_attempt(run_id, attempt["id"], "submitted", usage(), patch=b"patch-bytes")
+    store.record_checks(run_id, "t1", digest, check_results(True))
+    review = store.start_attempt(run_id, "t1", "reviewer",
+                                 decision("p/rev", "fam-r", "economy"), 500)
+    with pytest.raises(DevError) as caught:
+        store.finish_attempt(run_id, review["id"], "failed", usage(), failure="quality")
+    assert caught.value.code == "state"
+    current = store.load(run_id)
+    assert current["attempts"][-1]["status"] == "open"
+    assert current["tasks"]["t1"]["status"] == "verified"
+    assert current["tasks"]["t1"]["corrections"] == 0
+    state = store.finish_attempt(run_id, review["id"], "failed", usage(), failure="transport")
+    assert state["attempts"][-1]["status"] == "failed"
+    assert state["tasks"]["t1"]["status"] == "verified"
+    assert state["tasks"]["t1"]["corrections"] == 0
 
 
 @pytest.mark.parametrize("grant", [

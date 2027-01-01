@@ -163,6 +163,9 @@ def create(repo, base, dest, patches=()):
             if patch:
                 _git_ok(["-C", str(dest_path), "apply", "--binary", "--recount", "--whitespace=nowarn", "-"],
                         env=env, stdin_data=patch)
+        # Links arriving via base or a patch must meet the same rules collect() enforces;
+        # verify() reaches checkouts only through here, so this covers it too.
+        _walk(dest_path)
     except DevError:
         if created or dest_path.exists():
             _rmtree(dest_path)
@@ -217,15 +220,20 @@ def _validate_symlink(rel, target):
     if any(part.lower() == ".git" for part in target_parts):
         _fail(f"symlink into .git refused: {rel}")
     # Lexical resolution only: the target must stay inside the tree without following any link.
+    # A ".." after a named component is refused outright: that component may itself be a
+    # link, so lexical depth says nothing about the real depth. Leading ".." components
+    # (before any named one) cannot traverse a link, so they stay allowed while inside.
     resolved = rel.split("/")[:-1]
+    seen_named = False
     for part in target_parts:
         if part in ("", "."):
             continue
         if part == "..":
-            if not resolved:
+            if seen_named or not resolved:
                 _fail(f"symlink escapes the tree: {rel}")
             resolved.pop()
         else:
+            seen_named = True
             resolved.append(part)
     if any(part.lower() == ".git" for part in resolved):
         _fail(f"symlink into .git refused: {rel}")
@@ -324,7 +332,7 @@ def _ignored_paths(common, tmp, expected, candidates):
     return ignored
 
 
-def collect(repo, base, patches, checkout, owned):
+def collect(repo, base, patches, checkout, owned, *, include_ignored=False):
     """Diff checkout against base+patches using only the trusted repo, a temp index and temp objects."""
     base = _validate_base(base)
     patch_list = _validate_patches(patches)
@@ -365,7 +373,7 @@ def collect(repo, base, patches, checkout, owned):
         exp_tree = exp_tree.decode("ascii", "replace").strip()
 
         candidates = [rel for rel, _k, _m, _p, _t in entries if rel not in expected]
-        ignored = _ignored_paths(common, tmp, expected, candidates)
+        ignored = [] if include_ignored else _ignored_paths(common, tmp, expected, candidates)
         ignored_set = set(ignored)
 
         co_index = tmp / "checkout-index"
@@ -379,6 +387,12 @@ def collect(repo, base, patches, checkout, owned):
         changed = []
         deletions = []
         additions = []
+
+        def _note_changed(rel):
+            changed.append(rel)
+            if len(changed) > MAX_CHANGED_FILES:
+                _fail(f"too many changed files (> {MAX_CHANGED_FILES})")
+
         for rel, kind, _mode, path, target in entries:
             seen.add(rel)
             exp = expected.get(rel)
@@ -390,7 +404,7 @@ def collect(repo, base, patches, checkout, owned):
                 if exp is not None and local == exp[1]:
                     continue  # symlink blobs are their target text; mode is fixed
                 _check_owned(owned, rel)
-                changed.append(rel)
+                _note_changed(rel)
                 sha = exp[1] if exp is not None and local == exp[1] else None
                 if sha is None:
                     sha = _hash_object(common, tmp, co_index, data=target)
@@ -425,17 +439,17 @@ def collect(repo, base, patches, checkout, owned):
                         if file_mode == exp[0]:
                             continue
                         _check_owned(owned, rel)
-                        changed.append(rel)
+                        _note_changed(rel)
                         additions.append((file_mode, exp[1], rel))
                         continue
                     _check_owned(owned, rel)
                     if fst.st_size > MAX_FILE_BYTES:
                         _fail(f"file larger than 16 MiB refused: {rel}")
-                    changed.append(rel)
+                    _note_changed(rel)
                     os.lseek(fd, 0, os.SEEK_SET)
                     sha = _hash_object(common, tmp, co_index, fd=fd)
                 else:
-                    changed.append(rel)
+                    _note_changed(rel)
                     sha = _hash_object(common, tmp, co_index, fd=fd)
                 additions.append((file_mode, sha, rel))
             except OSError as exc:
@@ -444,10 +458,8 @@ def collect(repo, base, patches, checkout, owned):
                 os.close(fd)
         for rel in sorted(set(expected) - seen):
             _check_owned(owned, rel)
-            changed.append(rel)
+            _note_changed(rel)
             deletions.append(("0", "0" * len(expected[rel][1]), rel))
-        if len(changed) > MAX_CHANGED_FILES:
-            _fail(f"too many changed files (> {MAX_CHANGED_FILES})")
         # Deletions first so a file<->directory replacement cannot hit a D/F conflict in the index.
         lines = deletions + additions
         if lines:
@@ -463,7 +475,20 @@ def collect(repo, base, patches, checkout, owned):
             env=env_co, cwd=str(tmp))
         if len(patch) > MAX_PATCH_BYTES:
             _fail(f"patch exceeds {MAX_PATCH_BYTES} bytes")
-        return {"patch": patch, "digest": digest(patch), "files": sorted(changed), "ignored": sorted(ignored)}
+        binary = []
+        if changed:
+            numstat = _git_ok(
+                ["--git-dir", str(common), "diff", "--numstat", "-z", "--no-renames", "--no-color",
+                 exp_tree, co_tree],
+                env=env_co, cwd=str(tmp))
+            for record in numstat.split(b"\0"):
+                if not record:
+                    continue
+                fields = record.split(b"\t", 2)
+                if len(fields) == 3 and fields[0] == b"-" and fields[1] == b"-":
+                    binary.append(os.fsdecode(fields[2]))
+        return {"patch": patch, "digest": digest(patch), "files": sorted(changed),
+                "ignored": sorted(ignored), "binary": sorted(binary)}
 
 
 def _validate_checks(checks):

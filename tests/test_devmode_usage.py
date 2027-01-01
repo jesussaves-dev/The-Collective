@@ -85,17 +85,33 @@ def test_usd_sums_do_not_drift():
     assert result["usd"] == 1.0
 
 
-def test_reserved_tokens_reduce_remaining_for_open_and_unknown():
+def test_reserved_tokens_reduce_remaining_for_open_attempts():
     budget = {"maxTokens": 10000, "maxUsd": None, "maxAttempts": 10}
     result = remaining(budget, [
         attempt(usage=known(tokens_in=2000, tokens_out=1000)),
         attempt(status="open", reserved=4000, usage=None),
-        attempt(status="unknown", reserved=2000, usage=None),
         attempt(status="open", reserved=500, usage=known(tokens_in=100, tokens_out=100)),
     ])
-    # 3000 settled + 4000 + 2000 reservations + max(500 reservation, 200 reported).
-    assert result["tokens"] == 500
-    assert result["attempts"] == 6
+    # 3000 settled + 4000 reservation + max(500 reservation, 200 reported).
+    assert result["tokens"] == 2500
+    assert result["attempts"] == 7
+    assert result["exhausted"] == []
+
+
+def test_unknown_attempt_status_is_refused():
+    with pytest.raises(DevError) as exc:
+        remaining({"maxTokens": 1000, "maxUsd": None, "maxAttempts": 10},
+                  [attempt(status="unknown", reserved=100, usage=None)])
+    assert exc.value.code == "usage"
+
+
+def test_settled_partial_usage_commits_max_of_reservation_and_known_part():
+    budget = {"maxTokens": 1000, "maxUsd": None, "maxAttempts": 10}
+    partial = normalize({"input": 900, "cachedInput": None, "output": None,
+                         "usd": None, "basis": "unknown", "source": "reported"})
+    result = remaining(budget, [attempt(status="submitted", reserved=100, usage=partial)])
+    # max(reserved 100, known part 900), and proven because a reservation exists
+    assert result["tokens"] == 100
     assert result["exhausted"] == []
 
 

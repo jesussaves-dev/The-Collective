@@ -40,7 +40,10 @@ validation, recovery and synthetic benchmark.
 
 Layout & decisions: `docs/ARCHITECTURE.md` · evidence: `docs/RESEARCH.md` ·
 review and proposed improvements: `docs/REVIEW.md` ·
-OMP skill source: `skills/second-brain/` (check for a separately installed copy).
+OMP skill sources: `skills/second-brain/` (check for a separately installed copy) and `skills/development-mode/`.
+
+Development mode (`brain dev`, `unimatrix dev`): contract, inexpensive implementer, sandboxed checks, independent
+reviewer, human decision. See `docs/DEVMODE.md`.
 Run the synthetic suites (see `CLAUDE.md` "Synthetic fixtures & tests") —
 all disposable-vault, no private corpus needed on a clean clone:
 `python3 -m pytest tests/test_synthetic_fixtures.py tests/test_brain.py tests/test_audit.py -q`

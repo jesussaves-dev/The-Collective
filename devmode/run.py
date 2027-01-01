@@ -207,9 +207,30 @@ def _effective_tokens(attempt):
         known = usage["input"] + usage["output"]
     partial = sum(usage[f] for f in ("input", "output") if usage.get(f) is not None)
     reserved = attempt["reservedTokens"]
-    if attempt.get("status") in ("open", "unknown"):
+    if attempt.get("status") == "open":
         return max(reserved, known if known is not None else partial)
-    return known if known is not None else reserved
+    if known is not None:
+        return known
+    # Settled with partial usage: at least the reservation, at least the report.
+    return max(reserved, partial) if reserved is not None else partial
+
+
+def _grant_committed_usd(attempt):
+    """Grant charge: max(known usd, estimateUsd); None only when both are unknown."""
+    usd = (attempt.get("usage") or {}).get("usd")
+    estimate = attempt.get("estimateUsd")
+    if usd is None:
+        return estimate
+    if estimate is None:
+        return usd
+    return max(usd, estimate)
+
+
+def _grant_effective_tokens(attempt):
+    """Grant charge: max(effective tokens, reservedTokens)."""
+    effective = _effective_tokens(attempt)
+    reserved = attempt.get("reservedTokens") or 0
+    return max(effective, reserved)
 
 
 def _committed_usd(attempt):
@@ -254,8 +275,8 @@ def _check_grant(state, family, reserved, estimate):
     committed = []
     for attempt in state["attempts"]:
         if attempt.get("tier") == "premium" or attempt.get("needsGrant"):
-            spent_tokens += _effective_tokens(attempt)
-            committed.append(_committed_usd(attempt))
+            spent_tokens += _grant_effective_tokens(attempt)
+            committed.append(_grant_committed_usd(attempt))
     if spent_tokens >= grant["maxTokens"]:
         _fail("budget", "grant token budget spent")
     if spent_tokens + reserved > grant["maxTokens"]:
@@ -343,6 +364,8 @@ def _apply_settle(state, att, outcome, failure, usage, patch_digest, at, via_rev
         att["patchDigest"] = None
         if outcome == "submitted" and not via_review:
             _fail("state", "reviewer attempts are settled by record_review")
+        if outcome == "failed" and failure == "quality" and not via_review:
+            _fail("state", "a reviewer quality failure must go through review")
         # task stays verified (or submitted for investigate) unless review pass/fail below moves it
 
 

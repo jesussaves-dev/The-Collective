@@ -93,6 +93,7 @@ def test_collect_add_modify_delete_mode_and_binary(tmp_path):
     os.symlink("../owned.txt", co / "sub" / "alias")
     result = collect(repo, base, (), co, lambda p: True)
     assert result["files"] == ["binary.dat", "owned.txt", "script.sh", "sub/alias", "sub/code.py", "sub/new.py"]
+    assert result["binary"] == ["binary.dat"]
     assert result["ignored"] == []
     assert result["patch"].startswith(b"diff --git")
     assert result["digest"] == hashlib.sha256(result["patch"]).hexdigest() == digest(result["patch"])
@@ -104,7 +105,7 @@ def test_collect_add_modify_delete_mode_and_binary(tmp_path):
     assert stat.S_IMODE((co2 / "script.sh").stat().st_mode) & stat.S_IXUSR == 0
     assert os.path.islink(co2 / "sub" / "alias") and os.readlink(co2 / "sub" / "alias") == "../owned.txt"
     again = collect(repo, base, [result["patch"]], co2, lambda p: p in {"owned.txt"})
-    assert again["files"] == [] and again["patch"] == b""
+    assert again["files"] == [] and again["patch"] == b"" and again["binary"] == []
 
 
 def test_malicious_checkout_runs_nothing(tmp_path, monkeypatch):
@@ -182,8 +183,20 @@ def _plant_fifo(co):
     os.mkfifo(co / "pipe")
 
 
+def _plant_chained_symlink(co):
+    # b lexically stays inside (a, then ..), but a is itself a link to ".", so
+    # a/.. really leaves the checkout.
+    os.symlink(".", co / "a")
+    os.symlink("a/../outside", co / "b")
+
+
+def _plant_named_dotdot_symlink(co):
+    os.symlink("x/../../outside", co / "sub" / "bad")
+
+
 @pytest.mark.parametrize("plant", [_plant_nested_git, _plant_escaping_symlink, _plant_absolute_symlink,
-                                   _plant_git_symlink, _plant_fifo])
+                                   _plant_git_symlink, _plant_fifo, _plant_chained_symlink,
+                                   _plant_named_dotdot_symlink])
 def test_collect_refuses_unsafe_entries(tmp_path, plant):
     repo, base = make_repo(tmp_path)
     co = create(repo, base, tmp_path / "co")
@@ -319,6 +332,101 @@ def test_collect_refuses_oversized_file(tmp_path):
         fh.truncate(17 * 1024 * 1024)
     with pytest.raises(DevError, match="16 MiB"):
         collect(repo, base, (), co, lambda p: True)
+
+
+def _symlink_patch(name, target):
+    return (f"diff --git a/{name} b/{name}\nnew file mode 120000\nindex 0000000..0000000\n"
+            f"--- /dev/null\n+++ b/{name}\n@@ -0,0 +1 @@\n+{target}\n").encode()
+
+
+def test_create_and_verify_refuse_patch_carried_chained_symlink(tmp_path):
+    repo, base = make_repo(tmp_path)
+    patch = _symlink_patch("a", ".") + _symlink_patch("b", "a/../outside")
+    dest = tmp_path / "co-chained"
+    with pytest.raises(DevError, match="symlink escapes"):
+        create(repo, base, dest, patches=[patch])
+    assert not dest.exists()
+    calls = []
+
+    def runner(argv, cwd, timeout):
+        calls.append(argv)
+        return 0, b"ran\n"
+
+    with pytest.raises(DevError, match="symlink escapes"):
+        verify(repo, base, [patch], [{"id": "c", "argv": ["check"], "timeoutSeconds": 5}],
+               runner, tmp_path / "verify-out")
+    assert calls == []
+
+
+def test_include_ignored_collects_reviewed_ignored_file(tmp_path):
+    repo, base = make_repo(tmp_path)
+    sha = _blob_sha(b"noise\n")[:7]
+    patch = (b"diff --git a/debug.log b/debug.log\nnew file mode 100644\n"
+             b"index 0000000.." + sha.encode() + b"\n--- /dev/null\n+++ b/debug.log\n"
+             b"@@ -0,0 +1 @@\n+noise\n")
+    co = create(repo, base, tmp_path / "co", patches=[patch])
+    assert (co / "debug.log").read_text() == "noise\n"
+    # Re-collecting the checkout that the reviewed patch alone produced: the default
+    # still reports the .gitignore-matched file as ignored; include_ignored keeps it.
+    default = collect(repo, base, (), co, lambda p: p == "debug.log")
+    assert default["files"] == [] and default["ignored"] == ["debug.log"]
+    assert b"debug.log" not in default["patch"]
+    kept = collect(repo, base, (), co, lambda p: p == "debug.log", include_ignored=True)
+    assert kept["files"] == ["debug.log"] and kept["ignored"] == []
+    assert b"+++ b/debug.log" in kept["patch"] and b"+noise\n" in kept["patch"]
+    with pytest.raises(DevError) as excinfo:
+        collect(repo, base, (), co, lambda p: False, include_ignored=True)
+    assert excinfo.value.code == "ownership"
+
+
+def test_collect_stops_at_changed_file_limit(tmp_path):
+    repo, base = make_repo(tmp_path)
+    co = create(repo, base, tmp_path / "co")
+    for i in range(250):
+        (co / f"f{i:03d}.txt").write_text("x\n")
+    with (co / "zzzz-big").open("wb") as fh:  # sparse sentinel past the limit
+        fh.truncate(17 * 1024 * 1024)
+    seen = []
+
+    def owned(p):
+        seen.append(p)
+        return True
+
+    with pytest.raises(DevError, match="too many changed files"):
+        collect(repo, base, (), co, owned)
+    assert len(seen) == 201  # work stopped at the limit, before the oversized file
+
+
+def test_collect_reports_binary_paths_from_numstat(tmp_path):
+    repo, base = make_repo(tmp_path)
+    co = create(repo, base, tmp_path / "co")
+    (co / "binary.dat").write_bytes(b"\x00\xffnew")
+    (co / "z.bin").write_bytes(b"\x00\x01\x02")
+    (co / "a.txt").write_text("text\n")
+    (co / "owned.txt").write_text("one\nchanged\n")
+    result = collect(repo, base, (), co, lambda p: True)
+    assert result["binary"] == ["binary.dat", "z.bin"]
+    assert result["files"] == ["a.txt", "binary.dat", "owned.txt", "z.bin"]
+
+
+@pytest.mark.parametrize("pattern", ["*.txt binary\n", "*.txt -diff\n", "*.txt diff=evil\n"])
+@pytest.mark.parametrize("source", ["base", "checkout"])
+def test_gitattributes_cannot_hide_text_as_binary(tmp_path, pattern, source):
+    repo, base = make_repo(tmp_path)
+    if source == "base":
+        (repo / ".gitattributes").write_text(pattern)
+        git(repo, "add", "-A")
+        git(repo, "commit", "-qm", "attributes")
+        base = git(repo, "rev-parse", "HEAD").stdout.decode().strip()
+    co = create(repo, base, tmp_path / "co")
+    if source == "checkout":
+        (co / ".gitattributes").write_text(pattern)
+    (co / "owned.txt").write_text("one\nCHANGED\n")
+    result = collect(repo, base, (), co, lambda p: True)
+    assert "owned.txt" in result["files"]
+    assert b"GIT binary patch" not in result["patch"]
+    assert b"+CHANGED\n" in result["patch"]
+    assert result["binary"] == []
 
 
 def test_invalid_inputs_refused(tmp_path):

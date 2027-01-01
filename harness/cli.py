@@ -250,6 +250,10 @@ def _build_parser() -> argparse.ArgumentParser:
                      help="write the URL with its access token to this file (mode 0600) instead of stdout; "
                           "for running as a service, so the token never lands in a log")
 
+    # No option prefix: every argument, --help included, is for `brain dev`.
+    dev = sub.add_parser("dev", add_help=False, prefix_chars="\0", help="development mode: same runs and commands as `brain dev` (docs/DEVMODE.md)")
+    dev.add_argument("dev_args", nargs="*")
+
     gather = sub.add_parser("gather", help="read-only command-center terminal (one frame with --once)")
     gather.add_argument("--root", default=None, help="root dir (default: UNIMATRIX_ROOT, COLLECTIVE_ROOT or installation)")
     gather.add_argument("--vault", default=None, help="shared Obsidian vault path (default: UNIMATRIX_VAULT/COLLECTIVE_VAULT)")
@@ -269,6 +273,8 @@ def main(argv: Optional[list] = None, transport=None) -> int:
     """Entry point. ``transport`` is a test seam: an injectable
     ``(request_dict, timeout) -> response_dict`` callable."""
     args = _build_parser().parse_args((sys.argv[1:] if argv is None else argv) or ["chat"])
+    if args.command == "dev":
+        return _load_brain_module().main(["dev", *args.dev_args])
     selected = getattr(args, "root", None) or os.environ.get("UNIMATRIX_ROOT") or os.environ.get("COLLECTIVE_ROOT")
     vault = getattr(args, "vault", None) or os.environ.get("UNIMATRIX_VAULT") or os.environ.get("COLLECTIVE_VAULT")
     root = Path(vault).expanduser().resolve().parent if vault and not selected else resolve_root(selected)

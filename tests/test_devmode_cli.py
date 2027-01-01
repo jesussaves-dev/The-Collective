@@ -668,3 +668,154 @@ def test_json_flag_before_command_and_usage_exit_codes(capsys, host):
     capsys.readouterr()
     assert main(["status", "--bogus"], host) == 2
     capsys.readouterr()
+
+
+def test_remaining_usd_uses_estimate_when_report_unknown(capsys, host):
+    from devmode.cli import _remaining_usd
+
+    def state(cap, attempts):
+        return {"contract": {"budget": {"maxUsd": cap}}, "attempts": attempts}
+
+    attempt = {"usage": {"usd": None}, "estimateUsd": 0.25}
+    assert _remaining_usd(state(1.0, [attempt])) == pytest.approx(0.75)
+    assert _remaining_usd(state(1.0, [{"usage": {"usd": None}, "estimateUsd": None}])) is None
+    assert _remaining_usd(state(None, [attempt])) is None
+    assert _remaining_usd(state(0.1, [attempt])) == 0.0
+
+
+def test_unpriced_model_not_picked_under_usd_cap_after_unknown_report(capsys, tmp_path, host):
+    repo, base = make_repo(tmp_path)
+    contract = single_contract(repo, base)
+    contract["budget"]["maxUsd"] = 1.0
+    run_id = create_run(capsys, tmp_path, host, contract)
+    first = start(capsys, host, run_id, "t1")
+    rc, _d, err = run_json(capsys, host, "submit", run_id, first["attempt"]["id"],
+                           "--failed", "quality")
+    assert rc == 0, err  # unknown usd reported; the estimate is the committed cost
+    host.write_registry([model("fake/eco-u", "fam-u", price=(None, None))], disabled=())
+    rc, denied, _err = run_json(capsys, host, "start", run_id, "t1")
+    assert rc == 1 and denied["code"] == "no-model"
+    assert any("unknown price" in c["reason"] for c in denied["considered"])
+
+
+def test_premium_families_are_lowercased(capsys, tmp_path):
+    repo, base = make_repo(tmp_path)
+    gated = FakeHost(tmp_path, [model("fake/eco-x", "fam-x")], disabled=("fam-x",))
+    run_id = create_run(capsys, tmp_path, gated, single_contract(repo, base))
+    rc, granted, err = run_json(capsys, gated, "decide", run_id, "premium",
+                                "--families", "FAM-X", "--max-tokens", "100000")
+    assert rc == 0, err
+    assert "families=fam-x" in err
+    assert status(capsys, gated, run_id)["state"]["grant"]["families"] == ["fam-x"]
+    data = start(capsys, gated, run_id, "t1")
+    assert data["attempt"]["model"] == "fake/eco-x"
+
+
+def test_subscription_usage_with_no_tokens_is_priced_zero():
+    from devmode.cli import _parse_usage
+    from devmode.models import load_registry
+
+    sub = model("fake/sub", "fam-s")
+    sub["billing"] = "subscription"
+    sub["price"] = {"input": None, "cachedInput": None, "output": None}
+    registry = load_registry({"version": 1, "policy": {"disabledFamilies": [], "roles": {}},
+                               "models": [sub]})
+    priced = _parse_usage("{}", registry, "fake/sub")
+    assert priced["usd"] == 0.0 and priced["basis"] == "subscription"
+    unpriced = model("fake/met", "fam-m")
+    unpriced["price"] = {"input": None, "cachedInput": None, "output": None}
+    registry2 = load_registry({"version": 1, "policy": {"disabledFamilies": [], "roles": {}},
+                                "models": [unpriced]})
+    metered = _parse_usage("{}", registry2, "fake/met")
+    assert metered["usd"] is None and metered["basis"] == "unknown"
+
+
+def test_review_without_digest_refused_when_task_has_patch(capsys, tmp_path, host):
+    repo, base = make_repo(tmp_path)
+    run_id = create_run(capsys, tmp_path, host, single_contract(repo, base))
+    data = start(capsys, host, run_id, "t1")
+    ws = tmp_path / "ws"
+    checkout(capsys, host, run_id, "t1", ws)
+    (ws / "src" / "a.py").write_text("good\n")
+    submit(capsys, host, run_id, data["attempt"]["id"], ws)
+    check(capsys, host, run_id, "t1")
+    review = start(capsys, host, run_id, "t1")
+    verdict = tmp_path / "v.json"
+    verdict.write_text(json.dumps({"verdict": "pass", "findings": []}))
+    rc, denied, _err = run_json(capsys, host, "review", run_id, review["attempt"]["id"],
+                                "--verdict", str(verdict))
+    assert rc == 1 and "--digest" in denied["reason"]
+    assert status(capsys, host, run_id)["state"]["attempts"][-1]["status"] == "open"
+
+
+def test_reviewer_outcomes_credited_pass_or_fail_not_as_patch_acceptance(capsys, tmp_path, host):
+    from devmode.cli import _outcomes, _store
+
+    repo, base = make_repo(tmp_path)
+    run1 = create_run(capsys, tmp_path, host, single_contract(repo, base))
+    approve(capsys, host, tmp_path, run1, "t1", "a")  # reviewer pass
+    run2 = create_run(capsys, tmp_path, host, single_contract(repo, base))
+    data = start(capsys, host, run2, "t1")
+    ws = tmp_path / "ws2"
+    checkout(capsys, host, run2, "t1", ws)
+    (ws / "src" / "a.py").write_text("good\n")
+    submit(capsys, host, run2, data["attempt"]["id"], ws)
+    check(capsys, host, run2, "t1")
+    review = start(capsys, host, run2, "t1")
+    digest = status(capsys, host, run2)["state"]["tasks"]["t1"]["digest"]
+    verdict = tmp_path / "vfail.json"
+    verdict.write_text(json.dumps({"verdict": "fail", "findings": ["nope"]}))
+    rc, _d, err = run_json(capsys, host, "review", run2, review["attempt"]["id"],
+                           "--digest", digest, "--verdict", str(verdict))
+    assert rc == 0, err
+    reviewer = _outcomes(_store(host), "reviewer")
+    assert reviewer["fake/eco-b"] == {"attempts": 2, "accepted": 2}
+    implementer = _outcomes(_store(host), "implementer")
+    # run2's implementer patch was never accepted (review failed), run1's was
+    assert implementer["fake/eco-a"]["attempts"] == 2
+    assert implementer["fake/eco-a"]["accepted"] == 1
+    # The correction replaces the task's review; the fault-finding verdict still counts.
+    data = start(capsys, host, run2, "t1")
+    assert data["attempt"]["role"] == "corrector"
+    ws = tmp_path / "ws2b"
+    checkout(capsys, host, run2, "t1", ws)
+    (ws / "src" / "a.py").write_text("good\nbetter\n")
+    submit(capsys, host, run2, data["attempt"]["id"], ws)
+    assert status(capsys, host, run2)["state"]["tasks"]["t1"]["review"] is None
+    assert _outcomes(_store(host), "reviewer")["fake/eco-b"] == {"attempts": 2, "accepted": 2}
+
+
+def test_accept_summary_marks_binary_files(capsys, tmp_path, host):
+    repo, base = make_repo(tmp_path)
+    contract = single_contract(repo, base)
+    contract["checks"] = [{"id": "check-a", "argv": ["python3", "-c", "pass"],
+                           "timeoutSeconds": 60}]
+    run_id = create_run(capsys, tmp_path, host, contract)
+    data = start(capsys, host, run_id, "t1")
+    ws = tmp_path / "ws-bin"
+    checkout(capsys, host, run_id, "t1", ws)
+    (ws / "src" / "a.py").write_bytes(b"good\x00\xff\n")
+    submit(capsys, host, run_id, data["attempt"]["id"], ws)
+    check(capsys, host, run_id, "t1")
+    review_pass(capsys, host, tmp_path, run_id, "t1")
+    rc, integrated, err = run_json(capsys, host, "integrate", run_id)
+    assert rc == 0, err
+    assert integrated["files"] == ["src/a.py"]
+    assert integrated["binary"] == ["src/a.py"]
+    rc, accepted, err = run_json(capsys, host, "decide", run_id, "accept")
+    assert rc == 0, err
+    assert "src/a.py" in err and "binary" in err
+
+
+def test_patch_out_refused_in_drone(capsys, tmp_path, host):
+    repo, base = make_repo(tmp_path)
+    run_id = create_run(capsys, tmp_path, host, single_contract(repo, base))
+    approve(capsys, host, tmp_path, run_id, "t1", "a")
+    rc, _d, err = run_json(capsys, host, "integrate", run_id)
+    assert rc == 0, err
+    drone = FakeHost(tmp_path, default_models())
+    drone.is_drone = True
+    out = tmp_path / "drone.patch"
+    rc, denied, _err = run_json(capsys, drone, "patch", run_id, "--out", str(out))
+    assert rc == 1 and denied["code"] == "drone"
+    assert not out.exists()
