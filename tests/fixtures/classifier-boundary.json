@@ -329,7 +329,7 @@
     "python3 <<<'import os; os.system(\"ls\")'",
     "python3 - <<'X'\nimport os\nos.system(\"git push\")\nX",
     "python3 <<EOF\nimport shutil\nshutil.rmtree(\"src\")\nEOF",
-    "python3 <<-EOF\n\\timport os\n\\tos.execv(\"/bin/rm\", [\"rm\", \"-r\", \"src\"])\n\\tEOF",
+    "python3 <<-EOF\n\timport os\n\tos.execv(\"/bin/rm\", [\"rm\", \"-r\", \"src\"])\n\tEOF",
     "env python3 - <<'PY'\nimport subprocess\nsubprocess.call([\"git\", \"push\"])\nPY",
     "node -e 'require(\"fs\")[\"rm\"+\"Sync\"](\"src\",{recursive:true})'",
     "node -e 'require(\"fs\").unlinkSync(\"a.py\")'",

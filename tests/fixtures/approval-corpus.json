@@ -4423,7 +4423,7 @@
   },
   {
    "kind": "command",
-   "text": "python3 <<-EOF\n\\timport os\n\\tos.execv(\"/bin/rm\", [\"rm\", \"-r\", \"src\"])\n\\tEOF",
+   "text": "python3 <<-EOF\n\timport os\n\tos.execv(\"/bin/rm\", [\"rm\", \"-r\", \"src\"])\n\tEOF",
    "expect": [
     "opaque code execution (unclassifiable command)"
    ]
