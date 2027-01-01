@@ -47,9 +47,10 @@ no OpenFactory code is included.
   > 8 owned entries or an owned top-level directory → complex; risk medium, kinds `implement`/`refactor` with > 3 owned
   entries, or > 2 dependencies → moderate; else routine. A contract author cannot lower a class, only raise it.
 - `brief(contract, task_id, role, *, findings=None, digest=None) -> str`: the complete prompt for `implementer`,
-  `corrector` or `reviewer`; deterministic; at most 8000 characters (refuse rather than truncate).
+  `corrector` or `reviewer`; deterministic; at most 8000 characters. A contract that does not
+  fit is refused; review findings are cut to the room left, most severe first, and the brief says how many.
 - `check_briefs(contract)`: `plan`, `create` and `draft` refuse a contract with a task whose brief would be too long
-  for any role, before a worker is paid.
+  for any role, or leaves a corrector less than 1000 characters for findings, before a worker is paid.
 
 ## Workflows (`workflow.py`)
 

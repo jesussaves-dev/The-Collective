@@ -506,6 +506,29 @@ def test_open_tasks_share_one_grant_in_the_preview(capsys, tmp_path):
     assert "t2: WARNING" in err and "t3: WARNING" in err
 
 
+def test_a_running_review_is_not_charged_twice_in_the_preview(capsys, tmp_path):
+    repo, base = make_repo(tmp_path)
+    gated = FakeHost(tmp_path, [model("fake/eco", "fam-e"), model("fake/prem", "fam-c", tier="premium")])
+    run_id = create_run(capsys, tmp_path, gated, three_contract(repo, base))
+    attempt = start(capsys, gated, run_id, "t1")["attempt"]
+    ws = tmp_path / "ws"
+    checkout(capsys, gated, run_id, "t1", ws)
+    (ws / "src" / "a.py").write_text("good\n")
+    submit(capsys, gated, run_id, attempt["id"], ws)
+    check(capsys, gated, run_id, "t1")
+
+    def grant():
+        rc, _out, err = run_json(capsys, gated, "decide", run_id, "premium", "--families", "fam-c",
+                                 "--max-tokens", "120000")
+        assert rc == 0, err
+        return err
+    grant()
+    assert start(capsys, gated, run_id, "t1")["attempt"]["model"] == "fake/prem"
+    err = grant()
+    assert "t1: review=fake/prem is running" in err
+    assert "t2: WARNING" not in err and "t3: WARNING" in err
+
+
 def test_a_grant_is_still_possible_after_the_last_model_left_the_registry(capsys, tmp_path):
     repo, base = make_repo(tmp_path)
     gated = FakeHost(tmp_path, [model("fake/eco", "fam-e"), model("fake/prem", "fam-c", tier="premium")])

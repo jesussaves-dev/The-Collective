@@ -445,7 +445,11 @@ def _grant_lines(store, registry, state, grant):
         status = _task_state(state, task["id"])["status"]
         if status == "approved":
             continue
-        work = [a for a in _task_attempts(state, task["id"]) if a["role"] in ("implementer", "corrector")]
+        attempts = _task_attempts(state, task["id"])
+        if attempts and attempts[-1]["role"] == "reviewer" and attempts[-1]["status"] == "open":
+            lines.append(f"{task['id']}: review={attempts[-1]['model']} is running")  # already charged in ``left``
+            continue
+        work = [a for a in attempts if a["role"] in ("implementer", "corrector")]
         done = bool(work) and (status in ("submitted", "verified") or work[-1]["status"] == "open")
 
         def pick(role, at):
