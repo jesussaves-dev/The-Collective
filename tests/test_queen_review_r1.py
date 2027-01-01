@@ -302,10 +302,13 @@ def _orphan(tmp_path, brain):
     it; then only the wrapper is killed (and reaped), as by an OOM kill."""
     script, pidfile = tmp_path / "orphan.py", tmp_path / "orphan.pid"
     script.write_text(STUBBORN)
-    shell = subprocess.Popen(["/bin/sh", "-c", f"{sys.executable} {script} {pidfile}; :"], start_new_session=True)
+    mark = f"m1/b1/{os.urandom(4).hex()}"  # the Queen starts every drone with its mark (R3-4)
+    shell = subprocess.Popen(["/bin/sh", "-c", f"{sys.executable} {script} {pidfile}; :"], start_new_session=True,
+                             env=dict(os.environ, BORG_DRONE_MARK=mark))
     assert _wait_for(lambda: pidfile.exists() and pidfile.read_text().strip())
     ident = brain._process_identity(shell.pid)
     ident["pgid"] = os.getpgid(shell.pid)
+    ident["mark"] = mark
     shell.kill()
     shell.wait()
     return int(pidfile.read_text()), ident

@@ -197,6 +197,43 @@ export function sameWorkspace(stored: unknown, cwd: string): boolean {
     (stored === cwd || workspaceOf(stored) === workspaceOf(cwd));
 }
 
+const BLOCKED_COMMAND_MAX = 500; // brain.py _BLOCKED_COMMAND_MAX
+const UNPRINTABLE = /[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}\p{Zl}\p{Zp}]/u;
+const SHOWN_ESCAPES: Record<string, string> = { "\n": "\\n", "\r": "\\r", "\t": "\\t", "\\": "\\\\" };
+
+/** Text as it may be shown to the operator (brain.py terminal_safe): control, format (bidi), private and unassigned characters and line separators as escapes; when any is escaped, backslashes are doubled. */
+export function terminalSafe(text: string): { text: string; escaped: boolean } {
+  if (!UNPRINTABLE.test(text)) return { text, escaped: false };
+  let out = "";
+  for (const c of text) {
+    if (c in SHOWN_ESCAPES) out += SHOWN_ESCAPES[c];
+    else if (UNPRINTABLE.test(c)) {
+      const n = c.codePointAt(0) ?? 0;
+      out += n < 0x100 ? `\\x${n.toString(16).padStart(2, "0")}` : n < 0x10000 ? `\\u${n.toString(16).padStart(4, "0")}` : `\\U${n.toString(16).padStart(8, "0")}`;
+    } else out += c;
+  }
+  return { text: out, escaped: true };
+}
+
+/** What an approval of this task covers, for the operator deciding it (brain.py approval_scope): the exact blocked command (escaped), or why it is not shown. */
+export function approvalScope(t: { blockedCommand?: unknown; blockedCommandDigest?: unknown }): string {
+  const shown = typeof t.blockedCommand === "string" ? t.blockedCommand : "";
+  const digest = typeof t.blockedCommandDigest === "string" && t.blockedCommandDigest !== "";
+  if (!shown) {
+    return digest ? "covers one command whose words were not recorded; it cannot be shown"
+      : "no blocked command is recorded: covers any one command gated for these reasons";
+  }
+  if (shown.startsWith("[blocked command withheld")) {
+    return "the blocked command is withheld: the Collective secret scanner flagged it, so it is not shown; " +
+      (digest ? "the approval covers only that command (by its digest)" : "no digest was recorded, so no command will match this approval");
+  }
+  const safe = terminalSafe(shown);
+  const cut = shown.length >= BLOCKED_COMMAND_MAX;
+  const head = cut ? `covers one command; only its first ${BLOCKED_COMMAND_MAX} characters were recorded${digest ? " (the whole command is bound by its digest)" : ""}`
+    : "covers exactly this command (the re-run drone is told to run it verbatim)";
+  return `${head}${safe.escaped ? " (control characters shown escaped, backslashes doubled)" : ""}: ${safe.text}${cut ? " [...cut]" : ""}`;
+}
+
 const REVIEW_ROLES = new Set(["auditor", "sentinel"]); // brain.py _QUEEN_REVIEW_ROLES
 
 function allTasks(sw: SwarmState): Array<Record<string, unknown>> {
@@ -211,14 +248,30 @@ function workedOn(t: Record<string, unknown>): boolean {
 
 /** Work of a mission whose independent reviewer has not run: finished work, and any work a drone began in a role that may change files (brain.py _queen_unaudited counts a reader's too; here the operator can still --supersede). */
 function unauditedWork(sw: SwarmState): string[] {
-  const tasks = allTasks(sw);
-  const reviewers = tasks.filter(t => REVIEW_ROLES.has(String(t.role)));
-  return tasks
-    .filter(t => !REVIEW_ROLES.has(String(t.role)) &&
+  const placed = (Array.isArray(sw.waves) ? sw.waves : []).flatMap((w, wave) =>
+    ((Array.isArray(w?.tasks) ? w.tasks : []) as unknown as Array<Record<string, unknown>>).map(t => ({ t, wave })));
+  const reviewers = placed.filter(p => REVIEW_ROLES.has(String(p.t.role)));
+  return placed
+    .filter(({ t }) => !REVIEW_ROLES.has(String(t.role)) &&
       (t.status === "done" || (workedOn(t) && (WRITER_ROLES as Record<string, boolean>)[String(t.role)] !== false)))
-    .filter(t => !reviewers.some(r => r.status === "done" &&
-      (!Array.isArray(r.reviews) || r.reviews.length === 0 || r.reviews.includes(t.id))))
-    .map(t => String(t.id));
+    .filter(p => !reviewers.some(r => reviewedAfter(r.t, r.wave, p.t, p.wave)))
+    .map(({ t }) => String(t.id));
+}
+
+/** The latest time a drone is recorded working on this task, or NaN (brain.py _queen_last_activity). */
+function lastActivity(t: Record<string, unknown>): number {
+  const times = ["finishedAt", "startedAt", "heartbeatAt"]
+    .map(k => (typeof t[k] === "string" ? Date.parse(t[k] as string) : NaN)).filter(n => !Number.isNaN(n));
+  return times.length ? Math.max(...times) : NaN;
+}
+
+/** Does finished reviewer `r` (wave `rw`) cover task `t` (wave `tw`)? Only a review that came after the work: a later wave and, where both are recorded, finished after the task's last activity (brain.py _queen_reviewed). An auditor that ran before the builder reviewed none of its change. */
+function reviewedAfter(r: Record<string, unknown>, rw: number, t: Record<string, unknown>, tw: number): boolean {
+  if (r.status !== "done" || rw <= tw) return false;
+  if (Array.isArray(r.reviews) && r.reviews.length > 0 && !r.reviews.includes(t.id)) return false;
+  const done = typeof r.finishedAt === "string" ? Date.parse(r.finishedAt) : NaN;
+  const last = lastActivity(t);
+  return Number.isNaN(done) || Number.isNaN(last) || done > last;
 }
 
 /** Does the mission govern this session's subagents? One the operator ended with `/drones stop` stays halted in the store, which holds the Queen, but releases the session. */
@@ -908,6 +961,21 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
 
   function loadDiskSwarmById(id: string): SwarmState | null {
     return readDiskSwarms().find(s => s.id === id) ?? null;
+  }
+
+  /** Take the blocked commands a drone recorded in the store (brain.py writes them) into `sw`, so that what the operator is shown is what an approval will be bound to (persistSwarm merges the same fields). */
+  function refreshBlockedCommands(sw: SwarmState): void {
+    const disk = loadDiskSwarmById(sw.id);
+    if (!disk) return;
+    sw.waves.forEach((w, wi) => w.tasks.forEach(task => {
+      const dt = disk.waves[wi]?.tasks.find(x => x.id === task.id) as Record<string, unknown> | undefined;
+      if (!dt) return;
+      const t = task as unknown as Record<string, unknown>;
+      for (const k of ["blockedCommand", "blockedCommandDigest"]) {
+        if (dt[k] === undefined) delete t[k];
+        else t[k] = dt[k];
+      }
+    }));
   }
 
   // --- Cross-process store lock ---------------------------------------------
@@ -2290,6 +2358,21 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     return [index, ...own, ...vaults, homedir()].map(realOrSelf);
   }
 
+  /** Does a path a main-session tool writes lead into the mission store (index/swarms) or onto its budget or settings file, however it is spelled (relative, ~, `..`, through a link)? Lexical only for a shell: `sed -i` on the store from bash is not seen here. */
+  function inMissionStore(raw: string, ctx: unknown): boolean {
+    let p = raw.replace(/^(?:@@:open|\*\*\* [A-Za-z ]+:|\[)\s*/, "").replace(/\]\s*$/, "").trim();
+    if (/^file:\/\//i.test(p)) {
+      try { p = fileURLToPath(`file://${p.slice(7)}`); } catch { return false; }
+    }
+    if (!p) return false;
+    if (p === "~" || p.startsWith("~/")) p = homedir() + p.slice(1);
+    if (!p.startsWith("/")) p = join(cwdOf(ctx), p);
+    const store = resolvePath(swarmDirOf());
+    const roots = [...new Set([store, realOrSelf(store)])];
+    const files = roots.flatMap(r => ["budget-grants.jsonl", "borg-settings.json"].map(f => join(dirname(r), f)));
+    return [p, join(p), realOrSelf(p)].some(t => roots.some(r => t === r || t.startsWith(`${r}/`)) || files.includes(t));
+  }
+
   /** The rule of harness/sandbox.py `store_refusal`, for a resolved workspace. */
   function storeExposed(ws: string): boolean {
     const store = resolvePath(swarmDirOf());
@@ -2477,9 +2560,14 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     const sw = currentSwarm(ctx);
     // Whatever the state of a mission: an agent never grants itself a budget.
     const opens = typeof input.input === "string" ? input.input.split("\n").filter(l => /^(@@:open|\*\*\* |\[)/.test(l)) : [];
-    if (classifyDroneTool(toolName.toLowerCase(), input) === "write" &&
-        [...dronePathArgs(input), ...opens].some(p => /budget-grants\.jsonl|borg-settings\.json/i.test(p))) {
-      return { block: true, reason: "Budgets and mission settings are a human act: `brain swarm extend`, `brain swarm set-limits` or an editor of your own." };
+    if (classifyDroneTool(toolName.toLowerCase(), input) === "write") {
+      const named = [...dronePathArgs(input), ...opens];
+      if (named.some(p => /budget-grants\.jsonl|borg-settings\.json/i.test(p))) {
+        return { block: true, reason: "Budgets and mission settings are a human act: `brain swarm extend`, `brain swarm set-limits` or an editor of your own." };
+      }
+      if (named.some(p => inMissionStore(p, ctx))) {
+        return { block: true, reason: "The mission store is the operator's: stopping, resuming, approving or clearing a mission is a human act (/drones, or `brain swarm` in a terminal of their own)." };
+      }
     }
     if (!sw || !engaged(sw)) {
       // Mission control is a human act whatever the state of a mission. With
@@ -2832,6 +2920,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
         if (!sw) {
           lines.push("swarm: idle (default OMP / omp-hybrid / omp-go routing undisturbed)");
         } else {
+          refreshBlockedCommands(sw);
           const wave = sw.waves[sw.currentWave - 1];
           const status = swarmStatusLabel(sw);
           lines.push(
@@ -2846,7 +2935,8 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
           for (const t of wave?.tasks ?? []) {
             const gateTag = t.requiresApproval ? (t.approved ? " [APPROVED]" : ` [NEEDS APPROVAL: ${(t.approvalReasons ?? []).join(", ")}]`) : "";
             const runTag = t.model ? ` <${t.jobId ? `${t.jobId}@` : ""}${t.model}>` : "";
-            lines.push(`  - ${t.id} (${t.role}) [${t.status}] ${t.title}${runTag}${gateTag}`);
+            lines.push(`  - ${t.id} (${t.role}) [${t.status}] ${terminalSafe(String(t.title)).text}${runTag}${gateTag}`);
+            if (t.requiresApproval && !t.approvedConsumed) lines.push(`      approval ${approvalScope(t)}`);
           }
           if (sw.lastCheckpoint) lines.push(`last checkpoint: ${sw.lastCheckpoint}`);
         }
@@ -2941,7 +3031,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
         if (refuseWhileAtWork(ctx, `/drones ${sub}`)) return;
         // A-1 (brain.py queen_hold): a replacement never silently displaces a
         // mission whose drones (of any interface or process) are at work, or
-        // whose finished work no auditor has reviewed. Only the operator's
+        // whose work no auditor has reviewed. Only the operator's
         // explicit --supersede does, and it stops the drones in flight.
         if (sub === "deploy" && !supersede) {
           const ws = workspaceOf(cwdOf(ctx));
@@ -2952,7 +3042,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
             if (!running.length && !unaudited.length) continue;
             const why = [
               running.length ? `drone(s) still at work (${running.join(", ")})` : "",
-              unaudited.length ? `finished work no auditor has reviewed (${unaudited.join(", ")})` : "",
+              unaudited.length ? `work no auditor has reviewed (${unaudited.join(", ")})` : "",
             ].filter(Boolean).join(" and ");
             notify(ctx, `/drones deploy refused: mission ${old.id} in this workspace has ${why}; a new mission would displace it. ` +
               `Let it finish, stop it with /drones stop, or replace it anyway with /drones deploy --supersede <goal> ` +
@@ -3050,6 +3140,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
           notify(ctx, `Task '${taskId}' does not require human approval.`, "warning");
           return;
         }
+        refreshBlockedCommands(sw); // the approval is bound to the store's blocked command: name that one
         target.approved = true;
         // A new approval carries its own time (as brain.py swarm approve), or
         // the store's copy of the one spent before would be merged back in
@@ -3059,7 +3150,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
         if (target.status === "blocked-approval") target.status = "pending";
         const cpNote = await checkpointSwarm(ctx, sw, `Human approved task ${taskId} (${(target.approvalReasons ?? []).join(", ")})`);
         if (sw.active && sw.autonomy) maybeAutoAdvanceWave(ctx, sw);
-        notify(ctx, `Approved ${taskId} (single-use) in ${sw.id}. ${cpNote}`, "info");
+        notify(ctx, `Approved ${taskId} (single-use) in ${sw.id}; the approval ${approvalScope(target)}. ${cpNote}`, "info");
         return;
       }
 

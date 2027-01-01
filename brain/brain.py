@@ -6517,13 +6517,30 @@ def _verified_same_process(ident):
             and _same_live_process(ident) and _proc_start(ident["pid"]) == ident["start"])
 
 
+_DRONE_MARK = "BORG_DRONE_MARK"
+
+
+def _bears_drone_mark(pid, mark):
+    """Was process `pid` started as the drone that `mark` names (its
+    environment carries the mark), under this user? Unreadable: no."""
+    try:
+        if os.stat(f"/proc/{pid}").st_uid != os.getuid():
+            return False
+        env = Path(f"/proc/{pid}/environ").read_bytes()
+    except OSError:
+        return False
+    return f"{_DRONE_MARK}={mark}".encode() in env.split(b"\0")
+
+
 def _drone_members(ident):
     """Live processes left of a drone: those in its process group or
     session (it runs in a session of its own), started no earlier than its
-    leader. A pid is not handed out again while a group or session still
-    bears it, so once the leader is gone these are the drone's."""
-    pgid, since = ident.get("pgid", ident.get("pid")), ident.get("start")
-    if not isinstance(pgid, int) or pgid <= 0 or not str(since or "").isdigit():
+    leader, whose environment carries the drone's mark, of this user. Once
+    the leader is gone its group or session id may be borne by an unrelated
+    process whose own pid reused the number: the mark tells them apart. A
+    record without a mark (older ones) names no member."""
+    pgid, since, mark = ident.get("pgid", ident.get("pid")), ident.get("start"), ident.get("mark")
+    if not isinstance(pgid, int) or pgid <= 0 or not str(since or "").isdigit() or not isinstance(mark, str) or not mark:
         return []
     out = []
     try:
@@ -6537,7 +6554,8 @@ def _drone_members(ident):
             f = Path(entry.path, "stat").read_text().rsplit(")", 1)[1].split()
         except (OSError, IndexError):
             continue
-        if len(f) > 19 and f[0] != "Z" and str(pgid) in (f[2], f[3]) and int(f[19]) >= int(since):
+        if len(f) > 19 and f[0] != "Z" and str(pgid) in (f[2], f[3]) and int(f[19]) >= int(since) \
+                and _bears_drone_mark(int(entry.name), mark):
             out.append((int(entry.name), f[19]))
     return out
 
@@ -8443,6 +8461,53 @@ EVIDENCE_RULE = ("Prove what you report. Below each statement that rests on a fi
                  "A program compares the words with the source, so copy them; ... may stand for words you leave out.")
 
 
+_UNPRINTABLE = ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp")
+_SHOWN_ESCAPES = {"\n": "\\n", "\r": "\\r", "\t": "\\t", "\\": "\\\\"}
+
+
+def terminal_safe(text):
+    """(text as it may be shown in a terminal, whether anything was escaped).
+    Control, format (bidi), private and unassigned characters and line
+    separators are shown as escapes, so that a command can neither redraw the
+    screen nor hide part of itself; when any is escaped, backslashes are
+    doubled so that an escape cannot pass for the character it stands for."""
+    import unicodedata
+    if not any(unicodedata.category(c) in _UNPRINTABLE for c in text):
+        return text, False
+    out = []
+    for c in text:
+        if c in _SHOWN_ESCAPES:
+            out.append(_SHOWN_ESCAPES[c])
+        elif unicodedata.category(c) in _UNPRINTABLE:
+            n = ord(c)
+            out.append(f"\\x{n:02x}" if n < 0x100 else f"\\u{n:04x}" if n < 0x10000 else f"\\U{n:08x}")
+        else:
+            out.append(c)
+    return "".join(out), True
+
+
+def approval_scope(task):
+    """Lines telling the person who approves `task` what the approval covers:
+    the exact command it is bound to (escaped), or why that is not shown."""
+    shown, digest = task.get("blockedCommand"), task.get("blockedCommandDigest")
+    if not isinstance(shown, str) or not shown:
+        if digest:
+            return ["The approval covers one command whose words were not recorded; it cannot be shown."]
+        return ["No blocked command is recorded: the approval covers any one command gated for the reasons above."]
+    if shown.startswith("[blocked command withheld"):
+        return ["The blocked command is withheld: the Collective secret scanner flagged it, so it is not shown. "
+                + ("The approval covers only that command (by its digest)." if digest
+                   else "No digest was recorded, so no command will match this approval.")]
+    text, escaped = terminal_safe(shown)
+    cut = len(shown) >= _BLOCKED_COMMAND_MAX
+    head = "The approval covers exactly this command, which the re-run drone is told to run verbatim"
+    if cut:
+        head = (f"The approval covers one command; only its first {_BLOCKED_COMMAND_MAX} characters were recorded and "
+                "are shown" + (" (the whole command is bound by its digest)" if digest else ""))
+    notes = ([" (control characters shown escaped, backslashes doubled)"] if escaped else []) + [":"]
+    return [head + "".join(notes), "    " + text + (" [...cut]" if cut else "")]
+
+
 def _approved_command(task):
     """The command a person approved for this task and no drone has run yet,
     when the approval is bound to one whole command."""
@@ -8639,7 +8704,11 @@ def _queen_run_subprocess(sw, task, prompt_path, result_path=None, store=None, l
     template = os.environ.get("BORG_DRONE_CMD", "")
     cwd = os.path.abspath(sw["cwd"]) if sw.get("cwd") else None
     # A rehearsal stays one wherever it is resumed from.
-    env = dict(os.environ, UNIMATRIX_OFFLINE="1") if sw.get("rehearsal") else None
+    env = dict(os.environ, UNIMATRIX_OFFLINE="1") if sw.get("rehearsal") else dict(os.environ)
+    # What the orphan reaper looks for before it signals a process of this
+    # drone's group or session: a pid number alone may have been reused.
+    mark = f"{sw.get('id')}/{task.get('id')}/{os.urandom(8).hex()}"
+    env[_DRONE_MARK] = mark
     if template:
         subs = {"{prompt}": prompt_path, "{cwd}": str(sw.get("cwd") or ""), "{result}": result_path or "",
                 "{role}": str(task.get("role") or ""), "{swarm}": str(sw.get("id") or ""),
@@ -8656,6 +8725,7 @@ def _queen_run_subprocess(sw, task, prompt_path, result_path=None, store=None, l
                                 stderr=subprocess.DEVNULL, start_new_session=True)
         try:
             proc.shell_wrapped = True
+            proc.drone_mark = mark
         except AttributeError:  # a stand-in for Popen
             pass
         return proc
@@ -8674,6 +8744,7 @@ def _queen_run_subprocess(sw, task, prompt_path, result_path=None, store=None, l
         proc = subprocess.Popen(argv, cwd=cwd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                 start_new_session=True)
         proc.native = True
+        proc.drone_mark = mark
         return proc
     ext = Path(__file__).resolve().parents[1] / "omp-extension" / "second-brain.ts"
     # --untrusted-project, started outside it: nothing in the workspace, which
@@ -8685,7 +8756,7 @@ def _queen_run_subprocess(sw, task, prompt_path, result_path=None, store=None, l
     # The OMP session is itself the drone: the extension then requires every
     # shell command to go through bin/borg-sandbox, refuses eval and
     # out-of-workspace writes, and spends only this task's approval.
-    env = dict(os.environ, BORG_DRONE="1", BORG_SWARM_ID=str(sw.get("id") or ""),
+    env = dict(os.environ, BORG_DRONE="1", BORG_DRONE_MARK=mark, BORG_SWARM_ID=str(sw.get("id") or ""),
                BORG_TASK_ID=str(task.get("id") or ""), BORG_SWARM_DIR=os.path.abspath(store or swarm_store_dir()),
                BORG_SANDBOX="off" if os.environ.get("BORG_SANDBOX") == "off" else "auto")
     if layout:
@@ -8695,6 +8766,7 @@ def _queen_run_subprocess(sw, task, prompt_path, result_path=None, store=None, l
     proc = subprocess.Popen(argv, cwd="/", env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                             start_new_session=True)
     proc.omp_report = _OmpReport(proc.stdout, "off" not in (env["BORG_SANDBOX"], borg_settings(store)["droneSandbox"]))
+    proc.drone_mark = mark
     return proc
 
 
@@ -8825,6 +8897,8 @@ def _queen_execute(store, sid, task_id, prompt_text, timeout_s=None, run_stop=No
             _wb, tb = _find_task(sw_b, task_id) if sw_b else (None, None)
             if tb is not None and tb.get("status") == "running":
                 tb["drone"] = _process_identity(proc.pid)
+                if isinstance(getattr(proc, "drone_mark", None), str):
+                    tb["drone"]["mark"] = proc.drone_mark
                 try:
                     tb["drone"]["pgid"] = os.getpgid(proc.pid)  # its own session: the leader's pid
                 except OSError:
@@ -9133,17 +9207,38 @@ def _queen_dispatched(t):
         or any(t.get(k) for k in ("startedAt", "finishedAt", "usage", "result", "jobId", "interrupted", "agentName"))
 
 
+def _queen_last_activity(t):
+    """The latest time a drone is recorded working on this task, or None."""
+    times = [_parse_iso(t.get(k)) for k in ("finishedAt", "startedAt", "heartbeatAt")]
+    times = [x for x in times if x is not None]
+    return max(times) if times else None
+
+
+def _queen_reviewed(r, r_wave, t, t_wave):
+    """Does finished reviewer `r` (in wave `r_wave`) cover task `t` (in wave
+    `t_wave`)? Only a review that came after the work: a later wave, and,
+    where both are recorded, finished after the task's last activity. An
+    auditor that ran before the builder reviewed none of the builder's change."""
+    if r.get("status") != "done" or r_wave <= t_wave:
+        return False
+    if r.get("reviews") and t.get("id") not in r.get("reviews"):
+        return False
+    done, last = _parse_iso(r.get("finishedAt")), _queen_last_activity(t)
+    return done is None or last is None or done > last
+
+
 def _queen_unaudited(sw):
     """Work of a mission whose independent reviewer has not run: every task
     a drone worked on, finished or not (a stopped builder may have changed
-    files). Replacing the mission would leave that change unreviewed."""
-    reviewers = [t for _w, t in _all_tasks(sw) if t.get("role") in _QUEEN_REVIEW_ROLES]
+    files), that no reviewer finished reviewing after it. Replacing the
+    mission would leave that change unreviewed."""
+    placed = [(i, t) for i, w in enumerate(sw.get("waves") or []) for t in (w.get("tasks") or [])]
+    reviewers = [(i, t) for i, t in placed if t.get("role") in _QUEEN_REVIEW_ROLES]
     out = []
-    for _w, t in _all_tasks(sw):
+    for i, t in placed:
         if t.get("role") in _QUEEN_REVIEW_ROLES or not _queen_dispatched(t):
             continue
-        covering = [r for r in reviewers if not r.get("reviews") or t.get("id") in (r.get("reviews") or [])]
-        if not any(r.get("status") == "done" for r in covering):
+        if not any(_queen_reviewed(r, ri, t, i) for ri, r in reviewers):
             out.append(str(t.get("id")))
     return out
 
@@ -9780,11 +9875,13 @@ def _queen_decide_repository(store, sid, name, grant, actor):
         return 0, {"ok": True, "taskId": f"repo:{name}", "path": repo["path"], "granted": grant}
 
 
-def queen_approve(store, sid, task_id, actor="operator"):
+def queen_approve(store, sid, task_id, actor="operator", shown=None):
     """HUMAN-ONLY approval of one gated task (single use at the boundary), or,
     as `repo:NAME`, of a mission's request to read another repository.
     Callers: interactive `brain swarm approve` (TTY confirmation), the
-    token-protected web UI, OMP's /drones approve. Never exposed as a tool."""
+    token-protected web UI, OMP's /drones approve. Never exposed as a tool.
+    `shown`: the (blockedCommand, blockedCommandDigest) the person was shown;
+    if the task now records another, nothing is approved."""
     store = Path(store)
     try:
         if str(task_id).startswith("repo:"):
@@ -9800,6 +9897,9 @@ def queen_approve(store, sid, task_id, actor="operator"):
                 return 3, {"ok": False, "refused": True, "reason": f"task {task_id} does not require approval"}
             if task.get("rejected"):
                 return 3, {"ok": False, "refused": True, "reason": f"task {task_id} was rejected; revise the plan"}
+            if shown is not None and (task.get("blockedCommand"), task.get("blockedCommandDigest")) != tuple(shown):
+                return 3, {"ok": False, "refused": True, "reason": f"the command task {task_id} is blocked on changed "
+                                                                    "after it was shown; nothing was approved, look again"}
             if task.get("approved") and not task.get("approvedConsumed"):
                 return 0, {"ok": True, "taskId": task_id, "already": True}
             task["approved"] = True
@@ -9982,7 +10082,32 @@ def _limits_command(a, store):
     return rc
 
 
+def _stopped_missions(store, cwd):
+    """Missions in this workspace that a stop or a halt holds: only a person
+    resumes, clears or replaces them (a deploy here would supersede them)."""
+    ws, out = _workspace(cwd or os.getcwd()), []
+    for p in sorted(Path(store).glob("*.json")) if Path(store).is_dir() else []:
+        try:
+            old = json.loads(p.read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(old, dict) and old.get("id") and _same_workspace(old.get("cwd"), ws) \
+                and (old.get("active") or old.get("halted")) and (old.get("halted") or old.get("stopRequested")):
+            out.append(str(old["id"]))
+    return out
+
+
 def _queen_command(a, store):
+    if a.sw_cmd == "deploy" and not (sys.stdin.isatty() and sys.stdout.isatty()) and _stopped_missions(store, a.cwd):
+        # After a stop the Queen starts nothing until a person resumes: a
+        # deploy here would supersede the stopped mission, so it is the same
+        # human act as resume (the OMP main agent's shell is the Queen's).
+        held = _stopped_missions(store, a.cwd)
+        print(json.dumps({"ok": False, "refused": True,
+                          "reason": f"mission {', '.join(held)} in this workspace is stopped or halted; replacing it is a "
+                                    "human act: run `brain swarm deploy` in an interactive terminal, or resume or "
+                                    "clear it in the web UI / OMP"}))
+        return 3
     if a.sw_cmd == "deploy":
         plan = None
         if a.plan:
@@ -10045,13 +10170,17 @@ def _queen_command(a, store):
             print(f"Let the drones of this mission read {repo['path']} (read only, without hidden files, credential files "
                   "and the Collective's own data)", file=sys.stderr)
         else:
-            print(f"Approve task {a.task_id} ({task.get('role')}): {task.get('title')}", file=sys.stderr)
+            print(f"Approve task {a.task_id} ({task.get('role')}): {terminal_safe(str(task.get('title')))[0]}",
+                  file=sys.stderr)
             print(f"Gated for: {', '.join(task.get('approvalReasons') or ['(no reasons recorded)'])}", file=sys.stderr)
+            for line in approval_scope(task):
+                print(line, file=sys.stderr)
         typed = input(f"Type the task id ({a.task_id}) to approve: ").strip()
         if typed != a.task_id:
             print(json.dumps({"ok": False, "refused": True, "reason": "confirmation did not match"}))
             return 3
-        rc, out = queen_approve(store, a.id, a.task_id, actor="terminal")
+        rc, out = queen_approve(store, a.id, a.task_id, actor="terminal",
+                                shown=None if repo else (task.get("blockedCommand"), task.get("blockedCommandDigest")))
     else:
         return 2
     print(json.dumps(out))
