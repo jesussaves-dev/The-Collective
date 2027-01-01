@@ -163,3 +163,75 @@ def test_an_approval_is_refused_when_the_blocked_command_changed_after_it_was_sh
     code, out = hub.brain.queen_approve(hub.store, sid, "b1", actor="terminal",
                                         shown=("rm -rf ~", hub.brain.sentinel_command_digest("rm -rf ~")))
     assert code == 0, out
+
+
+# -- R3-3a: a shell (the OMP main agent's, a script) cannot replace a stopped mission --
+
+def _cli(hub, *args, tty=False):
+    import subprocess
+    env = dict(os.environ, BORG_SWARM_DIR=str(hub.store), HOME=str(hub.store.parent), BRAIN_NO_METRICS="1",
+               UNIMATRIX_OFFLINE="1")
+    env.pop("BORG_DRONE", None)
+    argv = [sys.executable, str(REPO / "brain" / "brain.py"), "swarm", *args]
+    if not tty:
+        r = subprocess.run(argv, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        return r.returncode, r.stdout
+    import pty
+    pid, fd = pty.fork()
+    if pid == 0:  # pragma: no cover - child
+        os.execvpe(argv[0], argv, env)
+    buf = b""
+    while True:
+        try:
+            chunk = os.read(fd, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        buf += chunk
+    _pid, status = os.waitpid(pid, 0)
+    os.close(fd)
+    return os.waitstatus_to_exitcode(status), buf.decode(errors="replace")
+
+
+@pytest.mark.parametrize("how", ["stopped", "halted"])
+def test_a_shell_cannot_deploy_over_a_stopped_or_halted_mission(hub, how):
+    code, out = hub.deploy("M1", [{"tasks": [{"id": "b1", "role": "builder", "title": "edit"}]}])
+    assert code == 0, out
+    sid = out["id"]
+    if how == "stopped":
+        hub.brain.queen_stop(hub.store, sid, "the human said stop")
+    else:
+        _mark(hub, sid, b1={"status": "failed"})
+        with hub.brain._SwarmLock(hub.store):
+            sw = hub.brain._load_swarm(hub.store, sid)
+            sw.update(active=False, halted=True, haltKind="breaker", haltReason="breaker")
+            hub.brain._save_swarm(hub.store, sw)
+    before = _load(hub, sid)
+    for args in (["deploy", "--new", "--cwd", str(hub.workspace), "take over"],
+                 ["deploy", "--cwd", str(hub.workspace), "take over"]):
+        code, text = _cli(hub, *args)
+        assert code == 3 and "human act" in text and sid in text, (code, text)
+        assert _load(hub, sid) == before
+        assert len(list(hub.store.glob("*.json"))) == 1
+    code, text = _cli(hub, "run", sid)  # a stopped or halted mission is not run (as before)
+    assert code != 0 and _load(hub, sid).get("halted"), text
+    # A person at a terminal still may.
+    code, text = _cli(hub, "deploy", "--new", "--cwd", str(hub.workspace), "--rehearsal", "replace it", tty=True)
+    assert code == 0, text
+    assert "Superseded" in str(_load(hub, sid).get("lastCheckpoint"))
+
+
+def test_a_shell_may_still_deploy_where_nothing_is_stopped(hub):
+    code, text = _cli(hub, "deploy", "--new", "--cwd", str(hub.workspace), "--rehearsal", "fresh")
+    assert code == 0, text
+
+
+def test_the_queens_own_tools_still_correct_her_own_stop(hub):
+    """queen_hold governs the Queen's Python tools; the CLI gate does not reach them."""
+    code, out = hub.deploy("M1", LOOK, origin="queen")
+    sid = out["id"]
+    hub.brain.queen_stop(hub.store, sid, "correcting the plan", by="queen")
+    code, out2 = hub.deploy("M2", LOOK, origin="queen")
+    assert code == 0, out2
+    assert "Superseded" in str(_load(hub, sid).get("lastCheckpoint"))

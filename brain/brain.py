@@ -10055,7 +10055,32 @@ def _limits_command(a, store):
     return rc
 
 
+def _stopped_missions(store, cwd):
+    """Missions in this workspace that a stop or a halt holds: only a person
+    resumes, clears or replaces them (a deploy here would supersede them)."""
+    ws, out = _workspace(cwd or os.getcwd()), []
+    for p in sorted(Path(store).glob("*.json")) if Path(store).is_dir() else []:
+        try:
+            old = json.loads(p.read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(old, dict) and old.get("id") and _same_workspace(old.get("cwd"), ws) \
+                and (old.get("active") or old.get("halted")) and (old.get("halted") or old.get("stopRequested")):
+            out.append(str(old["id"]))
+    return out
+
+
 def _queen_command(a, store):
+    if a.sw_cmd == "deploy" and not (sys.stdin.isatty() and sys.stdout.isatty()) and _stopped_missions(store, a.cwd):
+        # After a stop the Queen starts nothing until a person resumes: a
+        # deploy here would supersede the stopped mission, so it is the same
+        # human act as resume (the OMP main agent's shell is the Queen's).
+        held = _stopped_missions(store, a.cwd)
+        print(json.dumps({"ok": False, "refused": True,
+                          "reason": f"mission {', '.join(held)} in this workspace is stopped or halted; replacing it is a "
+                                    "human act: run `brain swarm deploy` in an interactive terminal, or resume or "
+                                    "clear it in the web UI / OMP"}))
+        return 3
     if a.sw_cmd == "deploy":
         plan = None
         if a.plan:
