@@ -9966,6 +9966,15 @@ def _same_workspace(old_cwd, cwd):
     return isinstance(old_cwd, str) and bool(old_cwd) and "\0" not in old_cwd and _workspace(old_cwd) == _workspace(cwd)
 
 
+def _nested_workspace(old_cwd, cwd):
+    """Is a stored mission's workspace `cwd`, inside it, or around it? A stop
+    or halt holds all three: drones of a mission in `ws/sub` work in `ws`."""
+    if not (isinstance(old_cwd, str) and old_cwd and "\0" not in old_cwd):
+        return False
+    a, b = _workspace(old_cwd), _workspace(cwd)
+    return a == b or a.startswith(b.rstrip("/") + "/") or b.startswith(a.rstrip("/") + "/")
+
+
 def _queen_dispatched(t):
     """Has a drone ever worked on this task? A stopped or cancelled drone
     goes back to pending, but what it changed in the workspace stays."""
@@ -10024,10 +10033,16 @@ def queen_hold(store, cwd, single=False, reading=False):
             old = json.loads(p.read_text())
         except (OSError, ValueError):
             continue
-        if not isinstance(old, dict) or not _same_workspace(old.get("cwd"), cwd) \
-                or not (old.get("active") or old.get("halted")):
+        if not isinstance(old, dict) or not (old.get("active") or old.get("halted")):
             continue
         reader = old.get("origin") == "queen-drone"  # one reading job; its own failure holds nothing
+        if not _same_workspace(old.get("cwd"), cwd):
+            # A stop or halt also holds the workspaces inside and around it.
+            if _nested_workspace(old.get("cwd"), cwd) and (old.get("stopRequested") or (old.get("halted") and not reader)) \
+                    and not _queen_may_replace(old):
+                return f"mission {old.get('id')} in {old.get('cwd')}, which contains or lies inside this workspace, is " \
+                       "stopped or halted; an operator must resume or clear it before a new one", None
+            continue
         running = any(t.get("status") == "running" for _w, t in _all_tasks(old))
         if old.get("stopRequested") or (old.get("halted") and not reader):
             if not _queen_may_replace(old):
@@ -10849,15 +10864,16 @@ def _limits_command(a, store):
 
 
 def _stopped_missions(store, cwd):
-    """Missions in this workspace that a stop or a halt holds: only a person
-    resumes, clears or replaces them (a deploy here would supersede them)."""
+    """Missions in this workspace, or in one inside or around it, that a stop
+    or a halt holds: only a person resumes, clears or replaces them (a deploy
+    here would supersede them, or work beside them in the same files)."""
     ws, out = _workspace(cwd or os.getcwd()), []
     for p in sorted(Path(store).glob("*.json")) if Path(store).is_dir() else []:
         try:
             old = json.loads(p.read_text())
         except (OSError, ValueError):
             continue
-        if isinstance(old, dict) and old.get("id") and _same_workspace(old.get("cwd"), ws) \
+        if isinstance(old, dict) and old.get("id") and _nested_workspace(old.get("cwd"), ws) \
                 and (old.get("active") or old.get("halted")) and (old.get("halted") or old.get("stopRequested")):
             out.append(str(old["id"]))
     return out
@@ -10870,7 +10886,8 @@ def _queen_command(a, store):
         # human act as resume (the OMP main agent's shell is the Queen's).
         held = _stopped_missions(store, a.cwd)
         print(json.dumps({"ok": False, "refused": True,
-                          "reason": f"mission {', '.join(held)} in this workspace is stopped or halted; replacing it is a "
+                          "reason": f"mission {', '.join(held)} in this workspace (or one inside or around it) is stopped "
+                                    "or halted; replacing it is a "
                                     "human act: run `brain swarm deploy` in an interactive terminal, or resume or "
                                     "clear it in the web UI / OMP"}))
         return 3

@@ -143,3 +143,35 @@ def test_round4_reaper_spares_a_group_with_no_marked_member():
                 os.kill(pid, 9)
             except OSError:
                 pass
+
+
+# -- finding 4: a stop holds the workspaces inside and around the stopped one --
+
+def test_round4_a_stop_holds_nested_workspaces_for_cli_deploy_and_the_queen(tmp_path):
+    store = tmp_path / "s"
+    store.mkdir()
+    ws = tmp_path / "ws"
+    (ws / "sub").mkdir(parents=True)
+    (tmp_path / "other").mkdir()
+    rc, out = B.queen_deploy(store, "g", cwd=str(ws), new=True, origin="brain-cli")
+    sid = out["id"]
+    B.queen_stop(store, sid, "stopped by operator")
+    env = dict(os.environ, BORG_SWARM_DIR=str(store), BRAIN_NO_METRICS="1")
+    env.pop("BORG_DRONE", None)
+    for cwd in (ws, ws / "sub", tmp_path):
+        r = subprocess.run([sys.executable, str(REPO / "brain" / "brain.py"), "swarm", "deploy", "g2", "--cwd", str(cwd),
+                            "--new"], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        assert r.returncode == 3 and '"refused": true' in r.stdout, (cwd, r.stdout, r.stderr)
+    held = B._load_swarm(store, sid)
+    assert held.get("halted") and not held.get("active")
+    plan = {"waves": [{"tasks": [{"id": "b1", "role": "builder", "title": "edit"}]}]}
+    why, _ = B.queen_hold(store, str(ws / "sub"))
+    assert why and sid in why
+    rc, out = B.queen_deploy(store, "g3", cwd=str(ws / "sub" / "x"), plan=plan, new=True, origin="queen")
+    assert rc != 0 and sid in str(out.get("reason")), out
+    # A workspace beside it is not held.
+    assert B.queen_hold(store, str(tmp_path / "other"))[0] is None
+    r = subprocess.run([sys.executable, str(REPO / "brain" / "brain.py"), "swarm", "deploy", "g4", "--cwd",
+                        str(tmp_path / "other"), "--new"], env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                       text=True, timeout=60)
+    assert r.returncode == 0, (r.stdout, r.stderr)
