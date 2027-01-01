@@ -8356,9 +8356,10 @@ def _grant_wait(sw):
 
 def queen_deploy(store, goal, cwd=None, plan=None, new=False, budget=None, concurrency=None,
                  failures=None, reserve=None, retries=None, max_cost_usd=None, max_tokens=None,
-                 origin="brain-cli", executor=None, sources=None, rehearsal=False, repositories=None):
+                 origin="brain-cli", executor=None, sources=None, rehearsal=False, repositories=None, session=None):
     """Create (or resume) a mission. Returns (exit_code, payload). Limits not
     given come from borg-settings.json, never from the caller's absence.
+    `session`: the conversation it was deployed from (Claude mode's scope).
     Origin "queen" is the Queen's own plan and always ends in a review;
     "queen-drone" is one reading job of hers, without one."""
     store = Path(store)
@@ -8408,10 +8409,17 @@ def queen_deploy(store, goal, cwd=None, plan=None, new=False, budget=None, concu
             repositories = _repositories(repositories)
         except (ValueError, TypeError, OSError) as e:
             return 2, {"ok": False, "reason": str(e)}
-    if any(t.get("engine") for w in waves for t in w["tasks"]):
+    with_claude = any(t.get("engine") for w in waves for t in w["tasks"])
+    if with_claude:
         if not st["claudeMode"]:
             return 2, {"ok": False, "reason": "Claude mode is off, so no task can have engine \"claude\"; only a person "
                                               "can switch it on (`unimatrix claude on`, or the web settings)"}
+        if st.get("claudeSession") is not None and session != st["claudeSession"]:
+            return 2, {"ok": False, "reason": "Claude mode is on for one conversation only, and this mission is not "
+                                              "deployed from it; plan the tasks without engine \"claude\""}
+        if rehearsal:
+            return 2, {"ok": False, "reason": "a rehearsal sends nothing off this machine, and Claude runs at Anthropic; "
+                                              "plan the tasks without engine \"claude\""}
         if (executor or _queen_executor({}, store)) != "unimatrix" and not os.environ.get("BORG_DRONE_CMD"):
             return 2, {"ok": False, "reason": "only drones of the unimatrix executor can work with Claude"}
     if len(waves) > st["maxWaves"]:
@@ -8473,6 +8481,8 @@ def queen_deploy(store, goal, cwd=None, plan=None, new=False, budget=None, concu
             sw["lastCheckpoint"] = _grant_wait(sw)
         if rehearsal:
             sw["rehearsal"] = True
+        if with_claude and session:
+            sw["claudeSession"] = str(session)[:200]
         if origin == "queen" or single:
             # Too small a limit is a planning error: say so before spending.
             limits = [s["limit"] - s["used"] - s["held"] for s in _token_scopes(sw, store, st)]

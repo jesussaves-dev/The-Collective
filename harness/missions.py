@@ -220,7 +220,8 @@ class MissionHub:
     def deploy(self, goal: str, waves: Optional[list] = None, *, budget=None, concurrency=None,
                max_cost_usd=None, origin="unimatrix", cwd: Optional[str] = None, new: bool = True,
                executor: Optional[str] = None, sources: Optional[list] = None,
-               repositories: Optional[list] = None) -> tuple[int, dict]:
+               repositories: Optional[list] = None, session: Optional[str] = None) -> tuple[int, dict]:
+        """`session`: the conversation it is deployed from, for Claude mode."""
         st = self.settings()
         if origin == "queen-drone" or _with_claude(waves):
             executor = "unimatrix"  # no other executor takes the shell away from a reading job, or can run Claude
@@ -237,7 +238,7 @@ class MissionHub:
             self.store, goal, cwd=str(cwd or self.workspace), plan=plan, new=new, budget=budget,
             concurrency=concurrency, max_cost_usd=max_cost_usd, origin=origin,
             executor=executor or os.environ.get("UNIMATRIX_DRONE_EXECUTOR") or None, sources=sources,
-            repositories=repositories)
+            repositories=repositories, session=session)
         if code == 0:
             self._emit(out.get("id"), {"type": "deployed"})
         return code, out
@@ -498,7 +499,7 @@ def register_mission_tools(registry: Any, hub: MissionHub, live: Optional[Any] =
         if _with_claude(waves) and not claude_enabled(hub.settings(), session_id):
             return {"error": "Claude mode is off in this conversation; plan the tasks without engine \"claude\""}
         code, out = hub.deploy(goal, waves, budget=budget, concurrency=concurrency, origin="queen",
-                               sources=sources, repositories=repositories)
+                               sources=sources, repositories=repositories, session=session_id)
         if code != 0:
             return {"error": out.get("reason") or "deploy refused"}
         if start:

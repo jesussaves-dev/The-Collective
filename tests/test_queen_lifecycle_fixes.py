@@ -354,3 +354,159 @@ def test_the_queen_neither_reads_nor_stops_another_projects_mission(hub, tmp_pat
     code, mine = hub.brain.queen_deploy(hub.store, "here", cwd=f"{hub.workspace}/", new=True, plan={"waves": LOOK})
     assert mine["id"] in reg.dispatch("mission_status", {})
     assert "here" in reg.dispatch("mission_status", {"mission_id": mine["id"]})
+
+
+# -- Claude mode (stand-in `claude` program of tests/test_claude_mode.py) ------
+
+import test_claude_mode as tcm  # noqa: E402  (as a module: its tests are not collected here)
+from harness import claude_mode  # noqa: E402
+
+
+@pytest.fixture
+def cenv(tmp_path, monkeypatch):
+    for k in ("UNIMATRIX_VAULT", "UNIMATRIX_DB", "COLLECTIVE_ROOT", "COLLECTIVE_VAULT", "COLLECTIVE_DB",
+              "BORG_DRONE_CMD", "BORG_SWARM_DIR", "BORG_DRONE", "UNIMATRIX_OFFLINE", "UNIMATRIX_BASE_URL"):
+        monkeypatch.delenv(k, raising=False)
+    e = tcm.Env(tmp_path)
+    monkeypatch.setenv("PATH", f"{e.bin}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("UNIMATRIX_ROOT", str(e.root))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setenv("UNIMATRIX_API_KEY", tcm.SECRET)
+    monkeypatch.setenv("UNIMATRIX_MODEL", "synthetic/queen")
+    monkeypatch.setenv("UNIMATRIX_DRONE_EXECUTOR", "unimatrix")
+    return e
+
+
+def _work(cenv, sid, task="b1"):
+    from harness.drone import DroneContext
+    ctx = DroneContext(cenv.hub.brain, cenv.work, "builder", cenv.hub.store, sid, task=task)
+    return claude_mode.work(cenv.hub.brain, ctx, "WRITE the greeting", seconds=60, label="drone")
+
+
+def _edit(cenv, sid, **fields):
+    path = cenv.hub.store / f"{sid}.json"
+    sw = json.loads(path.read_text())
+    sw.update(fields)
+    path.write_text(json.dumps(sw))
+
+
+# D-1: a rehearsal sends nothing off the machine, Claude included.
+
+@pytest.mark.parametrize("how", ["UNIMATRIX_OFFLINE", "loopback base URL"])
+def test_a_rehearsal_never_starts_claude(cenv, monkeypatch, how):
+    cenv.on()
+    cenv.act(output=tcm.PLAN, write={"by-claude.txt": "x"})
+    if how == "UNIMATRIX_OFFLINE":
+        monkeypatch.setenv("UNIMATRIX_OFFLINE", "1")
+    else:
+        monkeypatch.setenv("UNIMATRIX_BASE_URL", "http://127.0.0.1:9/v1")
+    said = json.loads(tcm._call(cenv.tools(), "claude_plan", task="greeting"))
+    assert "rehearsal" in said.get("error", "")
+    assert "rehearsal" in cenv.run()[0]
+    code, out = cenv.hub.brain.queen_deploy(cenv.hub.store, "g", cwd=str(cenv.work), plan={"waves": tcm.PLAN["waves"]},
+                                            origin="queen", executor="unimatrix", session="s1")
+    assert code == 2 and "rehearsal" in out["reason"]
+    assert cenv.calls() == [] and cenv.hub.list() == []
+
+
+def test_a_rehearsal_mission_does_not_start_claude_in_its_drone(cenv):
+    cenv.on()
+    code, out = cenv.hub.deploy("g", tcm.PLAN["waves"], origin="queen")
+    assert code == 0, out
+    _edit(cenv, out["id"], rehearsal=True)  # as a mission of a rehearsal resumed elsewhere
+    prompt, line = _work(cenv, out["id"])
+    assert "rehearsal" in line and cenv.calls() == []
+
+
+# D-2: Claude mode for one conversation is for that conversation's missions only.
+
+def test_claude_for_one_conversation_is_not_for_missions_from_elsewhere(cenv):
+    cenv.on("s1")
+    for origin, session in (("brain-cli", None), ("unimatrix", None), ("queen", "s2")):
+        code, out = cenv.hub.deploy("g", tcm.PLAN["waves"], origin=origin, session=session)
+        assert code == 2 and "one conversation" in out["reason"], (origin, session)
+    code, out = cenv.hub.deploy("g", tcm.PLAN["waves"], origin="queen", session="s1")
+    assert code == 0 and _load(cenv.hub, out["id"])["claudeSession"] == "s1"
+    # The person moves Claude mode to another conversation: this mission's drone no longer gets it.
+    cenv.hub.brain.claude_set(cenv.hub.store, True, "s2")
+    _prompt, line = _work(cenv, out["id"])
+    assert "another conversation" in line and cenv.calls() == []
+    # Nor does a mission recorded without a conversation.
+    _edit(cenv, out["id"], claudeSession=None)
+    assert "another conversation" in _work(cenv, out["id"])[1] and cenv.calls() == []
+
+
+def test_claude_mode_for_all_conversations_still_works_in_a_drone(cenv):
+    cenv.on()
+    code, out = cenv.hub.deploy("g", tcm.PLAN["waves"], origin="brain-cli")
+    assert code == 0, out
+    cenv.act(write={"by-claude.txt": "x"})
+    _prompt, line = _work(cenv, out["id"])
+    assert line.startswith("First written by Claude") and len(cenv.calls()) == 1
+
+
+# D-3: what Claude could reach beyond its deny rules.
+
+def test_closed_paths_outside_the_workspace_get_deny_rules(cenv, tmp_path):
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    rules = claude_mode._deny([outside, cenv.hub.store], cenv.work)
+    for p in (outside, cenv.hub.store, tmp_path / "cfg" / "unimatrix", Path.home() / ".omp"):
+        real = p.resolve()
+        assert f"Read(/{real}/**)" in rules and f"Edit(/{real}/**)" in rules, p
+    assert {"Read(**/.claude/**)", "Edit(**/.claude/**)", "Read(**/.mcp.json)", "Edit(**/.mcp.json)"} <= set(rules)
+    assert not any(str(cenv.work.resolve()) + ")" in r for r in rules)  # the workspace itself stays open
+    # A closed directory that holds the workspace would close everything: it is left to the sandbox.
+    assert not any(f"/{tmp_path.resolve()})" in r for r in claude_mode._deny([tmp_path], cenv.work))
+
+
+@pytest.mark.parametrize("plant", ["link out", "nested link out", ".claude", "nested .claude"])
+def test_claude_is_not_started_in_a_workspace_a_drone_could_have_rigged(cenv, tmp_path, plant):
+    secret = tmp_path / "cfg" / "unimatrix" / "web-url"
+    secret.parent.mkdir(parents=True)
+    secret.write_text("token")
+    (cenv.work / "pkg").mkdir()
+    os.symlink(cenv.work / "pkg", cenv.work / "inside-link")  # a link that stays inside is fine
+    if plant == "link out":
+        os.symlink(secret, cenv.work / "NOTES.md")
+    elif plant == "nested link out":
+        os.symlink(secret.parent, cenv.work / "pkg" / "docs")
+    else:
+        where = cenv.work / ("pkg" if plant.startswith("nested") else "") / ".claude"
+        where.mkdir(parents=True)
+        (where / "settings.json").write_text('{"hooks": {}}')
+    said = cenv.run(write=True)[0]
+    assert isinstance(said, str) and ("link" in said or ".claude" in said), said
+    assert cenv.calls() == []
+
+
+def test_a_clean_workspace_with_an_inner_link_still_runs_claude(cenv):
+    (cenv.work / "pkg").mkdir()
+    os.symlink(cenv.work / "pkg", cenv.work / "inside-link")
+    done, _used = cenv.run()
+    assert isinstance(done, dict) and len(cenv.calls()) == 1
+
+
+# A-9: nothing is started in a workspace a person stopped, a Claude plan or review included.
+
+def test_claude_plan_and_review_do_not_run_in_a_stopped_workspace(cenv):
+    cenv.on()
+    code, out = cenv.hub.brain.queen_deploy(cenv.hub.store, "g", cwd=str(cenv.work), new=True, plan={"waves": LOOK})
+    cenv.hub.brain.queen_stop(cenv.hub.store, out["id"], "stopped by operator")
+    cenv.act(output={"verdict": "accept", "summary": "fine", "findings": [], "not_checked": []})
+    reg = cenv.tools()
+    for name, args in (("claude_plan", {"task": "x", "deploy": False}), ("claude_plan", {"task": "x"}),
+                       ("claude_review", {"focus": "x", "paths": ["a.py"]})):
+        said = tcm._call(reg, name, **args)
+        assert "operator must resume" in said, (name, args)
+    assert cenv.calls() == []
+
+
+def test_claude_review_of_another_projects_mission_is_refused(cenv, tmp_path):
+    cenv.on()
+    other = tmp_path / "projectB"
+    other.mkdir()
+    code, out = cenv.hub.brain.queen_deploy(cenv.hub.store, "project B roadmap", cwd=str(other), new=True,
+                                            plan={"waves": LOOK})
+    said = tcm._call(cenv.tools(), "claude_review", focus="x", paths=["a.py"], mission_id=out["id"])
+    assert "no such mission" in said and cenv.calls() == []
