@@ -5428,6 +5428,9 @@ _S_MAKE_VALUE_OPTS = frozenset({"-C", "-f", "-I", "-j", "-l", "-o", "-W", "--dir
                                 "--include-dir", "--jobs", "--load-average", "--old-file", "--assume-old", "--what-if",
                                 "--new-file", "--assume-new"})
 _S_MAX_TAILS = 16
+_S_VIM_EXES = frozenset({"vi", "vim", "nvim", "ex", "view", "gvim", "rvim", "evim", "vimdiff", "nvi", "vis"})
+_S_MAKE_STDIN = _lazy_re(r"^(?:-|/dev/stdin|/dev/fd/\d+|<\(.*)$", re.A | re.S)
+_S_MAKE_STDIN_ATTACHED = _lazy_re(r"^(?:-f|--file=|--makefile=)(?:-|/dev/stdin|/dev/fd/\d+|<\(.*)$", re.A | re.S)
 _S_CMD_STRING_RUNNERS = frozenset({"parallel", "tmux", "byobu", "screen"})
 _S_KEYSTROKE_CMDS = frozenset({"send-keys", "send", "send-prefix", "paste-buffer", "pasteb", "stuff"})
 _S_DOCKER_GROUPS = frozenset({"image", "container", "buildx", "manifest", "volume", "system", "network", "plugin",
@@ -6065,6 +6068,30 @@ def _s_classify_tokens(tokens, depth, tail=False):
         if any(not _S_ENV_ASSIGN.match(args[k]) and _S_DYNAMIC_WORD.search(args[k])
                for k in _s_operand_indices(args, _S_MAKE_VALUE_OPTS)):
             push(SENTINEL_LABEL_UNCLASSIFIABLE)
+        # A makefile read from stdin or a substitution: its recipes are not visible.
+        if any((a in ("-f", "--file", "--makefile") and k + 1 < len(args) and _S_MAKE_STDIN.match(args[k + 1]))
+               or _S_MAKE_STDIN_ATTACHED.match(a) for k, a in enumerate(args)):
+            push(SENTINEL_LABEL_UNCLASSIFIABLE)
+        return reasons
+    if exe in _S_VIM_EXES:
+        # Editor commands on the command line (-c/--cmd CMD, +CMD, -S FILE)
+        # may run a shell: unclassifiable, and what follows a ! is judged too.
+        j = 0
+        while j < len(args):
+            a = args[j]
+            cmd = None
+            if a in ("-c", "--cmd", "-S"):
+                j += 1
+                cmd = args[j] if j < len(args) else ""
+            elif a.startswith("+") and not re.match(r"^\+\d*$", a, re.A):
+                cmd = a[1:]
+            if cmd is not None:
+                push(SENTINEL_LABEL_UNCLASSIFIABLE)
+                bang = cmd.find("!")
+                if bang >= 0:
+                    for r in _s_classify_segments(cmd[bang + 1:], depth + 1):
+                        push(r)
+            j += 1
         return reasons
     if exe == "rm":
         flaggy = [a for a in args if a.startswith("-")]
@@ -6187,7 +6214,126 @@ def _s_command_substitutions(raw):
     return [x for x in out if x.strip()]
 
 
-def _s_segment_opacity(tokens, reasons, depth, piped=False):
+# Letters of the short options whose value is inline program code, by
+# interpreter (router.ts CODE_FLAG_LETTERS).
+_S_CODE_FLAG_LETTERS = {"python": "c", "node": "ep", "bun": "ep", "perl": "eE", "ruby": "e", "php": "rBRE", "lua": "e",
+                        "osascript": "e"}
+# Interpreter code that names a way to run a program or delete files which a
+# text classifier cannot follow, or a name looked up at run time (router.ts
+# CODE_RUNS_PROGRAM); string concatenation is joined first. Code obfuscated
+# further (escapes, encodings, arithmetic on names) is not visible to it.
+_S_CODE_RUNS_PROGRAM = _lazy_re(
+    r"(?<![A-Za-z0-9])(?:exec(?!ut)|spawn|[pP]open|subprocess|child_process|ctypes|dlopen|rmtree|remove_tree|unlink"
+    r"|rm[A-Za-z]*Sync|rm_rf?(?![A-Za-z0-9])|remove_dir|remove_entry|removedirs|rimraf|passthru|proc_open|[oO]pen3)"
+    r"|(?<![A-Za-z0-9])(?<!platform\.)system(?![A-Za-z0-9])|(?<![A-Za-z0-9_])eval(?![A-Za-z0-9])|\bos\.execute\b"
+    r"|\bFunction[ \t]*\(|\bDeno\.(?:run|Command|remove)\b|\bBun\.\$|\bdo[ \t]+shell[ \t]+script\b"
+    r"|\brunIn(?:New|This)?Context\b|\bgetattr\b|__import__|\bimportlib\b|__builtins__|__dict__|\bglobals[ \t]*\("
+    r"|\bvars[ \t]*\(|\brequire[ \t]*\([ \t]*[^\"'` \t)]|\bglobalThis\b|\bReflect\.|\bconstructor\b"
+    r"|\b(?:public_)?send[ \t]*\(|\bconst_get\b|\bcall_user_func", re.A)
+# Perl/Ruby/PHP shell-outs: backticks, qx/%x, a piped open.
+_S_SHELL_OUT_SYNTAX = _lazy_re(r"`|(?<![A-Za-z0-9_])(?:qx|%x)[^A-Za-z0-9_ \t\n]|(?<![A-Za-z0-9_])open[ \t]*\(?[^;\n]*\|",
+                               re.A)
+_S_CONCAT = _lazy_re(r"[\"'`][ \t]*\+?[ \t]*[\"'`]")
+
+
+def _s_interpreter_family(exe):
+    return "python" if exe.startswith("python") else exe
+
+
+def _s_interpreter_codes(exe, args):
+    """Inline program code an interpreter is given on its command line.
+    Mirrors router.ts interpreterCodes."""
+    fam = _s_interpreter_family(exe)
+    letters = _S_CODE_FLAG_LETTERS.get(fam, "")
+    out = []
+    j = 0
+    while j < len(args):
+        a = args[j]
+        if a == "<<<":
+            if j + 1 < len(args):
+                j += 1
+                out.append(args[j])
+            j += 1
+            continue
+        if a.startswith("<<<"):
+            out.append(a[3:])
+            j += 1
+            continue
+        if re.match(r"^--(?:eval|print)(?:=|$)", a):
+            eq = a.find("=")
+            if eq >= 0:
+                out.append(a[eq + 1:])
+            elif j + 1 < len(args):
+                j += 1
+                out.append(args[j])
+            j += 1
+            continue
+        if fam == "deno" and a == "eval":
+            out.extend(b for b in args[j + 1:] if not b.startswith("-"))
+            break
+        if len(a) >= 2 and a[0] == "-" and a[1] != "-":
+            for k in range(1, len(a)):
+                if a[k] not in letters:
+                    continue
+                rest = a[k + 1:]
+                if rest and any(ch not in letters for ch in rest):
+                    out.append(rest)
+                elif j + 1 < len(args):
+                    j += 1
+                    out.append(args[j])
+                break
+        j += 1
+    return out
+
+
+def _s_heredoc_delimiter(args):
+    for j, a in enumerate(args):
+        if not a.startswith("<<") or a.startswith("<<<"):
+            continue
+        rest = a[2:]
+        strip = rest.startswith("-")
+        if strip:
+            rest = rest[1:]
+        return (rest or (args[j + 1] if j + 1 < len(args) else ""), strip)
+    return None
+
+
+def _s_heredoc_body(s, start_at, delim, strip):
+    """(lines of the here-document whose command ends at start_at, where its
+    delimiter line ends). Mirrors router.ts heredocBody."""
+    nl = s.find("\n", start_at)
+    if nl < 0:
+        return "", len(s)
+    start = nl + 1
+    while True:
+        e = s.find("\n", start)
+        line = s[start:len(s) if e < 0 else e]
+        if (line.lstrip("\t") if strip else line) == delim:
+            return s[nl + 1:start], (len(s) if e < 0 else e)
+        if e < 0:
+            return s[nl + 1:], len(s)
+        start = e + 1
+
+
+def sentinel_code_runs_programs(code, exe):
+    src = _S_CONCAT.sub("", str(code or ""))
+    return bool(_S_CODE_RUNS_PROGRAM.search(src)) or (
+        _s_interpreter_family(exe) in ("perl", "ruby", "php") and bool(_S_SHELL_OUT_SYNTAX.search(src)))
+
+
+def _s_judge_inline_code(code, exe, reasons, depth):
+    for r in sentinel_authorize_eval(code, depth + 1):
+        _s_push(reasons, r)
+    for r in sentinel_inline_code_reasons(code):
+        _s_push(reasons, r)
+    for m in re.finditer(r"""(["'])((?:(?!\1)[^\\]|\\.)*)\1""", code):
+        for r in sentinel_authorize_command(m.group(2), depth + 1):
+            _s_push(reasons, r)
+    if sentinel_code_runs_programs(code, exe):
+        _s_push(reasons, SENTINEL_LABEL_UNCLASSIFIABLE)
+
+
+def _s_segment_opacity(tokens, reasons, depth, piped=False, body_of=None):
     opaque = False
     i = 0
     while i < len(tokens) and _S_ENV_ASSIGN.match(tokens[i]):
@@ -6279,17 +6425,23 @@ def _s_segment_opacity(tokens, reasons, depth, piped=False):
                 for r in sentinel_authorize_command(cmd, depth + 1):
                     _s_push(reasons, r)
     if exe in _S_INTERPRETERS or re.match(r"^python3\.\d+$", exe):
-        ci = next((j for j, a in enumerate(args) if a in ("-c", "-e", "--eval", "-p", "--print", "-E")), -1)
-        if ci >= 0:
-            code = args[ci + 1] if ci + 1 < len(args) else ""
-            for r in sentinel_authorize_eval(code, depth + 1):
-                _s_push(reasons, r)
-            for r in sentinel_inline_code_reasons(code):
-                _s_push(reasons, r)
-            for m in re.finditer(r"""(["'])((?:(?!\1)[^\\]|\\.)*)\1""", code):
-                for r in sentinel_authorize_command(m.group(2), depth + 1):
-                    _s_push(reasons, r)
+        # Inline code: -c/-e/-r..., a here-string, or a here-document (its
+        # lines are the program: `python3 - <<'X'`, `node <<EOF`).
+        codes = _s_interpreter_codes(exe, args)
+        hd = _s_heredoc_delimiter(args)
+        body = body_of(*hd) if hd and body_of else None
+        if body is not None:
+            codes.append(body)
+        for code in codes:
+            _s_judge_inline_code(code, exe, reasons, depth)
             opaque = True
+    # A shell's here-string is a command line (`bash <<< 'git push'`).
+    if exe in _S_SHELLS:
+        for j, a in enumerate(args):
+            code = (args[j + 1] if j + 1 < len(args) else None) if a == "<<<" else (a[3:] if a.startswith("<<<") else None)
+            if code is not None:
+                for r in sentinel_authorize_command(code, depth + 1):
+                    _s_push(reasons, r)
     if exe in _S_SHELLS and not any(_S_SHELL_C_FLAG.match(a) for a in args) and any(not a.startswith("-") for a in args):
         opaque = True
     if exe in _S_SAFE_READ_ONLY_CMDS and _s_dangerous_ro_flag(exe, args):
@@ -6386,9 +6538,25 @@ def sentinel_authorize_command(raw, depth=0):
     ops = []
     segments = sentinel_split_segments(s, ops)
     git_env = False
+    # Where each segment ends in s, and how far here-documents already read
+    # reach: a segment inside one is data, not the start of another.
+    pos = 0
+    consumed = [0]
     for k, seg in enumerate(segments):
+        pos += len(ops[k])
+        start = pos
+        pos += len(seg)
+        end = pos
+
+        def body_of(delim, strip, start=start, end=end):
+            if start < consumed[0]:
+                return None
+            text, stop = _s_heredoc_body(s, end, delim, strip)
+            consumed[0] = stop
+            return text
+
         toks = _s_normalize_segment(_s_tokenize(seg.strip()))
-        if _s_segment_opacity(toks, reasons, depth, ops[k] == "|"):
+        if _s_segment_opacity(toks, reasons, depth, ops[k] == "|", body_of):
             opaque = True
         # export GIT_SSH_COMMAND=... / GIT_CONFIG_COUNT=1; git fetch: config set
         # in one command for the git of another.

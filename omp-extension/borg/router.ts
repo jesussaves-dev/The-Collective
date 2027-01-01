@@ -1352,6 +1352,7 @@ const DYNAMIC_HEAD = /[$`]|\{[^{}]*(?:,|\.\.)|(?:,|\.\.)[^{}]*\}/;
 const GLOB_WORD = /[*?]|\[[^\]]*\]/;
 const MAKE_VALUE_OPTS = new Set(["-C", "-f", "-I", "-j", "-l", "-o", "-W", "--directory", "--file", "--makefile",
   "--include-dir", "--jobs", "--load-average", "--old-file", "--assume-old", "--what-if", "--new-file", "--assume-new"]);
+const VIM_EXES = new Set(["vi", "vim", "nvim", "ex", "view", "gvim", "rvim", "evim", "vimdiff", "nvi", "vis"]);
 /** Tails of an unknown executable classified before failing closed (linear bound). */
 const MAX_TAILS = 16;
 /** Programs that run a command line given as one argument. */
@@ -1838,6 +1839,23 @@ function classifyTokens(tokens: string[], depth: number, tail = false): string[]
     if (args.some(a => /^(release|deploy|publish|upload)(-|\b|$)/.test(a))) push(LABEL_PUBLICATION);
     // A target named at run time may be any of those.
     if (operandIndices(args, MAKE_VALUE_OPTS).some(k => !ENV_ASSIGN.test(args[k]) && DYNAMIC_WORD.test(args[k]))) push(LABEL_UNCLASSIFIABLE);
+    // A makefile read from stdin or a substitution: its recipes are not visible.
+    if (args.some((a, k) => (["-f", "--file", "--makefile"].includes(a) && /^(?:-|\/dev\/stdin|\/dev\/fd\/\d+|<\(.*)$/.test(args[k + 1] ?? "")) ||
+        /^(?:-f|--file=|--makefile=)(?:-|\/dev\/stdin|\/dev\/fd\/\d+|<\(.*)$/.test(a))) push(LABEL_UNCLASSIFIABLE);
+    return reasons;
+  }
+  if (VIM_EXES.has(exe)) {
+    // Editor commands given on the command line (-c/--cmd CMD, +CMD, -S
+    // FILE) may run a shell (:!cmd, system(), :terminal): unclassifiable,
+    // and what follows a ! is judged as a command line too.
+    for (let j = 0; j < args.length; j++) {
+      const a = args[j];
+      const cmd = a === "-c" || a === "--cmd" || a === "-S" ? (args[++j] ?? "") : a.startsWith("+") && !/^\+\d*$/.test(a) ? a.slice(1) : null;
+      if (cmd === null) continue;
+      push(LABEL_UNCLASSIFIABLE);
+      const bang = cmd.indexOf("!");
+      if (bang >= 0) for (const r of classifySegments(cmd.slice(bang + 1), depth + 1)) push(r);
+    }
     return reasons;
   }
   if (exe === "rm") {
@@ -2040,7 +2058,111 @@ function commandSubstitutions(raw: string): string[] {
   return out.filter(x => x.trim());
 }
 
-function segmentOpacity(tokens: string[], push: (r: string) => void, depth: number, piped = false): boolean {
+/** Letters of the short options whose value is inline program code, by
+ * interpreter (python -c, node/bun -e/-p, perl -e/-E, ruby/lua/osascript -e,
+ * php -r/-B/-R/-E). Bundled (`-Sc`, `-lne`) and attached (`-cCODE`) forms count. */
+const CODE_FLAG_LETTERS: Record<string, string> = { python: "c", node: "ep", bun: "ep", perl: "eE", ruby: "e",
+  php: "rBRE", lua: "e", osascript: "e" };
+
+function interpreterFamily(exe: string): string {
+  return exe.startsWith("python") ? "python" : exe;
+}
+
+/** The inline program code an interpreter is given on its command line:
+ * code option values, --eval/--print, a here-string (`<<< CODE`) and
+ * `deno eval CODE`. A script file it runs is not visible here. */
+function interpreterCodes(exe: string, args: readonly string[]): string[] {
+  const fam = interpreterFamily(exe);
+  const letters = Object.hasOwn(CODE_FLAG_LETTERS, fam) ? CODE_FLAG_LETTERS[fam] : "";
+  const out: string[] = [];
+  for (let j = 0; j < args.length; j++) {
+    const a = args[j];
+    if (a === "<<<") { if (j + 1 < args.length) out.push(args[++j]); continue; }
+    if (a.startsWith("<<<")) { out.push(a.slice(3)); continue; }
+    if (/^--(?:eval|print)(?:=|$)/.test(a)) {
+      const eq = a.indexOf("=");
+      if (eq >= 0) out.push(a.slice(eq + 1));
+      else if (j + 1 < args.length) out.push(args[++j]);
+      continue;
+    }
+    if (fam === "deno" && a === "eval") {
+      for (const b of args.slice(j + 1)) if (!b.startsWith("-")) out.push(b);
+      break;
+    }
+    if (a.length < 2 || a[0] !== "-" || a[1] === "-") continue;
+    for (let k = 1; k < a.length; k++) {
+      if (!letters.includes(a[k])) continue;
+      // -cCODE; -pe CODE / -e CODE: the code is the next word.
+      const rest = a.slice(k + 1);
+      if (rest && [...rest].some(ch => !letters.includes(ch))) out.push(rest);
+      else if (j + 1 < args.length) out.push(args[++j]);
+      break;
+    }
+  }
+  return out;
+}
+
+/** The delimiter of the first here-document among a command's words, and
+ * whether it is `<<-` (leading tabs stripped): `<<EOF`, `<< 'EOF'`, `<<-X`. */
+function heredocDelimiter(args: readonly string[]): [string, boolean] | null {
+  for (let j = 0; j < args.length; j++) {
+    const a = args[j];
+    if (!a.startsWith("<<") || a.startsWith("<<<")) continue;
+    let rest = a.slice(2);
+    const strip = rest.startsWith("-");
+    if (strip) rest = rest.slice(1);
+    return [rest || (args[j + 1] ?? ""), strip];
+  }
+  return null;
+}
+
+/** The lines of a here-document whose command ends at `from` in `s`, up to
+ * its delimiter line (or the end), and where that line ends. */
+function heredocBody(s: string, from: number, delim: string, strip: boolean): [string, number] {
+  const nl = s.indexOf("\n", from);
+  if (nl < 0) return ["", s.length];
+  for (let start = nl + 1; ;) {
+    const e = s.indexOf("\n", start);
+    const line = s.slice(start, e < 0 ? s.length : e);
+    if ((strip ? line.replace(/^\t+/, "") : line) === delim) return [s.slice(nl + 1, start), e < 0 ? s.length : e];
+    if (e < 0) return [s.slice(nl + 1), s.length];
+    start = e + 1;
+  }
+}
+
+/** Interpreter code that names a way to run a program or delete files which
+ * a text classifier cannot follow to its arguments (exec/spawn/system/popen,
+ * subprocess, child_process, rmtree, unlink, rm*Sync, eval...), or a name
+ * looked up at run time (getattr, __import__, require(variable)...). String
+ * concatenation is joined first ("rm"+"Sync"). Code obfuscated further
+ * (escapes, encodings, arithmetic on names) is not visible to this test. */
+const CODE_RUNS_PROGRAM = /(?<![A-Za-z0-9])(?:exec(?!ut)|spawn|[pP]open|subprocess|child_process|ctypes|dlopen|rmtree|remove_tree|unlink|rm[A-Za-z]*Sync|rm_rf?(?![A-Za-z0-9])|remove_dir|remove_entry|removedirs|rimraf|passthru|proc_open|[oO]pen3)|(?<![A-Za-z0-9])(?<!platform\.)system(?![A-Za-z0-9])|(?<![A-Za-z0-9_])eval(?![A-Za-z0-9])|\bos\.execute\b|\bFunction[ \t]*\(|\bDeno\.(?:run|Command|remove)\b|\bBun\.\$|\bdo[ \t]+shell[ \t]+script\b|\brunIn(?:New|This)?Context\b|\bgetattr\b|__import__|\bimportlib\b|__builtins__|__dict__|\bglobals[ \t]*\(|\bvars[ \t]*\(|\brequire[ \t]*\([ \t]*[^"'` \t)]|\bglobalThis\b|\bReflect\.|\bconstructor\b|\b(?:public_)?send[ \t]*\(|\bconst_get\b|\bcall_user_func/;
+/** Perl/Ruby/PHP shell-outs: backticks, qx/%x, a piped open. */
+const SHELL_OUT_SYNTAX = /`|(?<![A-Za-z0-9_])(?:qx|%x)[^A-Za-z0-9_ \t\n]|(?<![A-Za-z0-9_])open[ \t]*\(?[^;\n]*\|/;
+
+export function codeRunsPrograms(code: string, exe: string): boolean {
+  const src = String(code ?? "").replace(/["'`][ \t]*\+?[ \t]*["'`]/g, "");
+  return CODE_RUNS_PROGRAM.test(src) || (["perl", "ruby", "php"].includes(interpreterFamily(exe)) && SHELL_OUT_SYNTAX.test(src));
+}
+
+/** Judge inline interpreter code: the eval rules, every quoted string in it
+ * as a command, and unclassifiable when it can run a program (codeRunsPrograms). */
+function judgeInlineCode(code: string, exe: string, push: (r: string) => void, depth: number): void {
+  for (const r of authorizeEval(code, depth + 1).reasons) push(r);
+  for (const r of inlineCodeReasons(code)) push(r);
+  // Quoted strings inside interpreter code (os.system("..."), system '...').
+  for (const m of code.matchAll(/(["'])((?:(?!\1)[^\\]|\\.)*)\1/g)) {
+    for (const r of authorizeCommand(m[2], depth + 1).reasons) push(r);
+  }
+  if (codeRunsPrograms(code, exe)) push(LABEL_UNCLASSIFIABLE);
+}
+
+/** bodyOf(delim, strip): the here-document this segment feeds, or null when
+ * the segment itself lies inside an earlier one (see authorizeCommand). */
+type HeredocReader = (delim: string, strip: boolean) => string | null;
+
+function segmentOpacity(tokens: string[], push: (r: string) => void, depth: number, piped = false,
+  bodyOf?: HeredocReader): boolean {
   let opaque = false;
   let i = 0;
   while (i < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i])) {
@@ -2107,17 +2229,21 @@ function segmentOpacity(tokens: string[], push: (r: string) => void, depth: numb
     }
   }
   if (INTERPRETERS.has(exe) || /^python3\.\d+$/.test(exe)) {
-    const ci = args.findIndex(a => a === "-c" || a === "-e" || a === "--eval" || a === "-p" || a === "--print" || a === "-E");
-    if (ci >= 0) {
-      const code = args[ci + 1] ?? "";
-      for (const r of authorizeEval(code, depth + 1).reasons) push(r);
-      for (const r of inlineCodeReasons(code)) push(r);
-      // Quoted strings inside interpreter code (os.system("..."), system '...').
-      for (const m of code.matchAll(/(["'])((?:(?!\1)[^\\]|\\.)*)\1/g)) {
-        for (const r of authorizeCommand(m[2], depth + 1).reasons) push(r);
-      }
+    // Inline code: -c/-e/-r…, a here-string, or a here-document (its lines
+    // are the program: `python3 - <<'X'`, `node <<EOF`).
+    const codes = interpreterCodes(exe, args);
+    const hd = heredocDelimiter(args);
+    const body = hd && bodyOf ? bodyOf(hd[0], hd[1]) : null;
+    if (body !== null) codes.push(body);
+    for (const code of codes) {
+      judgeInlineCode(code, exe, push, depth);
       opaque = true;
     }
+  }
+  // A shell's here-string is a command line (`bash <<< 'git push'`).
+  if (SHELLS.has(exe)) for (const [j, a] of args.entries()) {
+    const code = a === "<<<" ? args[j + 1] : a.startsWith("<<<") ? a.slice(3) : undefined;
+    if (code !== undefined) for (const r of authorizeCommand(code, depth + 1).reasons) push(r);
   }
   if (SHELLS.has(exe) && !args.some(a => SHELL_C_FLAG.test(a)) && args.some(a => !a.startsWith("-"))) opaque = true; // runs a script file
   if (Object.hasOwn(SAFE_READ_ONLY_CMDS, exe) && hasDangerousReadOnlyCmdFlag(exe, args)) opaque = true;
@@ -2190,9 +2316,24 @@ export function authorizeCommand(raw: string, depth = 0): CommandVerdict {
   const ops: string[] = [];
   const segments = splitSegments(s, ops);
   let gitEnv = false;
+  // Where each segment ends in s (segments and operators spell s exactly),
+  // and how far here-documents already read reach: a segment inside one is
+  // data, not the start of another (so the work stays linear).
+  let pos = 0;
+  let consumed = 0;
   segments.forEach((segment, k) => {
+    pos += ops[k].length;
+    const start = pos;
+    pos += segment.length;
+    const end = pos;
+    const bodyOf: HeredocReader = (delim, strip) => {
+      if (start < consumed) return null;
+      const [text, stop] = heredocBody(s, end, delim, strip);
+      consumed = stop;
+      return text;
+    };
     const tokens = normalizeSegment(tokenizeCommand(segment.trim()));
-    if (segmentOpacity(tokens, push, depth, ops[k] === "|")) opaque = true;
+    if (segmentOpacity(tokens, push, depth, ops[k] === "|", bodyOf)) opaque = true;
     // export GIT_SSH_COMMAND=… / GIT_CONFIG_COUNT=1; git fetch: config set
     // in one command for the git of another.
     if (tokens.some(t => GIT_EXEC_ENV.test(t))) gitEnv = true;

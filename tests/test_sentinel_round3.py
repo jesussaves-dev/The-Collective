@@ -93,3 +93,25 @@ def test_round3_a_command_git_runs_from_an_option_is_judged_as_a_command():
     assert "remote git push" in a("git rebase -x 'git push' main")
     assert UNCLASSIFIABLE in a("git grep -Opython3 needle")
     assert B.SENTINEL_SELF_GRANT in a("git rebase -x 'brain swarm approve' main")
+
+
+def test_round3_interpreter_code_that_can_run_a_program_is_unclassifiable():
+    a = B.sentinel_authorize_command
+    for c in ["python3 -c 'import os; os.execvp(\"git\", [\"git\",\"push\"])'",
+              "python3 <<< 'import os; os.system(\"git push\")'",
+              "python3 - <<'X'\nimport os\nos.system(\"git push\")\nX",
+              "node -e 'require(\"fs\")[\"rm\"+\"Sync\"](\"src\",{recursive:true})'",
+              "python3 -c 'from shutil import rmtree as r; r(\"src\")'", "php -r 'system(\"git push\");'"]:
+        assert UNCLASSIFIABLE in a(c), c
+    assert sorted(a("python3 <<< 'import os; os.system(\"git push\")'")) == [UNCLASSIFIABLE, "remote git push"]
+    for c in ["python3 -c 'print(1)'", "node -e 'console.log(1)'", "python3 <<< 'print(2)'", "perl -ne 'print if /x/' f"]:
+        assert a(c) == [], c
+    assert B.sentinel_code_runs_programs('getattr(os, "sy" + "stem")("x")', "python3")
+    assert not B.sentinel_code_runs_programs("print(sys.executable)", "python3")
+
+
+def test_round3_documented_limits():
+    # A program in a file, or code obfuscated past names, is not visible to a
+    # text classifier; the sandbox and the human remain the boundary there.
+    assert B.sentinel_authorize_command("python3 /tmp/s.py") == []
+    assert not B.sentinel_code_runs_programs('x = "\\x73ystem"', "python3")

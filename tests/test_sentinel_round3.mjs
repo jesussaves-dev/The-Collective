@@ -111,3 +111,25 @@ test('round 3: drone and main session are blocked on git grep -O (R4 PoC)', asyn
     t.cleanup();
   }
 });
+
+test('round 3: interpreter code that can run a program is at least unclassifiable; harmless code is not', () => {
+  for (const c of ["python3 -c 'import os; os.execvp(\"git\", [\"git\",\"push\"])'", "python3 <<< 'import os; os.system(\"git push\")'",
+    "python3 - <<'X'\nimport os\nos.system(\"git push\")\nX", "node -e 'require(\"fs\")[\"rm\"+\"Sync\"](\"src\",{recursive:true})'",
+    "python3 -c 'from shutil import rmtree as r; r(\"src\")'", "php -r 'system(\"git push\");'"]) {
+    assert.ok(authorizeCommand(c).reasons.includes(LABEL_UNCLASSIFIABLE), c);
+  }
+  // A visible command is still named, so a pre-approval of "remote git push" alone never covers it.
+  assert.deepEqual(authorizeCommand("python3 <<< 'import os; os.system(\"git push\")'").reasons.sort(), [LABEL_UNCLASSIFIABLE, 'remote git push']);
+  for (const c of ["python3 -c 'print(1)'", "node -e 'console.log(1)'", "python3 <<< 'print(2)'", "perl -ne 'print if /x/' f"]) {
+    assert.deepEqual(authorizeCommand(c).reasons, [], c);
+  }
+  assert.equal(R.codeRunsPrograms('getattr(os, "sy" + "stem")("x")', 'python3'), true);
+  assert.equal(R.codeRunsPrograms('print(sys.executable)', 'python3'), false);
+});
+
+test('round 3: documented limits: a program in a file, or code obfuscated past names, is not visible', () => {
+  // What a text classifier cannot see; the sandbox and the human remain the boundary here.
+  assert.deepEqual(authorizeCommand('python3 /tmp/s.py').reasons, []);
+  assert.equal(R.codeRunsPrograms('o = __import__; ', 'python3'), true);
+  assert.equal(R.codeRunsPrograms('x = "\\x73ystem"', 'python3'), false);
+});
