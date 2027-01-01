@@ -399,8 +399,24 @@ export default function (pi: ExtensionAPI) {
     const g = goalObjective(ctx);
     if (g && g !== state.objective) await bindObjective(ctx, g);
   };
-  pi.on("session_start", restore);
-  pi.on("session_switch", restore);
+  // Reports on the branch being left would not be seen again.
+  let leaving = "";
+  const leave = (_event: unknown, ctx: unknown) => {
+    if (!isMain(ctx)) return;
+    drones.reconcile(ctx);
+    leaving = sessionKey(ctx);
+  };
+  pi.on("session_before_switch", leave);
+  pi.on("session_before_branch", leave);
+  pi.on("session_before_tree", leave);
+  pi.on("session_start", async (event, ctx) => {
+    if (isMain(ctx)) drones.jobsCancelled(sessionKey(ctx));
+    await restore(event, ctx);
+  });
+  pi.on("session_switch", async (event, ctx) => {
+    if (isMain(ctx) && rec(event).reason === "new" && leaving && leaving !== sessionKey(ctx)) drones.jobsCancelled(leaving);
+    await restore(event, ctx);
+  });
   pi.on("session_branch", restore);
   pi.on("session_tree", restore);
 

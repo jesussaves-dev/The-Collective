@@ -360,6 +360,10 @@ export type SwarmState = {
   // (brain swarm / unimatrix). Preserved on every OMP write so neither
   // interface loses the other's updates; see docs/ascension/ARCHITECTURE.md.
   stopRequested?: boolean;
+  /** Stopped with `/drones stop`: this session's subagents run without the mission. */
+  routingReleased?: boolean;
+  /** The Queen's own stop, which she may correct; gone once the operator stops or resumes it. */
+  stoppedBy?: "queen";
   maxCostUsd?: number | null;
   maxTokens?: number | null;
   taskRetries?: number;
@@ -580,6 +584,7 @@ export type DronesController = {
   rebindSwarm: (ctx: unknown) => SwarmState | null;
   reconcile: (ctx: unknown) => void;
   compactionSummary: (ctx: unknown) => string | null;
+  jobsCancelled: (key: string) => void;
   clearSession: (key: string) => void;
 };
 
@@ -855,6 +860,8 @@ function sharedExtensionFields(d: Record<string, unknown>): Partial<SwarmState> 
     out.repositories = d.repositories.filter((x): x is Record<string, unknown> => typeof x === "object" && x !== null);
   }
   if (d.stopRequested === true) out.stopRequested = true;
+  if (d.routingReleased === true) out.routingReleased = true;
+  if (d.stoppedBy === "queen") out.stoppedBy = "queen";
   if (d.rehearsal === true) out.rehearsal = true;
   if (num(d.maxCostUsd)) out.maxCostUsd = d.maxCostUsd as number;
   if (num(d.maxTokens)) out.maxTokens = Math.floor(d.maxTokens as number);
@@ -1385,7 +1392,8 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
   }
 
   function syncEnforced(key: string, swarm: SwarmState | null): void {
-    if (swarm && (swarm.active || swarm.halted)) enforcedSessions.add(key);
+    // A mission may end, or another session release it, while drones of it still run here.
+    if (swarm && (engaged(swarm) || inFlightFor(key).size > 0)) enforcedSessions.add(key);
     else enforcedSessions.delete(key);
   }
 
@@ -1496,10 +1504,8 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
   }
 
   function releaseSlotsForWaveTask(key: string, waveTaskId: string): void {
-    const map = inFlightBySession.get(key);
-    if (!map) return;
-    for (const [slotId, slot] of [...map.entries()]) {
-      if (slot.waveTaskId === waveTaskId) map.delete(slotId);
+    for (const slot of inFlightFor(key).values()) {
+      if (slot.waveTaskId === waveTaskId) slot.detached = true;
     }
   }
 
@@ -1604,6 +1610,11 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     if (!slot || !map) return false;
     if (isMain(ctx)) currentKey = sessionKey(ctx);
     map.delete(slotId);
+    if (slot.detached) {
+      // Its task is settled already; only a stop may still be waiting for it.
+      outcome = "cancelled";
+      slot.waveTaskId = null;
+    }
     const cached = swarms.get(key);
     if (!cached) return true;
     // Before the lock: it reads the files the report quotes.
@@ -2010,11 +2021,11 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     return new Set(failedAt.keys());
   }
 
-  function persistSwarm(ctx: unknown, swarm: SwarmState | null): void {
+  /** `resumed`: the operator reopened the mission, which ends an earlier stop. */
+  function persistSwarm(ctx: unknown, swarm: SwarmState | null, resumed = false): void {
     const key = sessionKey(ctx);
     if (isMain(ctx)) currentKey = key;
     swarms.set(key, swarm);
-    syncEnforced(key, swarm);
     if (swarm) swarm.updatedAt = new Date().toISOString();
     try {
       pi.appendEntry(SWARM_TYPE, swarm ? { ...swarm } : { cwd: workspaceOf(cwdOf(ctx)), cleared: true });
@@ -2029,6 +2040,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
         persistSwarmToDisk(swarm);
       });
     }
+    syncEnforced(key, swarm); // after the merge: another session may have ended it
   }
 
   /**
@@ -2677,7 +2689,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
       const tasks = Array.isArray(input.tasks) ? input.tasks : null;
       const batchCount = tasks ? tasks.length : 1;
       if (sw.active && batchCount > 0) {
-        const activeCount = inFlightFor(key).size + pendingCountForSession(key);
+        const activeCount = attachedSlots(key).length + pendingCountForSession(key);
         if (activeCount + batchCount > sw.maxConcurrency) {
           const reason = `Concurrency cap exceeded: requested ${batchCount} drone(s) with ${activeCount}/${sw.maxConcurrency} already in-flight (maxConcurrency=${sw.maxConcurrency}). Wait for active drones to finish or reduce batch size.`;
           notify(ctx, `Drones BLOCKED task batch: ${reason}`, "warning");
@@ -2760,7 +2772,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
 
     if (typeof ev.parentToolCallId === "string") noteTaskCall(ev.parentToolCallId, sessionKey(ctx));
     const sw = currentSwarm(ctx);
-    if (!sw || (!sw.active && !sw.halted)) return undefined;
+    if (!sw || !engaged(sw)) return undefined;
 
     if (sw.halted) {
       const reason = sw.haltReason ?? "Swarm halted (budget/circuit-breaker). Run /drones recover or /drones stop.";
@@ -2796,7 +2808,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
       }
 
       let curSw = currentSwarm(ctx);
-      if (!curSw || (!curSw.active && !curSw.halted)) return undefined;
+      if (!curSw || !engaged(curSw)) return undefined;
       if (curSw.halted) {
         const reason = curSw.haltReason ?? "Swarm halted (budget/circuit-breaker). Run /drones recover or /drones stop.";
         notify(ctx, `Drones BLOCKED spawn (${agent}): ${reason}`, "warning");
@@ -2820,6 +2832,8 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
       // Reload AFTER reconcile: reconcile may reset this session's stale
       // slots on the cached copy; the disk copy is the cross-process truth.
       curSw = reloadSwarmFromDisk(sKey, curSw);
+      syncEnforced(sKey, curSw); // may have been released since this session's copy was made
+      if (!enforcedSessions.has(sKey) || !(engaged(curSw) || curSw.stopRequested)) return undefined;
       if (curSw.halted || !curSw.active) {
         const reason = curSw.haltReason ?? "Swarm halted (budget/circuit-breaker). Run /drones recover or /drones stop.";
         notify(ctx, `Drones BLOCKED spawn (${agent}): ${reason}`, "warning");
@@ -2843,8 +2857,9 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
       // to pending; live-owned running tasks of ANY process count globally.
       resetStaleRunning(curSw);
       const liveRunning = liveRunningCount(curSw);
-      const unboundLocal = [...liveMap.values()].filter(s => !s.waveTaskId).length;
-      const inFlightCount = Math.max(liveMap.size, liveRunning + unboundLocal);
+      const attached = attachedSlots(sKey);
+      const unboundLocal = attached.filter(s => !s.waveTaskId).length;
+      const inFlightCount = Math.max(attached.length, liveRunning + unboundLocal);
       if (inFlightCount >= curSw.maxConcurrency) {
         const reason = `Concurrency cap reached (${inFlightCount}/${curSw.maxConcurrency} drones in-flight). Wait for running drones to finish.`;
         notify(ctx, `Drones BLOCKED spawn (${agent}): ${reason}`, "warning");
@@ -2972,7 +2987,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
         await refreshGoUsage();
         reconcileInFlight(ctx);
         const sKey = sessionKey(ctx);
-        const liveSlots = [...inFlightFor(sKey).values()];
+        const liveSlots = attachedSlots(sKey);
         const sw = currentSwarm(ctx);
         const preset = presetOf(ctx) ?? "default";
         const mode = quotaMode(goUsed);
@@ -3086,7 +3101,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
         // swarm for this cwd is resumed, never replaced implicitly.
         if (sub === "deploy" && !forceNew) {
           const existing = currentSwarm(ctx) ?? loadDiskSwarmForCwd(cwdOf(ctx), true);
-          if (existing && (existing.active || existing.halted)) {
+          if (existing && engaged(existing)) {
             persistSwarm(ctx, existing);
             notify(
               ctx,
@@ -3380,12 +3395,15 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
             return;
           }
           const replaced = currentSwarm(ctx);
-          if (replaced && replaced.id !== sw.id && (replaced.active || replaced.halted)) {
+          if (replaced?.id !== sw.id && refuseWhileAtWork(ctx, "/drones recover")) return;
+          if (replaced && replaced.id !== sw.id && engaged(replaced)) {
             notify(ctx, `Recovering '${recoverId}' replaces active swarm '${replaced.id}' in this session.`, "warning");
           }
           persistSwarm(ctx, sw);
         } else {
-          sw = rebindSwarm(ctx);
+          // The branch says which mission; what became of it since is in the store.
+          const bound = rebindSwarm(ctx);
+          sw = bound && (loadDiskSwarmById(bound.id) ?? bound);
         }
         if (!sw) {
           notify(ctx, `No swarm state found on this branch or in the shared store (${swarmDirOf()}) to recover. Nothing was created.`, "info");
@@ -3393,7 +3411,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
         }
         reconcileInFlight(ctx);
         const liveTaskIds = new Set(
-          [...inFlightFor(sessionKey(ctx)).values()].map(s => s.waveTaskId).filter((id): id is string => Boolean(id)),
+          attachedSlots(sessionKey(ctx)).map(s => s.waveTaskId).filter((id): id is string => Boolean(id)),
         );
         // Tasks a drone slot of this process holds, in any session. One this
         // process owns that no slot holds has no drone here to report it.
@@ -3406,6 +3424,10 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
           sw.haltedAt = null;
           sw.verification = undefined;
           sw.checkpoint = null;
+          delete sw.stopRequested;
+          delete sw.routingReleased;
+          delete sw.stoppedBy;
+          releasing.delete(sessionKey(ctx));
           sw.active = true;
           // Reopen only genuinely orphaned "running" tasks: not live in this
           // session AND ownership not live in any process (fresh heartbeat
@@ -3423,9 +3445,10 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
               }
             }
           }
-          persistSwarm(ctx, sw);
+          persistSwarm(ctx, sw, true);
         } else {
           markHalted(sw, "dispatches", `Swarm dispatch budget exhausted (${sw.dispatchesUsed}/${sw.maxDispatches}). Run /drones stop or start a new swarm.`);
+          delete sw.stoppedBy;
           persistSwarm(ctx, sw);
         }
         notify(ctx, `Recovered swarm ${sw.id} at wave ${sw.currentWave}/${sw.waves.length} [${sw.active ? "ACTIVE" : "HALTED"}] (dispatches ${sw.dispatchesUsed}/${sw.maxDispatches}).`, "info");
@@ -3454,13 +3477,17 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
           notify(ctx, `No active swarm to halt in this workspace, so nothing holds the Queen either.${drainingNote()}`, "info");
           return;
         }
-        sw.active = false;
-        sw.halted = false;
-        sw.haltReason = null;
-        // Stop does not halt, so it never sets a haltKind; clear any stale one.
-        sw.haltKind = null;
-        sw.haltedAt = null;
-        clearInFlight(sessionKey(ctx), branchOf(ctx).length);
+        if (!sw.stopRequested || !sw.halted) {
+          markHalted(sw, "stopped", `Stopped by operator (/drones stop)${sw.haltReason ? `; before that: ${sw.haltReason}` : ""}`);
+        }
+        sw.stopRequested = true;
+        delete sw.stoppedBy;
+        if (atWork > 0) {
+          releasing.add(key);
+        } else {
+          sw.routingReleased = true;
+          clearInFlight(key, branchOf(ctx).length);
+        }
         const cp = await checkpointSwarm(ctx, sw, "Swarm halted by operator");
         const others = here.filter(s => s.active && s.id !== sw.id).map(s => s.id);
         notify(ctx, `Halted swarm ${sw.id}. ${atWork > 0

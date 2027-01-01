@@ -7,7 +7,7 @@ import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import register from '../omp-extension/second-brain.ts';
-import { sharedStoreRefusal } from '../omp-extension/borg/drones.ts';
+import { hydrateSwarm, mergeMonotonicFacts, sharedStoreRefusal } from '../omp-extension/borg/drones.ts';
 
 const base = {
   id: 's', goal: 'g', cwd: '/x', active: true, policy: 'go-first', maxConcurrency: 3, maxDispatches: 12,
