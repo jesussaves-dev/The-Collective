@@ -2017,30 +2017,31 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
   // owner. The disk copy is re-read at most once a second.
   const haltCache = new Map<string, { at: number; reason: string | null }>();
   /** The wave tasks this subagent can be, from what the host tells us about
-   * it: its spawning tool call when given, otherwise its name, used only when
-   * exactly one in-flight drone carries it (a shared agent type like "task"
-   * says nothing about which drone this is). */
+   * it: its spawning tool call, its job id, otherwise its name. One drone
+   * when exactly one in-flight drone fits. When several fit (a shared agent
+   * type like "task" says nothing about which drone this is), or none, it
+   * may be any of them: fail closed, so a cancel of any of them reaches it.
+   * Refusing a sibling its tools until the cancelled drone has reported is
+   * safe; a cancelled drone that keeps working is not. */
   function droneTaskIds(ctx: unknown, ek: string): Set<string> {
     const c = rec(ctx);
     const a = rec(c.agent);
     const parent = [c.parentToolCallId, a.parentToolCallId, c.toolCallId].find(v => typeof v === "string" && v) as string | undefined;
     const idxRaw = [c.itemIndex, a.itemIndex].find(v => typeof v === "number");
     const slots = [...inFlightFor(ek).values()].filter(s => s.waveTaskId);
-    if (parent) {
-      const hit = slots.filter(s => s.parentToolCallId === parent && (idxRaw === undefined || s.itemIndex === idxRaw));
-      if (hit.length === 1) return new Set([hit[0].waveTaskId as string]);
-    }
+    const ids = (list: InFlightDrone[]) => new Set(list.map(s => s.waveTaskId as string));
+    let fits: InFlightDrone[] | null = null;
+    const narrow = (hit: InFlightDrone[]): boolean => {
+      if (hit.length === 0) return false;
+      if (fits === null || hit.length < fits.length) fits = hit;
+      return hit.length === 1;
+    };
+    if (parent && narrow(slots.filter(s => s.parentToolCallId === parent && (idxRaw === undefined || s.itemIndex === idxRaw)))) return ids(fits ?? []);
     const jobId = [c.jobId, a.jobId, a.id, c.sessionId].find(v => typeof v === "string" && v) as string | undefined;
-    if (jobId) {
-      const hit = slots.filter(s => s.jobId === jobId);
-      if (hit.length === 1) return new Set([hit[0].waveTaskId as string]);
-    }
+    if (jobId && narrow(slots.filter(s => s.jobId === jobId))) return ids(fits ?? []);
     const name = String(a.name ?? "");
-    if (name) {
-      const hit = slots.filter(s => s.requestedName === name || s.agent === name);
-      if (hit.length === 1) return new Set([hit[0].waveTaskId as string]);
-    }
-    return new Set();
+    if (name && narrow(slots.filter(s => s.requestedName === name || s.agent === name))) return ids(fits ?? []);
+    return ids(fits ?? slots);
   }
 
   function droneIdentity(ctx: unknown): string {
