@@ -1132,6 +1132,9 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     return out;
   }
 
+  /** The main session the operator is in (the last one a session event or a main-session hook named). */
+  let currentKey = "";
+
   /**
    * Persist `sw` for the session `key` whose drone slot changed. From the
    * operator's present session (or one bound to the same mission) it is an
@@ -1158,6 +1161,11 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     });
     syncEnforced(key, sw);
     return false;
+  }
+
+  /** A session the operator left keeps its guard only while drones of it are at work. */
+  function releaseIfLeft(key: string): void {
+    if (currentKey && key !== currentKey && inFlightFor(key).size === 0) enforcedSessions.delete(key);
   }
 
   function syncEnforced(key: string, swarm: SwarmState | null): void {
@@ -1316,6 +1324,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     const map = inFlightBySession.get(key);
     const slot = map?.get(slotId);
     if (!slot || !map) return false;
+    if (isMain(ctx)) currentKey = sessionKey(ctx);
     map.delete(slotId);
     if (slot.detached) {
       // Its task is settled already; only a stop may still be waiting for it.
@@ -1369,14 +1378,17 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
       }
     }
     if (map.size === 0 && releasing.delete(key) && sw.stopRequested) sw.routingReleased = true;
-    persistSwarm(ctx, sw);
-    if (sw.halted && sw.haltReason) {
+    const bound = persistFor(ctx, key, sw);
+    if (!bound) {
+      // Seen from another session: the store has it; the mission's own session acts on it.
+    } else if (sw.halted && sw.haltReason) {
       // Graceful checkpointing on budget/circuit-breaker exhaustion, not a silent halt.
       void checkpointSwarm(ctx, sw, sw.haltReason).catch(() => undefined);
     } else if (sw.active && sw.autonomy) {
       maybeAutoAdvanceWave(ctx, sw);
     }
     });
+    releaseIfLeft(key);
     return true;
   }
 
@@ -1429,13 +1441,15 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     report?: unknown,
   ): boolean {
     if (!jobId) return false;
-    const map = inFlightBySession.get(key);
-    if (!map || map.size === 0) return false;
-    for (const [slotId, slot] of map) {
-      if (slot.jobId === jobId) {
-        return settleSlot(ctx, key, slotId, outcome, reason, report);
+    // A job id names one job of this process, whichever session started it:
+    // the host delivers a background result where the operator is now.
+    for (const k of [key, ...[...inFlightBySession.keys()].filter(k => k !== key)]) {
+      for (const [slotId, slot] of inFlightBySession.get(k) ?? []) {
+        if (slot.jobId === jobId) return settleSlot(ctx, k, slotId, outcome, reason, report);
       }
     }
+    const map = inFlightBySession.get(key);
+    if (!map || map.size === 0) return false;
     // Fallback only for unbound slots (jobId not yet received from task progress) with unique requestedName match.
     const unboundMatches = [...map.entries()].filter(([, s]) => !s.jobId && s.requestedName === jobId);
     if (unboundMatches.length === 1) {
@@ -1572,6 +1586,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
 
   function reconcileInFlight(ctx: unknown): void {
     const key = sessionKey(ctx);
+    if (isMain(ctx)) currentKey = key;
     const branch = branchOf(ctx);
     let cursor = branchCursorBySession.get(key) ?? 0;
     if (cursor > branch.length) cursor = 0;
@@ -1674,6 +1689,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
   /** `resumed`: the operator reopened the mission, which ends an earlier stop. */
   function persistSwarm(ctx: unknown, swarm: SwarmState | null, resumed = false): void {
     const key = sessionKey(ctx);
+    if (isMain(ctx)) currentKey = key;
     swarms.set(key, swarm);
     if (swarm) swarm.updatedAt = new Date().toISOString();
     try {
@@ -1700,6 +1716,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
    */
   function loadSwarmFromBranch(ctx: unknown, resetInFlight: boolean, fromEvent = true): SwarmState | null {
     const key = sessionKey(ctx);
+    if (isMain(ctx)) currentKey = key;
     const cwd = cwdOf(ctx);
     const branch = branchOf(ctx);
     const prev = swarms.get(key) ?? null;

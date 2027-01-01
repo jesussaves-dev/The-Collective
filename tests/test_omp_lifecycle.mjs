@@ -165,3 +165,75 @@ test('B-6: /tree to a point before the deploy keeps an engaged mission and its g
     t.cleanup();
   }
 });
+
+test('B-8: a background drone that reports after the operator switched sessions frees its slot and its session', async () => {
+  const t = setupEnv();
+  try {
+    const a = t.ctxFor('sess-A');
+    await t.emit('session_start', {}, a);
+    await t.commands.drones.handler('deploy --concurrency 1 "resume switch"', a);
+    assert.equal((await t.spawn(a, 'tc-1'))?.block, undefined);
+    await t.emit('tool_execution_end', { toolCallId: 'tc-1', toolName: 'task', isError: false, result: { details: { async: { state: 'running', jobId: 'job-1' } } } }, a);
+    await t.emit('session_before_switch', { reason: 'resume' }, a);
+    const bEntries = [];
+    const b = t.ctxFor('sess-B', bEntries);
+    await t.emit('session_switch', { reason: 'resume' }, b);
+    bEntries.push({ type: 'custom_message', customType: 'async-result', details: { jobs: [{ jobId: 'job-1', status: 'completed' }] } });
+    await t.emit('before_agent_start', {}, b);
+    await sleep(1200);
+    assert.equal(t.running().length, 0, 'the task settled');
+    assert.equal(t.disk().waves.flatMap(w => w.tasks).find(x => x.jobId === 'job-1')?.status, 'done');
+    // The mission is still active in this workspace, so B has it: the cap is free for B's next drone.
+    assert.equal((await t.spawn(b, 'tc-2'))?.block, undefined);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test('B-8: the session left behind does not keep guarding once its last drone reported', async () => {
+  const t = setupEnv();
+  try {
+    const a = t.ctxFor('sess-A');
+    await t.emit('session_start', {}, a);
+    await t.commands.drones.handler('deploy --concurrency 1 "left behind"', a);
+    assert.equal((await t.spawn(a, 'tc-1'))?.block, undefined);
+    await t.emit('tool_execution_end', { toolCallId: 'tc-1', toolName: 'task', isError: false, result: { details: { async: { state: 'running', jobId: 'job-1' } } } }, a);
+    await t.commands.drones.handler('stop', a); // A's mission stopped, its drone still at work
+    await t.emit('session_before_switch', { reason: 'resume' }, a);
+    const b = t.ctxFor('sess-B', []);
+    await t.emit('session_switch', { reason: 'resume' }, b);
+    assert.equal((await t.emit('tool_call', rmSsh('s0'), t.sub({ parentToolCallId: 'tc-1', itemIndex: 0 })))?.block, true);
+    await t.emit('tool_execution_end', { toolCallId: 'w1', toolName: 'wait', isError: false, result: { details: { jobs: [{ jobId: 'job-1', status: 'completed' }] } } }, b);
+    await sleep(1100);
+    // B has no mission: its ordinary subagent is not held by A's stopped one.
+    assert.equal(await t.emit('tool_call', { toolCallId: 's1', toolName: 'read', input: { path: 'a.txt' } }, t.sub({ agent: { kind: 'subagent', name: 'other' } })), undefined);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test('B-8: a session left with an active mission stops guarding this process once its last drone reported', async () => {
+  const t = setupEnv();
+  try {
+    const a = t.ctxFor('sess-A');
+    await t.emit('session_start', {}, a);
+    await t.commands.drones.handler('deploy --concurrency 1 "left active"', a);
+    assert.equal((await t.spawn(a, 'tc-1'))?.block, undefined);
+    await t.emit('tool_execution_end', { toolCallId: 'tc-1', toolName: 'task', isError: false, result: { details: { async: { state: 'running', jobId: 'job-1' } } } }, a);
+    await t.emit('session_before_switch', { reason: 'resume' }, a);
+    // B starts after a reset boundary: it takes no mission from the store.
+    const b = t.ctxFor('sess-B', [{ type: 'reset_boundary' }]);
+    await t.emit('session_switch', { reason: 'resume' }, b);
+    const push = id => ({ toolCallId: id, toolName: 'bash', input: { command: 'git push' } });
+    const other = () => t.sub({ agent: { kind: 'subagent', name: 'other' } });
+    assert.equal((await t.emit('tool_call', push('p0'), other()))?.block, true, "A's drone is at work: every subagent here is guarded");
+    await t.emit('tool_execution_end', { toolCallId: 'w1', toolName: 'wait', isError: false, result: { details: { jobs: [{ jobId: 'job-1', status: 'completed' }] } } }, b);
+    assert.equal(await t.emit('tool_call', push('p1'), other()), undefined, 'default OMP behaviour returns for B');
+    // Back in A, its mission binds again.
+    await t.emit('session_before_switch', { reason: 'resume' }, b);
+    await t.emit('session_switch', { reason: 'resume' }, a);
+    assert.equal((await t.emit('tool_call', push('p2'), other()))?.block, true);
+  } finally {
+    t.cleanup();
+  }
+});
