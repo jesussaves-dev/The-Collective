@@ -199,14 +199,15 @@ Corrections made during the comparison, all of them disclosed because they chang
 - An earlier version of the new Queen failed one software task cold and warm (14 of 15, 4 of 5). She had not been told that an
   auditor was added to her plan, stopped her mission to add one, and was then locked out. She now sees the final plan, and may
   replace a mission she stopped herself once (see "How a mission ends" in `ARCHITECTURE.md`). Only the software tasks of the new
-  Queen were rerun after that. They ran before the exception was tightened after review.
+  Queen were rerun after that. They ran before the exception was tightened after review, and no run used it: it is covered by tests
+  only.
 - A command that hangs is now stopped after 120 seconds instead of 300.
 
 Reviews: two security reviews and one code review, from the source only. The first security review had six findings and the second,
 on the replacement rule, eight; five of the code review's six were accepted. Fixed with tests, except:
 
-- The Queen can replace an active mission that waits for an approval by planning a new one, and did so twice in the comparison. The
-  refused command stays refused, but the new mission starts with fresh limits. This was so before stage 3.
+- The Queen can replace an active mission that waits for an approval by planning a new one. She did so three times in the software
+  runs. The refused command stays refused, but the new mission starts with fresh limits. This was so before stage 3.
 - `/drones stop` in OMP ends a mission without a halt, so the Queen may start another one. This was so before, too.
 
 Tests on `8c642b3`: 1265 Python passed, 1 skipped (three of them only without `BRAIN_NO_METRICS` in the shell, which switches off
@@ -220,7 +221,8 @@ Limits:
 - Missions often end `unverified` although the work is right: in the software runs nine did, each because a few quotations were
   joined or shortened by the drone. The Queen is told to check those lines herself.
 - The approval check stopped 33 of 1,150 commands in one comparison, all harmless: removal of a drone's own scratch directory, paths
-  named `deploy/`, commands it cannot parse. It was not relaxed; drones are told which command forms end a task.
+  named `deploy/`, commands it cannot parse. It was not relaxed; drones are told which command forms end a task. In four of the
+  twenty final software runs it still stopped an auditor, so those changes were right but at first not audited.
 
 ## Known limits
 
