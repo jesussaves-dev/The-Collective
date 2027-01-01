@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3 -I
 """The Collective's authority daemon: human-only decisions kept outside the
 operator's uid (docs/security/THREAT-MODEL-AUTHORITY.md, docs/security/AUTHORITY.md).
 
@@ -12,21 +12,30 @@ socket is served by the configured user.
 
 What the daemon decides:
   * a human-only act (approve a command, resume a stopped mission, deploy
-    over a stop, raise a limit, switch Claude mode or internet access on)
-    is a *request* anyone may file and only a one-time code (RFC 6238) can
-    approve or deny; each time step is accepted once, for one request;
-  * approvals are grants bound to mission, task, workspace, the digest of
-    the exact command and the permission labels, single use, spent here;
+    over a stop, raise a limit, switch on Claude mode, internet access or
+    another security switch) is a *request* anyone may file and only a
+    one-time code (RFC 6238) can approve or deny; each time step is
+    accepted once, for one request;
+  * the text the person decides on is the daemon's own: for a command it
+    keeps the words and computes their digest itself, so what is shown is
+    what is bound;
+  * approvals are grants bound to mission, task, workspace, that digest and
+    the permission labels, single use, spent here;
   * stops can be recorded by anyone; only an approved resume or
-    deploy-over-stop request clears them;
-  * every change is appended to a hash-chained audit log.
+    deploy-over-stop request clears them, and only the stops it named;
+  * every change is appended to a hash-chained audit log before the state
+    that records it is written (a failure changes nothing and is refused).
 
 Stdlib only; no shell, no network. Subcommands:
   serve      run the daemon (as the configured user)
   enroll     create the TOTP seed (as the configured user; prints the URI once)
   verify     check the audit chain offline (as the configured user)
-  status | pending | audit | decide REQ   the trusted client (any user):
-             talks to the daemon with the same peer check as brain.py
+  status | pending | audit | decide REQ   the trusted client: talks to the
+             daemon with the same peer check as brain.py. Trustworthy only
+             when run as a user no agent controls, from a terminal no agent
+             can reach, e.g.
+             sudo -u collective-auth /usr/bin/python3 -I /usr/local/lib/collective-authority/authority.py pending
+  reset-failures | repair-audit   root only (sudo), see docs/security/AUTHORITY.md
 """
 
 import argparse
@@ -49,12 +58,17 @@ import struct
 import sys
 import threading
 import time
+import unicodedata
 
 CONFIG_PATH = "/etc/collective/authority.json"
 DEFAULT_STATE_DIR = "/var/lib/collective-auth"
 MAX_LINE = 64 * 1024          # one request or answer
 MAX_PENDING = 200             # pending requests kept at once
-MAX_CONNECTIONS = 16          # served at the same time; the rest are refused
+PER_UID_PENDING = 20          # ... of which one uid may have filed
+PER_UID_REQUESTS_PER_HOUR = 60
+MAX_CONNECTIONS = 64          # served at the same time
+HUMAN_RESERVED = 16           # of those, kept for root and the configured humans
+PER_UID_CONNECTIONS = 8       # any other uid, at once
 IO_TIMEOUT = 5.0              # seconds to send one request
 STEP = 30                     # RFC 6238 time step
 DIGITS = 6
@@ -62,11 +76,26 @@ WINDOW = 1                    # steps accepted before and after now
 LOCK_AFTER = 5                # wrong codes in a row before a lockout
 LOCK_BASE = 30                # first lockout, seconds; doubles
 LOCK_MAX = 900
-REQUEST_TTL = (60, 15 * 60, 24 * 3600)      # min, default, max (seconds)
-GRANT_TTL = (60, 24 * 3600, 7 * 24 * 3600)
-KINDS = ("approve", "repo-read", "resume", "deploy-over-stop", "limits-raise", "claude-on", "internet-on")
+FREEZE_AFTER = 20             # wrong codes in all (a success does not reset it): decisions stop until root resets
+REQUEST_TTL = (60, 15 * 60, 3600)           # min, default, max (seconds)
+GRANT_TTL = (60, 24 * 3600, 24 * 3600)
+MAX_COMMAND = 16 * 1024
+MAX_STOPS = 2000
+AUDIT_SOFT_MAX = 64 * 1024 * 1024   # beyond this only decisions, stops and safe-direction changes are logged
+RESERVE_BYTES = 1024 * 1024         # disk kept back so a decision and a stop can always be logged
+REFUSAL_ROW_EVERY = 60              # refused reads/consumes: one audit row per uid and kind per minute
+KINDS = ("approve", "repo-read", "resume", "deploy-over-stop", "limits-raise", "claude-on", "internet-on",
+         "switch-on", "providers-add")
 CONSUMABLE = ("approve", "resume", "deploy-over-stop")
+# Security switches: off unless a person switched them on here.
 FEATURES = {"claude-on": "claude", "internet-on": "internet"}
+SWITCHES = {"sandboxOff": "drones may run without the sandbox (droneSandbox \"off\")",
+            "unmeteredDrones": "drones whose usage is not metered may run under limits (allowUnmeteredDrones)",
+            "repositories": "missions may read other repositories a person granted (allowRepositories)",
+            "harnessSource": "drones may read the harness source (allowHarnessSource)"}
+DEFAULT_PROVIDERS = ["opencode-go"]   # brain.py _BORG_DEFAULTS["subscriptionProviders"]
+# Operations that must be logged even when the disk is nearly full (the reserve is used for them).
+ESSENTIAL = ("decide", "stop", "feature-off", "limits-lower", "extend-revoke", "reset-failures", "repair-audit")
 
 # The operator's limits (brain.py _BUDGET_KEYS hard limits and _RUN_KEYS):
 # which direction is stricter, and the value that applies when none was
@@ -86,11 +115,16 @@ _RUN_LIMITS = ("maxConcurrency", "maxDispatches", "maxFailures", "maxWaves", "re
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@/-]{0,119}\Z")
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _SESSION = re.compile(r"[a-z0-9-]{1,64}\Z")
-_CTRL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
+_PROVIDER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}\Z")
 
 
 class Refused(Exception):
-    """A request the daemon answers with ok: false."""
+    """A request the daemon answers with ok: false. commit=True: what the
+    operation changed before refusing (a wrong-code count) is kept."""
+
+    def __init__(self, why, commit=False):
+        super().__init__(why)
+        self.commit = commit
 
 
 def now():
@@ -99,6 +133,89 @@ def now():
 
 def iso(ts):
     return datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).isoformat(timespec="seconds")
+
+
+# --------------------------------------------------------------------------
+# What may be shown: mirrors brain.py terminal_safe (tests keep them in
+# parity). Request fields holding any of these are refused; everything the
+# daemon describes is escaped as well.
+
+_UNPRINTABLE = ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp")
+_SHOWN_ESCAPES = {"\n": "\\n", "\r": "\\r", "\t": "\\t", "\\": "\\\\"}
+_INVISIBLE = re.compile("[\u00a0\u034f\u061c\u115f\u1160\u1680\u17b4\u17b5\u180b-\u180f\u2000-\u200f\u202a-\u202f"
+                        "\u205f-\u206f\u2800\u3000\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff0-\ufff8\U0001bca0-\U0001bca3"
+                        "\U0001d173-\U0001d17a\U000e0000-\U000e0fff]")
+_OVERLAY = re.compile("[\u0334-\u0338\u1cd4\u1ce2-\u1ce8\u20d2\u20d3\u20d8-\u20da\u20e5\u20e6\u20ea\u20eb\U00010a39"
+                      "\U00016af0-\U00016af4\U0001bc9e\U0001d167-\U0001d169]")
+
+
+def hidden_chars(text):
+    out = []
+    base = False
+    for c in text:
+        cat = unicodedata.category(c)
+        if cat in ("Mn", "Me"):
+            hide = not base or bool(_OVERLAY.match(c)) or bool(_INVISIBLE.match(c))
+        else:
+            hide = cat in _UNPRINTABLE or (cat == "Zs" and c != " ") or bool(_INVISIBLE.match(c))
+            base = not hide and c != " "
+        if hide:
+            base = False
+        out.append(hide)
+    return out
+
+
+def terminal_safe(text):
+    """(text, escaped): brain.py terminal_safe."""
+    text = str(text)
+    hidden = hidden_chars(text)
+    if not any(hidden):
+        return text, False
+    out = []
+    for c, h in zip(text, hidden):
+        if c in _SHOWN_ESCAPES:
+            out.append(_SHOWN_ESCAPES[c])
+        elif h:
+            n = ord(c)
+            out.append(f"\\x{n:02x}" if n < 0x100 else f"\\u{n:04x}" if n < 0x10000 else f"\\U{n:08x}")
+        else:
+            out.append(c)
+    return "".join(out), True
+
+
+def shown(text):
+    return terminal_safe("" if text is None else text)[0]
+
+
+def _printable(v, what, limit, allow=""):
+    """A request field as given, or Refused: not a string, too long, or
+    holding a control, bidi or other non-printing character (a request must
+    not be able to redraw or disguise what the person is shown)."""
+    if not isinstance(v, str):
+        raise Refused(f"{what} must be text")
+    if len(v) > limit:
+        raise Refused(f"{what} is longer than {limit} characters")
+    for c, h in zip(v, hidden_chars(v)):
+        if h and c not in allow:
+            raise Refused(f"{what} contains a control, bidi or other non-printing character (U+{ord(c):04X}); refused")
+    return v
+
+
+# --------------------------------------------------------------------------
+# Commands: normalisation and digest exactly as brain.py
+# sentinel_normalize_command/sentinel_command_digest and router.ts
+# normalizeApprovedCommand (tests keep the three in parity).
+
+def normalize_command(command):
+    s = str(command or "").replace("\r\n", "\n").replace("\r", "\n")
+    s = re.sub(r"[ \t\f\v]+", " ", s)
+    s = re.sub(r" ?\n ?", "\n", s)
+    return s.strip(" \n")
+
+
+def command_digest(command):
+    data = normalize_command(command).encode("utf-16", "surrogatepass").decode("utf-16", "replace").encode("utf-8")
+    return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
 # --------------------------------------------------------------------------
@@ -218,10 +335,6 @@ def match_code(key, code, t):
 # --------------------------------------------------------------------------
 # Input normalisation: everything from a peer is untrusted.
 
-def _text(v, limit):
-    return _CTRL.sub(" ", str(v))[:limit] if v is not None else ""
-
-
 def _opt_id(v, what):
     if v is None or v == "":
         return None
@@ -231,9 +344,22 @@ def _opt_id(v, what):
 
 
 def _workspace(v, required=False):
+    """A workspace in a request: absolute, printable, normalised. Clients
+    send the real path (brain.py _workspace); the daemon compares exactly."""
     if v is None or v == "":
         if required:
             raise Refused("workspace is required")
+        return None
+    _printable(v, "workspace", 4096)
+    if not v.startswith("/"):
+        raise Refused("workspace must be an absolute path")
+    return os.path.normpath(v)
+
+
+def _stop_workspace(v):
+    """A workspace in a stop: accepted whatever it holds (a stop is never
+    refused for its characters), escaped wherever it is shown."""
+    if v is None or v == "":
         return None
     if not isinstance(v, str) or not v.startswith("/") or "\0" in v or len(v) > 4096:
         raise Refused("workspace must be an absolute path")
@@ -253,16 +379,25 @@ def _labels(v):
         return []
     if not isinstance(v, list) or len(v) > 16 or not all(isinstance(x, str) and 0 < len(x) <= 120 for x in v):
         raise Refused("labels must be a list of at most 16 short strings")
-    return sorted({_text(x, 120) for x in v})
+    return sorted({_printable(x, "a label", 120) for x in v})
+
+
+def _command(v):
+    if v is None or v == "":
+        return None
+    _printable(v, "command", MAX_COMMAND, allow="\n\r\t")
+    if not normalize_command(v):
+        raise Refused("command is empty")
+    return v
 
 
 def _ttl(v, bounds):
     lo, default, hi = bounds
     if v is None:
         return default
-    if type(v) not in (int, float) or v != v or not lo <= v <= hi:
+    if type(v) not in (int, float) or v != v:
         raise Refused(f"ttl must be between {lo} and {hi} seconds")
-    return float(v)
+    return float(min(max(v, lo), hi))    # capped here, whatever the client asked
 
 
 def _limit_value(key, v):
@@ -314,31 +449,57 @@ def _extend(v):
         raise Refused("extend: usd above 0, at most 10000")
     if tokens is None and usd is None:
         raise Refused("extend: tokens, usd or both")
-    if not (type(hours) in (int, float) and 0 < hours <= 168):
-        raise Refused("extend: hours above 0, at most 168")
+    if not (type(hours) in (int, float) and 0 < hours <= 24):
+        raise Refused("extend: hours above 0, at most 24")
     return {"pool": pool, "mission": mission, "tokens": tokens, "usd": usd, "hours": hours}
 
 
-def nested(a, b):
-    """Same directory, or one inside the other."""
+def _homes():
+    """Home directories from the password database (and their parents):
+    a stop there holds only that exact directory, as in brain.py."""
+    out = {"/root"}
+    try:
+        for p in pwd.getpwall():
+            if p.pw_dir and p.pw_dir.startswith("/") and p.pw_dir != "/":
+                out.add(os.path.normpath(p.pw_dir))
+    except OSError:
+        pass
+    return out
+
+
+def _broad(p, homes):
+    p = p.rstrip("/") or "/"
+    return p == "/" or p in homes or any(h.startswith(p + "/") for h in homes)
+
+
+def nested(a, b, homes=None):
+    """Same directory, or one inside the other, except at / and the home
+    directories (and what lies above them): a stop there holds only that
+    exact directory. Mirrors brain.py _authority_nested."""
     if not a or not b:
         return False
-    a, b = a.rstrip("/") or "/", b.rstrip("/") or "/"
-    return a == b or b.startswith(a + "/") or a.startswith(b + "/") or "/" in (a, b)
+    a, b = os.path.normpath(a), os.path.normpath(b)
+    if a == b:
+        return True
+    homes = _homes() if homes is None else homes
+    if _broad(a, homes) or _broad(b, homes):
+        return False
+    return b.startswith(a.rstrip("/") + "/") or a.startswith(b.rstrip("/") + "/")
 
 
 # --------------------------------------------------------------------------
 # Persistent state, owned by the daemon user.
 
-def _write_atomic(path, data):
+def _write_atomic(path, data, mode=0o600):
     d = os.path.dirname(path)
     tmp = os.path.join(d, f".{os.path.basename(path)}.{os.getpid()}.{threading.get_ident()}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
+        os.chmod(tmp, mode)
         os.replace(tmp, path)
     except BaseException:
         try:
@@ -355,21 +516,36 @@ def _write_atomic(path, data):
 
 def _fresh_state():
     return {"version": 1, "requests": {}, "grants": {}, "stops": {}, "usedSteps": {}, "failures": 0,
-            "lockedUntil": 0, "lockouts": 0, "ceiling": {},
-            "features": {"claude": {"on": False, "session": None}, "internet": {"on": False}},
-            "extends": {}, "auditSeq": 0, "auditHead": "0" * 64}
+            "failuresTotal": 0, "frozenAt": None, "lockedUntil": 0, "lockouts": 0, "ceiling": {},
+            "features": {"claude": {"on": False, "session": None}, "internet": {"on": False},
+                         **{k: {"on": False} for k in SWITCHES}},
+            "providers": list(DEFAULT_PROVIDERS), "extends": {}, "auditSeq": 0, "auditHead": "0" * 64}
+
+
+class CommitFailed(Exception):
+    pass
 
 
 class Authority:
     """The daemon's state and operations. One instance per state directory;
-    every operation runs under one lock."""
+    every operation runs under one lock, as a transaction: it changes a
+    copy; the audit rows are appended and synced, then the state is written
+    atomically; only then does the change count. Any failure restores the
+    state as it was and refuses the operation."""
 
-    def __init__(self, config, config_path=CONFIG_PATH):
+    def __init__(self, config, config_path=CONFIG_PATH, snapshot_path=None):
         self.config, self.config_path = config, config_path
         self.dir = config["stateDir"]
         self.state_path = os.path.join(self.dir, "state.json")
         self.audit_path = os.path.join(self.dir, "audit.log")
+        self.reserve_path = os.path.join(self.dir, "reserve")
+        self.snapshot_path = snapshot_path
         self.lock = threading.Lock()
+        self._rows = []
+        self._refusals = {}
+        self.low_space = False
+        self.damaged = None       # the audit log could not be put back after a failed write
+        self.homes, self._homes_at = _homes(), time.monotonic()
         st = os.lstat(self.dir)
         if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
             raise SystemExit(f"{self.dir} must be a directory owned by this user with mode 0700")
@@ -378,37 +554,166 @@ class Authority:
             fcntl.flock(self._instance, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             raise SystemExit(f"another authority daemon uses {self.dir}")
+        fresh = False
         try:
             with open(self.state_path, "rb") as f:
                 self.s = json.loads(f.read().decode("utf-8"))
             if not isinstance(self.s, dict) or self.s.get("version") != 1:
                 raise SystemExit(f"{self.state_path}: unknown format")
         except FileNotFoundError:
-            self.s = _fresh_state()
-            self._save()
-        ok, why = verify_chain(self.audit_path, self.s)
+            self.s, fresh = _fresh_state(), True
+        base = _fresh_state()
+        for k, v in base.items():        # state written by an older daemon
+            self.s.setdefault(k, v)
+        for k, v in base["features"].items():
+            self.s["features"].setdefault(k, v)
+        ok, why = verify_chain(self.audit_path, None if fresh else self.s)
+        self.s.pop("auditBroken", None)
         if not ok:
-            # Keep serving (stops must still work) but say so in every status.
+            # Keep serving (stops must still be recorded) but refuse every
+            # decision until root repairs it (repair-audit), and say so.
             self.s["auditBroken"] = why
-        self._audit("daemon-start", {"level": config["level"]})
+        self._ensure_reserve()
+        self.transact("daemon-start", lambda: self._audit("daemon-start", {"level": config["level"]}) or {})
 
-    # -- persistence
-    def _save(self):
-        _write_atomic(self.state_path, json.dumps(self.s, sort_keys=True).encode("utf-8"))
+    # -- transactions
+    def transact(self, op, fn):
+        before = json.dumps(self.s, sort_keys=True)
+        self._rows = []
+        try:
+            out = fn()
+        except Refused as e:
+            if e.commit and self._changed(before):
+                self._commit(before, op)
+            else:
+                self.s = json.loads(before)
+            raise
+        except BaseException:
+            self.s = json.loads(before)
+            raise
+        if self._changed(before):
+            self._commit(before, op)
+        return out
 
+    def _changed(self, before):
+        return bool(self._rows) or json.dumps(self.s, sort_keys=True) != before
+
+    def _commit(self, before, op):
+        try:
+            self._write()
+            return
+        except OSError as e:
+            err = e
+        if err.errno in (errno.ENOSPC, errno.EDQUOT) and op in ESSENTIAL and self._release_reserve():
+            try:
+                self._write()
+                return
+            except OSError as e:
+                err = e
+        self.s = json.loads(before)
+        self._rows = []
+        raise Refused(f"the authority service could not record this ({errno.errorcode.get(err.errno, 'I/O error')}); "
+                      "nothing was changed")
+
+    def _write(self):
+        size0 = None
+        if self._rows:
+            data = "".join(r + "\n" for r in self._rows).encode("ascii")
+            fd = os.open(self.audit_path, os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+            try:
+                size0 = os.fstat(fd).st_size
+                if size0 and os.pread(fd, 1, size0 - 1) != b"\n":
+                    data = b"\n" + data    # after a torn line: keep new rows whole (verify still reports the tear)
+                try:
+                    _write_all(fd, data)
+                    os.fsync(fd)
+                except OSError:
+                    self._truncate(fd, size0)
+                    raise
+            finally:
+                os.close(fd)
+        try:
+            _write_atomic(self.state_path, json.dumps(self.s, sort_keys=True).encode("utf-8"))
+        except OSError:
+            if size0 is not None:
+                try:
+                    fd = os.open(self.audit_path, os.O_WRONLY | os.O_NOFOLLOW)
+                    try:
+                        self._truncate(fd, size0)
+                    finally:
+                        os.close(fd)
+                except OSError as e:
+                    self.damaged = f"the audit log could not be put back after a failed write ({e.strerror})"
+            raise
+        self._rows = []
+        self._publish_snapshot()
+
+    def _truncate(self, fd, size):
+        try:
+            os.ftruncate(fd, size)
+            os.fsync(fd)
+        except OSError as e:
+            self.damaged = f"the audit log could not be put back after a failed write ({e.strerror})"
+
+    def _ensure_reserve(self):
+        try:
+            if os.path.getsize(self.reserve_path) >= RESERVE_BYTES:
+                self.low_space = False
+                return True
+        except OSError:
+            pass
+        try:
+            _write_atomic(self.reserve_path, b"\0" * RESERVE_BYTES)
+            self.low_space = False
+            return True
+        except OSError:
+            self.low_space = True
+            return False
+
+    def _release_reserve(self):
+        try:
+            os.unlink(self.reserve_path)
+        except OSError:
+            return False
+        self.low_space = True
+        return True
+
+    def _publish_snapshot(self):
+        """A world-readable copy of the limits a person allowed (no
+        secrets, no grants), for clients to keep ordinary work within them
+        while the daemon cannot be reached. Best effort."""
+        if not self.snapshot_path:
+            return
+        snap = {"version": 1, "level": self.config["level"], "at": iso(now()),
+                "ceiling": {k: self.s["ceiling"].get(k, LIMIT_KEYS[k][1]) for k in LIMIT_KEYS}}
+        try:
+            _write_atomic(self.snapshot_path, json.dumps(snap, sort_keys=True).encode("utf-8"), mode=0o644)
+        except OSError:
+            pass
+
+    # -- the log
     def _audit(self, event, fields, peer=None):
         seq = int(self.s.get("auditSeq", 0)) + 1
         row = {"seq": seq, "at": iso(now()), "prev": self.s.get("auditHead", "0" * 64), "event": event, **fields}
         if peer:
             row["peer"] = peer
         line = json.dumps(row, sort_keys=True, ensure_ascii=True)
-        fd = os.open(self.audit_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "a", encoding="ascii") as f:
-            f.write(line + "\n")
-            f.flush()
-            os.fsync(f.fileno())
+        self._rows.append(line)
         self.s["auditSeq"], self.s["auditHead"] = seq, hashlib.sha256(line.encode("ascii")).hexdigest()
-        self._save()
+
+    def _refusal(self, event, fields, peer):
+        """Refusals anyone can cause at will: one row per uid and kind per
+        minute, counting the ones not written, so no peer can grow the log."""
+        key = (peer.get("uid"), event)
+        t = time.monotonic()
+        last = self._refusals.get(key)
+        if last and t - last[0] < REFUSAL_ROW_EVERY:
+            last[1] += 1
+            return
+        self._refusals[key] = [t, 0]
+        if len(self._refusals) > 10000:
+            self._refusals = {key: self._refusals[key]}
+        self._audit(event, {**fields, "notLoggedBefore": last[1] if last else 0}, peer)
 
     # -- housekeeping
     def _prune(self, t):
@@ -432,22 +737,47 @@ class Authority:
             if rid not in self.s[table]:
                 return rid
 
+    def _stop_text(self, sid):
+        s = self.s["stops"].get(sid)
+        if not s:
+            return f"stop {sid} (gone)"
+        return (f"stop {sid} (mission {shown(s.get('mission') or '-')} in {shown(s.get('workspace') or '-')}: "
+                f"{shown(s.get('reason') or 'stop')})")
+
     # -- descriptions: what the human approves, in the daemon's words
     def describe(self, r):
-        k, ws = r["kind"], r.get("workspace") or "(no workspace)"
-        said = f' The requesting program describes it as: "{r["summary"]}".' if r.get("summary") else ""
+        k, ws = r["kind"], shown(r.get("workspace") or "(no workspace)")
+        said = f' The requesting program adds: "{shown(r["summary"])}".' if r.get("summary") else ""
+        ttl = (f" This request expires at {iso(r['expires'])}" if r.get("expires") else "")
+        if k in CONSUMABLE or k == "repo-read":
+            ttl += f"; once approved it is valid for {r.get('grantTtl', GRANT_TTL[1]) / 3600:g} h"
+            ttl += "" if k == "repo-read" else " and can be used once"
+        ttl += "." if ttl else ""
         if k == "approve":
-            what = (f"only the command with digest {r['digest']}" if r.get("digest")
-                    else "commands of its plan (no command recorded yet)")
-            return (f"APPROVE task {r['task']} of mission {r['mission']} in {ws}, once: {what}, for "
-                    f"{', '.join(r['labels']) or '(no labels)'}.{said}")
+            labels = ", ".join(shown(x) for x in r["labels"]) or "(no labels)"
+            if r.get("command"):
+                what = f"only this command (digest {r['digest']}): {shown(r['command'])}"
+            elif r.get("digest"):
+                what = (f"only the command with digest {r['digest']}. ITS WORDS WERE NOT GIVEN TO THIS SERVICE (cut at "
+                        "500 characters or withheld by the secret scanner), so what you would approve cannot be "
+                        "shown here: deny unless you know exactly which command this is")
+            else:
+                what = "any one command of this task gated for these reasons (no command was recorded yet)"
+            return (f"APPROVE task {shown(r['task'])} of mission {shown(r['mission'])} in {ws}, for {labels}: "
+                    f"{what}.{ttl}{said}")
         if k == "repo-read":
-            return (f"GRANT mission {r['mission']} read access ({r['task']}, path digest {r.get('digest')}).{said}")
-        if k == "resume":
-            return f"RESUME mission {r['mission']} in {ws}: clears its stop; its drones may start again.{said}"
-        if k == "deploy-over-stop":
-            held = ", ".join(r.get("clears") or []) or "none recorded here"
-            return f"DEPLOY OVER A STOP in {ws}: clears the stops of {held}; a new mission may replace them.{said}"
+            return (f"GRANT mission {shown(r['mission'])} read access ({shown(r['task'])}, path digest "
+                    f"{r.get('digest')}).{ttl}{said}")
+        if k in ("resume", "deploy-over-stop"):
+            cleared = "; ".join(self._stop_text(x) for x in r.get("clears") or []) or "none (nothing is stopped here)"
+            stay = [x for x in r.get("stays") or [] if x in self.s["stops"]]
+            left = (f" These stops also hold it and are NOT lifted by this decision (each needs its own): "
+                    f"{'; '.join(self._stop_text(x) for x in stay)}." if stay else "")
+            if k == "resume":
+                return (f"RESUME mission {shown(r['mission'])} in {ws}: lifts exactly these stops: {cleared}. A stop "
+                        f"recorded after this request is not lifted.{left}{ttl}{said}")
+            return (f"DEPLOY OVER A STOP in {ws}: lifts exactly these stops: {cleared}; a new mission may replace them. "
+                    f"A stop recorded after this request is not lifted.{left}{ttl}{said}")
         if k == "limits-raise":
             p = r["params"]
             if "extend" in p:
@@ -455,20 +785,27 @@ class Authority:
                 amount = " and ".join([f"{e['tokens']} tokens"] * (e["tokens"] is not None)
                                       + [f"${e['usd']}"] * (e["usd"] is not None))
                 scope = f"mission {e['mission']} for {e['hours']:g} h" if e["mission"] else f"pool {e['pool']} today (UTC)"
-                return f"EXTEND the daily limit by {amount} for {scope}.{said}"
+                return f"EXTEND the daily limit by {amount} for {scope}.{ttl}{said}"
             changes = ", ".join(f"{key} -> {'off/default' if v is None else v}" for key, v in p["limits"].items())
-            return f"RAISE limits: {changes}.{said}"
+            return f"RAISE limits: {changes}.{ttl}{said}"
         if k == "claude-on":
             sess = r["params"].get("session")
-            return f"SWITCH ON Claude mode for {'session ' + sess if sess else 'all conversations'}.{said}"
+            return f"SWITCH ON Claude mode for {'session ' + sess if sess else 'all conversations'}.{ttl}{said}"
         if k == "internet-on":
-            return f"SWITCH ON internet access (read-only web tools).{said}"
+            return f"SWITCH ON internet access (read-only web tools).{ttl}{said}"
+        if k == "switch-on":
+            sw = r["params"]["switch"]
+            return f"SWITCH ON {sw}: {SWITCHES[sw]}.{ttl}{said}"
+        if k == "providers-add":
+            names = ", ".join(r["params"]["providers"])
+            return (f"COUNT AS SUBSCRIPTION (no cost per token, so cost limits do not count them): {names}.{ttl}{said}")
         return k
 
     def _public_request(self, r):
         out = {k: r.get(k) for k in ("id", "kind", "mission", "task", "workspace", "digest", "labels", "summary",
-                                     "params", "status", "clears")}
-        out.update(created=iso(r["created"]), expires=iso(r["expires"]), description=self.describe(r))
+                                     "params", "status", "clears", "command")}
+        out.update(created=iso(r["created"]), expires=iso(r["expires"]), description=self.describe(r),
+                   grantTtlSeconds=r.get("grantTtl"))
         if r.get("decidedAt"):
             out["decidedAt"] = iso(r["decidedAt"])
         return out
@@ -485,54 +822,126 @@ class Authority:
         fn = {"request": self.op_request, "decide": self.op_decide, "consume": self.op_consume,
               "stop": self.op_stop, "status": self.op_status, "audit": self.op_audit, "verify": self.op_verify,
               "limits-lower": self.op_limits_lower, "feature-off": self.op_feature_off,
-              "extend-revoke": self.op_extend_revoke, "ping": self.op_ping}.get(op)
+              "extend-revoke": self.op_extend_revoke, "ping": self.op_ping,
+              "reset-failures": self.op_reset_failures, "repair-audit": self.op_repair_audit}.get(op)
         if fn is None:
             raise Refused("unknown op")
         with self.lock:
-            self._prune(now())
-            return fn(msg, peer)
+            t = now()
+            if time.monotonic() - self._homes_at > 60:
+                self.homes, self._homes_at = _homes(), time.monotonic()
+
+            def run():
+                self._prune(t)
+                if op not in ESSENTIAL and op not in ("status", "audit", "verify", "ping"):
+                    self._space_gate(op, peer)
+                return fn(msg, peer)
+            return self.transact(op, run)
+
+    def _space_gate(self, op, peer):
+        """Low on disk, or the log past its soft size: only what must always
+        be recorded goes on (decisions, stops, safe-direction changes), and
+        a request from someone who may decide."""
+        big = False
+        try:
+            big = os.path.getsize(self.audit_path) > AUDIT_SOFT_MAX
+        except OSError:
+            pass
+        if (self.low_space and not self._ensure_reserve()) or big:
+            if op == "request" and self._peer_may_decide(peer) is None:
+                return
+            raise Refused("the authority service is low on disk space (or its log is full): only decisions, stops "
+                          "and changes in the safe direction are accepted until root frees space")
 
     def op_ping(self, msg, peer):
         return {"ok": True, "level": self.config["level"], "peer": peer}
+
+    def _stops_for(self, kind, mission, ws):
+        """(clears, stays) at request time, as stop ids: a resume lifts that
+        mission's own stops; a deploy over a stop lifts those in, inside or
+        around its workspace (not at / or a home directory). Stops that
+        would still hold the workspace are named, not lifted."""
+        clears, stays = [], []
+        for sid, s in sorted(self.s["stops"].items(), key=lambda kv: kv[1].get("at", 0)):
+            touches = bool(ws) and nested(s.get("workspace"), ws, self.homes)
+            if kind == "resume":
+                if s.get("mission") == mission:
+                    clears.append(sid)
+                elif touches:
+                    stays.append(sid)
+            elif touches:
+                clears.append(sid)
+        return clears, stays
 
     def op_request(self, msg, peer):
         kind = msg.get("kind")
         if kind not in KINDS:
             raise Refused("kind must be one of: " + ", ".join(KINDS))
+        summary = msg.get("summary")
         r = {"kind": kind, "mission": _opt_id(msg.get("mission"), "mission"), "task": _opt_id(msg.get("task"), "task"),
              "workspace": _workspace(msg.get("workspace")), "digest": _digest(msg.get("digest")),
-             "labels": _labels(msg.get("labels")), "params": {}, "summary": _text(msg.get("summary"), 500)}
+             "labels": _labels(msg.get("labels")), "params": {}, "command": None,
+             "summary": _printable(summary, "summary", 2000)[:500] if summary not in (None, "") else ""}
         if kind in ("approve", "repo-read") and not (r["mission"] and r["task"]):
             raise Refused(f"{kind} needs mission and task")
-        if kind == "approve" and not r["labels"]:
-            raise Refused("approve needs the permission labels it is for")
+        if kind == "approve":
+            if not r["labels"]:
+                raise Refused("approve needs the permission labels it is for")
+            if not r["workspace"]:
+                raise Refused("approve needs the workspace (the approval is bound to it)")
+            r["command"] = _command(msg.get("command"))
+            if r["command"] is not None:
+                mine = command_digest(r["command"])
+                if r["digest"] and r["digest"] != mine:
+                    raise Refused("the digest given does not match the command given: nothing was filed "
+                                  "(the words shown and the command bound must be the same)")
+                r["digest"] = mine
+        elif msg.get("command") not in (None, ""):
+            raise Refused("only an approve request carries a command")
         if kind == "repo-read" and not (r["task"].startswith("repo:") and r["digest"]):
             raise Refused("repo-read needs task repo:NAME and the path digest")
         if kind == "resume" and not r["mission"]:
             raise Refused("resume needs mission")
         if kind == "deploy-over-stop" and not r["workspace"]:
             raise Refused("deploy-over-stop needs workspace")
+        params = msg.get("params") or {}
+        if not isinstance(params, dict):
+            raise Refused("params must be an object")
         if kind == "limits-raise":
-            params = msg.get("params") or {}
-            if not isinstance(params, dict) or len([k for k in ("limits", "extend") if k in params]) != 1:
+            if len([k for k in ("limits", "extend") if k in params]) != 1:
                 raise Refused("limits-raise needs params.limits or params.extend")
             r["params"] = {"limits": _limits(params["limits"])} if "limits" in params else {"extend": _extend(params["extend"])}
         if kind == "claude-on":
-            sess = (msg.get("params") or {}).get("session") if isinstance(msg.get("params"), dict) else None
+            sess = params.get("session")
             if sess is not None and not (isinstance(sess, str) and _SESSION.match(sess)):
                 raise Refused("session must be a session id")
             r["params"] = {"session": sess}
+        if kind == "switch-on":
+            if params.get("switch") not in SWITCHES:
+                raise Refused("switch must be one of: " + ", ".join(SWITCHES))
+            r["params"] = {"switch": params["switch"]}
+        if kind == "providers-add":
+            names = params.get("providers")
+            if not (isinstance(names, list) and 0 < len(names) <= 20
+                    and all(isinstance(x, str) and _PROVIDER.match(x) for x in names)):
+                raise Refused("providers must be a list of provider names")
+            r["params"] = {"providers": sorted(set(names))}
+        if kind in ("resume", "deploy-over-stop"):
+            r["clears"], r["stays"] = self._stops_for(kind, r["mission"], r["workspace"])
         t = now()
-        key = json.dumps({k: r[k] for k in ("kind", "mission", "task", "workspace", "digest", "labels", "params")},
-                         sort_keys=True)
+        key = json.dumps({k: r.get(k) for k in ("kind", "mission", "task", "workspace", "digest", "labels", "params",
+                                                  "command", "clears")}, sort_keys=True)
         for old in self.s["requests"].values():
             if old["status"] == "pending" and old["key"] == key:
                 return {"ok": True, "request": self._public_request(old), "existing": True}
-        if sum(1 for x in self.s["requests"].values() if x["status"] == "pending") >= MAX_PENDING:
+        pending = [x for x in self.s["requests"].values() if x["status"] == "pending"]
+        if len(pending) >= MAX_PENDING:
             raise Refused("too many pending requests; decide or let some expire")
-        if kind == "deploy-over-stop":
-            r["clears"] = sorted({s.get("mission") or s["id"] for s in self.s["stops"].values()
-                                  if nested(s.get("workspace"), r["workspace"])})
+        mine = [x for x in self.s["requests"].values() if (x.get("requestedBy") or {}).get("uid") == peer["uid"]]
+        if sum(1 for x in mine if x["status"] == "pending") >= PER_UID_PENDING:
+            raise Refused(f"this user already has {PER_UID_PENDING} pending requests; decide or let some expire")
+        if sum(1 for x in mine if t - x["created"] < 3600) >= PER_UID_REQUESTS_PER_HOUR:
+            raise Refused(f"this user filed {PER_UID_REQUESTS_PER_HOUR} requests in the last hour; try later")
         r.update(id=self._new_id("requests"), key=key, status="pending", created=t,
                  expires=t + _ttl(msg.get("ttl"), REQUEST_TTL), grantTtl=_ttl(msg.get("grantTtl"), GRANT_TTL),
                  requestedBy=peer)
@@ -561,47 +970,63 @@ class Authority:
             raise Refused(f"request {rid} is {r['status']}, not pending")
         who = self._peer_may_decide(peer)
         if who:
-            self._audit("decide-refused", {"request": rid, "why": who}, peer)
-            raise Refused(who)
+            self._refusal("decide-refused", {"request": rid, "why": who}, peer)
+            raise Refused(who, commit=True)
+        broken = self.s.get("auditBroken") or self.damaged
+        if broken:
+            self._refusal("decide-refused", {"request": rid, "why": "audit chain broken"}, peer)
+            raise Refused(f"the audit log is broken ({broken}): no decision is taken until root repairs it "
+                          "(authority.py repair-audit, docs/security/AUTHORITY.md); stops still work", commit=True)
+        if self.s.get("frozenAt"):
+            self._refusal("decide-frozen", {"request": rid}, peer)
+            raise Refused(f"decisions are frozen after {FREEZE_AFTER} wrong codes in all (since "
+                          f"{iso(self.s['frozenAt'])}): root must reset them (authority.py reset-failures); "
+                          "stops still work", commit=True)
         t = now()
         if self.s["lockedUntil"] > t:
-            self._audit("decide-locked", {"request": rid}, peer)
-            raise Refused(f"too many wrong codes: locked until {iso(self.s['lockedUntil'])}")
+            self._refusal("decide-locked", {"request": rid}, peer)
+            raise Refused(f"too many wrong codes: locked until {iso(self.s['lockedUntil'])}", commit=True)
         if not isinstance(code, str) or not re.fullmatch(r"[0-9]{%d}" % DIGITS, code):
             return self._wrong_code(rid, peer, t, "not a code")
         try:
             key = read_seed(self.dir)
         except (OSError, ValueError):
-            self._audit("decide-refused", {"request": rid, "why": "no seed enrolled"}, peer)
             raise Refused("no one-time code is enrolled: run enroll first")
         step = match_code(key, code, t)
         if step is None:
             return self._wrong_code(rid, peer, t, "wrong or expired code")
         if str(step) in self.s["usedSteps"]:
-            self._audit("decide-replay", {"request": rid, "usedFor": self.s["usedSteps"][str(step)]}, peer)
+            self._refusal("decide-replay", {"request": rid, "usedFor": self.s["usedSteps"][str(step)]}, peer)
             raise Refused("this code was already used; wait for the next one. If you did not use it, "
-                          "someone else did: check `audit`")
+                          "someone else did: check `audit`", commit=True)
         self.s["usedSteps"][str(step)] = rid
-        self.s["failures"], self.s["lockouts"] = 0, 0
+        self.s["failures"], self.s["lockouts"] = 0, 0      # failuresTotal is kept: only root resets it
         r["status"] = "approved" if decision == "approve" else "denied"
         r["decidedAt"], r["decidedBy"] = t, peer
-        out = {"ok": True, "decision": r["status"], "request": self._public_request(r)}
+        out = {"ok": True, "decision": r["status"]}
         if decision == "approve":
             out.update(self._apply(r, t))
+        out["request"] = self._public_request(r)
         self._audit("decide", {"request": rid, "decision": r["status"], "description": self.describe(r),
                                **{k: out[k] for k in ("grant", "cleared") if k in out}}, peer)
         return out
 
     def _wrong_code(self, rid, peer, t, why):
         self.s["failures"] += 1
-        locked = None
+        self.s["failuresTotal"] = int(self.s.get("failuresTotal") or 0) + 1
+        locked = frozen = None
+        if self.s["failuresTotal"] >= FREEZE_AFTER:
+            self.s["frozenAt"], frozen = t, iso(t)
         if self.s["failures"] >= LOCK_AFTER:
             span = min(LOCK_BASE * 2 ** self.s["lockouts"], LOCK_MAX)
             self.s["lockedUntil"], locked = t + span, iso(t + span)
             self.s["lockouts"] += 1
             self.s["failures"] = 0
-        self._audit("decide-wrong-code", {"request": rid, "why": why, "lockedUntil": locked}, peer)
-        raise Refused(why + (f"; locked until {locked}" if locked else ""))
+        self._audit("decide-wrong-code", {"request": rid, "why": why, "lockedUntil": locked,
+                                          "failuresTotal": self.s["failuresTotal"], "frozen": frozen}, peer)
+        extra = (f"; decisions are now frozen until root resets them (authority.py reset-failures)" if frozen
+                 else f"; locked until {locked}" if locked else "")
+        raise Refused(why + extra, commit=True)
 
     def _apply(self, r, t):
         k = r["kind"]
@@ -612,14 +1037,8 @@ class Authority:
                  "labels": r.get("labels") or [], "spent": False, "expires": t + r["grantTtl"], "created": t}
             self.s["grants"][g["id"]] = g
             out["grant"] = g["id"]
-        if k == "resume":
-            gone = [sid for sid, s in self.s["stops"].items() if s.get("mission") == r["mission"]
-                    or (not s.get("mission") and r.get("workspace") and s.get("workspace") == r["workspace"])]
-            out["cleared"] = self._clear(gone)
-        elif k == "deploy-over-stop":
-            gone = [sid for sid, s in self.s["stops"].items() if nested(s.get("workspace"), r["workspace"])
-                    or (s.get("mission") and s.get("mission") in (r.get("clears") or []))]
-            out["cleared"] = self._clear(gone)
+        if k in ("resume", "deploy-over-stop"):
+            out["cleared"] = self._clear(r.get("clears") or [])
         elif k == "limits-raise":
             p = r["params"]
             if "limits" in p:
@@ -635,6 +1054,12 @@ class Authority:
             f = FEATURES[k]
             self.s["features"][f] = {"on": True, **({"session": r["params"].get("session")} if f == "claude" else {})}
             out["features"] = dict(self.s["features"])
+        elif k == "switch-on":
+            self.s["features"][r["params"]["switch"]] = {"on": True}
+            out["features"] = dict(self.s["features"])
+        elif k == "providers-add":
+            self.s["providers"] = sorted(set(self.s["providers"]) | set(r["params"]["providers"]))
+            out["providers"] = list(self.s["providers"])
         return out
 
     def _clear(self, ids):
@@ -654,7 +1079,8 @@ class Authority:
         if kind not in CONSUMABLE:
             raise Refused("kind must be approve, resume or deploy-over-stop")
         mission, task = _opt_id(msg.get("mission"), "mission"), _opt_id(msg.get("task"), "task")
-        digest, labels, ws = _digest(msg.get("digest")), _labels(msg.get("labels")), _workspace(msg.get("workspace"))
+        digest, labels = _digest(msg.get("digest")), _labels(msg.get("labels"))
+        ws = _stop_workspace(msg.get("workspace"))
         t = now()
         for g in sorted(self.s["grants"].values(), key=lambda x: x["created"]):
             if g["kind"] != kind or g["spent"] or g["expires"] <= t:
@@ -664,6 +1090,8 @@ class Authority:
                     continue
                 if g["digest"] and g["digest"] != digest:
                     continue
+                if g.get("workspace") != ws:
+                    continue
             elif kind == "resume":
                 if g["mission"] != mission:
                     continue
@@ -671,20 +1099,25 @@ class Authority:
                 continue
             g.update(spent=True, spentAt=t, spentBy=peer)
             self._audit("consume", {"grant": g["id"], "kind": kind, "mission": mission, "task": task,
-                                    "digest": digest, "labels": labels}, peer)
+                                    "digest": digest, "labels": labels, "workspace": ws}, peer)
             return {"ok": True, "grant": g["id"]}
-        self._audit("consume-refused", {"kind": kind, "mission": mission, "task": task, "digest": digest,
-                                        "labels": labels, "workspace": ws}, peer)
+        self._refusal("consume-refused", {"kind": kind, "mission": mission, "task": task, "digest": digest,
+                                          "labels": labels, "workspace": ws}, peer)
         return {"ok": False, "reason": "no matching unspent approval"}
 
     def op_stop(self, msg, peer):
-        mission, ws = _opt_id(msg.get("mission"), "mission"), _workspace(msg.get("workspace"))
+        mission, ws = _opt_id(msg.get("mission"), "mission"), _stop_workspace(msg.get("workspace"))
         if not mission and not ws:
             raise Refused("stop needs mission, workspace or both")
-        reason = _text(msg.get("reason") or "stopped by operator", 200)
+        reason = shown(str(msg.get("reason") or "stopped by operator")[:200])
         t = now()
         sid = next((k for k, s in self.s["stops"].items() if s.get("mission") == mission and s.get("workspace") == ws),
-                   None) or self._new_id("stops")
+                   None)
+        if sid is not None:
+            return {"ok": True, "stop": sid, "existing": True}   # already held: nothing new to log
+        if len(self.s["stops"]) >= MAX_STOPS:
+            raise Refused(f"{MAX_STOPS} stops are recorded already; clients hold locally until some are lifted")
+        sid = self._new_id("stops")
         self.s["stops"][sid] = {"id": sid, "mission": mission, "workspace": ws, "reason": reason, "at": t, "by": peer}
         self._audit("stop", {"stop": sid, "mission": mission, "workspace": ws, "reason": reason}, peer)
         return {"ok": True, "stop": sid}
@@ -701,8 +1134,8 @@ class Authority:
 
     def op_feature_off(self, msg, peer):
         f = msg.get("feature")
-        if f not in ("claude", "internet"):
-            raise Refused("feature is claude or internet")
+        if f not in ("claude", "internet", *SWITCHES):
+            raise Refused("feature is one of: claude, internet, " + ", ".join(SWITCHES))
         self.s["features"][f] = {"on": False, **({"session": None} if f == "claude" else {})}
         self._audit("feature-off", {"feature": f}, peer)
         return {"ok": True, "features": dict(self.s["features"])}
@@ -715,6 +1148,41 @@ class Authority:
         self._audit("extend-revoke", {"extend": e["id"]}, peer)
         return {"ok": True, "extend": self._public_extend(e)}
 
+    def _root_only(self, peer, what):
+        if peer.get("uid") != 0:
+            raise Refused(f"{what} is for root only (sudo)")
+
+    def op_reset_failures(self, msg, peer):
+        self._root_only(peer, "reset-failures")
+        old = {k: self.s.get(k) for k in ("failuresTotal", "frozenAt", "lockedUntil")}
+        self.s.update(failures=0, failuresTotal=0, frozenAt=None, lockedUntil=0, lockouts=0)
+        self._audit("reset-failures", {"before": old}, peer)
+        return {"ok": True, "reset": old}
+
+    def op_repair_audit(self, msg, peer):
+        """Root only: keep the broken log aside (with its sha256 recorded)
+        and start a new chain whose first row says so."""
+        self._root_only(peer, "repair-audit")
+        why = self.s.get("auditBroken") or self.damaged or verify_chain(self.audit_path, self.s)[1]
+        if not why:
+            return {"ok": True, "repaired": False, "why": "the audit chain is valid; nothing to repair"}
+        kept = f"{self.audit_path}.broken-{int(now())}"
+        h = hashlib.sha256()
+        try:
+            with open(self.audit_path, "rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    h.update(chunk)
+            os.rename(self.audit_path, kept)
+        except FileNotFoundError:
+            kept = None
+        prev = {"seq": self.s.get("auditSeq"), "head": self.s.get("auditHead")}
+        self.s["auditSeq"], self.s["auditHead"] = 0, "0" * 64
+        self.s.pop("auditBroken", None)
+        self.damaged = None
+        self._audit("audit-restarted", {"why": why, "keptAs": kept, "keptSha256": h.hexdigest() if kept else None,
+                                        "previous": prev}, peer)
+        return {"ok": True, "repaired": True, "keptAs": kept}
+
     def op_status(self, msg, peer):
         t = now()
         ceiling = {k: self.s["ceiling"].get(k, LIMIT_KEYS[k][1]) for k in LIMIT_KEYS}
@@ -726,10 +1194,14 @@ class Authority:
                                          if g["kind"] == "approve" and g["expires"] > t}),
                 "stops": [{**{k: s.get(k) for k in ("id", "mission", "workspace", "reason")}, "at": iso(s["at"])}
                           for s in self.s["stops"].values()],
-                "ceiling": ceiling, "features": self.s["features"],
+                "ceiling": ceiling, "features": self.s["features"], "providers": list(self.s["providers"]),
                 "extends": [self._public_extend(e) for e in self.s["extends"].values() if e["until"] > t],
                 "lockedUntil": iso(self.s["lockedUntil"]) if self.s["lockedUntil"] > t else None,
-                "auditBroken": self.s.get("auditBroken"), "seedEnrolled": os.path.exists(_seed_path(self.dir))}
+                "failuresTotal": self.s.get("failuresTotal", 0),
+                "decisionsFrozen": iso(self.s["frozenAt"]) if self.s.get("frozenAt") else None,
+                "auditBroken": self.s.get("auditBroken") or self.damaged, "lowSpace": self.low_space,
+                "seedEnrolled": os.path.exists(_seed_path(self.dir)),
+                "ttl": {"requestMaxSeconds": REQUEST_TTL[2], "grantMaxSeconds": GRANT_TTL[2]}}
 
     def op_audit(self, msg, peer):
         n = msg.get("last", 50)
@@ -737,14 +1209,30 @@ class Authority:
             raise Refused("last is 1 to 1000")
         try:
             with open(self.audit_path, "rb") as f:
+                size = os.fstat(f.fileno()).st_size
+                f.seek(max(0, size - 4 * 1024 * 1024))
                 lines = f.read().decode("ascii", "replace").splitlines()[-n:]
         except FileNotFoundError:
             lines = []
-        return {"ok": True, "lines": [json.loads(x) for x in lines if x.startswith("{")]}
+        out = []
+        for x in lines:
+            try:
+                out.append(json.loads(x))
+            except ValueError:
+                out.append({"unreadable": x[:200]})
+        return {"ok": True, "lines": out}
 
     def op_verify(self, msg, peer):
         ok, why = verify_chain(self.audit_path, self.s)
-        return {"ok": True, "valid": ok, "why": why, "entries": self.s.get("auditSeq"), "head": self.s.get("auditHead")}
+        return {"ok": True, "valid": ok and not self.damaged, "why": why or self.damaged, "entries": self.s.get("auditSeq"),
+                "head": self.s.get("auditHead")}
+
+
+def _write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        n = os.write(fd, view)
+        view = view[n:]
 
 
 def _next_utc_day(t):
@@ -754,14 +1242,17 @@ def _next_utc_day(t):
 
 def verify_chain(path, state=None):
     """(valid, why). Each line must name the sha256 of the line before it,
-    sequence numbers must run 1, 2, 3..., and the state's recorded head must
-    be one of the lines (so a cut-off tail is found)."""
+    sequence numbers must run 1, 2, 3..., the file must end with a whole
+    line (a torn write is found), and the state's recorded head must be one
+    of the lines (so a cut-off tail is found)."""
     prev, seq, heads = "0" * 64, 0, {}
     try:
         with open(path, "rb") as f:
             data = f.read()
     except FileNotFoundError:
         data = b""
+    if data and not data.endswith(b"\n"):
+        return False, "the last line is incomplete (a write was torn)"
     for n, raw in enumerate(data.split(b"\n"), 1):
         if not raw:
             continue
@@ -806,10 +1297,9 @@ def _read_line(conn, deadline=None):
     return buf.split(b"\n", 1)[0]
 
 
-def _serve_one(auth, conn, slots):
+def _serve_one(auth, conn, peer, done):
     try:
         conn.settimeout(IO_TIMEOUT)
-        peer = _peercred(conn)
         try:
             raw = _read_line(conn)
             msg = json.loads(raw.decode("utf-8"))
@@ -829,18 +1319,53 @@ def _serve_one(auth, conn, slots):
         pass
     finally:
         conn.close()
-        slots.release()
+        done()
+
+
+class Slots:
+    """Connection slots: any uid but root and the configured humans gets at
+    most PER_UID_CONNECTIONS at once, and all of them together at most
+    MAX_CONNECTIONS - HUMAN_RESERVED, so an agent user can never take the
+    slots a person needs to decide or to stop (docs/security/AUTHORITY.md)."""
+
+    def __init__(self, humans):
+        self.humans = set(humans) | {0}
+        self.lock = threading.Lock()
+        self.per_uid, self.total, self.general = {}, 0, 0
+
+    def take(self, uid):
+        with self.lock:
+            if uid in self.humans:
+                if self.total >= MAX_CONNECTIONS:
+                    return False
+            else:
+                if self.per_uid.get(uid, 0) >= PER_UID_CONNECTIONS or self.general >= MAX_CONNECTIONS - HUMAN_RESERVED:
+                    return False
+                self.general += 1
+            self.total += 1
+            self.per_uid[uid] = self.per_uid.get(uid, 0) + 1
+            return True
+
+    def give(self, uid):
+        with self.lock:
+            self.total -= 1
+            if uid not in self.humans:
+                self.general -= 1
+            self.per_uid[uid] -= 1
+            if not self.per_uid[uid]:
+                del self.per_uid[uid]
 
 
 def serve(config, config_path=CONFIG_PATH):
     if pwd.getpwuid(os.geteuid()).pw_name != config["daemonUser"]:
         raise SystemExit(f"run the daemon as {config['daemonUser']}")
-    auth = Authority(config, config_path)
     path = config["socket"]
     d = os.path.dirname(path)
     st = os.lstat(d)
-    if st.st_uid != os.geteuid() or st.st_mode & 0o022:
-        raise SystemExit(f"{d} must belong to {config['daemonUser']} and be writable only by it")
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o022:
+        raise SystemExit(f"{d} must be a directory of {config['daemonUser']}, writable only by it")
+    auth = Authority(config, config_path, snapshot_path=os.path.join(d, "snapshot.json"))
+    auth._publish_snapshot()
     try:
         os.unlink(path)
     except FileNotFoundError:
@@ -852,8 +1377,8 @@ def serve(config, config_path=CONFIG_PATH):
     finally:
         os.umask(old)
     os.chmod(path, 0o666)
-    srv.listen(64)
-    slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+    srv.listen(128)
+    slots = Slots(config["humanUids"])
     stopping = threading.Event()
 
     def _term(_signum, _frame):
@@ -870,14 +1395,21 @@ def serve(config, config_path=CONFIG_PATH):
             if stopping.is_set():
                 break
             continue
-        if not slots.acquire(blocking=False):
+        try:
+            peer = _peercred(conn)
+        except OSError:
+            conn.close()
+            continue
+        if not slots.take(peer["uid"]):
             try:
-                conn.sendall(b'{"ok": false, "reason": "busy"}\n')
+                conn.setblocking(False)
+                conn.send(b'{"ok": false, "reason": "busy", "busy": true}\n')
             except OSError:
                 pass
             conn.close()
             continue
-        threading.Thread(target=_serve_one, args=(auth, conn, slots), daemon=True).start()
+        uid = peer["uid"]
+        threading.Thread(target=_serve_one, args=(auth, conn, peer, lambda u=uid: slots.give(u)), daemon=True).start()
     try:
         os.unlink(path)
     except OSError:
@@ -886,8 +1418,10 @@ def serve(config, config_path=CONFIG_PATH):
 
 
 # --------------------------------------------------------------------------
-# The trusted client: root-owned like the daemon, so an agent cannot alter
-# what it shows. Same checks as brain.py's client.
+# The trusted client. Root-owned like the daemon, but only as trustworthy as
+# the account and terminal it runs in: a process running as the same user
+# can draw on that terminal. Run it as collective-auth from a terminal no
+# agent can reach (docs/security/AUTHORITY.md).
 
 class Unreachable(Exception):
     pass
@@ -935,8 +1469,8 @@ def enroll(config, force=False):
     return 0
 
 
-def _client_main(args):
-    cfg, why = load_config(CONFIG_PATH)
+def _client_main(args, config_path=CONFIG_PATH):
+    cfg, why = load_config(config_path)
     if cfg is None:
         print(f"authorization not enforced: {why}" if why == "absent" else f"configuration invalid: {why}",
               file=sys.stderr)
@@ -946,9 +1480,9 @@ def _client_main(args):
             st = call(cfg, {"op": "status"})
             r = next((x for x in st.get("pending", []) if x["id"] == args.request), None)
             if r is None:
-                print(f"no pending request {args.request}", file=sys.stderr)
+                print(f"no pending request {shown(args.request)}", file=sys.stderr)
                 return 2
-            print(r["description"])
+            print(shown(r["description"]))
             code = getpass.getpass("One-time code (or empty to cancel): ").strip()
             if not code:
                 return 3
@@ -956,14 +1490,17 @@ def _client_main(args):
                              "decision": "deny" if args.deny else "approve"})
         elif args.cmd == "audit":
             out = call(cfg, {"op": "audit", "last": args.last})
+        elif args.cmd in ("reset-failures", "repair-audit"):
+            out = call(cfg, {"op": args.cmd})
         else:
             out = call(cfg, {"op": "status"})
             if args.cmd == "pending":
                 out = {"ok": out["ok"], "pending": out.get("pending", [])}
     except Unreachable as e:
-        print(str(e), file=sys.stderr)
+        print(shown(str(e)), file=sys.stderr)
         return 3
-    print(json.dumps(out, indent=2, sort_keys=True))
+    # ensure_ascii: every control, bidi or other non-ASCII character is printed as an escape
+    print(json.dumps(out, indent=2, sort_keys=True, ensure_ascii=True))
     return 0 if out.get("ok") else 3
 
 
@@ -984,8 +1521,10 @@ def main(argv=None):
     d = sub.add_parser("decide", help="approve or deny one request with a code (trusted client)")
     d.add_argument("request")
     d.add_argument("--deny", action="store_true")
+    sub.add_parser("reset-failures", help="root only: end a freeze after too many wrong codes")
+    sub.add_parser("repair-audit", help="root only: keep a broken audit log aside and start a new chain")
     args = p.parse_args(argv)
-    if args.cmd in ("status", "pending", "audit", "decide"):
+    if args.cmd in ("status", "pending", "audit", "decide", "reset-failures", "repair-audit"):
         return _client_main(args)
     cfg, why = load_config(args.config)
     if cfg is None:
