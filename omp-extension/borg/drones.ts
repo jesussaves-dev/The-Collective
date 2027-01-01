@@ -196,6 +196,23 @@ export function sameWorkspace(stored: unknown, cwd: string): boolean {
     (stored === cwd || workspaceOf(stored) === workspaceOf(cwd));
 }
 
+const REVIEW_ROLES = new Set(["auditor", "sentinel"]); // brain.py _QUEEN_REVIEW_ROLES
+
+function allTasks(sw: SwarmState): Array<Record<string, unknown>> {
+  return (Array.isArray(sw.waves) ? sw.waves : []).flatMap(w => (Array.isArray(w?.tasks) ? w.tasks : []) as unknown as Array<Record<string, unknown>>);
+}
+
+/** Finished work of a mission whose independent reviewer has not run (brain.py _queen_unaudited). */
+function unauditedWork(sw: SwarmState): string[] {
+  const tasks = allTasks(sw);
+  const reviewers = tasks.filter(t => REVIEW_ROLES.has(String(t.role)));
+  return tasks
+    .filter(t => !REVIEW_ROLES.has(String(t.role)) && t.status === "done")
+    .filter(t => !reviewers.some(r => r.status === "done" &&
+      (!Array.isArray(r.reviews) || r.reviews.length === 0 || r.reviews.includes(t.id))))
+    .map(t => String(t.id));
+}
+
 /** Does the mission govern this session's subagents? One the operator ended with `/drones stop` stays halted in the store, which holds the Queen, but releases the session. */
 function engaged(sw: SwarmState): boolean {
   return sw.active || (sw.halted === true && !(sw.routingReleased && sw.stopRequested));
@@ -2671,6 +2688,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
           "  /drones roles [agent]      (inspect role -> model routing & Go quota)",
           "  /drones plan <goal>        (stage 3-wave plan + approval/overlap checks)",
           "  /drones deploy [--policy go-first|strict-go|hybrid] [--concurrency 1-16] [--budget N] <goal>",
+          "                             (--new replaces the mission here unless its drones are at work or its work is unaudited; --supersede replaces it anyway and stops its drones)",
           "  /drones wave [status | add <role> <title> [--files a,b] [--heavy] | next | done <id> [note] | fail <id> [reason]]",
           "  /drones approve <task-id>  (explicit human approval for gated task)",
           "  /drones checkpoint [note]  (persist swarm state to branch + disk store + Collective checkpoint)",
@@ -2750,6 +2768,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
         let reserveReview = settings.reserveReview;
         let autonomy = settings.autonomy;
         let forceNew = false;
+        let supersede = false;
         const goalParts: string[] = [];
         const boundedNum = (raw: string | undefined, lo: number, hi: number): number | null => {
           const n = Number(raw);
@@ -2774,13 +2793,16 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
             else if (v === "off" || v === "false") autonomy = false;
           } else if (tok === "--new") {
             forceNew = true;
+          } else if (tok === "--supersede") {
+            forceNew = true;
+            supersede = true;
           } else {
             goalParts.push(tok);
           }
         }
         const goal = goalParts.join(" ").trim();
         if (!goal) {
-          notify(ctx, `Usage: /drones ${sub} [--policy go-first|strict-go|hybrid] [--concurrency 1-16] [--budget N] [--failures N] [--reserve N] [--autonomy on|off] [--new] <goal>`, "warning");
+          notify(ctx, `Usage: /drones ${sub} [--policy go-first|strict-go|hybrid] [--concurrency 1-16] [--budget N] [--failures N] [--reserve N] [--autonomy on|off] [--new | --supersede] <goal>`, "warning");
           return;
         }
         // Reliable recovery over silent recreation: an existing active/halted
@@ -2798,6 +2820,27 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
           }
         }
         if (refuseWhileAtWork(ctx, `/drones ${sub}`)) return;
+        // A-1 (brain.py queen_hold): a replacement never silently displaces a
+        // mission whose drones (of any interface or process) are at work, or
+        // whose finished work no auditor has reviewed. Only the operator's
+        // explicit --supersede does, and it stops the drones in flight.
+        if (sub === "deploy" && !supersede) {
+          const ws = workspaceOf(cwdOf(ctx));
+          for (const old of readDiskSwarms()) {
+            if (old.cwd !== ws || !(old.active || old.halted)) continue;
+            const running = allTasks(old).filter(t => t.status === "running").map(t => String(t.id));
+            const unaudited = unauditedWork(old);
+            if (!running.length && !unaudited.length) continue;
+            const why = [
+              running.length ? `drone(s) still at work (${running.join(", ")})` : "",
+              unaudited.length ? `finished work no auditor has reviewed (${unaudited.join(", ")})` : "",
+            ].filter(Boolean).join(" and ");
+            notify(ctx, `/drones deploy refused: mission ${old.id} in this workspace has ${why}; a new mission would displace it. ` +
+              `Let it finish, stop it with /drones stop, or replace it anyway with /drones deploy --supersede <goal> ` +
+              `(its drones in flight are stopped${unaudited.length ? " and that work stays unreviewed" : ""}). Nothing was changed.`, "warning");
+            return;
+          }
+        }
         const waves = defaultWaves(goal, maxConcurrency);
         if (waves.length > settings.maxWaves) {
           notify(ctx, `Swarm plan exceeds max waves (${settings.maxWaves})`, "warning");
@@ -2839,6 +2882,8 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
         if (sub === "deploy") {
           for (const old of readDiskSwarms()) {
             if (old.id !== sw.id && old.cwd === sw.cwd && (old.active || old.halted)) {
+              // its owners (any interface) end the drones in flight at their next heartbeat/tool call
+              if (allTasks(old).some(t => t.status === "running")) old.stopRequested = true;
               old.active = false;
               old.halted = false;
               old.updatedAt = new Date().toISOString();

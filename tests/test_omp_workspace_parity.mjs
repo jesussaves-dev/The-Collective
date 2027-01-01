@@ -1,7 +1,10 @@
-// OMP side of A-2 (brain.py: 8f5b707, tests/test_queen_lifecycle_fixes.py).
+// OMP side of A-1 and A-2 (brain.py: 8f5b707, tests/test_queen_lifecycle_fixes.py).
 // A-2: one workspace has one spelling in the shared mission store, the real
 // path, whichever interface wrote the record; `ws/`, `ws/../ws` or a link to
 // ws name the same missions (older records compared by real path too).
+// A-1: a person's `/drones deploy --new` does not silently displace a mission
+// whose drones are at work or whose finished work no auditor has reviewed;
+// when the operator insists (--supersede), drones in flight are stopped.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { spawnSync } from 'node:child_process';
@@ -111,5 +114,65 @@ test('an older record under another spelling is still found: stop, resume and su
     } finally {
       t.cleanup();
     }
+  }
+});
+
+test('/drones deploy --new does not silently displace a mission whose drones are at work; --supersede stops them', async () => {
+  const t = setupHarness();
+  try {
+    const ctx = t.makeCtx();
+    await t.commands.drones.handler('deploy --concurrency 1 --budget 5 at work elsewhere', ctx);
+    const [old] = t.records();
+    // a drone of another interface/process is at work on it
+    const gather = old.waves[0].tasks.find(x => x.id === 'w1-gather');
+    Object.assign(gather, { status: 'running', ownerPid: process.pid, ownerSession: 'foreign', heartbeatAt: new Date().toISOString() });
+    t.writeRecord(old);
+    await t.commands.drones.handler('deploy --new replacement', t.makeCtx(t.link));
+    assert.equal(t.notices.at(-1).level, 'warning');
+    assert.match(t.notices.at(-1).msg, /w1-gather/);
+    assert.match(t.notices.at(-1).msg, /--supersede/);
+    assert.deepEqual(t.files(), [`${old.id}.json`]);
+    assert.deepEqual([t.record(old.id).active, t.record(old.id).stopRequested], [true, undefined]);
+    // the operator insists: the old mission ends and its drones in flight are stopped
+    await t.commands.drones.handler('deploy --new --supersede replacement', t.makeCtx(t.link));
+    assert.match(t.notices.at(-1).msg, /DEPLOYED/);
+    const after = t.record(old.id);
+    assert.deepEqual([after.active, after.halted, after.stopRequested], [false, false, true]);
+    assert.equal(t.files().length, 2);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test('/drones deploy --new does not silently leave finished work unaudited; --supersede replaces it', async () => {
+  const t = setupHarness();
+  try {
+    const ctx = t.makeCtx();
+    await t.commands.drones.handler('deploy --concurrency 3 --budget 9 unaudited', ctx);
+    const [old] = t.records();
+    for (const w of old.waves) for (const task of w.tasks) if (task.role === 'builder') task.status = 'done';
+    t.writeRecord(old);
+    await t.commands.drones.handler('deploy --new replacement', ctx);
+    assert.equal(t.notices.at(-1).level, 'warning');
+    assert.match(t.notices.at(-1).msg, /w2-build/);
+    assert.match(t.notices.at(-1).msg, /audit/i);
+    assert.deepEqual(t.files(), [`${old.id}.json`]);
+    assert.equal(t.record(old.id).active, true);
+    // once an auditor reviewed it, --new replaces it as before
+    for (const w of old.waves) for (const task of w.tasks) if (task.role === 'auditor') task.status = 'done';
+    t.writeRecord(old);
+    await t.commands.drones.handler('deploy --new second replacement', ctx);
+    assert.match(t.notices.at(-1).msg, /DEPLOYED/);
+    assert.equal(t.record(old.id).active, false);
+    assert.equal(t.record(old.id).stopRequested, undefined); // nothing was in flight
+    // and --supersede is the operator's word over unreviewed work
+    const third = t.records().find(s => s.active);
+    for (const w of third.waves) for (const task of w.tasks) if (task.role === 'builder') task.status = 'done';
+    t.writeRecord(third);
+    await t.commands.drones.handler('deploy --supersede third replacement', ctx);
+    assert.match(t.notices.at(-1).msg, /DEPLOYED/);
+    assert.equal(t.record(third.id).active, false);
+  } finally {
+    t.cleanup();
   }
 });
