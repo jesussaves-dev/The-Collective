@@ -5317,7 +5317,14 @@ _S_PKG_VALUE_OPTS = frozenset({"--prefix", "-C", "--dir", "--cwd", "--workspace"
                                "-H", "--host", "--log-level", "--tlscacert", "--tlscert", "--tlskey", "--url",
                                "--connection", "--root", "--runroot", "--storage-driver", "--directory", "--project",
                                "--manifest-path", "-Z", "--otp", "-f", "--file", "-s", "--settings", "-pl",
-                               "--projects", "-b", "--build-file", "-p", "--project-dir"})
+                               "--projects", "-b", "--build-file", "-p", "--project-dir",
+                               # docker -l LEVEL; podman's global options that take a value.
+                               "-l", "--cgroup-manager", "--conmon", "--events-backend", "--hooks-dir", "--identity",
+                               "--imagestore", "--module", "--network-cmd-path", "--network-config-dir", "--out",
+                               "--runtime", "--runtime-flag", "--ssh", "--storage-opt", "--tmpdir", "--volumepath",
+                               "--db-backend", "--cdi-spec-dir"})
+# gh options before a command word that take a separate value.
+_S_GH_VALUE_OPTS = frozenset({"-R", "--repo", "--hostname"})
 _S_KUBE_VALUE_OPTS = frozenset({"--context", "--namespace", "-n", "--kubeconfig", "--cluster", "--user", "-s", "--server",
                                 "--token", "--as", "--as-group", "--request-timeout", "--certificate-authority",
                                 "--client-certificate", "--client-key", "--cache-dir", "-v", "--kube-context",
@@ -5870,13 +5877,21 @@ def _s_classify_tokens(tokens, depth, tail=False):
                 push(r)
         return reasons
     if exe == "gh":
-        host = first_non_flag
-        verb = " ".join([a for a in args if not a.startswith("-")][1:])
-        if _S_DYNAMIC_WORD.search(host) or (host != "api" and _S_DYNAMIC_WORD.search(verb.split(" ")[0])):
-            push(SENTINEL_LABEL_UNCLASSIFIABLE)
-        if host in _S_GH_MUTATING_HOSTS and _S_GH_MUTATING_VERB.match(verb):
-            push(SENTINEL_LABEL_PUBLICATION)
-        if host == "api":
+        # The command words read both ways: every non-flag word, and with the
+        # values of options that take one skipped (`gh -R a/b release create`).
+        for idx in (_s_operand_indices(args, frozenset()), _s_operand_indices(args, _S_GH_VALUE_OPTS)):
+            words = [args[k] for k in idx]
+            host = words[0] if words else ""
+            verb = " ".join(words[1:])
+            if _S_DYNAMIC_WORD.search(host) or (host != "api" and _S_DYNAMIC_WORD.search(verb.split(" ")[0])):
+                push(SENTINEL_LABEL_UNCLASSIFIABLE)
+            if host in _S_GH_MUTATING_HOSTS and _S_GH_MUTATING_VERB.match(verb):
+                push(SENTINEL_LABEL_PUBLICATION)
+            # An alias runs whatever it was set to (`gh alias set m 'pr merge'`).
+            if host == "alias" and len(words) > 1 and words[1] in ("set", "import"):
+                push(SENTINEL_LABEL_UNCLASSIFIABLE)
+            if host != "api":
+                continue
             mi = next((j for j, a in enumerate(args) if a in ("-X", "--method")), -1)
             if mi >= 0:
                 method = args[mi + 1] if mi + 1 < len(args) else ""
@@ -6081,6 +6096,8 @@ def _s_classify_tokens(tokens, depth, tail=False):
         return reasons
     if exe in ("flash", "sudoedit"):
         push(SENTINEL_LABEL_PRIVILEGED)  # sudoedit: a file edited as root
+    if exe == "machinectl" and any(a in ("shell", "login") for a in args):
+        push(SENTINEL_LABEL_PRIVILEGED)  # a shell in a machine, the host's own by default (root@.host)
     if exe == "delete" and args and args[0] in ("branch", "vault", "backup", "repo"):
         push(SENTINEL_LABEL_DELETE)
     if exe.endswith("deploy.sh") or exe == "deploy":

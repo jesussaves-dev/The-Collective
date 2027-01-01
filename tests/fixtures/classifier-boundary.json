@@ -266,6 +266,49 @@
     "xargs grep -n foo",
     "xargs -n1 echo"
    ]
+  },
+  "hidden_verbs": {
+   "note": "Global and subcommand options that hid the verb: gh -R/--repo/--hostname VALUE (before or after the command group), docker -l LEVEL and podman's value options; gh alias set/import (an alias runs what it names); machinectl shell/login (a root shell on the host by default).",
+   "gated": [
+    "gh pr -R a/b merge 1",
+    "gh pr merge -R a/b 1",
+    "gh -R a/b release create v1",
+    "gh --repo a/b pr merge 1",
+    "gh -R a/b pr merge 1",
+    "gh release -R a/b create v1",
+    "gh repo -R x delete a/b --yes",
+    "gh -R a/b api -X DELETE repos/a/b",
+    "gh --hostname ghe.example.com -R a/b issue close 3",
+    "gh alias set m 'pr merge'",
+    "gh alias set --shell x 'rm -rf src'",
+    "gh alias import aliases.yml",
+    "docker -l debug push img",
+    "docker --log-level debug push img",
+    "docker -l debug image push img",
+    "docker -H tcp://h -l info push img",
+    "docker -D push img",
+    "docker --tlscacert ca.pem --tlscert c.pem --tlskey k.pem push img",
+    "podman --identity key push img",
+    "podman --runtime crun --tmpdir /tmp push img",
+    "podman --log-level debug --out /dev/null push img",
+    "machinectl shell",
+    "machinectl shell root@.host /bin/sh",
+    "machinectl -q login"
+   ],
+   "open": [
+    "gh -R a/b pr list",
+    "gh pr view -R a/b 1",
+    "gh -R a/b release view v1",
+    "gh -R a/b api repos/a/b/pulls",
+    "gh --repo a/b issue view 3",
+    "gh alias list",
+    "docker -l debug ps",
+    "docker -l debug image ls",
+    "docker --log-level warn build -t img .",
+    "podman --identity key images",
+    "machinectl list",
+    "machinectl status x"
+   ]
   }
  }
 }

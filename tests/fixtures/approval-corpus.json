@@ -4065,6 +4065,234 @@
    "kind": "command",
    "text": "xargs -n1 echo",
    "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "gh pr -R a/b merge 1",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "gh pr merge -R a/b 1",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "gh -R a/b release create v1",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "gh --repo a/b pr merge 1",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "gh -R a/b pr merge 1",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "gh release -R a/b create v1",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "gh repo -R x delete a/b --yes",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "gh -R a/b api -X DELETE repos/a/b",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "gh --hostname ghe.example.com -R a/b issue close 3",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "gh alias set m 'pr merge'",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "gh alias set --shell x 'rm -rf src'",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "gh alias import aliases.yml",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "docker -l debug push img",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "docker --log-level debug push img",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "docker -l debug image push img",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "docker -H tcp://h -l info push img",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "docker -D push img",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "docker --tlscacert ca.pem --tlscert c.pem --tlskey k.pem push img",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "podman --identity key push img",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "podman --runtime crun --tmpdir /tmp push img",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "podman --log-level debug --out /dev/null push img",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "machinectl shell",
+   "expect": [
+    "privileged or block-device write"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "machinectl shell root@.host /bin/sh",
+   "expect": [
+    "privileged or block-device write"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "machinectl -q login",
+   "expect": [
+    "privileged or block-device write"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "gh -R a/b pr list",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "gh pr view -R a/b 1",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "gh -R a/b release view v1",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "gh -R a/b api repos/a/b/pulls",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "gh --repo a/b issue view 3",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "gh alias list",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "docker -l debug ps",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "docker -l debug image ls",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "docker --log-level warn build -t img .",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "podman --identity key images",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "machinectl list",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "machinectl status x",
+   "expect": []
   }
  ]
 }

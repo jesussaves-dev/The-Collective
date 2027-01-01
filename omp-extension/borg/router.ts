@@ -1260,7 +1260,11 @@ const PKG_VALUE_OPTS = new Set(["--prefix", "-C", "--dir", "--cwd", "--workspace
   "--userconfig", "--globalconfig", "--cache", "--loglevel", "--config", "--context", "-c", "-H", "--host", "--log-level",
   "--tlscacert", "--tlscert", "--tlskey", "--url", "--connection", "--root", "--runroot", "--storage-driver",
   "--directory", "--project", "--manifest-path", "-Z", "--otp", "-f", "--file", "-s", "--settings", "-pl", "--projects",
-  "-b", "--build-file", "-p", "--project-dir"]);
+  "-b", "--build-file", "-p", "--project-dir",
+  // docker -l LEVEL; podman's global options that take a value.
+  "-l", "--cgroup-manager", "--conmon", "--events-backend", "--hooks-dir", "--identity", "--imagestore", "--module",
+  "--network-cmd-path", "--network-config-dir", "--out", "--runtime", "--runtime-flag", "--ssh", "--storage-opt",
+  "--tmpdir", "--volumepath", "--db-backend", "--cdi-spec-dir"]);
 const KUBE_VALUE_OPTS = new Set(["--context", "--namespace", "-n", "--kubeconfig", "--cluster", "--user", "-s", "--server",
   "--token", "--as", "--as-group", "--request-timeout", "--certificate-authority", "--client-certificate", "--client-key",
   "--cache-dir", "-v", "--kube-context", "--registry-config", "--repository-config", "--repository-cache",
@@ -1328,6 +1332,8 @@ function gitCommandValues(sub: string, subArgs: readonly string[]): [string, boo
   }
   return out;
 }
+/** gh options before a command word that take a separate value. */
+const GH_VALUE_OPTS = new Set(["-R", "--repo", "--hostname"]);
 const GH_MUTATING_HOSTS = new Set(["pr", "issue", "release", "repo", "label", "secret", "variable", "workflow", "run", "gist", "cache", "ruleset", "project", "codespace", "ssh-key", "gpg-key", "extension"]);
 const GH_MUTATING_VERB = /^(?:create|merge|close|comment|edit|upload|review|ready|reopen|delete|lock|unlock|transfer|pin|unpin|develop|archive|unarchive|rename|fork|sync|set|remove|run|enable|disable|rerun|cancel|add|install|upgrade|clone-template|deploy-key)/;
 
@@ -1685,11 +1691,18 @@ function classifyTokens(tokens: string[], depth: number, tail = false): string[]
     return reasons;
   }
   if (exe === "gh") {
-    const host = firstNonFlag;
-    const verb = args.filter(a => !a.startsWith("-")).slice(1).join(" ");
-    if (DYNAMIC_WORD.test(host) || (host !== "api" && DYNAMIC_WORD.test(verb.split(" ")[0]))) push(LABEL_UNCLASSIFIABLE);
-    if (GH_MUTATING_HOSTS.has(host) && GH_MUTATING_VERB.test(verb)) push(LABEL_PUBLICATION);
-    if (host === "api") {
+    // The command words read both ways: every non-flag word, and with the
+    // values of options that take one skipped (`gh -R a/b release create`,
+    // `gh pr -R a/b merge 1`); either reading gates.
+    for (const idx of [operandIndices(args, new Set()), operandIndices(args, GH_VALUE_OPTS)]) {
+      const words = idx.map(k => args[k]);
+      const host = words[0] ?? "";
+      const verb = words.slice(1).join(" ");
+      if (DYNAMIC_WORD.test(host) || (host !== "api" && DYNAMIC_WORD.test(verb.split(" ")[0]))) push(LABEL_UNCLASSIFIABLE);
+      if (GH_MUTATING_HOSTS.has(host) && GH_MUTATING_VERB.test(verb)) push(LABEL_PUBLICATION);
+      // An alias runs whatever it was set to (`gh alias set m 'pr merge'`, --shell).
+      if (host === "alias" && /^(?:set|import)$/.test(words[1] ?? "")) push(LABEL_UNCLASSIFIABLE);
+      if (host !== "api") continue;
       const mi = args.findIndex(a => a === "-X" || a === "--method");
       const method = (mi >= 0 ? args[mi + 1] ?? "" : (args.find(a => /^(?:-X|--method=)/.test(a) && a !== "-X") ?? "").replace(/^(?:-X|--method=)/, "")).toUpperCase();
       const hasBody = args.some(a => /^(?:-f|-F|--field|--raw-field|--input)(?:=|$)/.test(a) || /^-[fF].+/.test(a));
@@ -1848,6 +1861,8 @@ function classifyTokens(tokens: string[], depth: number, tail = false): string[]
     return reasons;
   }
   if (exe === "flash" || exe === "sudoedit") push(LABEL_PRIVILEGED); // sudoedit: a file edited as root
+  // A shell in a machine, the host's own by default (root@.host).
+  if (exe === "machinectl" && args.some(a => a === "shell" || a === "login")) push(LABEL_PRIVILEGED);
   if (exe === "delete" && args[0] && ["branch", "vault", "backup", "repo"].includes(args[0])) push(LABEL_DELETE);
   if (exe.endsWith("deploy.sh") || exe === "deploy") push(LABEL_PUBLICATION);
   if (exe === "deploy" && args[0]) push(LABEL_PUBLICATION);
