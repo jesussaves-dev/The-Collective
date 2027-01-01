@@ -139,6 +139,9 @@ class Env:
 
     def close(self):
         self.stop()
+        for p in getattr(self, "extra_procs", []):
+            p.kill()
+            p.wait(10)
         shutil.rmtree(self.root, ignore_errors=True)
 
     def cfg(self):

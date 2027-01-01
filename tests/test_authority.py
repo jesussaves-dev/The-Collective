@@ -241,6 +241,7 @@ def test_fake_daemon_on_planted_socket_is_refused(tmp_path, monkeypatch):
                 " c.sendall(b'{\"ok\": true, \"grant\": \"x\", \"decision\": \"approved\", \"stops\": [], \"ceiling\": {},"
                 " \"features\": {\"claude\": {\"on\": true}}, \"extends\": [], \"approvedTasks\": [], \"grants\": []}\\n');c.close()\n")
         fake = subprocess.Popen(E.as_user(e.agent.pw_name) + [sys.executable, "-I", "-c", code])
+        e.extra_procs = [fake]
         for _ in range(100):
             if os.path.exists(sock):
                 break
@@ -253,7 +254,6 @@ def test_fake_daemon_on_planted_socket_is_refused(tmp_path, monkeypatch):
         assert B.authority_held(str(ws))
         with pytest.raises(A.Unreachable, match="served by uid"):
             A.call(A.load_config(e.config)[0], {"op": "status"})
-        fake.kill()
     finally:
         e.close()
 
