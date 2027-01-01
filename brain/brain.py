@@ -4780,6 +4780,63 @@ def _s_self_grant(text):
     return _s_self_grant_once(text) or _s_self_grant_once(_S_QUOTES_RE.sub("", text))
 
 
+_S_GIT_MESSAGE_SUBS = frozenset({"commit", "tag", "notes", "stash", "merge"})
+_S_GH_TEXT_OPTS = frozenset({"-t", "--title", "-b", "--body", "-n", "--notes", "-d", "--description"})
+
+
+def _s_without_messages(s):
+    """The command with the words that are only text for a person (git
+    commit/tag/notes/stash/merge -m MSG; gh --title/--body/--notes TEXT)
+    taken out, for the self-grant check. Mirrors router.ts withoutMessages."""
+    ops = []
+    segs = sentinel_split_segments(s, ops)
+    changed = False
+    out = []
+    for seg in segs:
+        if "$" in seg or "`" in seg or not ("git" in seg or "gh" in seg):
+            out.append(seg)
+            continue
+        tokens = _s_tokenize(seg.strip())
+        i = 0
+        while i < len(tokens) and _S_ENV_ASSIGN.match(tokens[i]):
+            i += 1
+        exe = _s_exe_base(tokens[i] if i < len(tokens) else "")
+        args = tokens[i + 1:]
+        drop = set()
+        if exe == "git":
+            sub_idx = (_s_operand_indices(args, _S_GIT_VALUE_OPTS) or [-1])[0]
+            if sub_idx >= 0 and args[sub_idx] in _S_GIT_MESSAGE_SUBS:
+                j = sub_idx + 1
+                while j < len(args):
+                    a = args[j]
+                    if a == "--":
+                        break
+                    if a == "--message" or re.match(r"^-[a-zA-Z]*m\Z", a):
+                        drop.add(j + 1)
+                        j += 1
+                    elif a.startswith("--message=") or re.match(r"^-m.", a, re.S):
+                        drop.add(j)
+                    j += 1
+        elif exe == "gh":
+            j = 0
+            while j < len(args):
+                a = args[j]
+                if a == "--":
+                    break
+                if a in _S_GH_TEXT_OPTS:
+                    drop.add(j + 1)
+                    j += 1
+                elif re.match(r"^--(?:title|body|notes|description)=", a):
+                    drop.add(j)
+                j += 1
+        if not drop:
+            out.append(seg)
+            continue
+        changed = True
+        out.append(" ".join(tokens[:i + 1] + [a for k, a in enumerate(args) if k not in drop]))
+    return "".join(ops[k] + x for k, x in enumerate(out)) if changed else s
+
+
 def _s_push(reasons, label):
     if label not in reasons:
         reasons.append(label)
@@ -5429,8 +5486,8 @@ _S_MAKE_VALUE_OPTS = frozenset({"-C", "-f", "-I", "-j", "-l", "-o", "-W", "--dir
                                 "--new-file", "--assume-new"})
 _S_MAX_TAILS = 16
 _S_VIM_EXES = frozenset({"vi", "vim", "nvim", "ex", "view", "gvim", "rvim", "evim", "vimdiff", "nvi", "vis"})
-_S_MAKE_STDIN = _lazy_re(r"^(?:-|/dev/stdin|/dev/fd/\d+|<\(.*)$", re.A | re.S)
-_S_MAKE_STDIN_ATTACHED = _lazy_re(r"^(?:-f|--file=|--makefile=)(?:-|/dev/stdin|/dev/fd/\d+|<\(.*)$", re.A | re.S)
+_S_MAKE_STDIN = _lazy_re(r"^(?:-|/dev/stdin|/dev/fd/\d+|<\(.*)\Z", re.A | re.S)
+_S_MAKE_STDIN_ATTACHED = _lazy_re(r"^(?:-f|--file=|--makefile=)(?:-|/dev/stdin|/dev/fd/\d+|<\(.*)\Z", re.A | re.S)
 _S_CMD_STRING_RUNNERS = frozenset({"parallel", "tmux", "byobu", "screen"})
 _S_KEYSTROKE_CMDS = frozenset({"send-keys", "send", "send-prefix", "paste-buffer", "pasteb", "stuff"})
 _S_DOCKER_GROUPS = frozenset({"image", "container", "buildx", "manifest", "volume", "system", "network", "plugin",
@@ -6083,7 +6140,7 @@ def _s_classify_tokens(tokens, depth, tail=False):
             if a in ("-c", "--cmd", "-S"):
                 j += 1
                 cmd = args[j] if j < len(args) else ""
-            elif a.startswith("+") and not re.match(r"^\+\d*$", a, re.A):
+            elif a.startswith("+") and not re.match(r"^\+\d*\Z", a, re.A):
                 cmd = a[1:]
             if cmd is not None:
                 push(SENTINEL_LABEL_UNCLASSIFIABLE)
@@ -6259,7 +6316,7 @@ def _s_interpreter_codes(exe, args):
             out.append(a[3:])
             j += 1
             continue
-        if re.match(r"^--(?:eval|print)(?:=|$)", a):
+        if re.match(r"^--(?:eval|print)(?:=|\Z)", a):
             eq = a.find("=")
             if eq >= 0:
                 out.append(a[eq + 1:])
@@ -6508,7 +6565,7 @@ def sentinel_authorize_command(raw, depth=0):
     if simple and _s_safe_read_only(simple):
         return []
     reasons = list(sentinel_classify_command(s))
-    if _s_self_grant(s):
+    if _s_self_grant(_s_without_messages(s)):
         _s_push(reasons, SENTINEL_SELF_GRANT)
     # Judged both as written and as the shell joins its continuation lines.
     joined = sentinel_join_continuations(s)

@@ -72,12 +72,16 @@ test('round 3: past 64 KiB a command is unclassifiable without further analysis'
 });
 
 // ---- the round3 cases of classifier-boundary.json, category by category ----
+// self_grant_mentions pins the self-grant label itself (human only, never
+// approvable): its open cases may still need an ordinary approval.
+const flagged = (cat, c) => (cat === 'self_grant_mentions' ? authorizeCommand(c).reasons.includes(SELF_GRANT_LABEL)
+  : authorizeCommand(c).reasons.length > 0);
 for (const [cat, { gated, open }] of Object.entries(ROUND3 ?? {})) {
   test(`round 3 (${cat}): every gated case needs a human`, () => {
-    assert.deepEqual(gated.filter(c => authorizeCommand(c).reasons.length === 0), []);
+    assert.deepEqual(gated.filter(c => !flagged(cat, c)), []);
   });
   test(`round 3 (${cat}): the near misses stay ungated`, () => {
-    assert.deepEqual(open.map(c => [c, authorizeCommand(c).reasons]).filter(([, r]) => r.length > 0), []);
+    assert.deepEqual(open.filter(c => flagged(cat, c)).map(c => [c, authorizeCommand(c).reasons]), []);
   });
 }
 
@@ -132,4 +136,24 @@ test('round 3: documented limits: a program in a file, or code obfuscated past n
   assert.deepEqual(authorizeCommand('python3 /tmp/s.py').reasons, []);
   assert.equal(R.codeRunsPrograms('o = __import__; ', 'python3'), true);
   assert.equal(R.codeRunsPrograms('x = "\\x73ystem"', 'python3'), false);
+});
+
+test('round 3: with no mission engaged, a commit message that mentions mission control is not refused', async () => {
+  const { setupEnv } = await import('./fixtures/borg_env.mjs');
+  const t = setupEnv();
+  try {
+    const ctx = t.makeCtx();
+    await t.emit('session_start', {}, ctx);
+    const bash = (id, command) => t.emit('tool_call', { toolCallId: id, toolName: 'bash', input: { command } }, ctx);
+    for (const c of ["git commit -m 'docs: brain swarm run and /drones approve'", 'git commit -am "unimatrix: claude mode on"']) {
+      assert.equal((await bash(`ok-${c}`, c))?.block, undefined, c);
+    }
+    for (const c of ['brain swarm deploy --new x', "git commit -m x && brain swarm run", 'git commit -m "$(brain swarm approve)"']) {
+      const r = await bash(`mc-${c}`, c);
+      assert.equal(r?.block, true, c);
+      assert.match(r.reason, /human act/, c);
+    }
+  } finally {
+    t.cleanup();
+  }
 });

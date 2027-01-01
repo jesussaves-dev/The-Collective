@@ -76,14 +76,21 @@ _CASES = [(cat, c) for cat, v in sorted(ROUND3.items()) for c in v["gated"]]
 _OPEN = [(cat, c) for cat, v in sorted(ROUND3.items()) for c in v["open"]]
 
 
+def _flagged(cat, cmd):
+    # self_grant_mentions pins the self-grant label itself (human only, never
+    # approvable): its open cases may still need an ordinary approval.
+    r = B.sentinel_authorize_command(cmd)
+    return B.SENTINEL_SELF_GRANT in r if cat == "self_grant_mentions" else bool(r)
+
+
 @pytest.mark.parametrize("cat,cmd", _CASES)
 def test_round3_gated_cases_need_a_human(cat, cmd):
-    assert B.sentinel_authorize_command(cmd), (cat, cmd)
+    assert _flagged(cat, cmd), (cat, cmd)
 
 
 @pytest.mark.parametrize("cat,cmd", _OPEN)
 def test_round3_near_misses_stay_ungated(cat, cmd):
-    assert B.sentinel_authorize_command(cmd) == [], (cat, cmd)
+    assert not _flagged(cat, cmd), (cat, cmd, B.sentinel_authorize_command(cmd))
 
 
 def test_round3_a_command_git_runs_from_an_option_is_judged_as_a_command():

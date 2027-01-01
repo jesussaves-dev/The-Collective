@@ -1840,8 +1840,8 @@ function classifyTokens(tokens: string[], depth: number, tail = false): string[]
     // A target named at run time may be any of those.
     if (operandIndices(args, MAKE_VALUE_OPTS).some(k => !ENV_ASSIGN.test(args[k]) && DYNAMIC_WORD.test(args[k]))) push(LABEL_UNCLASSIFIABLE);
     // A makefile read from stdin or a substitution: its recipes are not visible.
-    if (args.some((a, k) => (["-f", "--file", "--makefile"].includes(a) && /^(?:-|\/dev\/stdin|\/dev\/fd\/\d+|<\(.*)$/.test(args[k + 1] ?? "")) ||
-        /^(?:-f|--file=|--makefile=)(?:-|\/dev\/stdin|\/dev\/fd\/\d+|<\(.*)$/.test(a))) push(LABEL_UNCLASSIFIABLE);
+    if (args.some((a, k) => (["-f", "--file", "--makefile"].includes(a) && /^(?:-|\/dev\/stdin|\/dev\/fd\/\d+|<\([\s\S]*)$/.test(args[k + 1] ?? "")) ||
+        /^(?:-f|--file=|--makefile=)(?:-|\/dev\/stdin|\/dev\/fd\/\d+|<\([\s\S]*)$/.test(a))) push(LABEL_UNCLASSIFIABLE);
     return reasons;
   }
   if (VIM_EXES.has(exe)) {
@@ -2024,6 +2024,53 @@ function selfGrantOnce(text: string): boolean {
   }
   return false;
 }
+/** git subcommands whose -m/--message value is only a message. */
+const GIT_MESSAGE_SUBS = new Set(["commit", "tag", "notes", "stash", "merge"]);
+/** gh option values that are only text for a person (titles, bodies, notes, descriptions). */
+const GH_TEXT_OPTS = new Set(["-t", "--title", "-b", "--body", "-n", "--notes", "-d", "--description"]);
+
+/** The command with the words that are only text for a person taken out of
+ * each simple `git commit/tag/notes/stash/merge -m MSG` and `gh … --title/
+ * --body/--notes TEXT` segment, for the self-grant check: a message that
+ * mentions `swarm run` or `/drones approve` starts nothing. A segment with
+ * `$` or a backquote is kept whole (its substitutions run). Mirrors brain.py
+ * _s_without_messages. */
+function withoutMessages(s: string): string {
+  const ops: string[] = [];
+  const segs = splitSegments(s, ops);
+  let changed = false;
+  const out = segs.map(seg => {
+    if (/[$`]/.test(seg) || !(seg.includes("git") || seg.includes("gh"))) return seg;
+    const tokens = tokenizeCommand(seg.trim());
+    let i = 0;
+    while (i < tokens.length && ENV_ASSIGN.test(tokens[i])) i++;
+    const exe = exeBase(tokens[i] ?? "");
+    const args = tokens.slice(i + 1);
+    const drop = new Set<number>();
+    if (exe === "git") {
+      const subIdx = operandIndices(args, GIT_VALUE_OPTS)[0] ?? -1;
+      if (subIdx < 0 || !GIT_MESSAGE_SUBS.has(args[subIdx])) return seg;
+      for (let j = subIdx + 1; j < args.length; j++) {
+        const a = args[j];
+        if (a === "--") break;
+        if (a === "--message" || /^-[a-zA-Z]*m$/.test(a)) { drop.add(j + 1); j++; }
+        else if (a.startsWith("--message=") || /^-m[\s\S]/.test(a)) drop.add(j);
+      }
+    } else if (exe === "gh") {
+      for (let j = 0; j < args.length; j++) {
+        const a = args[j];
+        if (a === "--") break;
+        if (GH_TEXT_OPTS.has(a)) { drop.add(j + 1); j++; }
+        else if (/^--(?:title|body|notes|description)=/.test(a)) drop.add(j);
+      }
+    }
+    if (drop.size === 0) return seg;
+    changed = true;
+    return [...tokens.slice(0, i + 1), ...args.filter((_, k) => !drop.has(k))].join(" ");
+  });
+  return changed ? out.map((x, k) => ops[k] + x).join("") : s;
+}
+
 /** Mission control in a command, also when quoting hides the verb. Mirrors brain.py _s_self_grant. */
 function selfGrant(text: string): boolean {
   return selfGrantOnce(text) || selfGrantOnce(text.replace(/["'\\]/g, ""));
@@ -2294,7 +2341,7 @@ export function authorizeCommand(raw: string, depth = 0): CommandVerdict {
   const push = (r: string) => {
     if (!reasons.includes(r)) reasons.push(r);
   };
-  if (selfGrant(s)) push(SELF_GRANT_LABEL);
+  if (selfGrant(withoutMessages(s))) push(SELF_GRANT_LABEL);
   // Judged both as written and as the shell joins its continuation lines.
   const joined = joinContinuations(s);
   if (joined !== null) for (const r of authorizeCommand(joined, depth).reasons) push(r);

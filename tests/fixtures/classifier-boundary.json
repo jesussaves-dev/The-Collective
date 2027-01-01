@@ -396,6 +396,35 @@
     "vim +10 notes.md",
     "vim -R notes.md"
    ]
+  },
+  "self_grant_mentions": {
+   "note": "Self-grant (human-only, never approvable) is now judged without the words that are only text for a person: the -m/--message value of git commit/tag/notes/stash/merge and gh --title/--body/--notes/--description values, in a simple segment without $ or a backquote. gated: must carry the self-grant label; open: must not (they may still need approval for other reasons, e.g. gh pr create). Still refused (conservative): the same commit inside sh -c or behind a wrapper (env git ...).",
+   "gated": [
+    "brain swarm run",
+    "git commit -m x && brain swarm run",
+    "git commit -m \"$(brain swarm approve)\"",
+    "git commit -m 'x' brain swarm approve",
+    "git commit -F msg.txt; brain swarm deploy --new x",
+    "sh -c \"git commit -m 'swarm run'\"",
+    "env git commit -m 'swarm run'",
+    "echo 'swarm run' | sh",
+    "gh pr create --title t --body b; unimatrix claude on",
+    "printf '%s' '/drones approve'"
+   ],
+   "open": [
+    "git commit -m 'document brain swarm run'",
+    "git commit -am \"docs: /drones approve spending and voiding\"",
+    "git commit -m \"unimatrix: claude mode on by default\"",
+    "git commit --message='brain swarm stop is a human act'",
+    "git commit -m'swarm resume'",
+    "git tag -a v1 -m 'swarm deploy notes'",
+    "git notes add -m 'see /drones retry'",
+    "git stash push -m 'wip swarm run'",
+    "git -C repo commit -q -m 'swarm approve docs'",
+    "gh pr create --title 'docs: brain swarm run' --body 'Explains /drones approve'",
+    "gh release create v1 --notes 'unimatrix claude on is human-only'",
+    "gh issue create -t 'swarm stop' -b 'drones approve flow'"
+   ]
   }
  }
 }

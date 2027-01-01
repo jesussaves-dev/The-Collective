@@ -4826,6 +4826,144 @@
    "kind": "command",
    "text": "vim -R notes.md",
    "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "brain swarm run",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git commit -m x && brain swarm run",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git commit -m \"$(brain swarm approve)\"",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git commit -m 'x' brain swarm approve",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git commit -F msg.txt; brain swarm deploy --new x",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "sh -c \"git commit -m 'swarm run'\"",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "env git commit -m 'swarm run'",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "echo 'swarm run' | sh",
+   "expect": [
+    "approval self-grant (human only)",
+    "opaque code execution (piped into an interpreter)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "gh pr create --title t --body b; unimatrix claude on",
+   "expect": [
+    "approval self-grant (human only)",
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "printf '%s' '/drones approve'",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git commit -m 'document brain swarm run'",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git commit -am \"docs: /drones approve spending and voiding\"",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git commit -m \"unimatrix: claude mode on by default\"",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git commit --message='brain swarm stop is a human act'",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git commit -m'swarm resume'",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git tag -a v1 -m 'swarm deploy notes'",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git notes add -m 'see /drones retry'",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git stash push -m 'wip swarm run'",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git -C repo commit -q -m 'swarm approve docs'",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "gh pr create --title 'docs: brain swarm run' --body 'Explains /drones approve'",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "gh release create v1 --notes 'unimatrix claude on is human-only'",
+   "expect": [
+    "remote publication / deployment"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "gh issue create -t 'swarm stop' -b 'drones approve flow'",
+   "expect": [
+    "remote publication / deployment"
+   ]
   }
  ]
 }
