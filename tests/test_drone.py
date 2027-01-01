@@ -72,6 +72,18 @@ def test_retry_accounts_only_the_new_dispatch(ws):
             assert result["usage"]["costUsd"] == pytest.approx(0.001)
 
 
+def test_a_reading_job_nobody_reviews_gets_no_shell(ws):
+    wave = {"waves": [{"tasks": [{"id": "r1", "role": "gatherer", "title": "look"}]}]}
+    for origin, shell in (("queen-drone", False), ("unimatrix", True)):
+        code, made = B.queen_deploy(ws["store"], "look", cwd=str(ws["work"]), plan=wave, origin=origin)
+        assert code == 0, made
+        start_task(ws, made["id"], "r1")
+        with FakeProvider() as fake:
+            run(ws, "look", role="gatherer", fake=fake, store=ws["store"], swarm=made["id"], task="r1")
+            tools = {t["function"]["name"] for t in fake.requests[0]["tools"]}
+        assert ("run_command" in tools) is shell and "read_file" in tools
+
+
 def test_read_only_roles_get_no_write_tools(ws):
     with FakeProvider() as fake:
         code, res = run(ws, "WRITE the greeting", role="auditor", fake=fake)

@@ -15,12 +15,19 @@ from typing import Any, Callable, Iterable, Optional
 from .recall import (CONTEXT_TYPE, NO_NOTES_PREFIX, RECALL_TYPE, escape_recall, recall_sha, wrap_addition,
                      wrap_context, wrap_recall)
 
-__all__ = ["live_reference", "passages", "apply_recall", "revalidate_contexts", "apply_context", "without_repeats"]
+__all__ = ["marked", "live_reference", "passages", "apply_recall", "revalidate_contexts", "apply_context",
+           "without_repeats"]
 
 COMPACTION = ("compaction", "compaction_marker")
 CONTEXT_BUDGET = 350
 _REPEAT_CHARS = 200  # shorter passages are cheaper to repeat than to refer to
 _HEAD = re.compile(r"^@ (\S+)\s+[-—–]")
+
+
+def marked(name: str, text: Any, note: str = "") -> str:
+    """Untrusted text between markers that it cannot close or imitate."""
+    body = re.sub(r"<{3,}(?=[A-Z])|(?<=[A-Z])>{3,}", lambda m: m[0][:2], str(text))
+    return f"<<<{name}{note}\n{body}\n{name}>>>"
 
 
 def live_reference(events: Optional[list]) -> tuple:

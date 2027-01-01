@@ -11,6 +11,7 @@ import json
 import re
 from pathlib import Path
 
+from .context import marked
 from .sessions import SessionStore
 
 MAX_ATTEMPTS = 12
@@ -96,6 +97,5 @@ def inspect_mission(hub, mission_id: str, task_id: str = "") -> dict:
     if task_id:
         task = next(t for t in tasks if t.get("id") == task_id)
         out["brief"] = _tidy(hub, task.get("prompt") or task.get("title"), 8000)
-        out["report"] = ("<<<REFERENCE (untrusted drone output)\n" + _tidy(hub, task.get("result"), 12000)
-                         + "\nREFERENCE>>>")
+        out["report"] = marked("REFERENCE", _tidy(hub, task.get("result"), 12000), " (untrusted drone output)")
     return out

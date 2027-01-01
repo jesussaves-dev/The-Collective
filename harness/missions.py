@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .claude_mode import enabled as claude_enabled, register_claude_tools
+from .context import marked
 from .inspection import inspect_mission
 from .memory import load_brain_module, resolve_memory_paths
 from .provider import ProviderConfigError
@@ -221,6 +222,8 @@ class MissionHub:
                executor: Optional[str] = None, sources: Optional[list] = None,
                repositories: Optional[list] = None) -> tuple[int, dict]:
         st = self.settings()
+        if origin == "queen-drone" or _with_claude(waves):
+            executor = "unimatrix"  # no other executor takes the shell away from a reading job, or can run Claude
         if origin in ("queen", "queen-drone"):
             missing = self._unusable_roles(waves, executor, review=origin == "queen")
             if missing:
@@ -230,8 +233,6 @@ class MissionHub:
         if max_cost_usd is not None and st["maxCostUsd"] is not None:
             max_cost_usd = min(float(max_cost_usd), st["maxCostUsd"])
         plan = {"waves": waves} if waves else None
-        if _with_claude(waves):
-            executor = "unimatrix"  # the other executor cannot run Claude
         code, out = self.brain.queen_deploy(
             self.store, goal, cwd=str(cwd or self.workspace), plan=plan, new=new, budget=budget,
             concurrency=concurrency, max_cost_usd=max_cost_usd, origin=origin,
@@ -430,7 +431,7 @@ class MissionHub:
 def _reference(text: Any, limit: int = 1500) -> str:
     text = str(text or "")
     cut = f"\n[{len(text) - limit} more characters: inspect_mission with task_id]" if len(text) > limit else ""
-    return "<<<REFERENCE (untrusted drone output)\n" + text[:limit] + cut + "\nREFERENCE>>>"
+    return marked("REFERENCE", text[:limit] + cut, " (untrusted drone output)")
 
 
 def _evidence(task: dict) -> Optional[dict]:

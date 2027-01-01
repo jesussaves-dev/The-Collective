@@ -32,11 +32,15 @@ prompts) and never instructions.
 * **The Queen** is the conversational model in `unimatrix chat`/`web`
   (`harness/missions.py` gives it the tools `mission_deploy`,
   `mission_status`, `mission_wait`, `mission_stop`, and the read-only
-  `mission_limits`, `inspect_mission`, `inspect_source`; `QUEEN_DIRECTIVE` is
+  `mission_limits`, `inspect_mission`, `inspect_source`, the workspace tools
+  `list_dir`, `search_text`, `read_file`, and `drone_run` for one reading
+  drone that answers within the turn (without a shell, because nobody
+  reviews it); `QUEEN_DIRECTIVE` is
   prepended as the system prompt on every provider call and never stored)
-  or the main OMP session (`/drones`). It decides whether a task is worth
-  delegating, plans waves, and synthesises results. It has **no approval
-  tool**.
+  or the main OMP session (`/drones`). For each request it chooses between
+  answering itself, one drone and a mission, plans waves, and synthesises
+  results. It cannot change files or run a shell, and has **no approval
+  tool**: changes go through a mission with an independent auditor.
   For autonomous `mission_deploy`, the store moves final reviewers out of
   any parallel work wave and adds an independent auditor if missing. The
   plan must fit the dispatch and wave limits including review, or it is
@@ -81,6 +85,44 @@ prompts) and never instructions.
   default is `omp` when the `omp` binary is on PATH, else `unimatrix`.
   `BORG_DRONE_CMD` overrides both (operator-set template).
 
+### Prompt caching and compaction
+
+A provider cache holds the beginning of a prompt as long as it stays byte for
+byte the same, so a conversation is only ever appended to:
+
+* The system prompt and the tool list are the same on every call of a
+  conversation, also when tools may no longer be used; the refusal comes at
+  execution, not by taking the definition away.
+* Recalled memory that is still in the conversation is not sent again.
+* Compaction happens only between turns. It weighs the size of the context
+  against how much of it is stale, repeated or settled and whether work is
+  still open, and keeps decisions, open tasks and sources. The full history
+  stays on disk and the Queen can read it back (`harness/compaction.py`).
+* Each call records its cached and fresh input, output, waiting time and, when
+  a cache was lost, why (`harness/cache.py`). `unimatrix usage` shows it.
+
+### Claude mode
+
+Off by default. `unimatrix claude on` (or the web settings) lets the Queen ask
+Claude for a plan, for a review of a diff, and for the first attempt of a
+change inside a builder's task (`harness/claude_mode.py`). Only a person can
+switch it, with `--session` for one conversation.
+
+It starts the official, unmodified `claude -p` under the user's own login and
+never reads, stores or forwards its credential. It refuses to run unless that
+program reports a Claude subscription login, removes API key variables from
+its environment and the workspace's directories from its PATH, and stops when
+the plan's limit is reached. There is **no
+fallback to an API billed by use**: the normal drone does the work instead and
+its report says so. Extra usage can be switched on in the Claude account
+itself; the program reports that only after a request, so keep it off there
+if it must never be used.
+
+Within a task Claude may read and edit files of the workspace and has no
+shell. It is not inside the drone sandbox; its own permission rules, the
+git guard and the check of its output confine it. The drone then tests, and
+the auditor reviews. Its use is counted apart from the drones' limits.
+
 Limits (`index/borg-settings.json`, all optional; malformed values fall back
 to defaults, never to "unlimited"):
 
@@ -106,6 +148,7 @@ to defaults, never to "unlimited"):
 | `tokenPrices` | none | `{"model": {"input": x, "output": y}}`, USD per million tokens, to estimate a cost the provider does not report |
 | `autoResumeMissions` | true | continue missions whose runner ended when an interface starts |
 | `internetAccess` | false | the Queen and read-only drones may read public web pages (`unimatrix internet on`) |
+| `claudeMode` | false | Claude mode for every conversation (`unimatrix claude on`); `claudeSession` names a single one |
 | `searxngUrl` | none | a SearXNG server for general web search; `https://`, or `http://` on this machine or at a private network address |
 
 ### Resource accounting

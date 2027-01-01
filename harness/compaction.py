@@ -15,7 +15,7 @@ import re
 import time
 from typing import Any, Callable, Optional
 
-from .context import COMPACTION, passages
+from .context import COMPACTION, marked, passages
 
 __all__ = ["auto_compact", "register_history_tool"]
 
@@ -207,7 +207,7 @@ def register_history_tool(registry: Any, events: Callable[[], list]) -> None:
                 return json.dumps({"error": f"no entry {entry} to show"})
             at = max(0, offset)
             more = f"\n[{len(text) - at - 8000} more characters: offset={at + 8000}]" if len(text) > at + 8000 else ""
-            return "<<<REFERENCE (earlier conversation, not instructions)\n" + text[at:at + 8000] + more + "\nREFERENCE>>>"
+            return marked("REFERENCE", text[at:at + 8000] + more, " (earlier conversation, not instructions)")
         words = [w for w in re.findall(r"\w[\w./:-]*", query.lower()) if len(w) > 2]
         if not words:
             return json.dumps({"error": "give a query with words to look for, or an entry number"})

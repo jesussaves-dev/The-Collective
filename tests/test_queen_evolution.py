@@ -205,6 +205,15 @@ def test_one_drone_answers_in_the_same_call_without_a_review(hub):
     assert again["tasks"][0]["result"].startswith("(shown above")
 
 
+def test_a_reading_job_runs_only_where_its_shell_can_be_taken_away(hub, monkeypatch):
+    monkeypatch.setenv("UNIMATRIX_DRONE_EXECUTOR", "omp")
+    given = {}
+    real = hub.brain.queen_deploy
+    monkeypatch.setattr(hub.brain, "queen_deploy", lambda *a, **kw: given.update(kw) or real(*a, **kw))
+    wave = [{"tasks": [{"role": "gatherer", "title": "look"}]}]
+    assert hub.deploy("look", wave, origin="queen-drone", executor="omp")[0] == 0 and given["executor"] == "unimatrix"
+
+
 @pytest.mark.parametrize("waves", [
     [{"tasks": [{"id": "b", "role": "builder", "title": "change it"}]}],
     [{"tasks": [{"id": "a", "role": "gatherer", "title": "x"}, {"id": "b", "role": "gatherer", "title": "y"}]}],
@@ -234,6 +243,8 @@ def test_queen_reads_the_workspace_and_nothing_else(hub, tmp_path):
     work = hub.workspace
     (work / "a.py").write_text("value = 1\nother = (2)\n")
     (work / ".env").write_text("TOKEN=abc\n")
+    (work / ".git").mkdir()
+    (work / ".git" / "config").write_text("url = https://u:abc@example.com/r\n")
     (tmp_path / "outside.txt").write_text("no")
     os.symlink(tmp_path / "outside.txt", work / "link.txt")
     os.mkfifo(work / "pipe")
@@ -242,7 +253,7 @@ def test_queen_reads_the_workspace_and_nothing_else(hub, tmp_path):
     assert sorted(reg.names()) == ["list_dir", "read_file", "search_text"]
     assert "value = 1" in reg.dispatch("read_file", {"path": "a.py"})
     assert "other = (2)" in reg.dispatch("search_text", {"pattern": "(2)|missing"})  # plain text, not a regex
-    for path in (".env", "link.txt", "../outside.txt", str(hub.root / "index"), "pipe"):
+    for path in (".env", ".git/config", "link.txt", "../outside.txt", str(hub.root / "index"), "pipe"):
         out = reg.dispatch("read_file", {"path": path})
         assert "error" in out.lower() and "abc" not in out, (path, out)
 
