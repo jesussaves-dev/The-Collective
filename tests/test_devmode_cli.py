@@ -450,8 +450,10 @@ def test_the_grant_preview_names_no_reviewer_who_already_worked_on_the_task(caps
     run_id = create_run(capsys, tmp_path, gated, single_contract(repo, base))
     attempt = start(capsys, gated, run_id, "t1")["attempt"]
     assert attempt["model"] == "fake/eco"
-    rc, _out, err = run_json(capsys, gated, "submit", run_id, attempt["id"], "--failed", "quota")
+    rc, _out, err = run_json(capsys, gated, "submit", run_id, attempt["id"], "--failed", "quality")
     assert rc == 0, err
+    gated.write_registry([{**model("fake/eco", "fam-e"), "capabilities": ["review"]},
+                          model("fake/prem", "fam-c", tier="premium")])  # it may still review elsewhere
     rc, _out, err = run_json(capsys, gated, "decide", run_id, "premium", "--families", "fam-c",
                              "--max-tokens", "200000")
     assert rc == 0, err
