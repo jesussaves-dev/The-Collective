@@ -425,7 +425,8 @@ def test_stop_by_agent_accepted_resume_by_agent_refused(env, tmp_path):
         sw.pop("stopRequested", None)
         B._save_swarm(store, sw)
     assert B.queen_hold(store, str(ws))[0]
-    assert B.queen_dispatch(store, sid, "task")[0] == 3
+    rc, out = B.queen_dispatch(store, sid, "task")
+    assert rc == 3 and "stopped by the operator" in out["reason"], out
     assert B.queen_run(store, sid)[1].get("dispatchedThisRun") == 0
     brain = _wrapper(tmp_path, env.config)
     r = _run([str(brain), "swarm", "resume", sid], store, inp="\n")
@@ -449,7 +450,8 @@ def test_operator_stop_is_recorded_and_held_against_store_edits(env, tmp_path):
         sw.update(active=True, halted=False)
         sw.pop("stopRequested", None)
         B._save_swarm(store, sw)
-    assert B.queen_dispatch(store, sid, "task")[0] == 3
+    rc, out = B.queen_dispatch(store, sid, "task")
+    assert rc == 3 and "stopped by the operator" in out["reason"], out
     assert "stopped by the operator" in B.queen_hold(store, str(ws))[0]
     # A queen's own stop (to correct her plan) is not a human stop: not recorded.
     _s2, ws2, sid2 = _mission(tmp_path / "q", origin="queen")
@@ -640,3 +642,45 @@ def test_audit_tampering_is_detected(env):
     log.write_text("\n".join(original[:-1]) + "\n")
     env.start()
     assert env.call({"op": "status"})["auditBroken"]
+
+
+@ROOT_ONLY
+def test_a_recorded_stop_holds_the_run_loop_and_running_drones(env, tmp_path, monkeypatch):
+    """A store edit that clears the operator's stop starts nothing: the run
+    loop dispatches no drone and a drone already at work is refused its next
+    provider call. Without the stop the same mission runs (control)."""
+    fake = tmp_path / "fake_drone.py"
+    fake.write_text("import sys\n")
+    monkeypatch.setenv("BORG_DRONE_CMD", f"{sys.executable} {fake} {{prompt}}")
+    store, ws = tmp_path / "swarms", tmp_path / "ws"
+    ws.mkdir()
+    plan = {"waves": [{"tasks": [{"id": "t1", "role": "gatherer", "title": "look"}, {"id": "t2", "role": "gatherer",
+                                                                                   "title": "look again"}]}]}
+    rc, out = B.queen_deploy(store, "g", cwd=str(ws), new=True, plan=plan)
+    sid = out["id"]
+    assert B.queen_stop(store, sid)[1]["authority"] == "stop recorded"
+    with B._SwarmLock(store):
+        sw = B._load_swarm(store, sid)
+        sw.update(active=True, halted=False)
+        sw.pop("stopRequested", None)
+        B._save_swarm(store, sw)
+    assert B.queen_run(store, sid, timeout=20)[1]["dispatchedThisRun"] == 0
+    with B._SwarmLock(store):
+        sw = B._load_swarm(store, sid)
+        _w, t = B._find_task(sw, "t2")
+        t.update(status="running", attempts=1, ownerPid=os.getpid())
+        B._save_swarm(store, sw)
+    got = B.queen_meter_reserve(store, sid, "t2", 1, 100, 100)
+    assert got["ok"] is False and "stopped by the operator" in got["reason"], got
+    # Control: the human resumes with the code; the loop dispatches again.
+    rc, d = B.authority_human_act({"kind": "resume", "mission": sid, "workspace": str(ws)}, code=env.code(1))
+    assert rc == 0, d
+    assert B.authority_held(str(ws)) is None
+    with B._SwarmLock(store):
+        sw = B._load_swarm(store, sid)
+        _w, t = B._find_task(sw, "t2")
+        t.update(status="pending")
+        for k in ("ownerPid", "attempts"):
+            t.pop(k, None)
+        B._save_swarm(store, sw)
+    assert B.queen_run(store, sid, timeout=20)[1]["dispatchedThisRun"] >= 1
