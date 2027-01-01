@@ -61,8 +61,8 @@ import {
 import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { homedir } from "node:os";
-import { dirname, join, resolve as resolvePath } from "node:path";
+import { homedir, userInfo } from "node:os";
+import { dirname, join, normalize, resolve as resolvePath } from "node:path";
 import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
@@ -224,10 +224,13 @@ function hiddenChars(chars: readonly string[]): boolean[] {
 }
 
 /** Text as it may be shown to the operator (brain.py terminal_safe): control, format (bidi), private and unassigned characters, line separators, blanks other than a plain space, fillers, default-ignorable code points, overlay marks and combining marks with nothing to sit on as escapes; when any is escaped, backslashes are doubled. */
-export function terminalSafe(text: string): { text: string; escaped: boolean } {
+export function terminalSafe(text: string, always = false): { text: string; escaped: boolean } {
   const chars = [...text];
   const hidden = hiddenChars(chars);
-  if (!hidden.some(Boolean)) return { text, escaped: false };
+  // always: backslashes, line breaks and tabs escaped even when nothing is
+  // hidden (a command shown for a decision: a backslash-n and a line break
+  // must never look the same). Mirrors brain.py terminal_safe.
+  if (!hidden.some(Boolean) && !(always && chars.some(c => c in SHOWN_ESCAPES))) return { text, escaped: false };
   let out = "";
   chars.forEach((c, k) => {
     if (c in SHOWN_ESCAPES) out += SHOWN_ESCAPES[c];
@@ -260,11 +263,23 @@ export function approvalScope(t: { blockedCommand?: unknown; blockedCommandDiges
     return "the blocked command is withheld: the Collective secret scanner flagged it, so it is not shown; " +
       (digest ? "the approval covers only that command (by its digest)" : "no digest was recorded, so no command will match this approval");
   }
-  const safe = terminalSafe(shown);
+  const safe = terminalSafe(shown, true);
   const cut = shown.length >= BLOCKED_COMMAND_MAX;
   const head = cut ? `covers one command; only its first ${BLOCKED_COMMAND_MAX} characters were recorded${digest ? " (the whole command is bound by its digest)" : ""}`
-    : "covers exactly this command (the re-run drone is told to run it verbatim)";
-  return `${head}${safe.escaped ? " (control characters shown escaped, backslashes doubled)" : ""}: ${safe.text}${cut ? " [...cut]" : ""}`;
+    : "covers exactly this command, character for character (the re-run drone is told to run it verbatim)";
+  // eslint-disable-next-line no-control-regex
+  const ascii = /^[\x00-\x7f]*$/.test(safe.text) ? "" : ` [CONTAINS NON-ASCII CHARACTERS, which may look like others; with them escaped: ${asciiEscaped(safe.text)}]`;
+  return `${head}${safe.escaped ? " (shown escaped: \\n is a line break, \\t a tab, \\\\ a backslash)" : ""}: ${safe.text}${cut ? " [...cut]" : ""}${ascii}`;
+}
+
+/** Non-ASCII characters as \\x.., \\u.... or \\U........ (Python's backslashreplace). */
+function asciiEscaped(text: string): string {
+  let out = "";
+  for (const c of text) {
+    const n = c.codePointAt(0) ?? 0;
+    out += n < 0x80 ? c : n < 0x100 ? `\\x${n.toString(16).padStart(2, "0")}` : n < 0x10000 ? `\\u${n.toString(16).padStart(4, "0")}` : `\\U${n.toString(16).padStart(8, "0")}`;
+  }
+  return out;
 }
 
 const REVIEW_ROLES = new Set(["auditor", "sentinel"]); // brain.py _QUEEN_REVIEW_ROLES
@@ -998,8 +1013,27 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
 
   /** Stops the operator gave here that the daemon has not recorded yet (it
    * was busy or unreachable): sent again at every hold check; while one is
-   * unconfirmed its mission and workspace are held (fail closed). */
+   * unconfirmed its mission and its workspace (and what lies inside or
+   * around it, not at / or a home directory, as brain.py) are held (fail
+   * closed). This map lives only as long as this process: `brain authority
+   * stop` also keeps each unconfirmed stop in the store (authorityStopPending)
+   * and in the stop queue (docs/security/AUTHORITY.md), which outlive it. */
   const unconfirmedStops = new Map<string, { workspace: string }>();
+  /** Same directory, or one inside the other, except at / and home
+   * directories (brain.py _authority_nested). */
+  function nestedWorkspace(a: string, b: string): boolean {
+    if (!a || !b) return false;
+    const na = normalize(a).replace(/\/+$/, "") || "/", nb = normalize(b).replace(/\/+$/, "") || "/";
+    if (na === nb) return true;
+    let home = "/";
+    try {
+      home = normalize(userInfo().homedir).replace(/\/+$/, "") || "/";   // the password database, not HOME
+    } catch {
+      // no entry: only / is excluded
+    }
+    if ([na, nb].some(p => p === "/" || p === home || home.startsWith(`${p}/`))) return false;
+    return na.startsWith(`${nb}/`) || nb.startsWith(`${na}/`);
+  }
   function recordStop(id: string, workspace: string, reason: string, patience?: number): boolean {
     const ok = authorityRun(["stop", "--mission", id, "--workspace", workspace, "--reason", reason,
       ...(patience === undefined ? [] : ["--patience", String(patience)])]).ok === true;
@@ -1028,7 +1062,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     if (!authorityEnforced()) return null;
     for (const [id, p] of [...unconfirmedStops]) {
       if (recordStop(id, p.workspace, "stopped by operator (/drones stop, sent again)", 0)) continue;
-      if (id === mission || p.workspace === workspace) {
+      if (id === mission || nestedWorkspace(p.workspace, workspace)) {
         return `the operator's stop of mission ${id} is not yet recorded by the authorization service (busy or unreachable); it is sent again at every check, and nothing starts until it is recorded`;
       }
     }
@@ -1037,31 +1071,51 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     return r.held ? String(r.reason ?? "held by the operator's stop") : null;
   }
 
-  /** Spend the daemon's approval for this task and exact command. */
+  /** Spend the daemon's approval for this task and exact command (its very words). */
   function authorityConsume(sw: SwarmState, taskId: string, reasons: readonly string[], command: string | undefined): boolean {
     const args = ["consume", "--kind", "approve", "--mission", sw.id, "--task", taskId, "--workspace", sw.cwd];
-    if (command !== undefined) args.push("--digest", approvedCommandDigest(command));
+    if (command !== undefined) args.push("--digest", approvedCommandDigest(command), `--command=${command}`);
     for (const r of reasons) args.push("--label", r);
     return authorityRun(args).ok === true;
   }
 
-  /** Is this task approved at the daemon (spent or not)? */
+  /** Does an unspent approval at the daemon bind this task as the store
+   * records it (workspace, labels, blocked command)? Spent ones do not count. */
   function authorityTaskApproved(sw: SwarmState, taskId: string): boolean {
-    const st = authorityRun(["status"]);
-    const list = Array.isArray(st.approvedTasks) ? st.approvedTasks as unknown[] : [];
-    return st.ok && list.some(x => Array.isArray(x) && x[0] === sw.id && x[1] === taskId);
+    const t = sw.waves.flatMap(w => w.tasks).find(x => x.id === taskId);
+    const args = ["grant-query", "--kind", "approve", "--mission", sw.id, "--task", taskId, "--workspace", sw.cwd];
+    if (typeof t?.blockedCommandDigest === "string" && t.blockedCommandDigest) args.push("--digest", t.blockedCommandDigest);
+    if (typeof t?.blockedCommand === "string" && t.blockedCommand) args.push(`--command=${t.blockedCommand}`);
+    for (const r of t?.approvalReasons ?? []) args.push("--label", r);
+    const r = authorityRun(args);
+    return r.ok === true && r.match === true;
   }
 
-  /** A human act: file (or find) the request, then decide it with `code`. */
-  function authorityDecide(fields: string[], code: string | undefined): { ok: boolean; text: string; request?: string } {
+  /** The request id each two-step human act showed the operator (key: what it
+   * decides): the code given in the second step decides only that request. */
+  const shownRequests = new Map<string, string>();
+  /** A human act in two steps: the first files (or finds) the request and
+   * shows the daemon's words; the second, with the code, files it again and
+   * decides it only if it is still the request shown (`shownId`, or the one
+   * this process showed for `key`). If what it would decide changed in
+   * between, nothing is decided and the new request is shown. After a
+   * decision, the daemon's own words of what was decided are shown. */
+  function authorityDecide(fields: string[], code: string | undefined, key: string, shownId?: string): { ok: boolean; text: string; request?: string } {
     const rq = authorityRun(["request", ...fields]);
     const req = rec(rq.request);
     if (!rq.ok || typeof req.id !== "string") return { ok: false, text: `Nothing was approved: ${rq.reason ?? "the request was refused"}` };
     const what = `authorization request ${req.id}: ${terminalSafe(String(req.description ?? "")).text}`;
+    const seen = shownId ?? shownRequests.get(key);
+    shownRequests.set(key, req.id);
+    if (shownRequests.size > 200) shownRequests.delete(shownRequests.keys().next().value as string);
     if (!code) return { ok: false, text: `Nothing was approved yet. The ${what}`, request: req.id };
+    if (seen === undefined) return { ok: false, text: `Nothing was approved: a code decides only a request you were shown first. The ${what}`, request: req.id };
+    if (seen !== req.id) return { ok: false, text: `Nothing was approved: what the code would decide changed after it was shown (request ${terminalSafe(seen).text} was shown; now it is ${req.id}). Read it and give a new code. The ${what}`, request: req.id };
     const d = authorityRun(["decide", req.id, "--code", "-"], `${code}\n`);
     if (!d.ok || d.decision !== "approved") return { ok: false, text: `Nothing was approved: ${d.reason ?? `request ${req.id} was ${String(d.decision)}`}. The ${what}`, request: req.id };
-    return { ok: true, text: `The daemon approved ${what}`, request: req.id };
+    shownRequests.delete(key);
+    const decided = rec(d.request);
+    return { ok: true, text: `The daemon approved authorization request ${req.id}: ${terminalSafe(String(decided.description ?? "")).text}`, request: req.id };
   }
 
   /** The daemon's ceiling on a limit (enforced), or undefined. */
@@ -1083,12 +1137,17 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     if (c === undefined || c === null) return value;
     return value === undefined ? c : Math.min(value, c);
   }
-  function authorityCode(tokens: string[]): { code?: string; rest: string[] } {
-    const i = tokens.findIndex(t => /^\d{6}$/.test(t));
-    const j = tokens.indexOf("--code");
-    if (j >= 0 && j + 1 < tokens.length) return { code: tokens[j + 1], rest: tokens.filter((_, k) => k !== j && k !== j + 1) };
-    if (i >= 0) return { code: tokens[i], rest: tokens.filter((_, k) => k !== i) };
-    return { rest: tokens };
+  /** `--code NNNNNN` and `--request ID` from a command's words, only while
+   * authorization is enforced; never a bare number (a goal may hold one). */
+  function authorityCode(tokens: string[]): { code?: string; request?: string; rest: string[] } {
+    if (!authorityEnforced()) return { rest: tokens };
+    const out: { code?: string; request?: string; rest: string[] } = { rest: [] };
+    for (let k = 0; k < tokens.length; k++) {
+      if (tokens[k] === "--code" && k + 1 < tokens.length && /^\d{6}$/.test(tokens[k + 1])) out.code = tokens[++k];
+      else if (tokens[k] === "--request" && k + 1 < tokens.length && /^[0-9a-f]{8}$/.test(tokens[k + 1])) out.request = tokens[++k];
+      else out.rest.push(tokens[k]);
+    }
+    return out;
   }
 
   function persistSwarmToDisk(swarm: SwarmState): void {
@@ -3277,7 +3336,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
             goalParts.push(tok);
           }
         }
-        const { code: deployCode, rest: goalWords } = authorityCode(goalParts);
+        const { code: deployCode, request: deployRequest, rest: goalWords } = authorityCode(goalParts);
         const goal = goalWords.join(" ").trim();
         if (!goal) {
           notify(ctx, `Usage: /drones ${sub} [--policy go-first|strict-go|hybrid] [--concurrency 1-16] [--budget N] [--failures N] [--reserve N] [--autonomy on|off] [--new | --supersede] <goal>`, "warning");
@@ -3325,13 +3384,15 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
           const over = readDiskSwarms().filter(o => o.cwd === ws && (o.active || o.halted) && (o.stopRequested || o.halted));
           if (authorityHeld(ws) || (forceNew && over.length)) {
             const d = authorityDecide(["--kind", "deploy-over-stop", "--workspace", ws, "--summary",
-              `deploy ${JSON.stringify(goal.slice(0, 200))} over ${over.map(o => o.id).join(", ") || "a stop"}`], deployCode);
+              `deploy ${JSON.stringify(goal.slice(0, 200))} over ${over.map(o => o.id).join(", ") || "a stop"}`], deployCode,
+              `deploy:${ws}`, deployRequest);
             const spent = d.ok && authorityRun(["consume", "--kind", "deploy-over-stop", "--workspace", ws]).ok === true;
             if (!spent) {
               notify(ctx, `${d.ok ? "Nothing was deployed: the approval could not be spent" : d.text}` +
-                `${d.request ? `\nDeploy with: /drones deploy ${forceNew ? (supersede ? "--supersede " : "--new ") : ""}--code <one-time code> <goal>` : ""}`, "warning");
+                `${d.request ? `\nDeploy with: /drones deploy ${forceNew ? (supersede ? "--supersede " : "--new ") : ""}--request ${d.request} --code <one-time code> <goal>` : ""}`, "warning");
               return;
             }
+            notify(ctx, d.text, "info");
           }
         }
         const waves = defaultWaves(goal, maxConcurrency);
@@ -3442,12 +3503,14 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
           const words = typeof target.blockedCommand === "string" ? target.blockedCommand : "";
           const whole = words !== "" && words.length < BLOCKED_COMMAND_MAX && !words.startsWith("[blocked command withheld");
           const fields = ["--kind", "approve", "--mission", sw.id, "--task", target.id, "--workspace", sw.cwd,
-            ...(whole ? ["--command", words] : ["--summary", terminalSafe(`task: ${target.title}`).text.slice(0, 500)])];
+            ...(whole ? [`--command=${words}`] : ["--summary", terminalSafe(`task: ${target.title}`).text.slice(0, 500)])];
           if (target.blockedCommandDigest) fields.push("--digest", target.blockedCommandDigest);
           for (const r of target.approvalReasons ?? []) fields.push("--label", r);
-          const d = authorityDecide(fields, authorityCode(rest.slice(1)).code);
+          const given = authorityCode(rest.slice(1));
+          const code = given.code ?? given.rest.find(x => /^\d{6}$/.test(x));
+          const d = authorityDecide(fields, code, `approve:${sw.id}/${target.id}`, given.request);
           if (!d.ok) {
-            notify(ctx, `${d.text}${d.request ? `\nApprove with: /drones approve ${taskId} <one-time code>` : ""}`, "warning");
+            notify(ctx, `${d.text}${d.request ? `\nApprove this request with: /drones approve ${taskId} <one-time code>` : ""}`, "warning");
             return;
           }
           authorityNote = ` ${d.text}.`;
@@ -3597,8 +3660,9 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
 
       if (sub === "recover") {
         let sw: SwarmState | null;
-        const { code: recoverCode, rest: recoverArgs } = authorityCode(rest);
-        const recoverId = recoverArgs[0];
+        const recoverGiven = authorityCode(rest);
+        const recoverCode = recoverGiven.code ?? recoverGiven.rest.slice(1).find(x => /^\d{6}$/.test(x));
+        const recoverId = recoverGiven.rest[0];
         if (recoverId) {
           sw = loadDiskSwarmById(recoverId);
           if (!sw) {
@@ -3626,14 +3690,17 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
         }
         if (authorityEnforced() && (sw.stopRequested || sw.halted || authorityHeld(sw.cwd, sw.id))) {
           // Lifting a stop or halt is a human act: the daemon decides, with the one-time code.
-          const d = authorityDecide(["--kind", "resume", "--mission", sw.id, "--workspace", sw.cwd, "--summary", "resume (/drones recover)"], recoverCode);
+          const d = authorityDecide(["--kind", "resume", "--mission", sw.id, "--workspace", sw.cwd, "--summary",
+            "resume (/drones recover), which also resets the failure count (circuit breaker) so failed tasks can run again"],
+          recoverCode, `resume:${sw.id}`, recoverGiven.request);
           const spent = d.ok && authorityRun(["consume", "--kind", "resume", "--mission", sw.id]).ok === true;
           const still = spent ? authorityHeld(sw.cwd, sw.id) : null;
           if (!d.ok || !spent || still) {
             notify(ctx, `${d.ok ? (still ?? "Nothing was resumed: the approved resume could not be spent") : d.text}` +
-              `${d.request ? `\nResume with: /drones recover ${sw.id} <one-time code>` : ""}`, "warning");
+              `${d.request ? `\nResume this request with: /drones recover ${sw.id} <one-time code>` : ""}`, "warning");
             return;
           }
+          notify(ctx, d.text, "info");
         }
         reconcileInFlight(ctx);
         const liveTaskIds = new Set(
