@@ -237,3 +237,61 @@ test('B-8: a session left with an active mission stops guarding this process onc
     t.cleanup();
   }
 });
+
+test('B-7: /drones stop with a drone at work, then /new: the drone stays refused until it reports', async () => {
+  const t = setupEnv();
+  try {
+    const a = t.ctxFor('sess-A');
+    await t.emit('session_start', {}, a);
+    await t.commands.drones.handler('deploy "stop then new"', a);
+    assert.equal((await t.spawn(a, 'tc-1', 'task'))?.block, undefined);
+    await t.emit('tool_execution_end', { toolCallId: 'tc-1', toolName: 'task', isError: false, result: { details: { async: { state: 'running', jobId: 'job-1' } } } }, a);
+    await t.commands.drones.handler('stop', a);
+    const drone = t.sub({ parentToolCallId: 'tc-1', itemIndex: 0 });
+    assert.equal((await t.emit('tool_call', rmSsh('s0'), drone))?.block, true);
+    await t.emit('session_before_switch', { reason: 'new' }, a);
+    const b = t.ctxFor('sess-B', []);
+    await t.emit('session_switch', { reason: 'new' }, b);
+    await sleep(1100); // past the halt cache
+    const after = await t.emit('tool_call', rmSsh('s1'), drone);
+    assert.equal(after?.block, true);
+    assert.match(after.reason, /operator stopped this mission/);
+    // Routing was released and the task freed, as before.
+    assert.equal(t.disk().routingReleased, true);
+    assert.equal(t.running().length, 0);
+    // The report, delivered in the new session, ends the guard.
+    await t.emit('tool_execution_end', { toolCallId: 'w1', toolName: 'wait', isError: false, result: { details: { jobs: [{ jobId: 'job-1', status: 'completed' }] } } }, b);
+    await sleep(1100);
+    assert.equal(await t.emit('tool_call', { toolCallId: 's2', toolName: 'read', input: { path: 'a.txt' } }, t.sub({ agent: { kind: 'subagent', name: 'other' } })), undefined);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test('B-7: a drone of an ended session that never reports stops holding the guard after the drone timeout', async () => {
+  const t = setupEnv();
+  try {
+    const a = t.ctxFor('sess-A');
+    await t.emit('session_start', {}, a);
+    await t.commands.drones.handler('deploy "drains"', a);
+    assert.equal((await t.spawn(a, 'tc-1', 'task'))?.block, undefined);
+    await t.commands.drones.handler('stop', a);
+    await t.emit('session_before_switch', { reason: 'new' }, a);
+    const b = t.ctxFor('sess-B', []);
+    await t.emit('session_switch', { reason: 'new' }, b);
+    const push = id => ({ toolCallId: id, toolName: 'bash', input: { command: 'git push' } });
+    const other = () => t.sub({ agent: { kind: 'subagent', name: 'other' } });
+    assert.equal((await t.emit('tool_call', push('p0'), other()))?.block, true);
+    mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    try {
+      mock.timers.tick(1799 * 1000);
+      assert.equal((await t.emit('tool_call', push('p1'), other()))?.block, true, 'still within the default 1800 s');
+      mock.timers.tick(2 * 1000);
+      assert.equal(await t.emit('tool_call', push('p2'), other()), undefined, 'no report came in time: the guard ends');
+    } finally {
+      mock.timers.reset();
+    }
+  } finally {
+    t.cleanup();
+  }
+});

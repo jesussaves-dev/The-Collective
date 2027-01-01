@@ -639,7 +639,7 @@ test('a mission that ends while a drone of it is at work keeps it guarded and ca
   }
 });
 
-test('moving in the session tree keeps the guard on drones at work; /new, which cancels them, does not leave it on', async () => {
+test('moving in the session tree keeps the guard on drones at work; after /new it drains until the drone reports', async () => {
   const t = setupHarness();
   try {
     const ctx = t.makeCtx();
@@ -647,6 +647,7 @@ test('moving in the session tree keeps the guard on drones at work; /new, which 
     const push = { toolCallId: 'tr-push', toolName: 'bash', input: { command: 'git push' } };
     await t.commands.drones.handler('deploy --concurrency 1 --budget 5 tree move', ctx);
     assert.equal((await t.spawn(ctx, 'tr-1'))?.block, undefined);
+    await t.emit('tool_execution_end', { toolCallId: 'tr-1', toolName: 'task', isError: false, result: { details: { async: { state: 'running', jobId: 'job-tr' } } } }, ctx);
     const elsewhere = { ...ctx, sessionManager: { ...ctx.sessionManager, getBranch: () => [], getSessionId: () => ctx.sessionManager.getSessionId() } };
     await t.emit('session_before_tree', {}, ctx);
     await t.emit('session_tree', {}, elsewhere); // to an entry before the deploy
@@ -659,11 +660,17 @@ test('moving in the session tree keeps the guard on drones at work; /new, which 
     const fresh = { ...elsewhere, sessionManager: { ...elsewhere.sessionManager, getSessionId: () => 'after-new' } };
     await t.emit('session_before_switch', { reason: 'new' }, elsewhere);
     await t.emit('session_switch', { reason: 'new' }, fresh);
-    assert.equal(await t.emit('tool_call', push, { ...fresh, agent: { kind: 'sub', id: 'c' } }), undefined);
+    // /new is expected to cancel the job, but nothing here proves it did: a
+    // subagent may be that drone, so the stopped mission still holds it (B-7).
+    assert.match((await t.emit('tool_call', push, { ...fresh, agent: { kind: 'sub', id: 'c' } }))?.reason ?? '', /the operator stopped this mission/);
     const left = t.disk();
     assert.equal(left.stopRequested, true);
     assert.equal(left.routingReleased, true);
     assert.ok(left.waves.flatMap((w) => w.tasks).every((k) => k.status === 'pending'));
+    // Its report, seen in the new session, ends the draining guard.
+    await t.emit('tool_execution_end', { toolCallId: 'w-1', toolName: 'wait', isError: false, result: { details: { jobs: [{ jobId: 'job-tr', status: 'cancelled' }] } } }, fresh);
+    assert.equal(await t.emit('tool_call', push, { ...fresh, agent: { kind: 'sub', id: 'd' } }), undefined);
+    assert.ok(t.disk().waves.flatMap((w) => w.tasks).every((k) => k.status === 'pending'));
   } finally {
     t.cleanup();
   }
