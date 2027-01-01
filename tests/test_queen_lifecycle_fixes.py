@@ -331,3 +331,26 @@ def test_a_negative_figure_does_not_close_a_reserve(hub):
     hub.brain.queen_meter_commit(hub.store, sid, "g1", grant["id"], -5, float("nan"))
     assert not [r for r in _ledger(hub) if r.get("kind") == "call"]
     assert grant["id"] in hub.brain._ledger_scan(hub.store)["open"]
+
+
+# -- A-7: the Queen's mission tools see her own workspace only ------------------
+
+def test_the_queen_neither_reads_nor_stops_another_projects_mission(hub, tmp_path):
+    other = tmp_path / "projectB"
+    other.mkdir()
+    code, out = hub.brain.queen_deploy(hub.store, "project B secret roadmap", cwd=str(other), new=True,
+                                       plan={"waves": LOOK})
+    sid = out["id"]
+    reg = ToolRegistry()
+    register_mission_tools(reg, hub)
+    for name, args in (("mission_status", {"mission_id": sid}), ("mission_wait", {"mission_id": sid, "seconds": 1}),
+                       ("inspect_mission", {"mission_id": sid}), ("mission_stop", {"mission_id": sid})):
+        said = reg.dispatch(name, args)
+        assert "roadmap" not in said and "no such mission" in said, name
+    assert "roadmap" not in reg.dispatch("mission_status", {})
+    sw = _load(hub, sid)
+    assert sw["active"] is True and not sw.get("stopRequested")
+    # Her own missions, under any spelling of her workspace, stay hers.
+    code, mine = hub.brain.queen_deploy(hub.store, "here", cwd=f"{hub.workspace}/", new=True, plan={"waves": LOOK})
+    assert mine["id"] in reg.dispatch("mission_status", {})
+    assert "here" in reg.dispatch("mission_status", {"mission_id": mine["id"]})
