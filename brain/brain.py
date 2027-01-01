@@ -9185,22 +9185,52 @@ EVIDENCE_RULE = ("Prove what you report. Below each statement that rests on a fi
 
 _UNPRINTABLE = ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp")
 _SHOWN_ESCAPES = {"\n": "\\n", "\r": "\\r", "\t": "\\t", "\\": "\\\\"}
+# Shown as nothing or as a blank: NBSP and the other spaces (Zs, except a
+# plain space), Hangul and Braille fillers, and the default-ignorable code
+# points (variation selectors, CGJ, tag characters...). Mirrors drones.ts.
+_INVISIBLE = _lazy_re("[\u00a0\u034f\u061c\u115f\u1160\u1680\u17b4\u17b5\u180b-\u180f\u2000-\u200f\u202a-\u202f"
+                      "\u205f-\u206f\u2800\u3000\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff0-\ufff8\U0001bca0-\U0001bca3"
+                      "\U0001d173-\U0001d17a\U000e0000-\U000e0fff]")
+# Combining marks that overlay the character before them (canonical class 1):
+# `a\u0338` can pass for another letter, so they are always escaped.
+_OVERLAY = _lazy_re("[\u0334-\u0338\u1cd4\u1ce2-\u1ce8\u20d2\u20d3\u20d8-\u20da\u20e5\u20e6\u20ea\u20eb\U00010a39"
+                    "\U00016af0-\U00016af4\U0001bc9e\U0001d167-\U0001d169]")
+
+
+def _hidden_chars(text):
+    """For each character of text, whether terminal_safe escapes it."""
+    import unicodedata
+    out = []
+    base = False  # the previous character shows, so a combining mark has one to sit on
+    for c in text:
+        cat = unicodedata.category(c)
+        if cat in ("Mn", "Me"):
+            hide = not base or bool(_OVERLAY.match(c)) or bool(_INVISIBLE.match(c))
+        else:
+            hide = cat in _UNPRINTABLE or (cat == "Zs" and c != " ") or bool(_INVISIBLE.match(c))
+            base = not hide and c != " "
+        if hide:
+            base = False
+        out.append(hide)
+    return out
 
 
 def terminal_safe(text):
     """(text as it may be shown in a terminal, whether anything was escaped).
-    Control, format (bidi), private and unassigned characters and line
-    separators are shown as escapes, so that a command can neither redraw the
-    screen nor hide part of itself; when any is escaped, backslashes are
-    doubled so that an escape cannot pass for the character it stands for."""
-    import unicodedata
-    if not any(unicodedata.category(c) in _UNPRINTABLE for c in text):
+    Control, format (bidi), private and unassigned characters, line
+    separators, blanks other than a plain space, fillers, default-ignorable
+    code points, overlay marks and combining marks with nothing to sit on are
+    shown as escapes, so that a command can neither redraw the screen nor hide
+    or disguise part of itself; when any is escaped, backslashes are doubled so
+    that an escape cannot pass for the character it stands for."""
+    hidden = _hidden_chars(text)
+    if not any(hidden):
         return text, False
     out = []
-    for c in text:
+    for c, h in zip(text, hidden):
         if c in _SHOWN_ESCAPES:
             out.append(_SHOWN_ESCAPES[c])
-        elif unicodedata.category(c) in _UNPRINTABLE:
+        elif h:
             n = ord(c)
             out.append(f"\\x{n:02x}" if n < 0x100 else f"\\u{n:04x}" if n < 0x10000 else f"\\U{n:08x}")
         else:
@@ -10889,7 +10919,8 @@ def _queen_command(a, store):
             print(json.dumps({"ok": False, "reason": "no such swarm/task"}))
             return 2
         if repo:
-            print(f"Let the drones of this mission read {repo['path']} (read only, without hidden files, credential files "
+            print(f"Let the drones of this mission read {terminal_safe(str(repo['path']))[0]} (read only, without hidden "
+                  "files, credential files "
                   "and the Collective's own data)", file=sys.stderr)
         else:
             print(f"Approve task {a.task_id} ({task.get('role')}): {terminal_safe(str(task.get('title')))[0]}",

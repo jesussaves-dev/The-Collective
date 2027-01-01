@@ -33,3 +33,50 @@ def test_round4_gated_cases_need_a_human(cat, cmd):
 @pytest.mark.parametrize("cat,cmd", _OPEN)
 def test_round4_near_misses_stay_ungated(cat, cmd):
     assert not _flagged(cat, cmd), (cat, cmd, B.sentinel_authorize_command(cmd))
+
+
+# -- finding 5: what an approval shows cannot hide or disguise part of itself --
+
+HIDDEN = ["\u115f", "\u1160", "\u3164", "\uffa0", "\u2800", "\u034f", "\u00a0", "\u2007", "\u202f", "\u3000", "\u1680",
+          "\ufe0f", "\U000e0041", "\U000e0100", "\u180e", "\u200b", "\u2066"]
+
+
+@pytest.mark.parametrize("ch", HIDDEN)
+def test_round4_terminal_safe_escapes_blanks_fillers_and_ignorables(ch):
+    text, escaped = B.terminal_safe(f"rm -rf build{ch}/x")
+    assert escaped and ch not in text, (hex(ord(ch)), text)
+    assert f"\\u{ord(ch):04x}" in text or f"\\U{ord(ch):08x}" in text or f"\\x{ord(ch):02x}" in text
+
+
+def test_round4_terminal_safe_combining_marks_need_a_base_and_overlays_always_show():
+    # A mark with nothing to sit on (start, after a blank) and an overlay mark
+    # (a\u0338 can pass for another letter) are escaped.
+    for s in ["\u0338rm", "rm \u0301x", "a\u0338", "x \u20d2"]:
+        text, escaped = B.terminal_safe(s)
+        assert escaped, repr(s)
+    # Ordinary accents are text: precomposed, decomposed on a letter, stacked.
+    for s in ["caf\u00e9", "cafe\u0301", "e\u0323\u0302", "na\u00efve", "plain ascii $HOME", "back\\slash"]:
+        assert B.terminal_safe(s) == (s, False), repr(s)
+
+
+def test_round4_repository_approval_shows_its_path_escaped(tmp_path, monkeypatch, capsys):
+    store = tmp_path / "swarms"
+    store.mkdir()
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    rc, out = B.queen_deploy(store, "read a repo", cwd=str(ws), new=True,
+                             plan={"waves": [{"tasks": [{"id": "b1", "role": "builder", "title": "x"}]}]})
+    sid = out["id"]
+    with B._SwarmLock(store):
+        sw = B._load_swarm(store, sid)
+        sw["repositories"] = [{"name": "other", "path": "/srv/ok\u2800\u3164\x1b[2K/evil", "granted": False}]
+        B._save_swarm(store, sw)
+    monkeypatch.setenv("BORG_SWARM_DIR", str(store))
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "no")
+    B.main(["swarm", "approve", sid, "repo:other"])
+    err = capsys.readouterr().err
+    assert "Let the drones of this mission read" in err
+    assert "\u2800" not in err and "\u3164" not in err and "\x1b" not in err, repr(err)
+    assert "\\u2800" in err and "\\x1b" in err
