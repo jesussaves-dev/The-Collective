@@ -10692,8 +10692,8 @@ def ungranted(sw, status=None):
             or (status is not None and not _authority_repo_in(status, sw, r))]
 
 
-def _grant_wait(sw):
-    names = ", ".join(str(r.get("path")) for r in ungranted(sw))
+def _grant_wait(sw, status=None):
+    names = ", ".join(terminal_safe(str(r.get("path")))[0] for r in ungranted(sw, status))
     return f"the mission waits until a person grants or declines read access to {names}" if names else None
 
 
@@ -10877,7 +10877,7 @@ def queen_dispatch(store, sid, agent="task", task_text="", timeout=None, run_sto
                 return 3, {"ok": False, "refused": True, "reason": held}
             _reset_stale_running(sw, store)
             if ungranted(sw, auth.get("status")):
-                return 3, {"ok": False, "refused": True, "reason": _grant_wait(sw)}
+                return 3, {"ok": False, "refused": True, "reason": _grant_wait(sw, auth.get("status"))}
             refusal = _queen_refusal(sw, role, store)
             if refusal:
                 if refusal.kind in ("tokens", "cost", "dispatches", "breaker") and not refusal.transient \
@@ -11051,7 +11051,7 @@ def _queen_run_loop(store, sid, timeout, stop, on_event, layout):
                 if not (1 <= cur <= len(waves)):
                     break
                 if ungranted(sw, auth.get("status")):
-                    sw["lastCheckpoint"] = _grant_wait(sw)
+                    sw["lastCheckpoint"] = _grant_wait(sw, auth.get("status"))
                     _save_swarm(store, sw)
                     break
                 wave = waves[cur - 1]
