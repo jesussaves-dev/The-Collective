@@ -4727,7 +4727,7 @@ _S_SAFE_GIT_READ_SUBCMDS = frozenset({
     "grep",
 })
 _S_SG_HEAD_FORMS = (r"|(?:^|[|;&\n])[ \t]*(?:python[0-9.]*[ \t]+)?(?:[\w./-]*/)?(?:brain(?:\.py)?|unimatrix)(?:[ \t]+--(?:root|vault|db)(?:=[^ \t\n\r\f\v|;&]*|[ \t]+[^ \t\n\r\f\v|;&]+))*[ \t]+(?!-)[^ \t\n\r\f\v|;&]*[`$]|(?:^|[|;&\n])[ \t]*xargs(?:[ \t]+-[^ \t\n\r\f\v|;&]*)*[ \t]+(?:python[0-9.]*[ \t]+)?(?:[\w./-]*/)?(?:brain(?:\.py)?|unimatrix)[ \t]*(?:<[^|;&\n]*)?(?=$|[|;&\n])")
-_S_SELF_GRANT_RE = _lazy_re(r"\bswarm\s+(?:approve|reject|resume|recover|deploy|run|dispatch|stop|cancel|extend|set-limits)\b|\bbudget-grants\b|\bborg-settings\b|\bunimatrix\b[^|;&\n]*\b(?:internet|claude)\b[^|;&\n]*(?:\bon\b|--s)|\bdrones?\s+approve\b"
+_S_SELF_GRANT_RE = _lazy_re(r"\bswarm\s+(?:approve|reject|resume|recover|deploy|run|dispatch|stop|cancel|extend|set-limits)\b|\bdev\s+decide\b|\bbudget-grants\b|\bborg-settings\b|\bunimatrix\b[^|;&\n]*\b(?:internet|claude)\b[^|;&\n]*(?:\bon\b|--s)|\bdrones?\s+approve\b"
                               r"|/drones\s+(?:approve|reject|resume|stop|cancel|retry)\b|\bswarm\s+\$"
                               # a mission verb the shell builds at run time: substitution, glob, brace, xargs
                               r"|\bbrain\b[^|;&\n]*\bswarm\s+[^\s|;&]*[`$*?\[{]|\bxargs\b[^|;&\n]*\bswarm\b"
@@ -4737,7 +4737,7 @@ _S_QUOTES_RE = _lazy_re(r"[\"'\\]")
 
 
 _S_SELF_GRANT_SIMPLE = _lazy_re(r"\bswarm\s+(?:approve|reject|resume|recover|deploy|run|dispatch|stop|cancel|extend"
-                                r"|set-limits)\b|\bbudget-grants\b|\bborg-settings\b|\bdrones?\s+approve\b"
+                                r"|set-limits)\b|\bdev\s+decide\b|\bbudget-grants\b|\bborg-settings\b|\bdrones?\s+approve\b"
                                 r"|/drones\s+(?:approve|reject|resume|stop|cancel|retry)\b|\bswarm\s+\$" + _S_SG_HEAD_FORMS,
                                 re.I | re.A)
 _S_SG_UNIMATRIX = _lazy_re(r"\bunimatrix\b", re.I | re.A)
@@ -4954,12 +4954,13 @@ def _s_invocation_self_grant(tokens, start, fed=False, holes=None, depth=0):
                 if not lit(tokens[k]):
                     return True
             return fed
-        if s != "brain":
+        if s not in ("brain", "dev"):
             return False
-        w = next_word(w[1])
-        if w is None:
-            return True
-        sub = w[0]
+        if s == "brain":
+            w = next_word(w[1])
+            if w is None:
+                return True
+            sub = w[0]
     if sub is None:
         return fed
     if not lit(sub):
@@ -4967,13 +4968,15 @@ def _s_invocation_self_grant(tokens, start, fed=False, holes=None, depth=0):
     s = sub.lower()
     if s in ("budget-grants", "borg-settings"):
         return True
-    if s != "swarm":
+    if s not in ("swarm", "dev"):
         return False
     v = next_word(w[1])
     if v is None:
         return True
     if v[0] is None:
         return fed
+    if s == "dev":  # the human gate of a development run
+        return not lit(v[0]) or v[0].lower() == "decide"
     return not lit(v[0]) or v[0].lower() not in _S_SWARM_READ_VERBS
 
 

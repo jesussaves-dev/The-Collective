@@ -2003,8 +2003,8 @@ export const SELF_GRANT_LABEL = "approval self-grant (human only)";
  * The last two forms: brain/unimatrix in command position whose subcommand
  * is built at run time (`brain \`echo swarm\` run`, `brain $S stop`), or
  * xargs supplying it (`printf 'swarm\\0deploy' | xargs -0 brain`). */
-export const SELF_GRANT_RE = /\bswarm\s+(?:approve|reject|resume|recover|deploy|run|dispatch|stop|cancel|extend|set-limits)\b|\bbudget-grants\b|\bborg-settings\b|\bunimatrix\b[^|;&\n]*\b(?:internet|claude)\b[^|;&\n]*(?:\bon\b|--s)|\bdrones?\s+approve\b|\/drones\s+(?:approve|reject|resume|stop|cancel|retry)\b|\bswarm\s+\$|\bbrain\b[^|;&\n]*\bswarm\s+[^\s|;&]*[`$*?[{]|\bxargs\b[^|;&\n]*\bswarm\b|(?:^|[|;&\n])[ \t]*(?:python[0-9.]*[ \t]+)?(?:[\w.\/-]*\/)?(?:brain(?:\.py)?|unimatrix)(?:[ \t]+--(?:root|vault|db)(?:=[^ \t\n\r\f\v|;&]*|[ \t]+[^ \t\n\r\f\v|;&]+))*[ \t]+(?!-)[^ \t\n\r\f\v|;&]*[`$]|(?:^|[|;&\n])[ \t]*xargs(?:[ \t]+-[^ \t\n\r\f\v|;&]*)*[ \t]+(?:python[0-9.]*[ \t]+)?(?:[\w.\/-]*\/)?(?:brain(?:\.py)?|unimatrix)[ \t]*(?:<[^|;&\n]*)?(?=$|[|;&\n])/i;
-const SELF_GRANT_SIMPLE = /\bswarm\s+(?:approve|reject|resume|recover|deploy|run|dispatch|stop|cancel|extend|set-limits)\b|\bbudget-grants\b|\bborg-settings\b|\bdrones?\s+approve\b|\/drones\s+(?:approve|reject|resume|stop|cancel|retry)\b|\bswarm\s+\$|(?:^|[|;&\n])[ \t]*(?:python[0-9.]*[ \t]+)?(?:[\w.\/-]*\/)?(?:brain(?:\.py)?|unimatrix)(?:[ \t]+--(?:root|vault|db)(?:=[^ \t\n\r\f\v|;&]*|[ \t]+[^ \t\n\r\f\v|;&]+))*[ \t]+(?!-)[^ \t\n\r\f\v|;&]*[`$]|(?:^|[|;&\n])[ \t]*xargs(?:[ \t]+-[^ \t\n\r\f\v|;&]*)*[ \t]+(?:python[0-9.]*[ \t]+)?(?:[\w.\/-]*\/)?(?:brain(?:\.py)?|unimatrix)[ \t]*(?:<[^|;&\n]*)?(?=$|[|;&\n])/i;
+export const SELF_GRANT_RE = /\bswarm\s+(?:approve|reject|resume|recover|deploy|run|dispatch|stop|cancel|extend|set-limits)\b|\bdev\s+decide\b|\bbudget-grants\b|\bborg-settings\b|\bunimatrix\b[^|;&\n]*\b(?:internet|claude)\b[^|;&\n]*(?:\bon\b|--s)|\bdrones?\s+approve\b|\/drones\s+(?:approve|reject|resume|stop|cancel|retry)\b|\bswarm\s+\$|\bbrain\b[^|;&\n]*\bswarm\s+[^\s|;&]*[`$*?[{]|\bxargs\b[^|;&\n]*\bswarm\b|(?:^|[|;&\n])[ \t]*(?:python[0-9.]*[ \t]+)?(?:[\w.\/-]*\/)?(?:brain(?:\.py)?|unimatrix)(?:[ \t]+--(?:root|vault|db)(?:=[^ \t\n\r\f\v|;&]*|[ \t]+[^ \t\n\r\f\v|;&]+))*[ \t]+(?!-)[^ \t\n\r\f\v|;&]*[`$]|(?:^|[|;&\n])[ \t]*xargs(?:[ \t]+-[^ \t\n\r\f\v|;&]*)*[ \t]+(?:python[0-9.]*[ \t]+)?(?:[\w.\/-]*\/)?(?:brain(?:\.py)?|unimatrix)[ \t]*(?:<[^|;&\n]*)?(?=$|[|;&\n])/i;
+const SELF_GRANT_SIMPLE = /\bswarm\s+(?:approve|reject|resume|recover|deploy|run|dispatch|stop|cancel|extend|set-limits)\b|\bdev\s+decide\b|\bbudget-grants\b|\bborg-settings\b|\bdrones?\s+approve\b|\/drones\s+(?:approve|reject|resume|stop|cancel|retry)\b|\bswarm\s+\$|(?:^|[|;&\n])[ \t]*(?:python[0-9.]*[ \t]+)?(?:[\w.\/-]*\/)?(?:brain(?:\.py)?|unimatrix)(?:[ \t]+--(?:root|vault|db)(?:=[^ \t\n\r\f\v|;&]*|[ \t]+[^ \t\n\r\f\v|;&]+))*[ \t]+(?!-)[^ \t\n\r\f\v|;&]*[`$]|(?:^|[|;&\n])[ \t]*xargs(?:[ \t]+-[^ \t\n\r\f\v|;&]*)*[ \t]+(?:python[0-9.]*[ \t]+)?(?:[\w.\/-]*\/)?(?:brain(?:\.py)?|unimatrix)[ \t]*(?:<[^|;&\n]*)?(?=$|[|;&\n])/i;
 /** The rest of `text` after the first match of `re`, or null. */
 function restAfter(text: string, re: RegExp): string | null {
   const m = re.exec(text);
@@ -2232,19 +2232,23 @@ function invocationSelfGrant(tokens: readonly string[], start: number, fed = fal
       for (let k = w[1]; k < tokens.length; k++) if (!lit(tokens[k])) return true;
       return fed;
     }
-    if (s !== "brain") return false;
-    w = nextWord(w[1]);
-    if (w === null) return true;
-    sub = w[0];
+    if (s !== "brain" && s !== "dev") return false;
+    if (s === "brain") {
+      w = nextWord(w[1]);
+      if (w === null) return true;
+      sub = w[0];
+    }
   }
   if (sub === undefined) return fed;
   if (!lit(sub)) return true;
   const s = sub.toLowerCase();
   if (s === "budget-grants" || s === "borg-settings") return true;
-  if (s !== "swarm") return false;
+  if (s !== "swarm" && s !== "dev") return false;
   const v = nextWord(w[1]);
   if (v === null) return true;
   if (v[0] === undefined) return fed;
+  // The human gate of a development run.
+  if (s === "dev") return !lit(v[0]) || v[0].toLowerCase() === "decide";
   return !lit(v[0]) || !SWARM_READ_VERBS.has(v[0].toLowerCase());
 }
 

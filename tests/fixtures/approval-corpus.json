@@ -5816,6 +5816,88 @@
    "kind": "command",
    "text": "vim --cmd 'syntax on' f",
    "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "brain dev decide r1 accept",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "brain dev --json decide r1 premium --families a --max-tokens 9",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "unimatrix dev decide r1 accept",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "unimatrix brain dev decide r1 resume",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "python3 brain/brain.py dev decide r1 accept",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "brain dev $V r1 accept",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "printf 'r1\\n' | python3 -c 'import pty; pty.spawn([\"sh\",\"-c\",\"brain dev decide r1 accept\"])'",
+   "expect": [
+    "approval self-grant (human only)",
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "echo decide | xargs brain dev",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "brain dev status r1",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "brain dev next r1 --json",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "unimatrix dev plan c.json",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "brain dev review r1 a1 --verdict v.json",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git commit -m 'document dev decide'",
+   "expect": []
   }
  ]
 }
