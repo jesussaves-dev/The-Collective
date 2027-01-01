@@ -7227,7 +7227,7 @@ _UNKNOWN_COST = ("A spending limit is set, but the provider did not report what 
 def queen_meter_reserve(store, sid, task_id, attempt, prompt_tokens, completion_tokens, provider=None, model=None):
     """Admission of one provider call of a running drone: reserve its worst
     case against its own budget and every limit, before any token is spent.
-    {"ok": True, "id", "completionTokens", "limited", "left"} or
+    {"ok": True, "id", "completionTokens", "limited", "priced", "left"} or
     {"ok": False, "kind", "scope", "reason", "wait"}; `wait`: other calls in
     flight hold the tokens and may give some back."""
     store = Path(store)
@@ -7283,12 +7283,14 @@ def queen_meter_reserve(store, sid, task_id, attempt, prompt_tokens, completion_
             # Worst cost of this call: from the price table, else the dearest
             # call of the day, else unknown (0.0 only for a flat plan).
             worst = est if basis in ("subscription", "estimated") else scan["maxCallCostUsd"] or None
+            priced = False  # a spending limit was checked against this call's worst cost at `grant` tokens
             for name, limit, spent, unknown, opened in (
                     ("daily", day["usd"], _spent_usd(pool), pool["unknownCostTokens"], pool["open"]),
                     ("mission", sw.get("maxCostUsd"), _spent_usd(u), u["unknownCostTokens"],
                      {k: r for k, r in scan["open"].items() if r["swarm"] == sid})):
                 if limit is None or worst == 0:
                     continue
+                priced = True
                 if unknown and not st["allowUnmeteredDrones"]:
                     return no("unmetered", name, _UNKNOWN_COST)
                 price = lambda r: r["usd"] if r["usd"] is not None else scan["maxCallCostUsd"]  # noqa: E731
@@ -7307,7 +7309,7 @@ def queen_meter_reserve(store, sid, task_id, attempt, prompt_tokens, completion_
                                          "attempt": task.get("attempts"), "reservedTokens": prompt + grant,
                                          **({} if worst is None else {"reservedUsd": round(worst, 8)})}):
                 return no("ledger", "drone", "the usage ledger cannot be written; no provider call without accounting")
-            return {"ok": True, "id": rid, "completionTokens": grant, "limited": bool(rooms),
+            return {"ok": True, "id": rid, "completionTokens": grant, "limited": bool(rooms), "priced": priced,
                     "left": min(rooms) if rooms else None}
     except _QueenLockUnavailable as e:
         return no("ledger", "drone", f"usage accounting unavailable: {e}", True)

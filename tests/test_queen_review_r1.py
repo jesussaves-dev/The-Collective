@@ -350,3 +350,28 @@ def test_a_process_that_only_shares_the_pid_number_is_never_signalled(tmp_path):
         other.wait()
         if pid and _alive(pid):
             os.kill(pid, signal.SIGKILL)
+
+
+# -- R1-8: with no limit at all, a drone's answer is not shortened --------------
+
+from test_queen_lifecycle_fixes import _Provider, _bound  # noqa: E402
+
+
+def test_no_limit_sends_no_max_tokens(hub):
+    from harness.metering import MeteredProvider
+    sid = _bound(hub, {})
+    task = _tasks(_load(hub, sid))[0]
+    assert task.get("tokenBudget") is None  # nothing limits this drone
+    fake = _Provider({"prompt_tokens": 100, "completion_tokens": 50})
+    MeteredProvider(fake, hub.brain, hub.store, sid, "g1", attempt=1, label="synthetic/dear").complete(
+        [{"role": "user", "content": "hello"}])
+    assert "max_tokens" not in fake.kwargs[0], "the answer of an unlimited drone was capped"
+
+
+def test_a_token_limit_still_caps_the_answer(hub):
+    from harness.metering import MeteredProvider
+    sid = _bound(hub, {"globalMaxTokensPerDay": 40000})
+    fake = _Provider({"prompt_tokens": 100, "completion_tokens": 50})
+    MeteredProvider(fake, hub.brain, hub.store, sid, "g1", attempt=1, label="m").complete(
+        [{"role": "user", "content": "hello"}])
+    assert 0 < fake.kwargs[0]["max_tokens"] <= 40000
