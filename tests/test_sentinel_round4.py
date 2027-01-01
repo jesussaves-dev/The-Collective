@@ -3,7 +3,10 @@ execution-boundary classifier and of the swarm lifecycle (Python side; the
 TypeScript side is tests/test_sentinel_round4.mjs). Both are pinned to the
 round4 section of tests/fixtures/classifier-boundary.json."""
 import json
+import os
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -80,3 +83,63 @@ def test_round4_repository_approval_shows_its_path_escaped(tmp_path, monkeypatch
     assert "Let the drones of this mission read" in err
     assert "\u2800" not in err and "\u3164" not in err and "\x1b" not in err, repr(err)
     assert "\\u2800" in err and "\\x1b" in err
+
+
+# -- finding 3: a drone's children that cleared their environment are reaped --
+
+def _group(pgid):
+    out = []
+    for e in os.listdir("/proc"):
+        if e.isdigit():
+            try:
+                f = Path(f"/proc/{e}/stat").read_text().rsplit(")", 1)[1].split()
+            except OSError:
+                continue
+            if f[3] == str(pgid) and f[0] != "Z":
+                out.append(int(e))
+    return out
+
+
+@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="needs /proc")
+def test_round4_reaper_ends_children_that_cleared_their_environment():
+    mark = "sw/t1/" + os.urandom(8).hex()
+    env = dict(os.environ, BORG_DRONE_MARK=mark)
+    p = subprocess.Popen(["sh", "-c", "sleep 61 & env -u BORG_DRONE_MARK sleep 62 & env -i sleep 63 & sleep 0.3"],
+                         env=env, start_new_session=True)
+    ident = dict(B._process_identity(p.pid), pgid=os.getpgid(p.pid), mark=mark)
+    p.wait()
+    time.sleep(0.2)
+    left = _group(ident["pgid"])
+    try:
+        assert len(left) == 3, left
+        B._reap_orphan_drone({"status": "running", "drone": ident})
+        time.sleep(0.3)
+        assert _group(ident["pgid"]) == []
+    finally:
+        for pid in left:
+            try:
+                os.kill(pid, 9)
+            except OSError:
+                pass
+
+
+@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="needs /proc")
+def test_round4_reaper_spares_a_group_with_no_marked_member():
+    # The leader is gone and no member carries the mark: the group id may be a
+    # reused number, so nothing in it is signalled (pid-reuse protection).
+    p = subprocess.Popen(["sh", "-c", "env -i sleep 64 & sleep 0.3"], start_new_session=True)
+    ident = dict(B._process_identity(p.pid), pgid=os.getpgid(p.pid), mark="sw/t1/" + os.urandom(8).hex())
+    p.wait()
+    time.sleep(0.2)
+    left = _group(ident["pgid"])
+    try:
+        assert len(left) == 1, left
+        B._reap_orphan_drone({"status": "running", "drone": ident})
+        time.sleep(0.3)
+        assert _group(ident["pgid"]) == left
+    finally:
+        for pid in left:
+            try:
+                os.kill(pid, 9)
+            except OSError:
+                pass

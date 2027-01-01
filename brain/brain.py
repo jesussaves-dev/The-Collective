@@ -7254,17 +7254,27 @@ def _bears_drone_mark(pid, mark):
     return f"{_DRONE_MARK}={mark}".encode() in env.split(b"\0")
 
 
+def _own_process(pid):
+    try:
+        return os.stat(f"/proc/{pid}").st_uid == os.getuid()
+    except OSError:
+        return False
+
+
 def _drone_members(ident):
     """Live processes left of a drone: those in its process group or
     session (it runs in a session of its own), started no earlier than its
-    leader, whose environment carries the drone's mark, of this user. Once
-    the leader is gone its group or session id may be borne by an unrelated
-    process whose own pid reused the number: the mark tells them apart. A
+    leader, of this user, once that group or session is proven the drone's:
+    its leader is still the very process recorded, or a member's environment
+    carries the drone's mark. Then every such member is the drone's, also
+    one that cleared its environment (env -i, env -u). Once the leader is
+    gone its group or session id may be borne by an unrelated process whose
+    own pid reused the number: with no marked member nothing is named. A
     record without a mark (older ones) names no member."""
     pgid, since, mark = ident.get("pgid", ident.get("pid")), ident.get("start"), ident.get("mark")
     if not isinstance(pgid, int) or pgid <= 0 or not str(since or "").isdigit() or not isinstance(mark, str) or not mark:
         return []
-    out = []
+    found = []
     try:
         entries = list(os.scandir("/proc"))
     except OSError:
@@ -7277,9 +7287,13 @@ def _drone_members(ident):
         except (OSError, IndexError):
             continue
         if len(f) > 19 and f[0] != "Z" and str(pgid) in (f[2], f[3]) and int(f[19]) >= int(since) \
-                and _bears_drone_mark(int(entry.name), mark):
-            out.append((int(entry.name), f[19]))
-    return out
+                and _own_process(int(entry.name)):
+            found.append((int(entry.name), f[19]))
+    if not found:
+        return []
+    if _verified_same_process(ident) or any(_bears_drone_mark(pid, mark) for pid, _start in found):
+        return found
+    return []
 
 
 def _reap_orphan_drone(t):
