@@ -9,7 +9,7 @@
 ![License: MIT](https://img.shields.io/badge/License-MIT-0a7a4a)
 ![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-0a7a4a)
 ![Linux first](https://img.shields.io/badge/Linux-first-0a7a4a)
-![Status: beta](https://img.shields.io/badge/Status-beta-e6a817)
+![Version: 1.0.0-beta.1](https://img.shields.io/badge/Version-1.0.0--beta.1-e6a817)
 [![Support on Ko-fi](https://img.shields.io/badge/Support-Ko--fi-ff5e5b)](https://ko-fi.com/bananaos)
 
 > *Knowledge is assimilated. Evidence is retained.* The look is
@@ -213,10 +213,16 @@ anything sensitive:
   Sentinel only screens its commands by text. A determined main agent
   can defeat approvals in OMP. Setting `droneSandbox: "off"` removes
   drone containment — understand the risk first.
-- **The privileged approval broker is optional and not live-qualified.**
-  `requireApprovalBroker` is off by default. The broker
-  (`harness/approval_broker.py`) passed simulations and a staging run in a
-  disposable virtual machine; it has never run on a live host. See
+- **The privileged approval broker is EXPERIMENTAL, off by default, and not
+  live-qualified — do not rely on it.** `requireApprovalBroker` is off by
+  default, and `install.sh` never installs the broker
+  (`harness/approval_broker.py`). It has passed simulations and a staging
+  run in a disposable virtual machine only; it has never run on a live
+  host. The live qualification gates G2 (live install), G3 (synthetic live
+  matrix), G4 (downgrade/rollback) and G5 (named provider, allowed model
+  and enforceable limits) in
+  [docs/ascension/LIVE-QUALIFICATION-PLAN.md](docs/ascension/LIVE-QUALIFICATION-PLAN.md)
+  are outstanding. See also
   [docs/ascension/A3-AUTHORIZATION.md](docs/ascension/A3-AUTHORIZATION.md).
 - **Linux first.** On systems without `bwrap`/`unshare`, drone shells are
   refused unless you set `droneSandbox: "off"`. Nothing here needs

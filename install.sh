@@ -6,6 +6,7 @@
 #   ./install.sh --check [--all|--standalone|--omp] [--bin-dir DIR]
 #   ./install.sh --uninstall [--all|--standalone|--omp] [--bin-dir DIR]
 #   ./install.sh --dry-run ...
+#   ./install.sh --version
 #
 # One checkout is one install: brain, unimatrix and the OMP extension of
 # this checkout share this checkout's vault/ and index/. The installer only
@@ -33,6 +34,14 @@ if [ -z "$ROOT" ] || [ ! -f "$ROOT/bin/brain" ]; then
   printf 'install.sh: cannot find this checkout (bin/brain missing under %s)\n' "$ROOT" >&2
   exit 1
 fi
+
+# The version lives in brain/brain.py; read it from there, never duplicate it.
+VERSION=$(sed -n 's/^VERSION = "\([^"]*\)".*/\1/p' "$ROOT/brain/brain.py" | head -n 1)
+if [ -z "$VERSION" ]; then
+  printf 'install.sh: cannot read VERSION from brain/brain.py under %s\n' "$ROOT" >&2
+  exit 1
+fi
+PKG_VERSION=
 
 MODE=all
 ACTION=install
@@ -74,6 +83,7 @@ Usage: install.sh [--all|--standalone|--omp] [--bin-dir DIR] [--replace]
        install.sh --check    [--all|--standalone|--omp] [--bin-dir DIR]
        install.sh --uninstall [--all|--standalone|--omp] [--bin-dir DIR]
        install.sh --dry-run  (print actions, write nothing)
+       install.sh --version  (print this checkout's version)
 
   --all         standalone links plus OMP registration when omp is found (default)
   --standalone  only brain/unimatrix links
@@ -82,6 +92,7 @@ Usage: install.sh [--all|--standalone|--omp] [--bin-dir DIR] [--replace]
   --replace     replace a conflicting link or other-checkout registration
   --check       verify links and registration; nonzero on mismatch
   --uninstall   remove only this installer's links and registration
+  --version     print this checkout's version and exit
   -h, --help    this text
 
 No network, no sudo, no shell profile edits. vault/ and index/ are never
@@ -133,6 +144,7 @@ while [ $# -gt 0 ]; do
     --bin-dir=*)
       BIN_DIR_RAW=${1#--bin-dir=}
       [ -n "$BIN_DIR_RAW" ] || { printf 'install.sh: --bin-dir needs a directory\n' >&2; exit 2; } ;;
+    --version) printf 'install.sh %s\n' "$VERSION"; exit 0 ;;
     -h|--help) usage; exit 0 ;;
     --) shift; break ;;
     *) printf 'install.sh: unknown option %s\n' "$1" >&2; usage >&2; exit 2 ;;
@@ -274,6 +286,10 @@ preflight() {
   else
     warn "no drone sandbox backend found (install bubblewrap, or enable unprivileged user namespaces); unimatrix drones get no shell until then"
   fi
+}
+
+read_pkg_version() {
+  PKG_VERSION=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$ROOT/omp-extension/package.json" | head -n 1)
 }
 
 read_pkg_name() {
@@ -799,6 +815,7 @@ path_hint() {
 }
 
 do_install() {
+  info "install.sh $VERSION"
   refuse_root
   resolve_bin_dir
   read_pkg_name
@@ -1076,6 +1093,15 @@ check_triple() {
 }
 
 do_check() {
+  info "install.sh $VERSION"
+  read_pkg_version
+  if [ -z "$PKG_VERSION" ]; then
+    bad "omp-extension/package.json: could not read version (expected $VERSION)"
+  elif [ "$PKG_VERSION" != "$VERSION" ]; then
+    bad "omp-extension/package.json version $PKG_VERSION does not match brain/brain.py VERSION $VERSION"
+  else
+    printf 'ok    package.json version %s\n' "$PKG_VERSION"
+  fi
   resolve_bin_dir
   read_pkg_name
   py_ok || bad "no usable python3 (set BORG_PYTHON to an absolute path to a Python 3.10+ with sqlite3 FTS5; needed to verify brain/unimatrix resolution with the interpreter bin/brain will use)"

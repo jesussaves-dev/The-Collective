@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased: first public beta
+## 1.0.0-beta.1 (unreleased)
 
 Everything below is new compared with the earlier `main` snapshot.
 
@@ -25,6 +25,12 @@ Everything below is new compared with the earlier `main` snapshot.
 - An approval is single-use and bound to the exact command that was shown.
   Approvals recorded by older versions no longer count; approve again.
 - Interrupted missions wait for a person instead of restarting on their own.
+
+### Removed
+
+- Removed `frontend/prototype/test.html`: it came from Google AI Studio
+  with no author or licence recorded, so no MIT claim is made for it in
+  this release. See [docs/PROVENANCE.md](docs/PROVENANCE.md).
 
 ### Fixed
 

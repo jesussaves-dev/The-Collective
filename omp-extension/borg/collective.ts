@@ -131,6 +131,7 @@ export function registerCollectiveCommands(pi: ExtensionAPI, deps: CollectiveDep
         if (doc.code === 0 && doc.stdout) {
           try {
             const parsed = JSON.parse(doc.stdout) as {
+              version?: string;
               protocol_version?: string;
               schema_version?: number;
               notes?: number;
@@ -140,7 +141,7 @@ export function registerCollectiveCommands(pi: ExtensionAPI, deps: CollectiveDep
               health?: { objectives?: { open?: number }; checkpoints?: { missing?: string[]; outdated?: string[] } };
             };
             lines.push(
-              `interface: protocol=${parsed.protocol_version ?? "1.0"} schema=v${parsed.schema_version ?? 1}`,
+              `interface: version=${parsed.version ?? "unknown"} protocol=${parsed.protocol_version ?? "1.0"} schema=v${parsed.schema_version ?? 1}`,
               `vault: ${parsed.notes ?? 0} notes | conflicts=${parsed.conflicts?.length ?? 0} | inbox=${parsed.inbox?.length ?? 0}`,
               `relationships: claims=${parsed.relationships?.claims ?? 0} | artifacts=${parsed.relationships?.artifacts ?? 0} | edges=${parsed.relationships?.edges ?? 0}`,
               `objectives: open=${parsed.health?.objectives?.open ?? 0} | missing_checkpoints=${parsed.health?.checkpoints?.missing?.length ?? 0} | outdated=${parsed.health?.checkpoints?.outdated?.length ?? 0}`,

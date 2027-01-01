@@ -2,13 +2,15 @@
 
 ## Supported version
 
-This project is in public beta. Only the current public beta release is
-supported. Fixes land in the current beta. Older commits, historical
-snapshot documents and candidate branches are not supported versions.
-There is no separate long-term support branch.
+This project is in public beta. This release is version **1.0.0-beta.1**;
+only this release is supported. Fixes land in the current beta. Older
+commits, historical snapshot documents and candidate branches are not
+supported versions. There is no separate long-term support branch.
 
-Tell us the exact commit you tested. `brain version` prints the protocol
-and schema versions. Add the output of `brain doctor` with vault paths
+Print the version you are running with `brain --version`. `brain version`
+also prints the protocol and schema versions, and `brain version --json`
+includes a top-level `"version"` key. Tell us the version and the exact
+commit you tested, and add the output of `brain doctor` with vault paths
 removed.
 
 ## Reporting a vulnerability
@@ -80,11 +82,13 @@ Read these before you rely on a boundary:
   operator's own scripts. It is not a boundary against a same-user OMP main
   agent, which holds an unsandboxed shell as the operator. That agent can
   satisfy a terminal check with a pty or edit the mission store directly.
-  An optional approval broker, run as a separate privileged process,
-  closes forgery and cross-task reuse by construction. It is
-  tested in a disposable virtual machine only, never on a live host. See
-  [docs/ascension/A3-AUTHORIZATION.md](docs/ascension/A3-AUTHORIZATION.md)
-  for the residual replay limits and the live-install requirements.
+  The **EXPERIMENTAL** approval broker is off by default
+  (`requireApprovalBroker`), `install.sh` never installs it, and it has
+  passed simulations and a disposable-VM staging run only, never a live
+  host; live qualification gates G2–G5 in
+  [docs/ascension/LIVE-QUALIFICATION-PLAN.md](docs/ascension/LIVE-QUALIFICATION-PLAN.md)
+  are outstanding, so do not rely on it. See the full statement in
+  [README.md](README.md#security-model-and-honest-limits).
 - The sandbox opt-out `droneSandbox: "off"` removes containment. A drone
   then runs unconfined as the operator. Development mode refuses to run
   workers in that mode.

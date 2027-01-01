@@ -20,10 +20,11 @@ Checked on `cb7bf3d`; only this file changed afterwards.
 
 ## Owner only
 
-- [ ] Confirm authorship of `frontend/prototype/test.html` under MIT.
-- [ ] Decide which old branches stay public.
-- [ ] Enable "Private vulnerability reporting" in the repository settings;
-      SECURITY.md links to it.
+- [x] Frontend prototype removed from 1.0.0-beta.1; no author or licence
+      could be established, so no MIT claim is made for it (see
+      [PROVENANCE.md](PROVENANCE.md)).
+- [x] Old branches stay public; nothing is deleted or rewritten.
+- [x] "Private vulnerability reporting" is enabled; SECURITY.md links to it.
 - [ ] Set `docs/assets/social-preview.png` as the social preview image.
 - [ ] Approve merge, tag and release.
 

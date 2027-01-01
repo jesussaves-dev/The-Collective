@@ -153,6 +153,7 @@ class WebApp:
             db = self.root / "index" / "brain.db"
         raw_version = client.version()
         safe_version = {
+            "version": raw_version.get("version"),
             "protocol_version": raw_version.get("protocol_version"),
             "schema_version": raw_version.get("schema_version"),
             "capabilities": raw_version.get("capabilities") or [],

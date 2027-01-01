@@ -37,6 +37,7 @@ class _LazyRe:
 def _lazy_re(*args):
     return _LazyRe(*args)
 
+VERSION = "1.0.0-beta.1"
 PROTOCOL_VERSION = "2.0"
 SCHEMA_VERSION = 3
 CAPABILITIES = (
@@ -1813,6 +1814,7 @@ def verify_context_paths(paths, reindex=True, as_json=False):
 
 def version_info(as_json=False):
     payload = {
+        "version": VERSION,
         "protocol_version": PROTOCOL_VERSION,
         "schema_version": SCHEMA_VERSION,
         "root": str(ROOT),
@@ -1823,7 +1825,7 @@ def version_info(as_json=False):
     if as_json:
         print(json.dumps(payload, indent=2, ensure_ascii=False))
     else:
-        print(f"brain protocol={PROTOCOL_VERSION} schema={SCHEMA_VERSION} vault={VAULT} db={DB}")
+        print(f"brain {VERSION} protocol={PROTOCOL_VERSION} schema={SCHEMA_VERSION} vault={VAULT} db={DB}")
     return payload
 
 # ---------- remember / update ----------
@@ -11741,6 +11743,7 @@ def main(argv=None):
     ap.add_argument("--root", help="standalone root (default: layout-derived; env UNIMATRIX_ROOT); must precede the subcommand")
     ap.add_argument("--vault", help="vault dir (default: <root>/vault; env UNIMATRIX_VAULT)")
     ap.add_argument("--db", help="index DB path (default: <root>/index/brain.db; env UNIMATRIX_DB)")
+    ap.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p = sub.add_parser("remember", help="record a note"); p.add_argument("--title", required=True)
@@ -12129,6 +12132,7 @@ def main(argv=None):
     if a.cmd == "doctor":
         ensure_index(); db = connect()
         stats = {
+            "version": VERSION,
             "protocol_version": PROTOCOL_VERSION,
             "schema_version": SCHEMA_VERSION,
             "notes": db.execute("SELECT COUNT(*) FROM notes").fetchone()[0],

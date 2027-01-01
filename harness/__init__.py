@@ -2,6 +2,8 @@
 
 from importlib import import_module
 
+__version__ = "1.0.0-beta.1"
+
 _EXPORTS = {
     'agent': ('AgentError', 'build_messages', 'messages_from_events', 'run_agent'),
     'provider': ('DEFAULT_BASE_URL', 'Provider', 'OpenAICompatibleProvider',

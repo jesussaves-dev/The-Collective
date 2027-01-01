@@ -20,6 +20,11 @@ a security problem, read [SECURITY.md](../SECURITY.md) first.
 
 Support the project: https://ko-fi.com/bananaos
 
+This guide is for version **1.0.0-beta.1**. Print the version you are
+running with `brain --version`; `brain version` also prints the protocol
+and schema versions, and `brain version --json` includes a top-level
+`"version"` key.
+
 ## Before you install
 
 You need:
@@ -465,11 +470,21 @@ Approvals:
 
 The default gate is a terminal confirmation. That is a speed bump against
 your own scripts, not a boundary against a same-user main agent with a
-shell. An optional approval broker run as a separate privileged process
-closes that gap by construction. It has been tested in a disposable virtual
-machine, never on a live host. Read
-[ascension/A3-AUTHORIZATION.md](ascension/A3-AUTHORIZATION.md) before you
-rely on it.
+shell. The optional approval broker is **EXPERIMENTAL**: it is off by
+default (`requireApprovalBroker`), `install.sh` never installs it, and it
+has passed simulations and a disposable-VM staging run only, never a live
+host — do not rely on it. The outstanding live qualification gates in
+[ascension/LIVE-QUALIFICATION-PLAN.md](ascension/LIVE-QUALIFICATION-PLAN.md)
+are:
+
+- G2 — live install naming the exact commit, paths and operator, after staging passes.
+- G3 — synthetic live matrix on the installed broker, after install verification.
+- G4 — downgrade/rollback approval, required before removing enforcement.
+- G5 — named provider, allowed model and enforceable limits, required before any paid or external call.
+
+See the full statement in
+[README.md](../README.md#security-model-and-honest-limits) and
+[ascension/A3-AUTHORIZATION.md](ascension/A3-AUTHORIZATION.md).
 
 Drone shells run in the sandbox described in
 [ascension/ARCHITECTURE.md](ascension/ARCHITECTURE.md). The workspace is

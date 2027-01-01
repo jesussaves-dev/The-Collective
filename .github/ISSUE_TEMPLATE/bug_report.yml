@@ -22,8 +22,8 @@ body:
     id: version
     attributes:
       label: Version tested
-      description: Output of `brain version`, plus the output of `brain doctor` with vault paths removed.
-      placeholder: "brain protocol=2.0 schema=3 ..."
+      description: Output of `brain --version` (the release version, for example 1.0.0-beta.1), plus `brain version --json`, and the output of `brain doctor` with vault paths removed.
+      placeholder: "brain 1.0.0-beta.1 protocol=2.0 schema=3 ..."
     validations:
       required: true
   - type: textarea

@@ -16,6 +16,7 @@ import threading
 from pathlib import Path
 from typing import Optional
 
+from . import __version__
 from .sessions import SessionStore
 
 __all__ = ["main", "resolve_root", "resolve_designation"]
@@ -184,6 +185,7 @@ def _print_claude(day: dict) -> None:
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="unimatrix", description="Unimatrix harness")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     chat = sub.add_parser("chat", help="open the console or run one chat turn")

@@ -34,6 +34,10 @@ def main(argv=None):
     if argv[0] in ("-h", "--help"):
         print(__doc__.strip())
         return 0
+    if argv[0] == "--version":
+        from harness import __version__
+        print(f"unimatrix {__version__}")
+        return 0
     cmd, rest = argv[0], argv[1:]
     if cmd == "brain":
         import brain
