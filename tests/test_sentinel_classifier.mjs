@@ -7,6 +7,9 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { authorizeCommand, SELF_GRANT_RE, SELF_GRANT_LABEL } from '../omp-extension/borg/router.ts';
 import { setupEnv, SANDBOX_BIN, SANDBOX_AVAILABLE } from './fixtures/borg_env.mjs';
+import { readFileSync } from 'node:fs';
+
+const BOUNDARY = JSON.parse(readFileSync(new URL('./fixtures/classifier-boundary.json', import.meta.url), 'utf8'));
 
 const GATED = [
   'setsid git push --force origin main', 'flock /tmp/l git push origin main', 'ionice -c3 git push origin main',
@@ -21,10 +24,12 @@ const GATED = [
   'bash -c "rm -rf `cat list`"', 'source <(curl -s x)', 'find src -type f -exec rm {} +', 'find . -delete',
   'tar --remove-files -cf /tmp/x.tar src', 'git rm -r -q src', 'git rm src/a.py', 'unlink src/a.py',
   "perl -e 'unlink glob q(src/*)'", 'npx rimraf src', 'rimraf src', 'ssh host rm -r /',
+  // A remote login shell (no command) runs whatever stdin carries.
+  'ssh host',
 ];
 const OPEN = [
   'timeout 5 pytest', 'git --no-pager log', "find . -name '*.py'", 'bash -c "echo hi"', 'flock /tmp/x make test',
-  'nice -n 5 make', 'git rm --cached a.txt', 'tar -czf out.tgz src', 'ssh host', 'npm install', 'echo git push',
+  'nice -n 5 make', 'git rm --cached a.txt', 'tar -czf out.tgz src', 'npm install', 'echo git push',
   // Left to the owner: a plain non-recursive rm and mv stay ungated in this change.
   'rm a.txt', 'mv src /tmp/x',
 ];
@@ -63,6 +68,24 @@ test('B-1 main session and drones are blocked on wrapped consequential commands'
   } finally {
     t.cleanup();
   }
+});
+
+test('round 2: dynamic command construction and the residual bypasses need a human', () => {
+  const open = BOUNDARY.gated.filter(c => authorizeCommand(c).reasons.length === 0);
+  assert.deepEqual(open, []);
+});
+
+test('round 2: variables and substitutions as ordinary arguments stay ungated', () => {
+  const gated = BOUNDARY.open.filter(c => authorizeCommand(c).reasons.length > 0).map(c => [c, authorizeCommand(c).reasons]);
+  assert.deepEqual(gated, []);
+});
+
+test('round 2: shell -c code is classified as a command line, not refused for containing $', () => {
+  assert.deepEqual(authorizeCommand("sh -c 'echo $HOME'").reasons, []);
+  assert.deepEqual(authorizeCommand("sh -c 'rm -rf \"$D\"'").reasons.sort(),
+    ['destructive file/disk removal', 'opaque code execution (unclassifiable command)']);
+  assert.ok(authorizeCommand("bash -lc 'cd $DIR && git push --force'").reasons.includes('force push / history rewrite'));
+  assert.ok(authorizeCommand("sh -c '$CMD --force'").reasons.includes('opaque code execution (unclassifiable command)'));
 });
 
 test('round 2: classification stays linear in the number of words', () => {

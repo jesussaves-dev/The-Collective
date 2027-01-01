@@ -3,6 +3,7 @@ fix/sentinel-approvals: workspace deletion forms, commands built at run time
 and continuation lines, reached through a drone's own run_command (audit
 A-8, C). The TypeScript side is tests/test_sentinel_classifier.mjs; both are
 pinned to tests/fixtures/approval-corpus.json."""
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -19,6 +20,7 @@ from harness.memory import load_brain_module  # noqa: E402
 from harness.tools import ToolRegistry  # noqa: E402
 
 B = load_brain_module()
+BOUNDARY = json.loads((REPO / "tests" / "fixtures" / "classifier-boundary.json").read_text())
 REMOVAL = "destructive file/disk removal"
 PUSH = "remote git push"
 
@@ -76,7 +78,24 @@ def test_continuation_lines_are_judged_as_the_shell_joins_them():
     assert "force push / history rewrite" in B.sentinel_authorize_command("echo a\\\\\ngit push --force")
 
 
-# -- linear-time classification (fix/review-classifier) -------------------------
+# -- round 2 (fix/review-classifier) -------------------------------------------
+
+def test_round2_dynamic_construction_and_residual_bypasses_need_a_human():
+    open_ = [c for c in BOUNDARY["gated"] if not B.sentinel_authorize_command(c)]
+    assert open_ == []
+
+
+def test_round2_variables_as_ordinary_arguments_stay_ungated():
+    gated = [(c, B.sentinel_authorize_command(c)) for c in BOUNDARY["open"] if B.sentinel_authorize_command(c)]
+    assert gated == []
+
+
+def test_round2_shell_c_code_is_classified_not_refused_for_a_dollar():
+    assert B.sentinel_authorize_command("sh -c 'echo $HOME'") == []
+    assert sorted(B.sentinel_authorize_command("sh -c 'rm -rf \"$D\"'")) == [REMOVAL, B.SENTINEL_LABEL_UNCLASSIFIABLE]
+    assert B.SENTINEL_LABEL_FORCE in B.sentinel_authorize_command("bash -lc 'cd $DIR && git push --force'")
+    assert B.SENTINEL_LABEL_UNCLASSIFIABLE in B.sentinel_authorize_command("sh -c '$CMD --force'")
+
 
 @pytest.mark.parametrize("word,n", [("git", 20000), ("bash", 5000), ("python", 5000), ("xargs", 5000),
                                     ("unimatrix internet", 3000)])
