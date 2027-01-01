@@ -200,19 +200,52 @@ export function sameWorkspace(stored: unknown, cwd: string): boolean {
 const BLOCKED_COMMAND_MAX = 500; // brain.py _BLOCKED_COMMAND_MAX
 const UNPRINTABLE = /[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}\p{Zl}\p{Zp}]/u;
 const SHOWN_ESCAPES: Record<string, string> = { "\n": "\\n", "\r": "\\r", "\t": "\\t", "\\": "\\\\" };
+/** Shown as nothing or as a blank: NBSP and the other spaces (Zs, except a
+ * plain space), Hangul and Braille fillers, default-ignorable code points. Mirrors brain.py _INVISIBLE. */
+const INVISIBLE = /[\u00a0\u034f\u061c\u115f\u1160\u1680\u17b4\u17b5\u180b-\u180f\u2000-\u200f\u202a-\u202f\u205f-\u206f\u2800\u3000\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff0-\ufff8\u{1bca0}-\u{1bca3}\u{1d173}-\u{1d17a}\u{e0000}-\u{e0fff}]/u;
+/** Combining marks that overlay the character before them (canonical class 1): always escaped. */
+const OVERLAY = /[\u0334-\u0338\u1cd4\u1ce2-\u1ce8\u20d2\u20d3\u20d8-\u20da\u20e5\u20e6\u20ea\u20eb\u{10a39}\u{16af0}-\u{16af4}\u{1bc9e}\u{1d167}-\u{1d169}]/u;
+const MARK = /^[\p{Mn}\p{Me}]$/u;
+const SPACE_SEP = /^\p{Zs}$/u;
 
-/** Text as it may be shown to the operator (brain.py terminal_safe): control, format (bidi), private and unassigned characters and line separators as escapes; when any is escaped, backslashes are doubled. */
+/** For each character (code point) of text, whether terminalSafe escapes it (brain.py _hidden_chars). */
+function hiddenChars(chars: readonly string[]): boolean[] {
+  let base = false; // the previous character shows, so a combining mark has one to sit on
+  return chars.map(c => {
+    let hide: boolean;
+    if (MARK.test(c)) hide = !base || OVERLAY.test(c) || INVISIBLE.test(c);
+    else {
+      hide = UNPRINTABLE.test(c) || (SPACE_SEP.test(c) && c !== " ") || INVISIBLE.test(c);
+      base = !hide && c !== " ";
+    }
+    if (hide) base = false;
+    return hide;
+  });
+}
+
+/** Text as it may be shown to the operator (brain.py terminal_safe): control, format (bidi), private and unassigned characters, line separators, blanks other than a plain space, fillers, default-ignorable code points, overlay marks and combining marks with nothing to sit on as escapes; when any is escaped, backslashes are doubled. */
 export function terminalSafe(text: string): { text: string; escaped: boolean } {
-  if (!UNPRINTABLE.test(text)) return { text, escaped: false };
+  const chars = [...text];
+  const hidden = hiddenChars(chars);
+  if (!hidden.some(Boolean)) return { text, escaped: false };
   let out = "";
-  for (const c of text) {
+  chars.forEach((c, k) => {
     if (c in SHOWN_ESCAPES) out += SHOWN_ESCAPES[c];
-    else if (UNPRINTABLE.test(c)) {
+    else if (hidden[k]) {
       const n = c.codePointAt(0) ?? 0;
       out += n < 0x100 ? `\\x${n.toString(16).padStart(2, "0")}` : n < 0x10000 ? `\\u${n.toString(16).padStart(4, "0")}` : `\\U${n.toString(16).padStart(8, "0")}`;
     } else out += c;
-  }
+  });
   return { text: out, escaped: true };
+}
+
+/** What /drones status last showed each approval would cover (swarm/task ->
+ * digest and words of the blocked command): /drones approve refuses when the
+ * store's blocked command changed since, so the approval is never bound to a
+ * command the operator was not shown. */
+const shownApprovals = new Map<string, string>();
+function approvalShownAs(t: { blockedCommand?: unknown; blockedCommandDigest?: unknown }): string {
+  return `${String(t.blockedCommandDigest ?? "")}\0${String(t.blockedCommand ?? "")}`;
 }
 
 /** What an approval of this task covers, for the operator deciding it (brain.py approval_scope): the exact blocked command (escaped), or why it is not shown. */
@@ -2363,6 +2396,8 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     let p = raw.replace(/^(?:@@:open|\*\*\* [A-Za-z ]+:|\[)\s*/, "").replace(/\]\s*$/, "").trim();
     if (/^file:\/\//i.test(p)) {
       try { p = fileURLToPath(`file://${p.slice(7)}`); } catch { return false; }
+    } else if (/^file:\//i.test(p)) { // file:/abs/path
+      try { p = fileURLToPath(`file://${p.slice(5)}`); } catch { return false; }
     }
     if (!p) return false;
     if (p === "~" || p.startsWith("~/")) p = homedir() + p.slice(1);
@@ -2370,7 +2405,50 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     const store = resolvePath(swarmDirOf());
     const roots = [...new Set([store, realOrSelf(store)])];
     const files = roots.flatMap(r => ["budget-grants.jsonl", "borg-settings.json"].map(f => join(dirname(r), f)));
-    return [p, join(p), realOrSelf(p)].some(t => roots.some(r => t === r || t.startsWith(`${r}/`)) || files.includes(t));
+    if ([p, join(p), realOrSelf(p)].some(t => roots.some(r => t === r || t.startsWith(`${r}/`)) || files.includes(t))) return true;
+    // Another name (a hard link) of a store file: the same inode.
+    const st = statSync(p, { throwIfNoEntry: false });
+    if (!st?.isFile() || st.nlink < 2) return false;
+    const same = (f: string) => {
+      const o = statSync(f, { throwIfNoEntry: false });
+      return !!o && o.ino === st.ino && o.dev === st.dev;
+    };
+    try {
+      if (files.some(same)) return true;
+      return readdirSync(store).some(n => same(join(store, n)));
+    } catch {
+      return false;
+    }
+  }
+
+  /** Paths a patch names in its headers (apply_patch `*** Update File:`,
+   * `@@:open`, `[path]`, unified `--- a/x` / `+++ b/x`), in any string field
+   * of a tool call's input, whatever the field is called. */
+  function patchPaths(input: Record<string, unknown>): string[] {
+    const out: string[] = [];
+    const seen = new Set<unknown>();
+    const visit = (v: unknown, depth: number) => {
+      if (depth > 4 || seen.has(v)) return;
+      if (typeof v === "string") {
+        if (!/^(?:@@:open|\*\*\* |\[|--- |\+\+\+ )/m.test(v)) return;
+        for (const l of v.split("\n")) {
+          if (/^(?:@@:open|\*\*\* |\[)/.test(l)) out.push(l);
+          const m = /^(?:---|\+\+\+) +([^\t\r]*)/.exec(l);
+          if (m && m[1].trim() !== "/dev/null") {
+            const q = m[1].trim();
+            out.push(q);
+            if (/^[ab]\//.test(q)) out.push(q.slice(1), q.slice(2)); // a/tmp/x: /tmp/x, or the repo path tmp/x
+          }
+        }
+        return;
+      }
+      if (v && typeof v === "object") {
+        seen.add(v);
+        for (const x of Object.values(v as Record<string, unknown>)) visit(x, depth + 1);
+      }
+    };
+    visit(input, 0);
+    return out;
   }
 
   /** The rule of harness/sandbox.py `store_refusal`, for a resolved workspace. */
@@ -2559,7 +2637,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     if (toolName === "task" && typeof ev.toolCallId === "string") noteTaskCall(ev.toolCallId, sessionKey(ctx));
     const sw = currentSwarm(ctx);
     // Whatever the state of a mission: an agent never grants itself a budget.
-    const opens = typeof input.input === "string" ? input.input.split("\n").filter(l => /^(@@:open|\*\*\* |\[)/.test(l)) : [];
+    const opens = patchPaths(input);
     if (classifyDroneTool(toolName.toLowerCase(), input) === "write") {
       const named = [...dronePathArgs(input), ...opens];
       if (named.some(p => /budget-grants\.jsonl|borg-settings\.json/i.test(p))) {
@@ -2925,10 +3003,10 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
           const status = swarmStatusLabel(sw);
           lines.push(
             `swarm: ${sw.id} [${status}] policy=${effectivePolicy(sw.policy, presetOf(ctx))}`,
-            ...(sw.halted && sw.haltReason ? [`halt reason: ${sw.haltReason}`] : []),
+            ...(sw.halted && sw.haltReason ? [`halt reason: ${terminalSafe(String(sw.haltReason)).text}`] : []),
             ...(sw.haltKind ? [`haltKind: ${sw.haltKind}`] : []),
-            ...(sw.verification ? [`verification: ${sw.verification.status}${sw.verification.reason ? ` — ${sw.verification.reason}` : ""}${sw.verification.by.length ? ` (by ${sw.verification.by.join(", ")})` : ""}`] : []),
-            `goal: ${sw.goal}`,
+            ...(sw.verification ? [`verification: ${sw.verification.status}${sw.verification.reason ? ` — ${terminalSafe(String(sw.verification.reason)).text}` : ""}${sw.verification.by.length ? ` (by ${sw.verification.by.join(", ")})` : ""}`] : []),
+            `goal: ${terminalSafe(String(sw.goal)).text}`,
             `limits: in-flight=${liveSlots.length}/${sw.maxConcurrency}${liveSlots.length ? ` (${liveSlots.map(s => s.jobId || s.requestedName || s.agent).join(", ")})` : ""} | dispatches=${sw.dispatchesUsed}/${sw.maxDispatches} | failures=${sw.failures}/${sw.maxFailures} | autonomy=${sw.autonomy ? "on" : "off"} | review-reserve=${sw.reserveReview}`,
             `wave ${sw.currentWave}/${sw.waves.length}: ${wave?.name ?? "?"}`,
           );
@@ -2936,9 +3014,12 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
             const gateTag = t.requiresApproval ? (t.approved ? " [APPROVED]" : ` [NEEDS APPROVAL: ${(t.approvalReasons ?? []).join(", ")}]`) : "";
             const runTag = t.model ? ` <${t.jobId ? `${t.jobId}@` : ""}${t.model}>` : "";
             lines.push(`  - ${t.id} (${t.role}) [${t.status}] ${terminalSafe(String(t.title)).text}${runTag}${gateTag}`);
-            if (t.requiresApproval && !t.approvedConsumed) lines.push(`      approval ${approvalScope(t)}`);
+            if (t.requiresApproval && !t.approvedConsumed) {
+              lines.push(`      approval ${approvalScope(t)}`);
+              shownApprovals.set(`${sw.id}/${t.id}`, approvalShownAs(t));
+            }
           }
-          if (sw.lastCheckpoint) lines.push(`last checkpoint: ${sw.lastCheckpoint}`);
+          if (sw.lastCheckpoint) lines.push(`last checkpoint: ${terminalSafe(String(sw.lastCheckpoint)).text}`);
         }
         const drainNote = drainingNote();
         if (drainNote) lines.push(`draining:${drainNote}`);
@@ -3141,6 +3222,14 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
           return;
         }
         refreshBlockedCommands(sw); // the approval is bound to the store's blocked command: name that one
+        const shownKey = `${sw.id}/${target.id}`;
+        const seen = shownApprovals.get(shownKey);
+        if (seen !== undefined && seen !== approvalShownAs(target)) {
+          shownApprovals.set(shownKey, approvalShownAs(target));
+          notify(ctx, `Nothing approved: the command task '${taskId}' waits on changed since /drones status showed it. ` +
+            `Its approval now ${approvalScope(target)}. Run /drones approve ${taskId} again to approve this one.`, "warning");
+          return;
+        }
         target.approved = true;
         // A new approval carries its own time (as brain.py swarm approve), or
         // the store's copy of the one spent before would be merged back in

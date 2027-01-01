@@ -1353,6 +1353,8 @@ const GLOB_WORD = /[*?]|\[[^\]]*\]/;
 const MAKE_VALUE_OPTS = new Set(["-C", "-f", "-I", "-j", "-l", "-o", "-W", "--directory", "--file", "--makefile",
   "--include-dir", "--jobs", "--load-average", "--old-file", "--assume-old", "--what-if", "--new-file", "--assume-new"]);
 const VIM_EXES = new Set(["vi", "vim", "nvim", "ex", "view", "gvim", "rvim", "evim", "vimdiff", "nvi", "vis"]);
+/** Editor commands that run nothing: :set/:setlocal/:syntax/:filetype/:colorscheme/:nohlsearch, a line number or a search. */
+const VIM_INERT_CMD = /^[: \t]*(?:(?:se|set|setl|setlocal|setg|setglobal|sy|syn|syntax|filet|filetype|colo|colorscheme|noh|nohlsearch)(?:[ \t]+[A-Za-z0-9_.,:=+^-]*)*|[0-9]+|[/?][^|!`]*)[ \t]*$/;
 /** Tails of an unknown executable classified before failing closed (linear bound). */
 const MAX_TAILS = 16;
 /** Programs that run a command line given as one argument. */
@@ -1660,6 +1662,9 @@ function classifyTokens(tokens: string[], depth: number, tail = false): string[]
         for (const r of classifyTokens(["xargs", ...normalizeSegment(tokenizeCommand(seg.trim()))], depth + 1)) push(r);
       }
     }
+    // clone's own -c/--config, and the hooks of a --template directory (clone, init).
+    if (sub === "clone") for (const v of optionValues(subArgs, ["-c", "--config"], ["-c"])) if (GIT_EXEC_CONFIG.test(v)) push(LABEL_UNCLASSIFIABLE);
+    if ((sub === "clone" || sub === "init") && subArgs.some(a => a === "--template" || a.startsWith("--template="))) push(LABEL_UNCLASSIFIABLE);
     if (sub === "config" && !subArgs.some(a => /^(?:--get|--get-all|--get-regexp|--list|-l|--show-origin)$/.test(a)) &&
         subArgs.some(a => GIT_EXEC_CONFIG.test(a))) push(LABEL_UNCLASSIFIABLE);
     if (sub === "push") {
@@ -1850,8 +1855,12 @@ function classifyTokens(tokens: string[], depth: number, tail = false): string[]
     // and what follows a ! is judged as a command line too.
     for (let j = 0; j < args.length; j++) {
       const a = args[j];
-      const cmd = a === "-c" || a === "--cmd" || a === "-S" ? (args[++j] ?? "") : a.startsWith("+") && !/^\+\d*$/.test(a) ? a.slice(1) : null;
+      const sourced = a === "-S";
+      const cmd = a === "-c" || a === "--cmd" || sourced ? (args[++j] ?? "") : a.startsWith("+") && !/^\+\d*$/.test(a) ? a.slice(1) : null;
       if (cmd === null) continue;
+      // Only option, syntax, search and line commands with nothing after them
+      // (no |, !, backquote or expression) are known not to run a program.
+      if (!sourced && VIM_INERT_CMD.test(cmd)) continue;
       push(LABEL_UNCLASSIFIABLE);
       const bang = cmd.indexOf("!");
       if (bang >= 0) for (const r of classifySegments(cmd.slice(bang + 1), depth + 1)) push(r);
@@ -2047,7 +2056,9 @@ function withoutMessages(s: string): string {
     const tokens = tokenizeCommand(seg.trim());
     let i = 0;
     while (i < tokens.length && ENV_ASSIGN.test(tokens[i])) i++;
-    const exe = exeBase(tokens[i] ?? "");
+    // Only git and gh found on PATH: `./git commit -m …` runs a program of
+    // the caller's, which may read its "message" as a command.
+    const exe = tokens[i] ?? "";
     const args = tokens.slice(i + 1);
     const drop = new Set<number>();
     if (exe === "git") {
@@ -2077,6 +2088,160 @@ function withoutMessages(s: string): string {
 /** Mission control in a command, also when quoting hides the verb. Mirrors brain.py _s_self_grant. */
 function selfGrant(text: string): boolean {
   return selfGrantOnce(text) || selfGrantOnce(text.replace(/["'\\]/g, ""));
+}
+
+/** The brain CLI, its script and the standalone harness, by basename. */
+const BRAIN_EXES = new Set(["brain", "brain.py", "unimatrix"]);
+/** brain swarm verbs that only read; every other verb is mission control. */
+const SWARM_READ_VERBS = new Set(["list", "show", "limits", "status"]);
+/** A word the shell (or xargs, find, parallel) fills in at run time. */
+const NONLITERAL_WORD = /[$`*?[{]/;
+/** brain, brain.py or unimatrix named anywhere in a command line. */
+const BRAIN_WORD = /(?:^|[ \t\n\r\f\v/'"`(;&|=:,])(?:[Bb][Rr][Aa][Ii][Nn](?:\.[Pp][Yy])?|[Uu][Nn][Ii][Mm][Aa][Tt][Rr][Ii][Xx])(?=$|[ \t\n\r\f\v'"`);&|,])/;
+/** Programs that run their command on a terminal of their own: brain's
+ * "interactive stdin and stdout" test then passes with no person there. */
+const PTY_SPAWNERS = new Set(["script", "unbuffer", "expect", "empty", "ptyget", "pty", "socat", "dtach", "abduco",
+  "tmux", "screen", "byobu", "zpty", "ttyrec", "asciinema"]);
+const XARGS_VALUE_OPTS = new Set(["-n", "-I", "-L", "-P", "-s", "-a", "-d", "-E", "-e", "--max-args", "--replace",
+  "--max-procs", "--max-chars", "--arg-file", "--delimiter", "--eof", "--max-lines", "--process-slot-var"]);
+const PARALLEL_VALUE_OPTS = new Set(["-a", "-j", "-P", "-S", "-I", "-C", "-d", "-E", "-n", "-N", "-L", "-s",
+  "--arg-file", "--jobs", "--sshlogin", "--sshloginfile", "--colsep", "--delimiter", "--max-args",
+  "--max-replace-args", "--max-lines", "--max-chars", "--delay", "--timeout", "--joblog", "--results", "--tmpdir",
+  "--workdir", "--wd", "--env", "--basefile", "--bf", "--return", "--transfer-file", "--tf", "--replace"]);
+
+/** Skip a redirection at tokens[j] (`<f`, `< f`, `2>`, `>>f`): the index after it, or j when it is none. */
+function skipRedirect(tokens: readonly string[], j: number): number {
+  const m = /^[0-9]*(?:<<<|<<|<>|<&|>&|>>|<|>)(.*)$/s.exec(tokens[j] ?? "");
+  if (!m) return j;
+  return m[1] === "" ? j + 2 : j + 1;
+}
+
+/** Where the command of `xargs`/`parallel` at tokens[i] starts; the words
+ * they replace with their input (-I R, -i, {}) are added to `holes`. */
+function feederCommandStart(tokens: readonly string[], i: number, holes: string[]): number {
+  const xargs = exeBase(tokens[i]).toLowerCase() === "xargs";
+  const valueOpts = xargs ? XARGS_VALUE_OPTS : PARALLEL_VALUE_OPTS;
+  let j = i + 1;
+  while (j < tokens.length && tokens[j].startsWith("-") && tokens[j] !== "-") {
+    const f = tokens[j++];
+    if (f === "--") break;
+    const eq = f.indexOf("=");
+    const opt = f.startsWith("--") && eq >= 0 ? f.slice(0, eq) : f;
+    let val: string | null = null;
+    if (valueOpts.has(opt)) val = f.startsWith("--") && eq >= 0 ? f.slice(eq + 1) : (tokens[j++] ?? "");
+    else if (!f.startsWith("--") && /^-[IiE]./s.test(f)) val = f.slice(2);
+    else if (f === "-i" || f === "--replace") val = "{}";
+    if (val !== null && (opt === "-I" || opt === "--replace" || /^-[Ii]/.test(f))) holes.push(val || "{}");
+  }
+  if (!xargs) holes.push("{}");
+  return j;
+}
+
+/** The command at tokens[start..] runs brain, brain.py or unimatrix (by
+ * basename, after the wrappers, xargs, parallel and `python3 [opts]` that
+ * precede it) with a mission-control subcommand, or with one the shell or
+ * a feeder fills in at run time; or runs one on a pty of its own. `fed`:
+ * xargs/parallel append words to it. Mirrors brain.py _s_invocation_self_grant. */
+function invocationSelfGrant(tokens: readonly string[], start: number, fed = false, holes: string[] = [],
+  depth = 0): boolean {
+  let i = start;
+  let ptySeen = false;
+  while (i < tokens.length) {
+    if (tokens[i] === "$" || ENV_ASSIGN.test(tokens[i])) { i++; continue; }
+    const r = skipRedirect(tokens, i); // `<f brain …`, `2>/dev/null brain …`
+    if (r !== i) { i = r; continue; }
+    const base = exeBase(tokens[i]).toLowerCase();
+    if (PTY_SPAWNERS.has(base) && !ptySeen) {
+      // Judged once: a spawner further on lies inside the text tested here.
+      if (BRAIN_WORD.test(tokens.slice(i + 1).join(" "))) return true;
+      ptySeen = true;
+    }
+    if (base === "xargs" || base === "parallel") {
+      i = feederCommandStart(tokens, i, holes);
+      fed = true;
+      // parallel 'brain $S approve' ::: x: the command line is one word.
+      const w = tokens[i];
+      if (w !== undefined && /[ \t\n\r\f\v]/.test(w) && depth < 4) {
+        if (invocationSelfGrant(tokenizeCommand(w), 0, true, holes, depth + 1)) return true;
+      }
+      continue;
+    }
+    if (base === "unbuffer") {
+      i++;
+      while (i < tokens.length && /^-/.test(tokens[i])) i++;
+      continue;
+    }
+    const p = peelWrapper(tokens, i);
+    if (!p || p.inner !== null) break; // a command line it runs is judged by authorizeCommand
+    i = p.next;
+  }
+  if (i >= tokens.length) return false;
+  let base = exeBase(tokens[i]).toLowerCase();
+  let j = i + 1;
+  if (/^python[0-9.]*$/.test(base)) {
+    while (j < tokens.length && tokens[j].startsWith("-") && tokens[j] !== "-") {
+      const t = tokens[j++];
+      if (t === "--") break;
+      if (t.startsWith("--")) {
+        if (t === "--check-hash-based-pycs") j++;
+        continue;
+      }
+      for (let k = 1; k < t.length; k++) {
+        if (t[k] === "c" || t[k] === "m") return false; // -c code / -m module: judged elsewhere
+        if (t[k] === "W" || t[k] === "X") {
+          if (k + 1 === t.length) j++;
+          break;
+        }
+      }
+    }
+    base = exeBase(tokens[j] ?? "").toLowerCase();
+    if (base !== "brain.py" && base !== "brain") return false;
+    j++;
+  } else if (!BRAIN_EXES.has(base)) return false;
+  // Past MAX_TAILS replaced words nothing is literal (fail closed, linear).
+  const lit = (t: string) => holes.length <= MAX_TAILS && !NONLITERAL_WORD.test(t) && !holes.some(h => h !== "" && t.includes(h));
+  // The next word that is no option or redirection: [word, index after it].
+  const nextWord = (k: number): [string | undefined, number] | null => {
+    while (k < tokens.length) {
+      const r = skipRedirect(tokens, k);
+      if (r !== k) { k = r; continue; }
+      const t = tokens[k];
+      if (!t.startsWith("-") || t === "-") return [t, k + 1];
+      if (!lit(t)) return null; // an option built at run time: anything
+      k++;
+      if (t === "--") break;
+      if (/^--(?:root|vault|db)$/.test(t)) {
+        if (k < tokens.length && !lit(tokens[k])) return null;
+        k++;
+      }
+    }
+    return [tokens[k], k + 1];
+  };
+  let w = nextWord(j);
+  if (w === null) return true;
+  let sub = w[0];
+  if (base === "unimatrix") {
+    if (sub === undefined) return fed;
+    if (!lit(sub)) return true;
+    const s = sub.toLowerCase();
+    if (s === "internet" || s === "claude") {
+      for (let k = w[1]; k < tokens.length; k++) if (!lit(tokens[k])) return true;
+      return fed;
+    }
+    if (s !== "brain") return false;
+    w = nextWord(w[1]);
+    if (w === null) return true;
+    sub = w[0];
+  }
+  if (sub === undefined) return fed;
+  if (!lit(sub)) return true;
+  const s = sub.toLowerCase();
+  if (s === "budget-grants" || s === "borg-settings") return true;
+  if (s !== "swarm") return false;
+  const v = nextWord(w[1]);
+  if (v === null) return true;
+  if (v[0] === undefined) return fed;
+  return !lit(v[0]) || !SWARM_READ_VERBS.has(v[0].toLowerCase());
 }
 
 const LOADER_ENV = /^(?:LD_[A-Z_]+|DYLD_[A-Z_]+|PYTHONPATH|PYTHONSTARTUP|PYTHONHOME|NODE_OPTIONS|NODE_PATH|PERL5LIB|PERL5OPT|RUBYOPT|RUBYLIB|PATH|BASH_ENV|ENV|GIT_SSH|GIT_SSH_COMMAND|GIT_EXEC_PATH|GIT_EDITOR|GIT_PAGER|EDITOR|VISUAL|PAGER)=/;
@@ -2186,7 +2351,7 @@ function heredocBody(s: string, from: number, delim: string, strip: boolean): [s
  * looked up at run time (getattr, __import__, require(variable)...). String
  * concatenation is joined first ("rm"+"Sync"). Code obfuscated further
  * (escapes, encodings, arithmetic on names) is not visible to this test. */
-const CODE_RUNS_PROGRAM = /(?<![A-Za-z0-9])(?:exec(?!ut)|spawn|[pP]open|subprocess|child_process|ctypes|dlopen|rmtree|remove_tree|unlink|rm[A-Za-z]*Sync|rm_rf?(?![A-Za-z0-9])|remove_dir|remove_entry|removedirs|rimraf|passthru|proc_open|[oO]pen3)|(?<![A-Za-z0-9])(?<!platform\.)system(?![A-Za-z0-9])|(?<![A-Za-z0-9_])eval(?![A-Za-z0-9])|\bos\.execute\b|\bFunction[ \t]*\(|\bDeno\.(?:run|Command|remove)\b|\bBun\.\$|\bdo[ \t]+shell[ \t]+script\b|\brunIn(?:New|This)?Context\b|\bgetattr\b|__import__|\bimportlib\b|__builtins__|__dict__|\bglobals[ \t]*\(|\bvars[ \t]*\(|\brequire[ \t]*\([ \t]*[^"'` \t)]|\bglobalThis\b|\bReflect\.|\bconstructor\b|\b(?:public_)?send[ \t]*\(|\bconst_get\b|\bcall_user_func/;
+const CODE_RUNS_PROGRAM = /(?<![A-Za-z0-9])(?:exec(?!ut|_prefix)|spawn|[pP]open|(?<!import[ \t])subprocess(?!\.__file__\b)|(?<=import[ \t])subprocess(?![ \t]*(?:;|\n|$)|\.__file__\b)|child_process|ctypes|dlopen|rmtree|remove_tree|unlink|rm[A-Za-z]*Sync|rm_rf?(?![A-Za-z0-9])|remove_dir|remove_entry|removedirs|rimraf|passthru|proc_open|[oO]pen3)|(?<![A-Za-z0-9])(?<!platform\.)system(?![A-Za-z0-9])|(?<![A-Za-z0-9_])eval(?![A-Za-z0-9])|\bos\.execute\b|\bFunction[ \t]*\(|\bDeno\.(?:run|Command|remove)\b|\bBun\.\$|\bdo[ \t]+shell[ \t]+script\b|\brunIn(?:New|This)?Context\b|\bgetattr\b|__import__|\bimportlib\b(?!\.metadata\b)|\bentry_points\b|\bEntryPoint\b|__builtins__|__dict__|\bglobals[ \t]*\(|\bvars[ \t]*\(|\brequire[ \t]*\([ \t]*[^"'` \t)]|\bglobalThis\b|\bReflect\.|\bconstructor\b|\b(?:public_)?send[ \t]*\(|\bconst_get\b|\bcall_user_func/;
 /** Perl/Ruby/PHP shell-outs: backticks, qx/%x, a piped open. */
 const SHELL_OUT_SYNTAX = /`|(?<![A-Za-z0-9_])(?:qx|%x)[^A-Za-z0-9_ \t\n]|(?<![A-Za-z0-9_])open[ \t]*\(?[^;\n]*\|/;
 
@@ -2211,6 +2376,97 @@ function judgeInlineCode(code: string, exe: string, push: (r: string) => void, d
  * the segment itself lies inside an earlier one (see authorizeCommand). */
 type HeredocReader = (delim: string, strip: boolean) => string | null;
 
+/** The value of option `names` in args (`-x V`, `--name=V`, `-name=V`, and
+ * `-xV` for the names in `attach`), every occurrence. */
+function optionValues(args: readonly string[], names: readonly string[], attach: readonly string[] = []): string[] {
+  const out: string[] = [];
+  for (let j = 0; j < args.length; j++) {
+    const a = args[j];
+    if (a === "--") break;
+    for (const n of names) {
+      if (a === n) { out.push(args[j + 1] ?? ""); j++; break; }
+      if (a.startsWith(n + "=")) { out.push(a.slice(n.length + 1)); break; }
+      if (attach.includes(n) && a.length > n.length && a.startsWith(n)) { out.push(a.slice(n.length)); break; }
+    }
+  }
+  return out;
+}
+
+/** Programs whose own command language runs a shell command: sqlite3
+ * .shell/.system, gdb shell/!, R system(), PowerShell -Command, Tcl from a
+ * here-string, emacs --eval, ed !cmd, zip -TT, make --eval, LESSOPEN='|…'.
+ * Unclassifiable; a visible shell command is judged as a command line too.
+ * Mirrors brain.py _s_shelling_program_reasons. */
+function shellingProgramReasons(exe: string, args: readonly string[], tokens: readonly string[], push: (r: string) => void,
+  depth: number, piped: boolean, bodyOf?: HeredocReader): void {
+  const judge = (cmd: string) => {
+    push(LABEL_UNCLASSIFIABLE);
+    for (const r of authorizeCommand(cmd, depth + 1).reasons) push(r);
+  };
+  if (tokens.some(t => /^(?:LESSOPEN|LESSCLOSE)=/.test(t))) push(LABEL_UNCLASSIFIABLE);
+  const here = (): string[] => {
+    const out: string[] = [];
+    for (const [j, a] of args.entries()) {
+      if (a === "<<<") out.push(args[j + 1] ?? "");
+      else if (a.startsWith("<<<")) out.push(a.slice(3));
+    }
+    const hd = heredocDelimiter(args);
+    const body = hd && bodyOf ? bodyOf(hd[0], hd[1]) : null;
+    if (body !== null) out.push(body);
+    return out;
+  };
+  const lines = (texts: readonly string[]) => texts.flatMap(t => t.split("\n"));
+  if (exe === "sqlite3" || exe === "sqlite") {
+    if (args.some(a => a === "-init" || a === "--init")) push(LABEL_UNCLASSIFIABLE);
+    for (const l of lines([...args, ...here()])) {
+      const m = /^[ \t]*\.(?:shell|system)(?![A-Za-z0-9_])[ \t]*(.*)$/s.exec(l);
+      if (m) judge(m[1]);
+    }
+  } else if (exe === "gdb" || exe === "gdb-multiarch" || exe === "cgdb" || exe === "gdbtui") {
+    if (optionValues(args, ["-x", "--x", "-command", "--command", "-ix", "--ix", "-init-command", "--init-command"]).length) push(LABEL_UNCLASSIFIABLE);
+    const cmds = [...optionValues(args, ["-ex", "--ex", "-iex", "--iex", "-eval-command", "--eval-command",
+      "-init-eval-command", "--init-eval-command"]), ...lines(here())];
+    for (const c of cmds) {
+      const m = /^[ \t]*(?:(?:shell|pipe)(?![A-Za-z0-9_-])|!|\|)[ \t]*(.*)$/s.exec(c);
+      if (m) judge(m[1]);
+      else if (/^[ \t]*(?:python|py|pi|python-interactive|guile|gu|source|define|eval|compile|jit-reader-load)(?![A-Za-z0-9_-])/.test(c)) push(LABEL_UNCLASSIFIABLE);
+    }
+  } else if (exe === "lldb") {
+    if (optionValues(args, ["-s", "--source", "-S", "--source-before-file", "-x"]).length) push(LABEL_UNCLASSIFIABLE);
+    for (const c of [...optionValues(args, ["-o", "--one-line", "-O", "--one-line-before-file", "-k", "--one-line-on-crash"]), ...lines(here())]) {
+      if (/^[ \t]*(?:platform[ \t]+shell|shell|script|command[ \t]+script|command[ \t]+source)(?![A-Za-z0-9_-])/.test(c)) push(LABEL_UNCLASSIFIABLE);
+    }
+  } else if (exe === "rscript" || exe === "r") {
+    for (const code of [...optionValues(args, ["-e", "--expr"], ["-e"]), ...here()]) {
+      if (/\b(?:system2?|shell(?:\.exec)?|pipe|processx|callr|eval|parse|source|do\.call|match\.fun|get|dyn\.load|\.Call|\.External|Sys\.setenv)[ \t]*\(/.test(code)) push(LABEL_UNCLASSIFIABLE);
+      for (const m of code.matchAll(/(["'])((?:(?!\1)[^\\]|\\.)*)\1/g)) for (const r of authorizeCommand(m[2], depth + 1).reasons) push(r);
+    }
+  } else if (/^(?:pwsh|powershell)(?:\.exe)?$/.test(exe)) {
+    let k = args.findIndex(a => /^[-/](?:c|co|com|comm|comma|comman|command|e|ec|en|enc|enco|encod|encode|encoded|encodedc\w*)$/i.test(a) || a === "-");
+    if (k >= 0 || here().length || piped) {
+      push(LABEL_UNCLASSIFIABLE);
+      if (k >= 0 && /^[-/]c/i.test(args[k])) for (const r of authorizeCommand(args.slice(k + 1).join(" "), depth + 1).reasons) push(r);
+    }
+  } else if (exe === "tclsh" || exe === "wish" || exe === "jimsh" || exe === "expect") {
+    if (here().length) push(LABEL_UNCLASSIFIABLE);
+  } else if (exe === "emacs" || exe === "xemacs" || exe === "emacsclient" || exe === "emacs-nox") {
+    const evals = optionValues(args, ["--eval", "-eval", "--execute", "-execute", ...(exe === "emacsclient" ? ["-e"] : [])]);
+    if (evals.length || optionValues(args, ["-l", "--load", "-load", "-f", "--funcall", "-funcall", "--script", "-script", "-x"]).length ||
+      args.some(a => a === "-x" || a === "--script")) push(LABEL_UNCLASSIFIABLE);
+    for (const code of evals) for (const m of code.matchAll(/"((?:[^"\\]|\\.)*)"/g)) for (const r of authorizeCommand(m[1], depth + 1).reasons) push(r);
+  } else if (exe === "ed" || exe === "red") {
+    if (piped) push(LABEL_UNCLASSIFIABLE);
+    for (const l of lines(here())) {
+      const m = /^(?:[0-9,.$;'a-z+-]*[ \t]*(?:w|r|e|W|E)?[ \t]*)!(.*)$/s.exec(l);
+      if (m) judge(m[1]);
+    }
+  } else if (exe === "zip" || exe === "zipcloak" || exe === "zipnote") {
+    for (const c of optionValues(args, ["-TT", "--unzip-command"], ["-TT"])) judge(c);
+  } else if (exe === "make" || exe === "gmake" || exe === "remake") {
+    if (optionValues(args, ["--eval", "-E"], ["-E"]).length) push(LABEL_UNCLASSIFIABLE);
+  }
+}
+
 function segmentOpacity(tokens: string[], push: (r: string) => void, depth: number, piped = false,
   bodyOf?: HeredocReader): boolean {
   let opaque = false;
@@ -2219,6 +2475,8 @@ function segmentOpacity(tokens: string[], push: (r: string) => void, depth: numb
     if (LOADER_ENV.test(tokens[i])) opaque = true;
     i++;
   }
+  // brain/unimatrix behind wrappers, xargs, parallel, python or a pty.
+  if (invocationSelfGrant(tokens, i)) push(SELF_GRANT_LABEL);
   // Peel the same wrappers the argv classifier peels, to find the executable.
   for (;;) {
     if (tokens[i] === "$") { i++; continue; }
@@ -2255,6 +2513,7 @@ function segmentOpacity(tokens: string[], push: (r: string) => void, depth: numb
     if (inner) for (const r of authorizeCommand(inner, depth + 1).reasons) push(r);
   }
   if (exe === "eval") for (const r of authorizeCommand(args.join(" "), depth + 1).reasons) push(r);
+  shellingProgramReasons(exe, args, tokens, push, depth, piped, bodyOf);
   if (exe === "find") {
     if (args.includes("-delete")) push(LABEL_REMOVAL);
     for (let j = 0; j < args.length; j++) {

@@ -4784,6 +4784,197 @@ def _s_self_grant(text):
     return _s_self_grant_once(text) or _s_self_grant_once(_S_QUOTES_RE.sub("", text))
 
 
+_S_BRAIN_EXES = frozenset({"brain", "brain.py", "unimatrix"})
+_S_SWARM_READ_VERBS = frozenset({"list", "show", "limits", "status"})
+_S_NONLITERAL_WORD = _lazy_re(r"[$`*?\[{]")
+_S_BRAIN_WORD = _lazy_re(r"(?:^|[ \t\n\r\f\v/'\"`(;&|=:,])(?:[Bb][Rr][Aa][Ii][Nn](?:\.[Pp][Yy])?"
+                         r"|[Uu][Nn][Ii][Mm][Aa][Tt][Rr][Ii][Xx])(?=\Z|[ \t\n\r\f\v'\"`);&|,])")
+# Programs that run their command on a terminal of their own: brain's
+# "interactive stdin and stdout" test then passes with no person there.
+_S_PTY_SPAWNERS = frozenset({"script", "unbuffer", "expect", "empty", "ptyget", "pty", "socat", "dtach", "abduco",
+                             "tmux", "screen", "byobu", "zpty", "ttyrec", "asciinema"})
+_S_XARGS_VALUE_OPTS = frozenset({"-n", "-I", "-L", "-P", "-s", "-a", "-d", "-E", "-e", "--max-args", "--replace",
+                                 "--max-procs", "--max-chars", "--arg-file", "--delimiter", "--eof", "--max-lines",
+                                 "--process-slot-var"})
+_S_PARALLEL_VALUE_OPTS = frozenset({"-a", "-j", "-P", "-S", "-I", "-C", "-d", "-E", "-n", "-N", "-L", "-s",
+                                    "--arg-file", "--jobs", "--sshlogin", "--sshloginfile", "--colsep", "--delimiter",
+                                    "--max-args", "--max-replace-args", "--max-lines", "--max-chars", "--delay",
+                                    "--timeout", "--joblog", "--results", "--tmpdir", "--workdir", "--wd", "--env",
+                                    "--basefile", "--bf", "--return", "--transfer-file", "--tf", "--replace"})
+_S_REDIRECT_TOKEN = _lazy_re(r"^[0-9]*(?:<<<|<<|<>|<&|>&|>>|<|>)(.*)\Z", re.S)
+_S_WS_CHAR = _lazy_re(r"[ \t\n\r\f\v]")
+
+
+def _s_skip_redirect(tokens, j):
+    """Port of router.ts skipRedirect."""
+    m = _S_REDIRECT_TOKEN.match(tokens[j]) if j < len(tokens) else None
+    if not m:
+        return j
+    return j + 2 if m.group(1) == "" else j + 1
+
+
+def _s_feeder_command_start(tokens, i, holes):
+    """Port of router.ts feederCommandStart (xargs / parallel)."""
+    xargs = _s_exe_base(tokens[i]).lower() == "xargs"
+    value_opts = _S_XARGS_VALUE_OPTS if xargs else _S_PARALLEL_VALUE_OPTS
+    j = i + 1
+    while j < len(tokens) and tokens[j].startswith("-") and tokens[j] != "-":
+        f = tokens[j]
+        j += 1
+        if f == "--":
+            break
+        eq = f.find("=")
+        opt = f[:eq] if f.startswith("--") and eq >= 0 else f
+        val = None
+        if opt in value_opts:
+            if f.startswith("--") and eq >= 0:
+                val = f[eq + 1:]
+            else:
+                val = tokens[j] if j < len(tokens) else ""
+                j += 1
+        elif not f.startswith("--") and re.match(r"^-[IiE].", f, re.S):
+            val = f[2:]
+        elif f in ("-i", "--replace"):
+            val = "{}"
+        if val is not None and (opt in ("-I", "--replace") or re.match(r"^-[Ii]", f)):
+            holes.append(val or "{}")
+    if not xargs:
+        holes.append("{}")
+    return j
+
+
+def _s_invocation_self_grant(tokens, start, fed=False, holes=None, depth=0):
+    """The command at tokens[start:] runs brain, brain.py or unimatrix (by
+    basename, after the wrappers, xargs, parallel and `python3 [opts]` that
+    precede it) with a mission-control subcommand, or one the shell or a
+    feeder fills in at run time; or runs one on a pty of its own. Mirrors
+    router.ts invocationSelfGrant."""
+    holes = [] if holes is None else holes
+    i = start
+    pty_seen = False
+    n = len(tokens)
+    while i < n:
+        if tokens[i] == "$" or _S_ENV_ASSIGN.match(tokens[i]):
+            i += 1
+            continue
+        r = _s_skip_redirect(tokens, i)  # `<f brain ...`, `2>/dev/null brain ...`
+        if r != i:
+            i = r
+            continue
+        base = _s_exe_base(tokens[i]).lower()
+        if base in _S_PTY_SPAWNERS and not pty_seen:
+            # Judged once: a spawner further on lies inside the text tested here.
+            if _S_BRAIN_WORD.search(" ".join(tokens[i + 1:])):
+                return True
+            pty_seen = True
+        if base in ("xargs", "parallel"):
+            i = _s_feeder_command_start(tokens, i, holes)
+            fed = True
+            w = tokens[i] if i < n else None
+            if w is not None and _S_WS_CHAR.search(w) and depth < 4:
+                if _s_invocation_self_grant(_s_tokenize(w), 0, True, holes, depth + 1):
+                    return True
+            continue
+        if base == "unbuffer":
+            i += 1
+            while i < n and tokens[i].startswith("-"):
+                i += 1
+            continue
+        p = _s_peel_wrapper(tokens, i)
+        if p is None or p[2] is not None:  # a command line it runs is judged by sentinel_authorize_command
+            break
+        i = p[0]
+    if i >= n:
+        return False
+    base = _s_exe_base(tokens[i]).lower()
+    j = i + 1
+    if re.match(r"^python[0-9.]*\Z", base):
+        while j < n and tokens[j].startswith("-") and tokens[j] != "-":
+            t = tokens[j]
+            j += 1
+            if t == "--":
+                break
+            if t.startswith("--"):
+                if t == "--check-hash-based-pycs":
+                    j += 1
+                continue
+            for k in range(1, len(t)):
+                if t[k] in "cm":  # -c code / -m module: judged elsewhere
+                    return False
+                if t[k] in "WX":
+                    if k + 1 == len(t):
+                        j += 1
+                    break
+        base = _s_exe_base(tokens[j] if j < n else "").lower()
+        if base not in ("brain.py", "brain"):
+            return False
+        j += 1
+    elif base not in _S_BRAIN_EXES:
+        return False
+
+    def lit(t):
+        # Past _S_MAX_TAILS replaced words nothing is literal (fail closed, linear).
+        return (len(holes) <= _S_MAX_TAILS and not _S_NONLITERAL_WORD.search(t)
+                and not any(h != "" and h in t for h in holes))
+
+    def next_word(k):
+        while k < n:
+            r = _s_skip_redirect(tokens, k)
+            if r != k:
+                k = r
+                continue
+            t = tokens[k]
+            if not t.startswith("-") or t == "-":
+                return (t, k + 1)
+            if not lit(t):
+                return None  # an option built at run time: anything
+            k += 1
+            if t == "--":
+                break
+            if t in ("--root", "--vault", "--db"):
+                if k < n and not lit(tokens[k]):
+                    return None
+                k += 1
+        return (tokens[k] if k < n else None, k + 1)
+
+    w = next_word(j)
+    if w is None:
+        return True
+    sub = w[0]
+    if base == "unimatrix":
+        if sub is None:
+            return fed
+        if not lit(sub):
+            return True
+        s = sub.lower()
+        if s in ("internet", "claude"):
+            for k in range(w[1], n):
+                if not lit(tokens[k]):
+                    return True
+            return fed
+        if s != "brain":
+            return False
+        w = next_word(w[1])
+        if w is None:
+            return True
+        sub = w[0]
+    if sub is None:
+        return fed
+    if not lit(sub):
+        return True
+    s = sub.lower()
+    if s in ("budget-grants", "borg-settings"):
+        return True
+    if s != "swarm":
+        return False
+    v = next_word(w[1])
+    if v is None:
+        return True
+    if v[0] is None:
+        return fed
+    return not lit(v[0]) or v[0].lower() not in _S_SWARM_READ_VERBS
+
+
 _S_GIT_MESSAGE_SUBS = frozenset({"commit", "tag", "notes", "stash", "merge"})
 _S_GH_TEXT_OPTS = frozenset({"-t", "--title", "-b", "--body", "-n", "--notes", "-d", "--description"})
 
@@ -4804,7 +4995,9 @@ def _s_without_messages(s):
         i = 0
         while i < len(tokens) and _S_ENV_ASSIGN.match(tokens[i]):
             i += 1
-        exe = _s_exe_base(tokens[i] if i < len(tokens) else "")
+        # Only git and gh found on PATH: `./git commit -m ...` runs a program
+        # of the caller's, which may read its "message" as a command.
+        exe = tokens[i] if i < len(tokens) else ""
         args = tokens[i + 1:]
         drop = set()
         if exe == "git":
@@ -5490,6 +5683,8 @@ _S_MAKE_VALUE_OPTS = frozenset({"-C", "-f", "-I", "-j", "-l", "-o", "-W", "--dir
                                 "--new-file", "--assume-new"})
 _S_MAX_TAILS = 16
 _S_VIM_EXES = frozenset({"vi", "vim", "nvim", "ex", "view", "gvim", "rvim", "evim", "vimdiff", "nvi", "vis"})
+_S_VIM_INERT_CMD = _lazy_re(r"^[: \t]*(?:(?:se|set|setl|setlocal|setg|setglobal|sy|syn|syntax|filet|filetype|colo|colorscheme"
+                            r"|noh|nohlsearch)(?:[ \t]+[A-Za-z0-9_.,:=+^-]*)*|[0-9]+|[/?][^|!`]*)[ \t]*\Z")
 _S_MAKE_STDIN = _lazy_re(r"^(?:-|/dev/stdin|/dev/fd/\d+|<\(.*)\Z", re.A | re.S)
 _S_MAKE_STDIN_ATTACHED = _lazy_re(r"^(?:-f|--file=|--makefile=)(?:-|/dev/stdin|/dev/fd/\d+|<\(.*)\Z", re.A | re.S)
 _S_CMD_STRING_RUNNERS = frozenset({"parallel", "tmux", "byobu", "screen"})
@@ -5884,6 +6079,12 @@ def _s_classify_tokens(tokens, depth, tail=False):
                 for seg in sentinel_split_segments(cmd):
                     for r in _s_classify_tokens(["xargs"] + _s_normalize_segment(_s_tokenize(seg.strip())), depth + 1):
                         push(r)
+        # clone's own -c/--config, and the hooks of a --template directory (clone, init).
+        if sub == "clone" and any(_S_GIT_EXEC_CONFIG.search(v) for v in _s_option_values(sub_args, ("-c", "--config"),
+                                                                                          ("-c",))):
+            push(SENTINEL_LABEL_UNCLASSIFIABLE)
+        if sub in ("clone", "init") and any(a == "--template" or a.startswith("--template=") for a in sub_args):
+            push(SENTINEL_LABEL_UNCLASSIFIABLE)
         if sub == "config" and not any(re.match(r"^(?:--get|--get-all|--get-regexp|--list|-l|--show-origin)$", a)
                                        for a in sub_args) and any(_S_GIT_EXEC_CONFIG.search(a) for a in sub_args):
             push(SENTINEL_LABEL_UNCLASSIFIABLE)
@@ -6146,7 +6347,9 @@ def _s_classify_tokens(tokens, depth, tail=False):
                 cmd = args[j] if j < len(args) else ""
             elif a.startswith("+") and not re.match(r"^\+\d*\Z", a, re.A):
                 cmd = a[1:]
-            if cmd is not None:
+            # Only option, syntax, search and line commands with nothing after
+            # them (no |, !, backquote or expression) are known to run nothing.
+            if cmd is not None and not (a != "-S" and _S_VIM_INERT_CMD.match(cmd)):
                 push(SENTINEL_LABEL_UNCLASSIFIABLE)
                 bang = cmd.find("!")
                 if bang >= 0:
@@ -6284,11 +6487,12 @@ _S_CODE_FLAG_LETTERS = {"python": "c", "node": "ep", "bun": "ep", "perl": "eE", 
 # CODE_RUNS_PROGRAM); string concatenation is joined first. Code obfuscated
 # further (escapes, encodings, arithmetic on names) is not visible to it.
 _S_CODE_RUNS_PROGRAM = _lazy_re(
-    r"(?<![A-Za-z0-9])(?:exec(?!ut)|spawn|[pP]open|subprocess|child_process|ctypes|dlopen|rmtree|remove_tree|unlink"
+    r"(?<![A-Za-z0-9])(?:exec(?!ut|_prefix)|spawn|[pP]open|(?<!import[ \t])subprocess(?!\.__file__\b)"
+    r"|(?<=import[ \t])subprocess(?![ \t]*(?:;|\n|$)|\.__file__\b)|child_process|ctypes|dlopen|rmtree|remove_tree|unlink"
     r"|rm[A-Za-z]*Sync|rm_rf?(?![A-Za-z0-9])|remove_dir|remove_entry|removedirs|rimraf|passthru|proc_open|[oO]pen3)"
     r"|(?<![A-Za-z0-9])(?<!platform\.)system(?![A-Za-z0-9])|(?<![A-Za-z0-9_])eval(?![A-Za-z0-9])|\bos\.execute\b"
     r"|\bFunction[ \t]*\(|\bDeno\.(?:run|Command|remove)\b|\bBun\.\$|\bdo[ \t]+shell[ \t]+script\b"
-    r"|\brunIn(?:New|This)?Context\b|\bgetattr\b|__import__|\bimportlib\b|__builtins__|__dict__|\bglobals[ \t]*\("
+    r"|\brunIn(?:New|This)?Context\b|\bgetattr\b|__import__|\bimportlib\b(?!\.metadata\b)|\bentry_points\b|\bEntryPoint\b|__builtins__|__dict__|\bglobals[ \t]*\("
     r"|\bvars[ \t]*\(|\brequire[ \t]*\([ \t]*[^\"'` \t)]|\bglobalThis\b|\bReflect\.|\bconstructor\b"
     r"|\b(?:public_)?send[ \t]*\(|\bconst_get\b|\bcall_user_func", re.A)
 # Perl/Ruby/PHP shell-outs: backticks, qx/%x, a piped open.
@@ -6394,6 +6598,144 @@ def _s_judge_inline_code(code, exe, reasons, depth):
         _s_push(reasons, SENTINEL_LABEL_UNCLASSIFIABLE)
 
 
+def _s_option_values(args, names, attach=()):
+    """Port of router.ts optionValues."""
+    out = []
+    j = 0
+    while j < len(args):
+        a = args[j]
+        if a == "--":
+            break
+        for n in names:
+            if a == n:
+                out.append(args[j + 1] if j + 1 < len(args) else "")
+                j += 1
+                break
+            if a.startswith(n + "="):
+                out.append(a[len(n) + 1:])
+                break
+            if n in attach and len(a) > len(n) and a.startswith(n):
+                out.append(a[len(n):])
+                break
+        j += 1
+    return out
+
+
+_S_SQLITE_SHELL = _lazy_re(r"^[ \t]*\.(?:shell|system)(?![A-Za-z0-9_])[ \t]*(.*)\Z", re.S)
+_S_GDB_SHELL = _lazy_re(r"^[ \t]*(?:(?:shell|pipe)(?![A-Za-z0-9_-])|!|\|)[ \t]*(.*)\Z", re.S)
+_S_GDB_CODE = _lazy_re(r"^[ \t]*(?:python|py|pi|python-interactive|guile|gu|source|define|eval|compile|jit-reader-load)"
+                       r"(?![A-Za-z0-9_-])")
+_S_LLDB_SHELL = _lazy_re(r"^[ \t]*(?:platform[ \t]+shell|shell|script|command[ \t]+script|command[ \t]+source)"
+                         r"(?![A-Za-z0-9_-])")
+_S_R_RUNS = _lazy_re(r"\b(?:system2?|shell(?:\.exec)?|pipe|processx|callr|eval|parse|source|do\.call|match\.fun|get"
+                     r"|dyn\.load|\.Call|\.External|Sys\.setenv)[ \t]*\(", re.A)
+_S_QUOTED = _lazy_re(r"""(["'])((?:(?!\1)[^\\]|\\.)*)\1""", re.S)
+_S_PWSH_CMD_OPT = _lazy_re(r"^[-/](?:c|co|com|comm|comma|comman|command|e|ec|en|enc|enco|encod|encode|encoded|encodedc\w*)\Z",
+                           re.I | re.A)
+_S_ED_BANG = _lazy_re(r"^(?:[0-9,.$;'a-z+-]*[ \t]*(?:w|r|e|W|E)?[ \t]*)!(.*)\Z", re.S)
+_S_LESS_ENV = _lazy_re(r"^(?:LESSOPEN|LESSCLOSE)=")
+
+
+def _s_shelling_program_reasons(exe, args, tokens, reasons, depth, piped, body_of):
+    """Programs whose own command language runs a shell command (sqlite3
+    .shell, gdb shell, R system(), PowerShell -Command, Tcl here-strings,
+    emacs --eval, ed !cmd, zip -TT, make --eval, LESSOPEN). Mirrors router.ts
+    shellingProgramReasons."""
+    def push(r):
+        _s_push(reasons, r)
+
+    def judge(cmd):
+        push(SENTINEL_LABEL_UNCLASSIFIABLE)
+        for r in sentinel_authorize_command(cmd, depth + 1):
+            push(r)
+
+    if any(_S_LESS_ENV.match(t) for t in tokens):
+        push(SENTINEL_LABEL_UNCLASSIFIABLE)
+
+    def here():
+        out = []
+        for j, a in enumerate(args):
+            if a == "<<<":
+                out.append(args[j + 1] if j + 1 < len(args) else "")
+            elif a.startswith("<<<"):
+                out.append(a[3:])
+        hd = _s_heredoc_delimiter(args)
+        body = body_of(hd[0], hd[1]) if hd and body_of else None
+        if body is not None:
+            out.append(body)
+        return out
+
+    def lines(texts):
+        return [ln for t in texts for ln in t.split("\n")]
+
+    if exe in ("sqlite3", "sqlite"):
+        if any(a in ("-init", "--init") for a in args):
+            push(SENTINEL_LABEL_UNCLASSIFIABLE)
+        for ln in lines(list(args) + here()):
+            m = _S_SQLITE_SHELL.match(ln)
+            if m:
+                judge(m.group(1))
+    elif exe in ("gdb", "gdb-multiarch", "cgdb", "gdbtui"):
+        if _s_option_values(args, ("-x", "--x", "-command", "--command", "-ix", "--ix", "-init-command",
+                                   "--init-command")):
+            push(SENTINEL_LABEL_UNCLASSIFIABLE)
+        cmds = _s_option_values(args, ("-ex", "--ex", "-iex", "--iex", "-eval-command", "--eval-command",
+                                       "-init-eval-command", "--init-eval-command")) + lines(here())
+        for c in cmds:
+            m = _S_GDB_SHELL.match(c)
+            if m:
+                judge(m.group(1))
+            elif _S_GDB_CODE.match(c):
+                push(SENTINEL_LABEL_UNCLASSIFIABLE)
+    elif exe == "lldb":
+        if _s_option_values(args, ("-s", "--source", "-S", "--source-before-file", "-x")):
+            push(SENTINEL_LABEL_UNCLASSIFIABLE)
+        for c in _s_option_values(args, ("-o", "--one-line", "-O", "--one-line-before-file", "-k",
+                                         "--one-line-on-crash")) + lines(here()):
+            if _S_LLDB_SHELL.match(c):
+                push(SENTINEL_LABEL_UNCLASSIFIABLE)
+    elif exe in ("rscript", "r"):
+        for code in _s_option_values(args, ("-e", "--expr"), ("-e",)) + here():
+            if _S_R_RUNS.search(code):
+                push(SENTINEL_LABEL_UNCLASSIFIABLE)
+            for m in _S_QUOTED.finditer(code):
+                for r in sentinel_authorize_command(m.group(2), depth + 1):
+                    push(r)
+    elif re.match(r"^(?:pwsh|powershell)(?:\.exe)?\Z", exe):
+        k = next((j for j, a in enumerate(args) if _S_PWSH_CMD_OPT.match(a) or a == "-"), -1)
+        if k >= 0 or here() or piped:
+            push(SENTINEL_LABEL_UNCLASSIFIABLE)
+            if k >= 0 and re.match(r"^[-/][cC]", args[k]):
+                for r in sentinel_authorize_command(" ".join(args[k + 1:]), depth + 1):
+                    push(r)
+    elif exe in ("tclsh", "wish", "jimsh", "expect"):
+        if here():
+            push(SENTINEL_LABEL_UNCLASSIFIABLE)
+    elif exe in ("emacs", "xemacs", "emacsclient", "emacs-nox"):
+        names = ("--eval", "-eval", "--execute", "-execute") + (("-e",) if exe == "emacsclient" else ())
+        evals = _s_option_values(args, names)
+        if evals or _s_option_values(args, ("-l", "--load", "-load", "-f", "--funcall", "-funcall", "--script",
+                                            "-script", "-x")) or any(a in ("-x", "--script") for a in args):
+            push(SENTINEL_LABEL_UNCLASSIFIABLE)
+        for code in evals:
+            for m in re.finditer(r'"((?:[^"\\]|\\.)*)"', code, re.S):
+                for r in sentinel_authorize_command(m.group(1), depth + 1):
+                    push(r)
+    elif exe in ("ed", "red"):
+        if piped:
+            push(SENTINEL_LABEL_UNCLASSIFIABLE)
+        for ln in lines(here()):
+            m = _S_ED_BANG.match(ln)
+            if m:
+                judge(m.group(1))
+    elif exe in ("zip", "zipcloak", "zipnote"):
+        for c in _s_option_values(args, ("-TT", "--unzip-command"), ("-TT",)):
+            judge(c)
+    elif exe in ("make", "gmake", "remake"):
+        if _s_option_values(args, ("--eval", "-E"), ("-E",)):
+            push(SENTINEL_LABEL_UNCLASSIFIABLE)
+
+
 def _s_segment_opacity(tokens, reasons, depth, piped=False, body_of=None):
     opaque = False
     i = 0
@@ -6401,6 +6743,9 @@ def _s_segment_opacity(tokens, reasons, depth, piped=False, body_of=None):
         if _S_LOADER_ENV.match(tokens[i]):
             opaque = True
         i += 1
+    # brain/unimatrix behind wrappers, xargs, parallel, python or a pty.
+    if _s_invocation_self_grant(tokens, i):
+        _s_push(reasons, SENTINEL_SELF_GRANT)
     while True:
         if i < len(tokens) and tokens[i] == "$":
             i += 1
@@ -6455,6 +6800,7 @@ def _s_segment_opacity(tokens, reasons, depth, piped=False, body_of=None):
     if exe == "eval":
         for r in sentinel_authorize_command(" ".join(args), depth + 1):
             _s_push(reasons, r)
+    _s_shelling_program_reasons(exe, args, tokens, reasons, depth, piped, body_of)
     if exe == "find":
         if "-delete" in args:
             _s_push(reasons, SENTINEL_LABEL_REMOVAL)
@@ -6908,17 +7254,27 @@ def _bears_drone_mark(pid, mark):
     return f"{_DRONE_MARK}={mark}".encode() in env.split(b"\0")
 
 
+def _own_process(pid):
+    try:
+        return os.stat(f"/proc/{pid}").st_uid == os.getuid()
+    except OSError:
+        return False
+
+
 def _drone_members(ident):
     """Live processes left of a drone: those in its process group or
     session (it runs in a session of its own), started no earlier than its
-    leader, whose environment carries the drone's mark, of this user. Once
-    the leader is gone its group or session id may be borne by an unrelated
-    process whose own pid reused the number: the mark tells them apart. A
+    leader, of this user, once that group or session is proven the drone's:
+    its leader is still the very process recorded, or a member's environment
+    carries the drone's mark. Then every such member is the drone's, also
+    one that cleared its environment (env -i, env -u). Once the leader is
+    gone its group or session id may be borne by an unrelated process whose
+    own pid reused the number: with no marked member nothing is named. A
     record without a mark (older ones) names no member."""
     pgid, since, mark = ident.get("pgid", ident.get("pid")), ident.get("start"), ident.get("mark")
     if not isinstance(pgid, int) or pgid <= 0 or not str(since or "").isdigit() or not isinstance(mark, str) or not mark:
         return []
-    out = []
+    found = []
     try:
         entries = list(os.scandir("/proc"))
     except OSError:
@@ -6931,9 +7287,13 @@ def _drone_members(ident):
         except (OSError, IndexError):
             continue
         if len(f) > 19 and f[0] != "Z" and str(pgid) in (f[2], f[3]) and int(f[19]) >= int(since) \
-                and _bears_drone_mark(int(entry.name), mark):
-            out.append((int(entry.name), f[19]))
-    return out
+                and _own_process(int(entry.name)):
+            found.append((int(entry.name), f[19]))
+    if not found:
+        return []
+    if _verified_same_process(ident) or any(_bears_drone_mark(pid, mark) for pid, _start in found):
+        return found
+    return []
 
 
 def _reap_orphan_drone(t):
@@ -8839,22 +9199,52 @@ EVIDENCE_RULE = ("Prove what you report. Below each statement that rests on a fi
 
 _UNPRINTABLE = ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp")
 _SHOWN_ESCAPES = {"\n": "\\n", "\r": "\\r", "\t": "\\t", "\\": "\\\\"}
+# Shown as nothing or as a blank: NBSP and the other spaces (Zs, except a
+# plain space), Hangul and Braille fillers, and the default-ignorable code
+# points (variation selectors, CGJ, tag characters...). Mirrors drones.ts.
+_INVISIBLE = _lazy_re("[\u00a0\u034f\u061c\u115f\u1160\u1680\u17b4\u17b5\u180b-\u180f\u2000-\u200f\u202a-\u202f"
+                      "\u205f-\u206f\u2800\u3000\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff0-\ufff8\U0001bca0-\U0001bca3"
+                      "\U0001d173-\U0001d17a\U000e0000-\U000e0fff]")
+# Combining marks that overlay the character before them (canonical class 1):
+# `a\u0338` can pass for another letter, so they are always escaped.
+_OVERLAY = _lazy_re("[\u0334-\u0338\u1cd4\u1ce2-\u1ce8\u20d2\u20d3\u20d8-\u20da\u20e5\u20e6\u20ea\u20eb\U00010a39"
+                    "\U00016af0-\U00016af4\U0001bc9e\U0001d167-\U0001d169]")
+
+
+def _hidden_chars(text):
+    """For each character of text, whether terminal_safe escapes it."""
+    import unicodedata
+    out = []
+    base = False  # the previous character shows, so a combining mark has one to sit on
+    for c in text:
+        cat = unicodedata.category(c)
+        if cat in ("Mn", "Me"):
+            hide = not base or bool(_OVERLAY.match(c)) or bool(_INVISIBLE.match(c))
+        else:
+            hide = cat in _UNPRINTABLE or (cat == "Zs" and c != " ") or bool(_INVISIBLE.match(c))
+            base = not hide and c != " "
+        if hide:
+            base = False
+        out.append(hide)
+    return out
 
 
 def terminal_safe(text):
     """(text as it may be shown in a terminal, whether anything was escaped).
-    Control, format (bidi), private and unassigned characters and line
-    separators are shown as escapes, so that a command can neither redraw the
-    screen nor hide part of itself; when any is escaped, backslashes are
-    doubled so that an escape cannot pass for the character it stands for."""
-    import unicodedata
-    if not any(unicodedata.category(c) in _UNPRINTABLE for c in text):
+    Control, format (bidi), private and unassigned characters, line
+    separators, blanks other than a plain space, fillers, default-ignorable
+    code points, overlay marks and combining marks with nothing to sit on are
+    shown as escapes, so that a command can neither redraw the screen nor hide
+    or disguise part of itself; when any is escaped, backslashes are doubled so
+    that an escape cannot pass for the character it stands for."""
+    hidden = _hidden_chars(text)
+    if not any(hidden):
         return text, False
     out = []
-    for c in text:
+    for c, h in zip(text, hidden):
         if c in _SHOWN_ESCAPES:
             out.append(_SHOWN_ESCAPES[c])
-        elif unicodedata.category(c) in _UNPRINTABLE:
+        elif h:
             n = ord(c)
             out.append(f"\\x{n:02x}" if n < 0x100 else f"\\u{n:04x}" if n < 0x10000 else f"\\U{n:08x}")
         else:
@@ -9576,6 +9966,15 @@ def _same_workspace(old_cwd, cwd):
     return isinstance(old_cwd, str) and bool(old_cwd) and "\0" not in old_cwd and _workspace(old_cwd) == _workspace(cwd)
 
 
+def _nested_workspace(old_cwd, cwd):
+    """Is a stored mission's workspace `cwd`, inside it, or around it? A stop
+    or halt holds all three: drones of a mission in `ws/sub` work in `ws`."""
+    if not (isinstance(old_cwd, str) and old_cwd and "\0" not in old_cwd):
+        return False
+    a, b = _workspace(old_cwd), _workspace(cwd)
+    return a == b or a.startswith(b.rstrip("/") + "/") or b.startswith(a.rstrip("/") + "/")
+
+
 def _queen_dispatched(t):
     """Has a drone ever worked on this task? A stopped or cancelled drone
     goes back to pending, but what it changed in the workspace stays."""
@@ -9634,10 +10033,16 @@ def queen_hold(store, cwd, single=False, reading=False):
             old = json.loads(p.read_text())
         except (OSError, ValueError):
             continue
-        if not isinstance(old, dict) or not _same_workspace(old.get("cwd"), cwd) \
-                or not (old.get("active") or old.get("halted")):
+        if not isinstance(old, dict) or not (old.get("active") or old.get("halted")):
             continue
         reader = old.get("origin") == "queen-drone"  # one reading job; its own failure holds nothing
+        if not _same_workspace(old.get("cwd"), cwd):
+            # A stop or halt also holds the workspaces inside and around it.
+            if _nested_workspace(old.get("cwd"), cwd) and (old.get("stopRequested") or (old.get("halted") and not reader)) \
+                    and not _queen_may_replace(old):
+                return f"mission {old.get('id')} in {old.get('cwd')}, which contains or lies inside this workspace, is " \
+                       "stopped or halted; an operator must resume or clear it before a new one", None
+            continue
         running = any(t.get("status") == "running" for _w, t in _all_tasks(old))
         if old.get("stopRequested") or (old.get("halted") and not reader):
             if not _queen_may_replace(old):
@@ -10459,15 +10864,16 @@ def _limits_command(a, store):
 
 
 def _stopped_missions(store, cwd):
-    """Missions in this workspace that a stop or a halt holds: only a person
-    resumes, clears or replaces them (a deploy here would supersede them)."""
+    """Missions in this workspace, or in one inside or around it, that a stop
+    or a halt holds: only a person resumes, clears or replaces them (a deploy
+    here would supersede them, or work beside them in the same files)."""
     ws, out = _workspace(cwd or os.getcwd()), []
     for p in sorted(Path(store).glob("*.json")) if Path(store).is_dir() else []:
         try:
             old = json.loads(p.read_text())
         except (OSError, ValueError):
             continue
-        if isinstance(old, dict) and old.get("id") and _same_workspace(old.get("cwd"), ws) \
+        if isinstance(old, dict) and old.get("id") and _nested_workspace(old.get("cwd"), ws) \
                 and (old.get("active") or old.get("halted")) and (old.get("halted") or old.get("stopRequested")):
             out.append(str(old["id"]))
     return out
@@ -10480,7 +10886,8 @@ def _queen_command(a, store):
         # human act as resume (the OMP main agent's shell is the Queen's).
         held = _stopped_missions(store, a.cwd)
         print(json.dumps({"ok": False, "refused": True,
-                          "reason": f"mission {', '.join(held)} in this workspace is stopped or halted; replacing it is a "
+                          "reason": f"mission {', '.join(held)} in this workspace (or one inside or around it) is stopped "
+                                    "or halted; replacing it is a "
                                     "human act: run `brain swarm deploy` in an interactive terminal, or resume or "
                                     "clear it in the web UI / OMP"}))
         return 3
@@ -10543,7 +10950,8 @@ def _queen_command(a, store):
             print(json.dumps({"ok": False, "reason": "no such swarm/task"}))
             return 2
         if repo:
-            print(f"Let the drones of this mission read {repo['path']} (read only, without hidden files, credential files "
+            print(f"Let the drones of this mission read {terminal_safe(str(repo['path']))[0]} (read only, without hidden "
+                  "files, credential files "
                   "and the Collective's own data)", file=sys.stderr)
         else:
             print(f"Approve task {a.task_id} ({task.get('role')}): {terminal_safe(str(task.get('title')))[0]}",
