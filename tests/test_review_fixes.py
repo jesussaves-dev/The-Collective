@@ -39,7 +39,7 @@ def test_queen_cannot_supersede_a_stopped_mission(tmp_path):
     sw["stopRequested"] = True
     path.write_text(json.dumps(sw))
     code, out = B.queen_deploy(store, "queen goal", cwd=cwd, origin="queen", new=True)
-    assert code == 2 and "operator must resume or clear" in out["reason"]
+    assert code == 2 and "operator must resume it" in out["reason"]
     assert json.loads(path.read_text())["active"] is True
     # A human-originated deploy may still supersede it.
     code, out = B.queen_deploy(store, "operator goal", cwd=cwd, origin="unimatrix-web", new=True)
