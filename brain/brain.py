@@ -4738,7 +4738,8 @@ _S_SG_UNIMATRIX = _lazy_re(r"\bunimatrix\b", re.I | re.A)
 _S_SG_NET = _lazy_re(r"\b(?:internet|claude)\b", re.I | re.A)
 _S_SG_ON = _lazy_re(r"\bon\b|--s", re.I | re.A)
 _S_SG_BRAIN = _lazy_re(r"\bbrain\b", re.I | re.A)
-_S_SG_SWARM_DYN = _lazy_re(r"\bswarm\s+[^\s|;&]*[`$*?\[{]", re.I | re.A)
+_S_SG_SWARM_WORD = _lazy_re(r"\bswarm", re.I | re.A)
+_S_SG_SWARM_DYN_AT = _lazy_re(r"swarm\s+[^\s|;&]*[`$*?\[{]", re.I | re.A)
 _S_SG_XARGS = _lazy_re(r"\bxargs\b", re.I | re.A)
 _S_SG_SWARM = _lazy_re(r"\bswarm\b", re.I | re.A)
 
@@ -4762,11 +4763,13 @@ def _s_self_grant_once(text):
         if x is not None and _S_SG_SWARM.search(x):
             return True
         # brain ... swarm VERB: the verb after swarm may follow a newline.
+        # Each `swarm` of this segment is tried in place (match, not search),
+        # so no search runs on into the rest of the text: linear overall.
         b = _S_SG_BRAIN.search(seg)
         if b:
-            m = _S_SG_SWARM_DYN.search(text, start + b.end())
-            if m and m.start() < end:
-                return True
+            for m in _S_SG_SWARM_WORD.finditer(seg, b.end()):
+                if _S_SG_SWARM_DYN_AT.match(text, start + m.start()):
+                    return True
         start = end + 1
     return False
 
@@ -6144,18 +6147,24 @@ def _s_segment_opacity(tokens, reasons, depth, piped=False):
     if exe == "find":
         if "-delete" in args:
             _s_push(reasons, SENTINEL_LABEL_REMOVAL)
-        for j, a in enumerate(args):
-            if a in ("-exec", "-execdir", "-ok", "-okdir"):
+        j = 0
+        while j < len(args):
+            if args[j] in ("-exec", "-execdir", "-ok", "-okdir"):
                 rest = []
-                for k in range(j + 1, len(args)):
-                    if args[k] in (";", "\\;", "+"):
-                        break
+                k = j + 1
+                while k < len(args) and args[k] not in (";", "\\;", "+"):
                     rest.append(args[k])
+                    k += 1
                 if rest and _s_exe_base(rest[0]).lower() in ("rm", "unlink", "rimraf"):
                     _s_push(reasons, SENTINEL_LABEL_REMOVAL)
                 for r in sentinel_authorize_command(" ".join(rest), depth + 1):
                     _s_push(reasons, r)
                 opaque = True
+                # An -exec among those words belongs to that command (judged
+                # in the call above), not to this find: linear, not one call
+                # per -exec. Mirrors router.ts.
+                j = k
+            j += 1
     if exe == "git" and any((a == "-c" and j + 1 < len(args)) or a.startswith("--config-env") or a.startswith("--exec-path")
                             for j, a in enumerate(args)):
         opaque = True
@@ -6203,10 +6212,36 @@ def sentinel_inline_code_reasons(code):
     return out
 
 
+# Longest command (UTF-8 bytes) the classifier reads. A longer one is
+# unclassifiable outright: its verdict is never empty, the linear self-grant
+# check still runs on it (so length cannot hide mission control) and nothing
+# else does, so no input blocks the caller for long. Mirrors router.ts.
+SENTINEL_MAX_CLASSIFIED_BYTES = 64 * 1024
+
+
+def _s_over_cap(s):
+    if len(s) > SENTINEL_MAX_CLASSIFIED_BYTES:  # UTF-8 bytes >= code points
+        return True
+    if len(s) * 4 <= SENTINEL_MAX_CLASSIFIED_BYTES:  # <= 4 bytes a code point
+        return False
+    # router.ts measures UTF-8 of UTF-16 units: a lone surrogate is 3 bytes
+    # (U+FFFD) there and here, a pair (one code point) is 4 in both.
+    return len(s.encode("utf-8", "surrogatepass")) > SENTINEL_MAX_CLASSIFIED_BYTES
+
+
+def _s_over_cap_verdict(s):
+    reasons = [SENTINEL_LABEL_UNCLASSIFIABLE]
+    if _s_self_grant(s):
+        reasons.append(SENTINEL_SELF_GRANT)
+    return reasons
+
+
 def sentinel_authorize_command(raw, depth=0):
     """AUTHORITATIVE verdict (list of reasons; empty = allowed) for a shell
     command at the tool-execution boundary. Mirrors router.ts authorizeCommand."""
     s = str(raw or "")
+    if _s_over_cap(s):
+        return _s_over_cap_verdict(s)
     simple = sentinel_parse_simple(s)
     if simple and _s_safe_read_only(simple):
         return []
@@ -6269,6 +6304,8 @@ _S_NONLITERAL_EXEC = [
 def sentinel_authorize_eval(code, depth=0):
     """AUTHORITATIVE verdict for eval-style code. Mirrors router.ts authorizeEval."""
     src = str(code or "")
+    if _s_over_cap(src):
+        return _s_over_cap_verdict(src)
     reasons = list(sentinel_classify_eval(src))
     if _s_self_grant(src):
         _s_push(reasons, SENTINEL_SELF_GRANT)

@@ -1901,13 +1901,18 @@ function selfGrantOnce(text: string): boolean {
     if (v !== null && /\bon\b|--s/i.test(v)) return true;
     const x = restAfter(seg, /\bxargs\b/i);
     if (x !== null && /\bswarm\b/i.test(x)) return true;
-    // brain … swarm VERB: the verb after swarm may follow a newline.
+    // brain … swarm VERB: the verb after swarm may follow a newline. Each
+    // `swarm` of this segment is tried in place (sticky), so a search never
+    // runs on into the rest of the text: linear overall.
     const b = /\bbrain\b/i.exec(seg);
     if (b) {
-      const re = /\bswarm\s+[^\s|;&]*[`$*?[{]/gi;
-      re.lastIndex = start + b.index + b[0].length;
-      const m = re.exec(text);
-      if (m && m.index < end) return true;
+      const sw = /\bswarm/gi;
+      sw.lastIndex = b.index + b[0].length;
+      for (let m = sw.exec(seg); m; m = sw.exec(seg)) {
+        const verb = /swarm\s+[^\s|;&]*[`$*?[{]/iy;
+        verb.lastIndex = start + m.index;
+        if (verb.test(text)) return true;
+      }
     }
     start = end + 1;
   }
@@ -1995,10 +2000,14 @@ function segmentOpacity(tokens: string[], push: (r: string) => void, depth: numb
     for (let j = 0; j < args.length; j++) {
       if (["-exec", "-execdir", "-ok", "-okdir"].includes(args[j])) {
         const rest: string[] = [];
-        for (let k = j + 1; k < args.length && args[k] !== ";" && args[k] !== "\\;" && args[k] !== "+"; k++) rest.push(args[k]);
+        let k = j + 1;
+        for (; k < args.length && args[k] !== ";" && args[k] !== "\\;" && args[k] !== "+"; k++) rest.push(args[k]);
         if (rest.length && ["rm", "unlink", "rimraf"].includes(exeBase(rest[0]).toLowerCase())) push(LABEL_REMOVAL);
         for (const r of authorizeCommand(rest.join(" "), depth + 1).reasons) push(r);
         opaque = true;
+        // An -exec among those words belongs to that command (judged in the
+        // call above), not to this find: linear, not one call per -exec.
+        j = k;
       }
     }
   }
@@ -2035,9 +2044,30 @@ export function inlineCodeReasons(code: string): string[] {
   return out;
 }
 
+/** Longest command (UTF-8 bytes) the classifier reads. A longer one is
+ * unclassifiable outright: its verdict is never empty, the linear self-grant
+ * check still runs on it (so length cannot hide mission control) and nothing
+ * else does, so no input blocks the host for long. Mirrors brain.py. */
+export const MAX_CLASSIFIED_BYTES = 64 * 1024;
+
+/** The UTF-8 length of `s` exceeds MAX_CLASSIFIED_BYTES. */
+function overClassifierCap(s: string): boolean {
+  if (s.length > MAX_CLASSIFIED_BYTES) return true; // UTF-8 bytes >= UTF-16 units
+  if (s.length * 3 <= MAX_CLASSIFIED_BYTES) return false; // <= 3 bytes a unit
+  return new TextEncoder().encode(s).length > MAX_CLASSIFIED_BYTES;
+}
+
+/** The verdict on a command or code too long to read. */
+function overCapVerdict(s: string): CommandVerdict {
+  const reasons = [LABEL_UNCLASSIFIABLE];
+  if (selfGrant(s)) reasons.push(SELF_GRANT_LABEL);
+  return { reasons };
+}
+
 /** AUTHORITATIVE verdict for a bash command at the tool-execution boundary. */
 export function authorizeCommand(raw: string, depth = 0): CommandVerdict {
   const s = String(raw ?? "");
+  if (overClassifierCap(s)) return overCapVerdict(s);
   const simple = parseSimpleShellCommand(s);
   if (simple && isSafeReadOnlyCommand(simple)) return { reasons: [] };
   const reasons = [...classifyCommand(s).reasons];
@@ -2089,6 +2119,7 @@ export function normalizeApprovedCommand(command: string): string {
 /** AUTHORITATIVE verdict for eval JS at the tool-execution boundary. */
 export function authorizeEval(code: string, depth = 0): CommandVerdict {
   const src = String(code ?? "");
+  if (overClassifierCap(src)) return overCapVerdict(src);
   const reasons = [...classifyEval(src).reasons];
   const push = (r: string) => {
     if (!reasons.includes(r)) reasons.push(r);
