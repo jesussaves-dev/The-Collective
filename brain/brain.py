@@ -6047,25 +6047,63 @@ def _verified_same_process(ident):
             and _same_live_process(ident) and _proc_start(ident["pid"]) == ident["start"])
 
 
+def _drone_members(ident):
+    """Live processes left of a drone: those in its process group or
+    session (it runs in a session of its own), started no earlier than its
+    leader. A pid is not handed out again while a group or session still
+    bears it, so once the leader is gone these are the drone's."""
+    pgid, since = ident.get("pgid", ident.get("pid")), ident.get("start")
+    if not isinstance(pgid, int) or pgid <= 0 or not str(since or "").isdigit():
+        return []
+    out = []
+    try:
+        entries = list(os.scandir("/proc"))
+    except OSError:
+        return []
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            f = Path(entry.path, "stat").read_text().rsplit(")", 1)[1].split()
+        except (OSError, IndexError):
+            continue
+        if len(f) > 19 and f[0] != "Z" and str(pgid) in (f[2], f[3]) and int(f[19]) >= int(since):
+            out.append((int(entry.name), f[19]))
+    return out
+
+
 def _reap_orphan_drone(t):
     """A drone whose owner died keeps running unsupervised: end it (and its
     process group) before the task goes back to pending, so a resumed
     mission never has two drones on one task. Only a process proven to be
-    that drone is signalled, never a reused pid."""
+    that drone is signalled, never a reused pid: the leader by its start
+    time, or, when only the leader (a shell wrapper) is gone, the members
+    of its group and session (_drone_members)."""
     ident = t.get("drone")
-    if not _verified_same_process(ident):
+    if not isinstance(ident, dict) or not isinstance(ident.get("pid"), int) or not ident.get("start"):
         return
+    if ident.get("boot") and _boot_id() and ident["boot"] != _boot_id():
+        return  # the machine restarted since
+    now = _proc_start(ident["pid"])
+    if now is not None and now != ident["start"]:
+        return  # the pid names another process: the drone's group emptied long ago
     for sig in (signal.SIGTERM, signal.SIGKILL):
-        try:
-            os.killpg(ident["pid"], sig)
-        except (OSError, ProcessLookupError):
+        if _verified_same_process(ident):
             try:
-                os.kill(ident["pid"], sig)
+                os.killpg(ident.get("pgid", ident["pid"]), sig)
             except OSError:
-                return
+                try:
+                    os.kill(ident["pid"], sig)
+                except OSError:
+                    pass
+        for pid, start in _drone_members(ident):
+            if _proc_start(pid) == start:  # still that process
+                try:
+                    os.kill(pid, sig)
+                except OSError:
+                    pass
         for _ in range(20):
-            # Verified above, so the group is still the drone's while it has members.
-            if not _verified_same_process(ident) and not _group_alive(ident["pid"]):
+            if not _verified_same_process(ident) and not _drone_members(ident):
                 return
             time.sleep(0.05)
 
@@ -8315,6 +8353,10 @@ def _queen_execute(store, sid, task_id, prompt_text, timeout_s=None, run_stop=No
             _wb, tb = _find_task(sw_b, task_id) if sw_b else (None, None)
             if tb is not None and tb.get("status") == "running":
                 tb["drone"] = _process_identity(proc.pid)
+                try:
+                    tb["drone"]["pgid"] = os.getpgid(proc.pid)  # its own session: the leader's pid
+                except OSError:
+                    pass
                 _save_swarm(store, sw_b)
     except _QueenLockUnavailable:
         pass

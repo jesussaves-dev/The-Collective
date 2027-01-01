@@ -293,3 +293,60 @@ def test_the_group_check_sees_a_live_member(tmp_path):
         proc.kill()
         proc.wait()
     assert brain._group_alive(proc.pid) is False
+
+
+# -- R1-5: an orphan whose shell wrapper alone was killed is still reaped -------
+
+def _orphan(tmp_path, brain):
+    """A drone under a shell wrapper in its own session, as the Queen starts
+    it; then only the wrapper is killed (and reaped), as by an OOM kill."""
+    script, pidfile = tmp_path / "orphan.py", tmp_path / "orphan.pid"
+    script.write_text(STUBBORN)
+    shell = subprocess.Popen(["/bin/sh", "-c", f"{sys.executable} {script} {pidfile}; :"], start_new_session=True)
+    assert _wait_for(lambda: pidfile.exists() and pidfile.read_text().strip())
+    ident = brain._process_identity(shell.pid)
+    ident["pgid"] = os.getpgid(shell.pid)
+    shell.kill()
+    shell.wait()
+    return int(pidfile.read_text()), ident
+
+
+def test_a_drone_left_by_its_killed_wrapper_is_reaped_before_the_task_is_pending(tmp_path):
+    from harness.memory import load_brain_module
+    brain = load_brain_module()
+    pid, ident = _orphan(tmp_path, brain)
+    try:
+        assert _alive(pid)
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
+        sw = {"id": "m1", "waves": [{"tasks": [{"id": "b1", "role": "builder", "status": "running",
+                                                  "ownerPid": dead.pid, "drone": ident}]}]}
+        brain._reset_stale_running(sw)
+        assert sw["waves"][0]["tasks"][0]["status"] == "pending"
+        assert _wait_for(lambda: not _alive(pid), 5), "the drone still runs: a re-dispatch would make two"
+    finally:
+        if _alive(pid):
+            os.kill(pid, signal.SIGKILL)
+
+
+def test_a_process_that_only_shares_the_pid_number_is_never_signalled(tmp_path):
+    from harness.memory import load_brain_module
+    brain = load_brain_module()
+    other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+    pid = None
+    try:
+        ident = brain._process_identity(other.pid)
+        ident["start"] = str(int(ident["start"]) - 1)  # the recorded drone started earlier: a reused pid
+        brain._reap_orphan_drone({"drone": ident})
+        time.sleep(0.2)
+        assert other.poll() is None
+        # Nor a process outside the drone's group and session.
+        pid, ident = _orphan(tmp_path, brain)
+        brain._reap_orphan_drone({"drone": ident})
+        assert _wait_for(lambda: not _alive(pid), 5)
+        assert other.poll() is None
+    finally:
+        other.kill()
+        other.wait()
+        if pid and _alive(pid):
+            os.kill(pid, signal.SIGKILL)
