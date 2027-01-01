@@ -13,6 +13,8 @@ standalone harness (`unimatrix dev` is the same command); continue an existing o
 
 1. `brain dev draft --goal TEXT --repository DIR --base REV --out FILE`: an inexpensive model writes the contract.
    Read it: does the check prove the goal, is `owns` narrow, does the check fail today? Edit FILE where it does not.
+   A test that fails on the base for another reason (checks run in the sandbox with `BORG_DRONE=1`, where tests of
+   terminal prompts fail) makes every correction useless: leave it out.
    Write the contract yourself (below) when the task is sensitive, or a design decision is still open.
 2. `brain dev create FILE --coordination FILE.usage.json`, then `brain dev drive RUN` in the background. It costs you
    no tokens: it starts the workers, runs the checks, corrects, integrates, and recovers after a crash when it is
