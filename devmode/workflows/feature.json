@@ -1,0 +1,72 @@
+{
+  "version": 1,
+  "name": "feature",
+  "description": "Implement a feature (implement -> tests -> docs); checkArgv passes on the base.",
+  "params": {
+    "title": {"type": "string", "required": true},
+    "goal": {"type": "string", "required": true},
+    "repository": {"type": "string", "required": true},
+    "base": {"type": "sha", "required": true},
+    "owns": {"type": "paths", "required": true},
+    "testOwns": {"type": "paths", "required": true},
+    "docsOwns": {"type": "paths", "required": true},
+    "checkArgv": {"type": "argv", "required": true},
+    "testArgv": {"type": "argv", "required": true},
+    "timeout": {"type": "integer", "required": false, "default": 120}
+  },
+  "contract": {
+    "version": 1,
+    "id": "feature",
+    "title": "${title}",
+    "goal": "${goal}",
+    "repository": "${repository}",
+    "base": "${base}",
+    "tasks": [
+      {
+        "id": "implement",
+        "kind": "implement",
+        "goal": "Implement the feature: ${goal}",
+        "owns": "${owns}",
+        "reads": [],
+        "dependsOn": [],
+        "nonGoals": ["Do not change unrelated features"],
+        "acceptance": ["The feature works as described in the goal"],
+        "checks": ["existing"],
+        "risk": "medium",
+        "sensitive": []
+      },
+      {
+        "id": "test",
+        "kind": "test",
+        "goal": "Add tests covering the feature behaviour",
+        "owns": "${testOwns}",
+        "reads": "${owns}",
+        "dependsOn": ["implement"],
+        "nonGoals": ["Do not change the implementation"],
+        "acceptance": ["Tests cover the feature behaviour from the contract goal"],
+        "checks": ["existing", "new-tests"],
+        "risk": "low",
+        "sensitive": []
+      },
+      {
+        "id": "docs",
+        "kind": "docs",
+        "goal": "Document the feature",
+        "owns": "${docsOwns}",
+        "reads": "${owns}",
+        "dependsOn": ["test"],
+        "nonGoals": ["Do not change code or tests"],
+        "acceptance": ["Documentation describes how to use the feature"],
+        "checks": ["existing", "new-tests"],
+        "risk": "low",
+        "sensitive": []
+      }
+    ],
+    "checks": [
+      {"id": "existing", "argv": "${checkArgv}", "timeoutSeconds": "${timeout}"},
+      {"id": "new-tests", "argv": "${testArgv}", "timeoutSeconds": "${timeout}"}
+    ],
+    "review": {"independence": "family", "maxCorrections": 1},
+    "budget": {"maxTokens": 400000, "maxUsd": null, "maxAttempts": 12}
+  }
+}

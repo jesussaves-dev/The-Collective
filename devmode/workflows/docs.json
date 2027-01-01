@@ -1,0 +1,43 @@
+{
+  "version": 1,
+  "name": "docs",
+  "description": "Write or update documentation.",
+  "params": {
+    "title": {"type": "string", "required": true},
+    "goal": {"type": "string", "required": true},
+    "repository": {"type": "string", "required": true},
+    "base": {"type": "sha", "required": true},
+    "owns": {"type": "paths", "required": true},
+    "reads": {"type": "paths", "required": true},
+    "checkArgv": {"type": "argv", "required": true},
+    "timeout": {"type": "integer", "required": false, "default": 120}
+  },
+  "contract": {
+    "version": 1,
+    "id": "docs",
+    "title": "${title}",
+    "goal": "${goal}",
+    "repository": "${repository}",
+    "base": "${base}",
+    "tasks": [
+      {
+        "id": "docs",
+        "kind": "docs",
+        "goal": "Write the documentation: ${goal}",
+        "owns": "${owns}",
+        "reads": "${reads}",
+        "dependsOn": [],
+        "nonGoals": ["Do not change code"],
+        "acceptance": ["Documentation matches the current behaviour"],
+        "checks": ["existing"],
+        "risk": "low",
+        "sensitive": []
+      }
+    ],
+    "checks": [
+      {"id": "existing", "argv": "${checkArgv}", "timeoutSeconds": "${timeout}"}
+    ],
+    "review": {"independence": "family", "maxCorrections": 1},
+    "budget": {"maxTokens": 400000, "maxUsd": null, "maxAttempts": 4}
+  }
+}

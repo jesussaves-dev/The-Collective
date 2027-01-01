@@ -76,11 +76,13 @@ Operator-owned registry, `dev-models.json` beside `borg-settings.json`; no regis
   the model.
 - `load_registry(raw) -> registry` validates. `select(registry, role, task_class, *, needed_tokens, max_usd=None,
   exclude_models=(), exclude_families=(), min_tier=None, grant=None, outcomes=None) -> {"model": entry|None,
-  "refusal": code|None, "estimateUsd": n|None, "considered": [{"id", "verdict", "reason"}]}`.
+  "refusal": code|None, "estimateUsd": n|None, "needsGrant": bool, "considered": [{"id", "verdict", "reason"}]}`.
+  `needsGrant` is true when the model was eligible only because of the grant.
   Roles: `implementer`, `corrector`, `reviewer`. Class → starting tier: routine, moderate: economy; complex, sensitive:
   standard. Cheapest suitable tier first; within a tier: the role's `prefer` order, then expected cost per accepted
   result (known before unknown), then id. Acceptance rates count only from 5 recorded attempts. With `max_usd` set, a
   metered model with an unknown price is not eligible. A subscription model's marginal cost is 0 and labelled as such.
+- `outcomes` is `{id: {"attempts", "accepted"}}`.
 - `grant` is `{"families": [...], "maxTokens": n, "maxUsd": n|None}`, recorded by a human gate. Without one, no premium
   model and no disabled family is ever returned: the refusal is `needs-premium-approval` if one would have qualified,
   else `no-model`.
@@ -134,23 +136,50 @@ review, and `blocked`. Run states: `active`, `paused`, `awaiting-human`, `accept
 - `start_attempt(id, task, role, decision, reserved_tokens) -> attempt`: the intent is on disk before anything is
   launched. Refused when dependencies are not approved, the budget would be exceeded, the task has an open attempt, or
   the role does not match the task state. A reviewer's model must differ from that of every implementer and corrector of
-  the task, and its family too under `independence: family`.
+  the task, and its family too under `independence: family`. Under a USD cap (run or grant) a start needs a known
+  estimate; an attempt counts as its known cost, else its estimate.
 - `finish_attempt(id, attempt, outcome, usage, patch=None)`; outcome `submitted|failed|refused`, failure kind
   `quality|transport|quota|budget`.
 - `record_checks(id, task, digest, results)`; `record_review(id, attempt, digest, verdict, findings, usage)`: both must
-  name the task's current digest. A new patch voids earlier checks and reviews.
-- After `maxCorrections` corrections a further failure pauses the run for a human. Corrections are never reset.
+  name the task's current digest. A new patch voids earlier checks and reviews. Findings are strings or
+  `{"severity": "high|medium|low", "file", "line", "problem"}`, at most 50; a `pass` cannot carry a high finding.
+- After `maxCorrections` corrections a further failure pauses the run for a human; `resume` allows each blocked task one
+  more. Corrections are never reset. Budgets are not extended: reject the run and plan a new one.
 - An attempt left open by a crash is `unknown`: it keeps its token reservation, counts as an attempt, is never repeated
   automatically, and is settled by `reconcile(id, attempt, outcome, usage)`.
 - `next_steps(state) -> [{"action": "implement|check|review|correct|integrate|human|reconcile", "task", ...}]`: all
   steps that can go ahead now, so unordered tasks run in parallel.
 - `record_integration(id, digest, results)`: all approved patches together on the base, all checks; only then
-  `awaiting-human`.
-- `decide(id, decision, digest, authorize)`: `accept`, `reject`, `resume` or `premium`. `authorize(action, run_id,
-  digest) -> identity` is the Collective's human gate and raises to refuse. Accepting records the decision; it does not
-  merge, push or install anything.
+  `awaiting-human`. A failure pauses the run.
+- `decide(id, decision, digest, authorize, grant=None)`: `accept` (from `awaiting-human`), `reject` (any time before the
+  end), `resume` (from `paused`) or `premium`. `authorize(decision, run_id, digest) -> identity` is the Collective's
+  human gate, called without the lock, and raises to refuse. The digest is `decision_digest(state, decision, grant)`:
+  the integrated change for accept and reject, the granted amounts for premium. Accepting records the decision; it does
+  not merge, push or install anything.
 
 ## Command line (`cli.py`)
 
-`brain dev plan|start|next|brief|checkout|submit|check|review|integrate|decide|status|usage|models|workflows`, JSON with
-`--json`. OMP and the standalone harness use the same command and the same store (`<swarm store>/dev/`).
+OMP and the standalone harness use the same command, `brain dev`, and the same store (`<swarm store>/dev/`).
+`main(argv, host) -> exit code`; `host` is supplied by `brain.py` and has `store_dir`, `registry_path`, `is_drone`,
+`run_command(argv, cwd, timeout) -> (exit, bytes)` (authorized and sandboxed) and `authorize(decision, run_id, digest)
+-> identity` (the human gate). Every command takes `--json`. Exit codes: 0 done, 1 refused or failed, 2 usage.
+
+| Command | Does |
+|---|---|
+| `plan FILE` / `plan --workflow NAME --param K=V ...` | Validates, shows tasks with class and the model that would be chosen; writes nothing |
+| `create` (same arguments) | Creates a run |
+| `next RUN [--recovering]` | Steps that can go ahead now |
+| `start RUN TASK [--model ID] [--reserve N]` | Records the attempt and its model |
+| `brief RUN TASK` | Prompt for the task's open attempt |
+| `checkout RUN TASK DIR` | Workspace for the open attempt: base, dependency patches, and the task's own patch for corrector and reviewer |
+| `submit RUN ATTEMPT --workspace DIR` / `--failed KIND` / `--refused`, `[--usage JSON] [--reconcile]` | Collects the change and settles the attempt |
+| `check RUN TASK` | Runs the task's checks in fresh checkouts |
+| `review RUN ATTEMPT --digest D --verdict FILE [--usage JSON]` | Records the verdict |
+| `integrate RUN` | All approved patches together, all checks |
+| `patch RUN [--task T] [--out FILE]` | The integrated (or one task's) patch |
+| `decide RUN accept\|reject\|resume\|premium [--families A,B --max-tokens N --max-usd N]` | Human gate |
+| `status [RUN]`, `usage [RUN]`, `models`, `workflows` | Read only |
+
+`--model` narrows the selection to one registered model; it never bypasses the policy. The role follows from the task's
+state. A start after a `transport` or `quota` failure takes another model of the same tier; from the second correction
+on, the next tier up. Inside a drone every command that writes is refused.
