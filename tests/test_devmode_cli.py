@@ -1131,3 +1131,16 @@ def test_plan_reviewer_docs_row():
     row = next(line for line in docs.read_text(encoding="utf-8").splitlines()
                if line.startswith("| `plan FILE`"))
     assert "shows the reviewer that would be chosen" in row
+
+
+def test_plan_says_when_a_premium_grant_leaves_no_reviewer(capsys, tmp_path):
+    repo, base = make_repo(tmp_path)
+    models = [model("fake/prem-a", "fam-c", tier="premium", price=(5.0, 10.0)),
+              model("fake/prem-b", "fam-c", tier="premium", price=(6.0, 12.0))]
+    host = FakeHost(tmp_path, models)
+    contract = single_contract(repo, base)
+    for independence, warned in (("family", True), ("model", False)):
+        contract["review"]["independence"] = independence
+        rc, out, err = run_cli(capsys, host, "plan", str(write_contract(tmp_path, contract)))
+        assert rc == 0, err
+        assert ("could review independently" in out) is warned

@@ -403,6 +403,14 @@ def _contract_from_args(args):
     return C.validate(_read_json(args.file, "contract"))
 
 
+def _plan_reviewer(registry, contract, task_class, implementer, grant=None):
+    independence = (contract.get("review") or {}).get("independence", "family")
+    return M.select(registry, "reviewer", task_class, needed_tokens=DEFAULT_RESERVE_TOKENS,
+                    max_usd=contract["budget"].get("maxUsd"), grant=grant,
+                    exclude_models=(implementer["id"],),
+                    exclude_families=(implementer["family"],) if independence == "family" else ())
+
+
 def _plan_lines(host, contract):
     path = _registry_path(host)
     registry_missing = path is None or not path.exists()
@@ -427,16 +435,17 @@ def _plan_lines(host, contract):
             row["refusal"] = decision["refusal"]
             row["estimateUsd"] = decision["estimateUsd"]
             row["considered"] = decision["considered"]
+            if decision["refusal"] == "needs-premium-approval":
+                # What a grant for every premium family would buy; the grant itself stays the human's.
+                grant = {"families": sorted({m["family"] for m in registry["models"] if m["tier"] == "premium"}),
+                         "maxTokens": contract["budget"]["maxTokens"], "maxUsd": None}
+                implementer = M.select(registry, "implementer", info["class"], grant=grant,
+                                       needed_tokens=DEFAULT_RESERVE_TOKENS,
+                                       max_usd=contract["budget"].get("maxUsd"))["model"]
+                if implementer and not _plan_reviewer(registry, contract, info["class"], implementer, grant)["model"]:
+                    row["note"] = "a premium grant would pay for work that no configured model could review independently"
             if decision["model"] is not None:
-                implementer = decision["model"]
-                independence = (contract.get("review") or {}).get("independence", "family")
-                reviewer_decision = M.select(
-                    registry, "reviewer", info["class"],
-                    needed_tokens=DEFAULT_RESERVE_TOKENS,
-                    max_usd=contract["budget"].get("maxUsd"),
-                    exclude_models=(implementer["id"],),
-                    exclude_families=((implementer["family"],)
-                                      if independence == "family" else ()))
+                reviewer_decision = _plan_reviewer(registry, contract, info["class"], decision["model"])
                 row["reviewer"] = (reviewer_decision["model"]["id"]
                                    if reviewer_decision["model"] else None)
                 row["reviewerRefusal"] = reviewer_decision["refusal"]
@@ -454,6 +463,8 @@ def _plan_lines(host, contract):
                          f"tier={row['tier']}{suffix}")
         else:
             lines.append(f"{row['id']}: class={row['class']} no model ({row['refusal']})")
+            if row.get("note"):
+                lines.append(f"{row['id']}: {row['note']}")
     return rows, lines
 
 

@@ -267,7 +267,7 @@ digest) -> identity` (the human gate: a terminal, plus the approval broker where
 
 | Command | Does |
 |---|---|
-| `plan FILE` / `plan --workflow NAME --param K=V ...` | Validates, shows tasks with class and the model that would be chosen, and shows the reviewer that would be chosen; writes nothing |
+| `plan FILE` / `plan --workflow NAME --param K=V ...` | Validates, shows tasks with class and the model that would be chosen, and shows the reviewer that would be chosen; says when a premium grant would buy a change nobody could review independently; writes nothing |
 | `create` (same arguments) | Creates a run |
 | `next RUN [--recovering]` | Steps that can go ahead now |
 | `start RUN TASK [--model ID] [--reserve N]` | Records the attempt and its model |
