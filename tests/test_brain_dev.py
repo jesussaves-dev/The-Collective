@@ -179,3 +179,17 @@ def test_both_programs_reach_the_same_runs(world, program):
     run = world.ok("create", world.contract(["true"]))["id"] if sandbox_works() else None
     ran = subprocess.run([*program, "dev", "status", "--json"], env=world.env(), capture_output=True, text=True)
     assert [r["id"] for r in json.loads(ran.stdout)["runs"]] == ([run] if run else [])
+
+
+@needs_sandbox
+@pytest.mark.parametrize("where", [{"UNIMATRIX_ROOT": ""}, {"COLLECTIVE_ROOT": ""}, {"UNIMATRIX_VAULT": "vault"}, None])
+def test_every_way_to_name_the_data_reaches_the_same_runs(world, where):
+    run = world.ok("create", world.contract(["true"]))["id"]
+    env = {k: v for k, v in world.env().items() if k != "BORG_SWARM_DIR"}
+    env.update({k: str(world.tmp / v) for k, v in (where or {}).items()})
+    flags = [] if where else ["--root", str(world.tmp)]
+    programs = [[sys.executable, str(BRAIN), *flags]] + ([[sys.executable, str(ROOT / "bin" / "unimatrix")]] if where else [])
+    for program in programs:
+        ran = subprocess.run([*program, "dev", "status", "--json"], env=env, capture_output=True, text=True)
+        assert ran.returncode == 0, ran.stderr
+        assert [r["id"] for r in json.loads(ran.stdout)["runs"]] == [run]

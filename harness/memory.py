@@ -89,14 +89,15 @@ def resolve_memory_paths(
        `UNIMATRIX_DB`/`COLLECTIVE_DB`)
     3. The selected root, even before its first vault write.
     """
-    eff_root = Path(root) if root is not None else Path(
-        os.environ.get("UNIMATRIX_ROOT") or os.environ.get("COLLECTIVE_ROOT") or Path(__file__).resolve().parents[1]
-    )
     vault_env = os.environ.get("UNIMATRIX_VAULT") or os.environ.get("COLLECTIVE_VAULT")
     db_env = os.environ.get("UNIMATRIX_DB") or os.environ.get("COLLECTIVE_DB")
     eff_vault = Path(vault) if vault is not None else (Path(vault_env) if vault_env else None)
     eff_db = Path(db) if db is not None else (Path(db_env) if db_env else None)
 
+    chosen = root if root is not None else os.environ.get("UNIMATRIX_ROOT") or os.environ.get("COLLECTIVE_ROOT")
+    # A vault alone names its root, as in brain.py's configure().
+    eff_root = Path(chosen) if chosen else (
+        eff_vault.expanduser().resolve().parent if eff_vault else Path(__file__).resolve().parents[1])
     return eff_root, eff_vault, eff_db
 
 

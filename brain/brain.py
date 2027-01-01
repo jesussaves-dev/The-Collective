@@ -44,7 +44,8 @@ CAPABILITIES = (
     "context", "trace", "unimatrix", "claims", "atomic_sync", "crash_recovery",
 )
 
-ROOT = Path(__file__).resolve().parent.parent
+INSTALL = Path(__file__).resolve().parent.parent  # where the code is; configure() moves only the data
+ROOT = INSTALL
 VAULT = ROOT / "vault"
 DB = ROOT / "index" / "brain.db"
 LOCK = VAULT / ".brain" / "write.lock"
@@ -7711,7 +7712,7 @@ def _interrupted(sw):
 
 def _restart_refusal(sid):
     return (f"mission {sid} was interrupted; starting it again is a human act: `brain swarm recover --run` or "
-            f"`brain swarm resume {sid}` in an interactive terminal, the web UI, or /drones recover in OMP")
+            f"`brain swarm resume {sid}` in an interactive terminal; where no approval broker is required, also the web UI or /drones recover in OMP")
 
 
 def _release_dead_runner(sw, store):
@@ -11532,7 +11533,7 @@ class _DevHost:
         self.store_dir = swarm_store_dir()
         self.registry_path = self.store_dir.parent / "dev-models.json"
         self.is_drone = os.environ.get("BORG_DRONE") == "1"
-        self.sandbox_path = str(ROOT / "bin" / "borg-sandbox")
+        self.sandbox_path = str(INSTALL / "bin" / "borg-sandbox")
         # BORG_SANDBOX=off is the operator's opt-out for drones; checks run
         # code a model has just written and have none.
         self._env = {k: v for k, v in os.environ.items() if k != "BORG_SANDBOX"}
@@ -11588,7 +11589,7 @@ class _DevHost:
             raise self._error("sandbox", "droneSandbox is off in borg-settings.json; development workers run only in the sandbox")
         profile = os.environ.get("BORG_DEV_PROFILE")
         argv = ["omp", *(["--profile", profile] if profile else []), "--untrusted-project", "--no-extensions",
-                "-e", str(ROOT / "omp-extension" / "second-brain.ts"), "--no-skills", "--no-session",
+                "-e", str(INSTALL / "omp-extension" / "second-brain.ts"), "--no-skills", "--no-session",
                 "--tools=read,grep,glob,edit,write,bash", "--cwd", str(workspace), f"--model={model}",
                 "--mode", "json", "-p", f"@{prompt_path}"]
         env = {k: v for k, v in self._env.items() if k not in ("BORG_SWARM_ID", "BORG_TASK_ID")}
@@ -11674,8 +11675,8 @@ class _DevHost:
 
 
 def _dev_command(argv):
-    if str(ROOT) not in sys.path:
-        sys.path.append(str(ROOT))
+    if str(INSTALL) not in sys.path:
+        sys.path.append(str(INSTALL))
     from devmode import DevError, cli
     host = _DevHost(DevError)
     if argv[:1] in (["drive"], ["draft"]) and borg_settings(host.store_dir)["droneSandbox"] == "off":

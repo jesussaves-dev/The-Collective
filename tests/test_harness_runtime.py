@@ -37,6 +37,10 @@ def test_workspace_does_not_select_private_state(tmp_path, monkeypatch):
     (tmp_path / "shared" / "vault").mkdir(parents=True)
     assert resolve_memory_paths(tmp_path / "explicit")[0] == tmp_path / "explicit"
     assert resolve_memory_paths()[0] == tmp_path / "isolated"
+    monkeypatch.delenv("UNIMATRIX_ROOT", raising=False)
+    monkeypatch.delenv("COLLECTIVE_ROOT", raising=False)
+    monkeypatch.setenv("UNIMATRIX_VAULT", str(tmp_path / "own" / "vault"))
+    assert resolve_memory_paths()[0] == (tmp_path / "own").resolve()
 
 
 # ---------------------------------------------------------------- fakes
