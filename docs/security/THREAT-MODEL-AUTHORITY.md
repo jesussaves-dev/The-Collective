@@ -55,7 +55,7 @@ So Level 1 is **tamper-evident authorization**: nothing an agent does can create
 
 ## Level 2: separated agents (setup: run OMP and the harness as their own system user)
 
-The OMP main agent, the Queen, drones and Claude mode run as `collective-agent`, without the operator's credentials or terminal. The daemon refuses every human decision from that uid outright (peer uid, before the code is looked at), and only the uids in `humanUids` may decide.
+The OMP main agent, the Queen, drones and Claude mode run as `collective-agent`, without the operator's credentials or terminal. The daemon refuses every human decision from that uid outright (peer uid, before the code is looked at), and only the uids in `humanUids` (and `collective-auth` itself, which only root can act as) may decide.
 
 Level 2 **contains** the agent only if all of these hold:
 

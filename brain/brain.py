@@ -10050,7 +10050,8 @@ def _queen_run_subprocess(sw, task, prompt_path, result_path=None, store=None, l
             pass
         return proc
     if _queen_executor(sw, store) == "unimatrix":
-        argv = [sys.executable, "-I", str(Path(__file__).resolve().parent.parent / "bin" / "unimatrix"), "drone",
+        # Isolated (-I) as this process is: bin/brain and bin/unimatrix run python3 -I.
+        argv = [sys.executable, *(["-I"] if sys.flags.isolated else []), str(Path(__file__).resolve().parent.parent / "bin" / "unimatrix"), "drone",
                 "--prompt-file", prompt_path, "--role", str(task.get("role") or "builder"),
                 "--cwd", str(sw.get("cwd") or "."), "--swarm", str(sw.get("id")), "--task", str(task.get("id")),
                 "--attempt", str(int(task.get("attempts") or 0)), "--store", str(store or swarm_store_dir())]

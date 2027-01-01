@@ -491,7 +491,8 @@ def test_s1_entry_points_never_import_from_the_workspace(tmp_path):
         assert r.returncode == 0 and "PLANTED" not in r.stdout + r.stderr, (argv, r.stderr)
         assert not (tmp_path / "ran").exists(), argv
     src = (REPO / "brain" / "brain.py").read_text()
-    assert 'argv = [sys.executable, "-I", str(Path(__file__).resolve().parent.parent / "bin" / "unimatrix"), "drone",' in src
+    assert 'argv = [sys.executable, *(["-I"] if sys.flags.isolated else []), str(Path(__file__).resolve().parent.parent / "bin" / "unimatrix"), "drone",' in src
+    # (the entry points are isolated, so the drones and console children they start are too)
 
 
 # ------------------------------------------------------ S1-9: setup.sh
@@ -890,3 +891,16 @@ def test_s1_run_loop_itself_holds_on_a_recorded_stop(env, tmp_path, monkeypatch)
     except RuntimeError:
         pass
     assert tried == []
+
+
+@ROOT_ONLY
+def test_s1_trusted_client_as_the_daemon_user_can_decide_at_level2(env2):
+    """The documented trustworthy way to decide (the client run as
+    collective-auth) works at level 2 too, and prints the escaped text."""
+    rid = env2.call({"op": "request", "kind": "resume", "mission": "m"})["request"]["id"]
+    prog = (f"import sys; sys.path.insert(0, {str(REPO / 'authority')!r}); import authority as A, json\n"
+            f"print(json.dumps(A.call(A.load_config({env2.config!r})[0], {{'op': 'decide', 'request': {rid!r}, "
+            f"'code': {env2.code(1)!r}, 'decision': 'approve'}})))")
+    r = subprocess.run(E.as_user(E.DAEMON_USER) + [sys.executable, "-I", "-c", prog], capture_output=True, text=True,
+                       timeout=30)
+    assert json.loads(r.stdout)["ok"], r.stdout + r.stderr

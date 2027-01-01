@@ -955,7 +955,9 @@ class Authority:
             return f"the authority configuration is not valid ({why}); nothing can be decided"
         if peer["uid"] in cfg["agentUids"]:
             return "this user is an agent user: human decisions are refused from it, code or not"
-        if cfg["humanUids"] and peer["uid"] not in cfg["humanUids"]:
+        # The daemon's own user counts as human: only root can act as it, and
+        # it is how the trusted client runs (sudo -u collective-auth ...).
+        if cfg["humanUids"] and peer["uid"] not in cfg["humanUids"] and peer["uid"] != os.geteuid():
             return "this user is not one of the configured humans"
         return None
 
