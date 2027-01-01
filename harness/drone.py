@@ -648,10 +648,21 @@ def partial_report(events, why: str, scrub=lambda text, _what: text) -> str:
 def write_result(path: Optional[str], payload: dict) -> None:
     if not path:
         return
-    tmp = f"{path}.tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False)
-    os.replace(tmp, path)
+    # The result file lies in a shared temp directory: a fixed `.tmp` name
+    # beside it could be a link someone planted. A fresh name, created
+    # exclusively (never through a link), in the same directory.
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)),
+                               prefix=os.path.basename(path) + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def run_drone(prompt_text: str, role: str, cwd: Path, *, store: Optional[Path] = None,

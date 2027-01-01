@@ -1,5 +1,5 @@
 """Drone file tools against a path that changes between the check and the
-open (audit finding C-4).
+open (audit finding C-4), and the result file's temporary name (C-10).
 
 Two drones of one mission can share a workspace: one drone's sandboxed shell
 can swap a directory for a symbolic link to somewhere outside while another
@@ -129,3 +129,16 @@ def test_file_tools_still_work_without_a_race(tmp_path):
     assert "not a directory" in reg.dispatch("list_dir", {"path": "link.md"})
     assert not [p for p in work.rglob(".drone-*")]
 
+
+def test_write_result_does_not_follow_a_planted_link(tmp_path):
+    """The Queen's result file lies in a shared temp directory; its `.tmp`
+    sibling's name was predictable, and a link planted there was followed."""
+    result = tmp_path / "borg-result-x.json"
+    result.write_text("")
+    victim = tmp_path / "victim.txt"
+    victim.write_text("operator file\n")
+    (tmp_path / "borg-result-x.json.tmp").symlink_to(victim)
+    D.write_result(str(result), {"summary": "done"})
+    assert victim.read_text() == "operator file\n"
+    assert json.loads(result.read_text()) == {"summary": "done"}
+    assert not result.is_symlink()
