@@ -160,3 +160,77 @@ test('a human approval given again after the first was spent holds (re-approval 
     t.cleanup();
   }
 });
+
+async function stopThenNew(t) {
+  const a = t.makeCtx();
+  await t.emit('session_start', {}, a);
+  await t.commands.drones.handler('deploy "drain probe"', a);
+  assert.equal((await spawnDrone(t, a, 'tc-1', 'x', 'work'))?.block, undefined);
+  await t.commands.drones.handler('stop', a);
+  await t.emit('session_before_switch', { reason: 'new' }, a);
+  const bEntries = [];
+  const b = t.makeCtx({ sessionManager: { getBranch: () => bEntries, getSessionId: () => 'sess-B', getEntries: () => bEntries } });
+  await t.emit('session_switch', { reason: 'new' }, b);
+  return b;
+}
+const read = id => ({ toolCallId: id, toolName: 'read', input: { path: 'README.md' } });
+
+test('R2-4: after stop + /new, a subagent the new session spawned is not held by the old session\'s draining drone', async () => {
+  const t = setupEnv();
+  try {
+    const b = await stopThenNew(t);
+    // The operator's own subagent in B, spawned by B's task call.
+    await t.emit('tool_call', { toolCallId: 'b-1', toolName: 'task', input: { tasks: [{ agent: 'explore', name: 'look', task: 'read' }] } }, b);
+    assert.equal(await t.emit('before_subagent_spawn', { agent: 'explore', patterns: ['x/y'], parentToolCallId: 'b-1', itemIndex: 0 }, b), undefined);
+    const mine = t.makeCtx({ sessionManager: b.sessionManager, agent: { kind: 'subagent', name: 'explore' }, parentToolCallId: 'b-1', itemIndex: 0 });
+    assert.equal(await t.emit('tool_call', read('r1'), mine), undefined, "B's own subagent works");
+    // The old drone, and any subagent nothing places, stay held (fail closed).
+    const old = t.makeCtx({ agent: { kind: 'subagent', name: 'task' }, parentToolCallId: 'tc-1', itemIndex: 0 });
+    const held = await t.emit('tool_call', read('r2'), old);
+    assert.equal(held?.block, true);
+    assert.match(held.reason, /operator stopped this mission/);
+    for (const [i, c] of [t.makeCtx({ agent: { kind: 'subagent', name: 'explore' } }),
+      t.makeCtx({ agent: { kind: 'subagent', name: 'explore' }, parentToolCallId: 'tc-unrelated', itemIndex: 0 })].entries()) {
+      assert.equal((await t.emit('tool_call', read(`u${i}`), c))?.block, true, 'a subagent no session placed may be the draining drone');
+    }
+  } finally {
+    t.cleanup();
+  }
+});
+
+test('R2-4: the new session reuses the old drone\'s tool call id: the old drone stays held', async () => {
+  const t = setupEnv();
+  try {
+    const b = await stopThenNew(t);
+    await t.emit('tool_call', { toolCallId: 'tc-1', toolName: 'task', input: { tasks: [{ agent: 'explore', name: 'look', task: 'read' }] } }, b);
+    const old = t.makeCtx({ agent: { kind: 'subagent', name: 'task' }, parentToolCallId: 'tc-1', itemIndex: 0 });
+    assert.equal((await t.emit('tool_call', read('r1'), old))?.block, true);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test('R2-4: /drones stop in the new session says what still holds; /drones drop-drained ends the hold', async () => {
+  const t = setupEnv();
+  try {
+    const b = await stopThenNew(t);
+    const anon = t.makeCtx({ agent: { kind: 'subagent', name: 'explore' } });
+    assert.equal((await t.emit('tool_call', read('r0'), anon))?.block, true);
+    await t.commands.drones.handler('stop', b);
+    const said = t.notices.at(-1)?.msg ?? '';
+    assert.match(said, /1 drone job\(s\) of an ended session have not reported/);
+    assert.match(said, /\/drones drop-drained/);
+    await sleep(1100); // past the halt cache
+    assert.equal((await t.emit('tool_call', read('r1'), anon))?.block, true, '/drones stop alone drops no guard');
+    await t.commands.drones.handler('status', b);
+    assert.match(t.notices.at(-1)?.msg ?? '', /draining: 1 drone job/);
+    await t.commands.drones.handler('drop-drained', b);
+    assert.equal(t.notices.at(-1)?.level, 'warning');
+    assert.match(t.notices.at(-1)?.msg ?? '', /no longer guards it/);
+    assert.equal(await t.emit('tool_call', read('r2'), anon), undefined, 'the operator is not locked out');
+    await t.commands.drones.handler('drop-drained', b);
+    assert.match(t.notices.at(-1)?.msg ?? '', /Nothing was changed/);
+  } finally {
+    t.cleanup();
+  }
+});
