@@ -123,6 +123,19 @@ shell. It is not inside the drone sandbox; its own permission rules, the
 git guard and the check of its output confine it. The drone then tests, and
 the auditor reviews. Its use is counted apart from the drones' limits.
 
+Because it follows links, it is not started in a workspace holding `.claude/`
+or a link that leads out into HOME, a closed directory (vault, store,
+sessions, `~/.config/unimatrix`, `~/.omp`, this install), the temp dirs or a
+private system tree (`/proc`, `/dev` but `/dev/null`, ...), or to a name its
+deny rules close; links to other system paths (a virtual environment's
+`bin/python3 -> /usr/bin/python3`) are fine. `node_modules/` is not walked
+and is closed to it by a deny rule instead. It is not started while another
+drone, of any mission, is live in the same workspace, and its answer is
+discarded when such a link appears while it runs. Residual risk: a drone
+started in that workspace after Claude began (a sibling of the same wave)
+can still plant a link Claude reads through before the after-run check
+notices; what it read has then left the machine.
+
 Limits (`index/borg-settings.json`, all optional; malformed values fall back
 to defaults, never to "unlimited"):
 

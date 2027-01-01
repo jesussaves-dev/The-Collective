@@ -9,6 +9,7 @@
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import {
   BORG_RANGES,
+  WRITER_ROLES,
   DEFAULT_MAX_CONCURRENCY,
   DEFAULT_MAX_DISPATCHES,
   DEFAULT_MAX_FAILURES,
@@ -202,12 +203,19 @@ function allTasks(sw: SwarmState): Array<Record<string, unknown>> {
   return (Array.isArray(sw.waves) ? sw.waves : []).flatMap(w => (Array.isArray(w?.tasks) ? w.tasks : []) as unknown as Array<Record<string, unknown>>);
 }
 
-/** Finished work of a mission whose independent reviewer has not run (brain.py _queen_unaudited). */
+/** Has a drone ever worked on this task (brain.py _queen_dispatched)? A stopped or cancelled drone goes back to pending, but what it changed in the workspace stays. */
+function workedOn(t: Record<string, unknown>): boolean {
+  return ["running", "done", "failed", "blocked"].includes(String(t.status)) || Number(t.attempts ?? 0) > 0 ||
+    ["startedAt", "finishedAt", "usage", "result", "jobId", "interrupted", "agentName"].some(k => Boolean(t[k]));
+}
+
+/** Work of a mission whose independent reviewer has not run: finished work, and any work a drone began in a role that may change files (brain.py _queen_unaudited counts a reader's too; here the operator can still --supersede). */
 function unauditedWork(sw: SwarmState): string[] {
   const tasks = allTasks(sw);
   const reviewers = tasks.filter(t => REVIEW_ROLES.has(String(t.role)));
   return tasks
-    .filter(t => !REVIEW_ROLES.has(String(t.role)) && t.status === "done")
+    .filter(t => !REVIEW_ROLES.has(String(t.role)) &&
+      (t.status === "done" || (workedOn(t) && (WRITER_ROLES as Record<string, boolean>)[String(t.role)] !== false)))
     .filter(t => !reviewers.some(r => r.status === "done" &&
       (!Array.isArray(r.reviews) || r.reviews.length === 0 || r.reviews.includes(t.id))))
     .map(t => String(t.id));
@@ -819,12 +827,29 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
   const spawningKeys = new Set<string>();
   const pendingKills = new Map<string, string>();
   const inFlightBySession = new Map<string, Map<string, InFlightDrone>>();
+  /** Stopped with drones still at work: released when the last one has reported, so that it stays contained until then. */
+  const releasing = new Set<string>();
+  /** Shut down while drones of it drained: dropped when the last one has gone. */
+  const closedSessions = new Set<string>();
   const branchCursorBySession = new Map<string, number>();
   const failedAt = new Map<string, number>();
   const wrote = new Set<string>();
   const dispatches = new Map<string, number>();
   let spawnSeq = 0;
   const diskFallbackAttempted = new Set<string>();
+  /** Which main session made a `task` tool call ("" when two sessions used one id): a subagent it spawned is that session's. */
+  const taskCallSession = new Map<string, string>();
+  function noteTaskCall(callId: string, key: string): void {
+    if (!callId) return;
+    const had = taskCallSession.get(callId);
+    taskCallSession.delete(callId);
+    taskCallSession.set(callId, had === undefined || had === key ? key : "");
+    while (taskCallSession.size > 1000) {
+      const oldest = taskCallSession.keys().next().value;
+      if (oldest === undefined) break;
+      taskCallSession.delete(oldest);
+    }
+  }
 
   // --- Shared on-disk swarm store -------------------------------------------
   // Branch entries alone die with the session and are invisible to standalone
@@ -1331,16 +1356,42 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     return DEFAULT_DRONE_TIMEOUT_S;
   }
 
-  /** Let draining slots whose time is up go: no report came, and the guard they kept ends. */
-  function expireDrained(ctx: unknown): void {
+  /** Let draining slots whose time is up go: no report came, and the guard they kept ends. `dropped`: the operator lets every one go now. Returns how many went. */
+  function expireDrained(ctx: unknown, dropped = false): number {
     const now = Date.now();
+    let n = 0;
     for (const [k, m] of [...inFlightBySession]) {
       for (const [slotId, s] of [...m]) {
-        if (!s.drainUntil || s.drainUntil > now) continue;
-        settleSlot(ctx, k, slotId, "cancelled", "no report came within the drone timeout after its session ended");
+        if (!s.drainUntil || (!dropped && s.drainUntil > now)) continue;
+        settleSlot(ctx, k, slotId, "cancelled", dropped
+          ? "the operator dropped the hold on a drone of an ended session (/drones drop-drained)"
+          : "no report came within the drone timeout after its session ended");
         if (!swarms.get(k)) syncEnforced(k, null);
+        n++;
       }
     }
+    if (dropped && n) haltCache.clear();
+    return n;
+  }
+
+  /** Drone jobs of ended sessions not yet reported: how many, and until when they are held. */
+  function drainingSummary(): { count: number; until: number } {
+    let count = 0;
+    let until = 0;
+    for (const m of inFlightBySession.values()) for (const s of m.values()) {
+      if (!s.drainUntil) continue;
+      count++;
+      until = Math.max(until, s.drainUntil);
+    }
+    return { count, until };
+  }
+
+  function drainingNote(): string {
+    const { count, until } = drainingSummary();
+    if (!count) return "";
+    return ` ${count} drone job(s) of an ended session have not reported: a subagent this session did not spawn stays under their mission's rules ` +
+      `(refused every tool after a stop) until they report or until ${new Date(until).toISOString()} (drone timeout). ` +
+      "/drones drop-drained ends that hold now; the old job may still be running and would then be unguarded.";
   }
 
   function releaseSlotsForWaveTask(key: string, waveTaskId: string): void {
@@ -1482,6 +1533,10 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
       } else {
         const stated = outcome === "done" ? reportOutcome(report, task.role) : null;
         task.status = stated?.outcome === "blocked" ? "blocked" : outcome;
+        // The approval was the bound drone's to spend on its command. Once it
+        // has reported, spent or not, nobody else may use it (R2-3); a new
+        // run of the task needs a new approval.
+        if (task.requiresApproval && task.approved) task.approvedConsumed = true;
         task.outcome = stated ? stated.outcome : "failed";
         task.finishedAt = new Date().toISOString();
         // The reason is the drone's own text: this record only says where to look.
@@ -1510,6 +1565,13 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     }
     });
     releaseIfLeft(key);
+    if (closedSessions.has(key) && inFlightFor(key).size === 0) {
+      // A shut-down session's last drone is gone: so is its state.
+      closedSessions.delete(key);
+      inFlightBySession.delete(key);
+      swarms.delete(key);
+      enforcedSessions.delete(key);
+    }
     return true;
   }
 
@@ -1870,11 +1932,16 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
    * `fromEvent`: a session event (start, switch, branch, tree, a mode or
    * model change) asks, not the per-tool-call hot path. A branch that names
    * no mission then always consults the store: moving to a point before the
-   * deploy does not end a mission that is still engaged in this workspace.
+   * deploy does not end a mission that is still engaged in this workspace,
+   * nor does one to a point where the branch names an earlier mission that
+   * has ended.
    */
   function loadSwarmFromBranch(ctx: unknown, resetInFlight: boolean, fromEvent = true): SwarmState | null {
     const key = sessionKey(ctx);
-    if (isMain(ctx)) currentKey = key;
+    if (isMain(ctx)) {
+      currentKey = key;
+      closedSessions.delete(key); // the session is back
+    }
     const cwd = workspaceOf(cwdOf(ctx));
     const branch = branchOf(ctx);
     const prev = swarms.get(key) ?? null;
@@ -1909,10 +1976,15 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     // the ACTIVE swarm for this cwd. On every session event, and once per
     // session on the hot path, so non-swarm sessions do not re-scan the store
     // on each tool call. Explicit clears/reset boundaries win.
-    if (!found && !sawReset && !sawCleared && (fromEvent || !diskFallbackAttempted.has(key))) {
+    // A mission the branch names that is not engaged (any more, as the
+    // store says) does not hide one that is: a /tree to a point after an
+    // earlier, ended mission but before the current deploy keeps the current
+    // one and its guard (R2-2).
+    const ended = !!found && fromEvent && !engaged(loadDiskSwarmById(found.id) ?? found);
+    if ((!found || ended) && !sawReset && !sawCleared && (fromEvent || !diskFallbackAttempted.has(key))) {
       diskFallbackAttempted.add(key);
       const kept = prev && prev.cwd === cwd ? loadDiskSwarmById(prev.id) : null;
-      found = (kept && engaged(kept) ? kept : null) ?? loadDiskSwarmForCwd(cwd);
+      found = (kept && engaged(kept) ? kept : null) ?? loadDiskSwarmForCwd(cwd) ?? found;
     }
     swarms.set(key, found);
     syncEnforced(key, found);
@@ -2100,9 +2172,22 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
    * Refusing a sibling its tools until the cancelled drone has reported is
    * safe; a cancelled drone that keeps working is not. */
   function droneTaskIds(ctx: unknown, ek: string): Set<string> {
+    return droneBinding(ctx, ek).ids;
+  }
+
+  /**
+   * `ids` as droneTaskIds. `positive`: the host names this subagent's slot
+   * itself, uniquely: by the tool call that spawned it (with its item index
+   * when given) or by its job id. A name is never positive (an agent type
+   * like "task" is shared, and a requested name is anyone's to choose), and
+   * neither is "the only drone there is": a stranger fits that too. Only a
+   * positive binding may spend an approval.
+   */
+  function droneBinding(ctx: unknown, ek: string): { ids: Set<string>; positive: boolean } {
     const c = rec(ctx);
     const a = rec(c.agent);
-    const parent = [c.parentToolCallId, a.parentToolCallId, c.toolCallId].find(v => typeof v === "string" && v) as string | undefined;
+    const explicitParent = [c.parentToolCallId, a.parentToolCallId].find(v => typeof v === "string" && v) as string | undefined;
+    const parent = explicitParent ?? ([c.toolCallId].find(v => typeof v === "string" && v) as string | undefined);
     const idxRaw = [c.itemIndex, a.itemIndex].find(v => typeof v === "number");
     const slots = [...inFlightFor(ek).values()].filter(s => s.waveTaskId);
     const ids = (list: InFlightDrone[]) => new Set(list.map(s => s.waveTaskId as string));
@@ -2112,12 +2197,14 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
       if (fits === null || hit.length < fits.length) fits = hit;
       return hit.length === 1;
     };
-    if (parent && narrow(slots.filter(s => s.parentToolCallId === parent && (idxRaw === undefined || s.itemIndex === idxRaw)))) return ids(fits ?? []);
+    if (parent && narrow(slots.filter(s => s.parentToolCallId === parent && (idxRaw === undefined || s.itemIndex === idxRaw)))) {
+      return { ids: ids(fits ?? []), positive: parent === explicitParent };
+    }
     const jobId = [c.jobId, a.jobId, a.id, c.sessionId].find(v => typeof v === "string" && v) as string | undefined;
-    if (jobId && narrow(slots.filter(s => s.jobId === jobId))) return ids(fits ?? []);
+    if (jobId && narrow(slots.filter(s => s.jobId === jobId))) return { ids: ids(fits ?? []), positive: true };
     const name = String(a.name ?? "");
-    if (name && narrow(slots.filter(s => s.requestedName === name || s.agent === name))) return ids(fits ?? []);
-    return ids(fits ?? slots);
+    if (name && narrow(slots.filter(s => s.requestedName === name || s.agent === name))) return { ids: ids(fits ?? []), positive: false };
+    return { ids: ids(fits ?? slots), positive: false };
   }
 
   function droneIdentity(ctx: unknown): string {
@@ -2146,7 +2233,14 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
       const task = process.env.BORG_TASK_ID;
       reason = halted(loadDiskSwarmById(own), task ? new Set([task]) : new Set());
     } else {
+      // A subagent the host says another main session's task call spawned is
+      // not a drone of this one (R2-4): an ended session's stopped mission
+      // does not hold the operator's subagents in the session they are in.
+      const c = rec(ctx);
+      const parent = [c.parentToolCallId, rec(c.agent).parentToolCallId].find(v => typeof v === "string" && v) as string | undefined;
+      const owner = parent ? taskCallSession.get(parent) : undefined;
       for (const ek of enforcedSessions) {
+        if (owner && owner !== ek && ![...inFlightFor(ek).values()].some(s => s.parentToolCallId === parent)) continue;
         const known = swarms.get(ek);
         if (!known) continue;
         const fresh = loadDiskSwarmById(known.id) ?? known;
@@ -2338,9 +2432,14 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
               }
             } else {
               // A subagent in this process: only the approval of the one wave
-              // task it is bound to (its spawning tool call says which).
+              // task it is bound to, and only when the host names its slot
+              // (its spawning tool call or job id). "May be any of them"
+              // serves halts and cancels; it never spends an approval.
               const bound: [string, string][] = [];
-              for (const ek of enforcedSessions) for (const id of droneTaskIds(ctx, ek)) bound.push([ek, id]);
+              for (const ek of enforcedSessions) {
+                const b = droneBinding(ctx, ek);
+                if (b.positive) for (const id of b.ids) bound.push([ek, id]);
+              }
               const cached = bound.length === 1 ? swarms.get(bound[0][0]) : undefined;
               if (cached) {
                 const fresh = reloadSwarmFromDisk(bound[0][0], cached);
@@ -2362,6 +2461,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     }
 
     const toolName = rawToolName;
+    if (toolName === "task" && typeof ev.toolCallId === "string") noteTaskCall(ev.toolCallId, sessionKey(ctx));
     const sw = currentSwarm(ctx);
     // Whatever the state of a mission: an agent never grants itself a budget.
     const opens = typeof input.input === "string" ? input.input.split("\n").filter(l => /^(@@:open|\*\*\* |\[)/.test(l)) : [];
@@ -2461,8 +2561,9 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
         let matched: WaveTask | null;
         try {
           const fresh = reloadSwarmFromDisk(sessionKey(ctx), sw);
-          // The operator's own session: never the approval of a task a drone works on.
-          matched = consumeMatchingApproval(fresh, gate.reasons, { command: payload, eligible: t => !taskHasDrone(t) });
+          // The operator's own session: only the approval of a task still to
+          // do, never of one a drone works on or one that has ended (R2-3).
+          matched = consumeMatchingApproval(fresh, gate.reasons, { command: payload, eligible: t => t.status === "pending" && !taskHasDrone(t) });
           if (matched) persistSwarm(ctx, fresh);
         } finally {
           releaseStoreLock();
@@ -2489,6 +2590,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
       return undefined;
     }
 
+    if (typeof ev.parentToolCallId === "string") noteTaskCall(ev.parentToolCallId, sessionKey(ctx));
     const sw = currentSwarm(ctx);
     if (!sw || (!sw.active && !sw.halted)) return undefined;
 
@@ -2672,7 +2774,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
       // Mutating subcommands run under the store lock (reentrant; fail-open
       // best-effort) with a disk reload first, so operator writes do not
       // clobber a concurrent spawn/settle from another process.
-      const MUTATING: Record<string, true> = { deploy: true, wave: true, approve: true, recover: true, stop: true, checkpoint: true, plan: true };
+      const MUTATING: Record<string, true> = { deploy: true, wave: true, approve: true, recover: true, stop: true, checkpoint: true, plan: true, "drop-drained": true };
       const cmdLockHeld = MUTATING[sub] ? acquireStoreLock() : false;
       if (cmdLockHeld) {
         const cachedSw = swarms.get(sessionKey(ctx));
@@ -2692,7 +2794,8 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
           "  /drones approve <task-id>  (explicit human approval for gated task)",
           "  /drones checkpoint [note]  (persist swarm state to branch + disk store + Collective checkpoint)",
           "  /drones recover [swarm-id] (restore swarm by id from shared disk store, or current swarm after crash/compaction/model switch)",
-          "  /drones stop               (halt active swarm & flush checkpoint)",
+          "  /drones stop               (stop the swarm here; the Queen starts nothing until /drones recover or brain swarm resume)",
+          "  /drones drop-drained       (end the hold on drone jobs of an ended session that never reported; they may still run, unguarded)",
         ].join("\n"), "info");
         return;
       }
@@ -2732,6 +2835,8 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
           }
           if (sw.lastCheckpoint) lines.push(`last checkpoint: ${sw.lastCheckpoint}`);
         }
+        const drainNote = drainingNote();
+        if (drainNote) lines.push(`draining:${drainNote}`);
         if (dispatches.size > 0) {
           lines.push("dispatches this session:");
           for (const [k, n] of dispatches) lines.push(`  ${n}x ${k}`);
@@ -2931,7 +3036,11 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
           return;
         }
         target.approved = true;
-        target.approvedConsumed = false;
+        // A new approval carries its own time (as brain.py swarm approve), or
+        // the store's copy of the one spent before would be merged back in
+        // and the operator could never approve the task again.
+        delete target.approvedConsumed;
+        Object.assign(target, { approvedAt: new Date().toISOString(), approvedBy: "operator" });
         if (target.status === "blocked-approval") target.status = "pending";
         const cpNote = await checkpointSwarm(ctx, sw, `Human approved task ${taskId} (${(target.approvalReasons ?? []).join(", ")})`);
         if (sw.active && sw.autonomy) maybeAutoAdvanceWave(ctx, sw);
@@ -3135,6 +3244,14 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
         return;
       }
 
+      if (sub === "drop-drained") {
+        const n = expireDrained(ctx, true);
+        notify(ctx, n
+          ? `Dropped the hold on ${n} drone job(s) of an ended session that never reported. If such a job is still running, this extension no longer guards it: check the host's jobs and stop it there. Their tasks were returned to pending when the session ended.`
+          : "No drone job of an ended session is held here. Nothing was changed.", n ? "warning" : "info");
+        return;
+      }
+
       if (sub === "stop" || sub === "halt") {
         const cached = currentSwarm(ctx);
         const mine = cached ? loadDiskSwarmById(cached.id) ?? cached : null;
@@ -3146,7 +3263,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
         const all = mine && (mine.active || mine.halted || atWork > 0) ? [mine, ...here] : here;
         const sw = (atWork > 0 && all[0] === mine ? mine : undefined) ?? all.find(s => s.active && s.origin !== "queen-drone") ?? all.find(s => s.active) ?? all[0];
         if (!sw) {
-          notify(ctx, "No active swarm to halt.", "info");
+          notify(ctx, `No active swarm to halt in this workspace, so nothing holds the Queen either.${drainingNote()}`, "info");
           return;
         }
         sw.active = false;
@@ -3157,7 +3274,12 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
         sw.haltedAt = null;
         clearInFlight(sessionKey(ctx), branchOf(ctx).length);
         const cp = await checkpointSwarm(ctx, sw, "Swarm halted by operator");
-        notify(ctx, `Halted swarm ${sw.id}. Default OMP routing restored. ${cp}`, "info");
+        const others = here.filter(s => s.active && s.id !== sw.id).map(s => s.id);
+        notify(ctx, `Halted swarm ${sw.id}. ${atWork > 0
+          ? `${atWork} drone(s) still at work are refused every further tool; default OMP routing returns when they have reported.`
+          : "Default OMP routing restored."} The Queen starts no mission in this workspace until ` +
+          `/drones recover ${sw.id} or \`brain swarm resume ${sw.id}\`.` +
+          `${others.length ? ` Still running here: ${others.join(", ")}.` : ""}${drainingNote()} ${cp}`, "info");
         return;
       }
 
@@ -3168,7 +3290,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     },
   });
 
-  return {
+  const controller: DronesController = {
     restoreSwarm,
     rebindSwarm,
     reconcile: reconcileInFlight,
@@ -3223,11 +3345,23 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
         syncEnforced(key, sw);
       });
     },
+    /**
+     * The session shut down. Should drones of it still be at work here, they
+     * drain as after /new (their session keeps its guard until they report or
+     * time out, then lets go); otherwise its state goes at once.
+     */
     clearSession(key: string): void {
+      controller.jobsCancelled(key);
+      diskFallbackAttempted.delete(key);
+      clearInFlight(key, 0); // keeps draining slots
+      if (inFlightFor(key).size > 0) {
+        closedSessions.add(key);
+        return;
+      }
+      inFlightBySession.delete(key);
       swarms.delete(key);
       enforcedSessions.delete(key);
-      diskFallbackAttempted.delete(key);
-      clearInFlight(key, 0);
     },
   };
+  return controller;
 }
