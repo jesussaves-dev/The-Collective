@@ -914,7 +914,8 @@ def _status_payload(state):
         rows.append({"task": task["id"], "state": task_state["status"],
                      "attempts": len(attempts),
                      "model": attempts[-1]["model"] if attempts else None,
-                     "corrections": task_state["corrections"]})
+                     "corrections": task_state["corrections"],
+                     "reviews": task_state.get("reviews") or []})
     _lines, totals, rem = _budget_lines(state)
     return {"run": state["id"], "status": state["status"], "state": state, "tasks": rows,
             "budget": {"totals": totals, "remaining": rem,
@@ -954,6 +955,20 @@ def _cmd_status(host, args):
     for row in rows:
         lines.append(f"{row['task']:<{width}} {row['state']} {row['attempts']} "
                      f"{row['model'] or '-'} {row['corrections']}")
+    for row in rows:
+        for rev in row.get("reviews") or []:
+            findings = rev.get("findings") or []
+            lines.append(f"review {row['task']} {rev['attempt']} {rev['verdict']} "
+                         f"findings={len(findings)}")
+            for finding in findings:
+                if isinstance(finding, dict):
+                    file_text = "-" if finding.get("file") is None else _clean(finding["file"])
+                    line_text = "-" if finding.get("line") is None else str(finding["line"])
+                    text = (f"  {_clean(finding['severity'])} {file_text}:{line_text} "
+                            f"{_clean(finding['problem'])}")
+                else:
+                    text = f"  {_clean(finding)}"
+                lines.append(text[:200])
     budget_lines, _totals, _rem = _budget_lines(state)
     lines.extend(budget_lines)
     nxt = payload["next"]

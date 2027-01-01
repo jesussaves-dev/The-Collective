@@ -911,3 +911,104 @@ def test_every_subcommand_is_described(capsys, host):
         _rc, own_help, _err = run_cli(capsys, host, name, "--help")
         assert squashed(help_text) in squashed(own_help), name
     assert "only a person at a terminal can run it" in squashed(registered["decide"])
+
+
+def test_status_shows_every_review(capsys, tmp_path, host):
+    repo, base = make_repo(tmp_path)
+    run_id = create_run(capsys, tmp_path, host, single_contract(repo, base))
+
+    rc, out, err = run_cli(capsys, host, "status", run_id)
+    assert rc == 0, err
+    assert not any(line.startswith("review ") for line in out.splitlines())
+    assert task_row(status(capsys, host, run_id), "t1")["reviews"] == []
+
+    data = start(capsys, host, run_id, "t1")
+    ws = tmp_path / "ws-t1"
+    checkout(capsys, host, run_id, "t1", ws)
+    (ws / "src" / "a.py").write_text("good\n")
+    submit(capsys, host, run_id, data["attempt"]["id"], ws)
+    check(capsys, host, run_id, "t1")
+    rc, out, err = run_cli(capsys, host, "status", run_id)
+    assert rc == 0, err
+    assert not any(line.startswith("review ") for line in out.splitlines())
+    assert task_row(status(capsys, host, run_id), "t1")["reviews"] == []
+
+    digest1 = status(capsys, host, run_id)["state"]["tasks"]["t1"]["digest"]
+    fail_findings = [
+        {"severity": "high", "file": None, "line": 3,
+         "problem": "bad\nline" + chr(0x202E) + chr(1) + "end"},
+        {"severity": "medium", "file": "src/a.py", "line": None, "problem": "x" * 300},
+        "plain\nstring" + chr(0x202E) + "v" + chr(1) + "w",
+    ]
+    rev1 = start(capsys, host, run_id, "t1")
+    assert rev1["role"] == "reviewer"
+    verdict1 = tmp_path / "verdict-fail.json"
+    verdict1.write_text(json.dumps({"verdict": "fail", "findings": fail_findings}),
+                        encoding="utf-8")
+    rc, _payload, err = run_json(
+        capsys, host, "review", run_id, rev1["attempt"]["id"], "--digest", digest1,
+        "--verdict", str(verdict1), "--usage", '{"input": 1000, "output": 500}')
+    assert rc == 0, err
+
+    corr = start(capsys, host, run_id, "t1")
+    assert corr["role"] == "corrector"
+    ws2 = tmp_path / "ws-t1-fix"
+    checkout(capsys, host, run_id, "t1", ws2)
+    (ws2 / "src" / "a.py").write_text("good again\n")
+    submit(capsys, host, run_id, corr["attempt"]["id"], ws2)
+    check(capsys, host, run_id, "t1")
+    digest2 = status(capsys, host, run_id)["state"]["tasks"]["t1"]["digest"]
+    pass_findings = [{"severity": "low", "file": "src/a.py", "line": None,
+                      "problem": "minor"}, "looks fine"]
+    rev2 = start(capsys, host, run_id, "t1")
+    assert rev2["role"] == "reviewer"
+    verdict2 = tmp_path / "verdict-pass.json"
+    verdict2.write_text(json.dumps({"verdict": "pass", "findings": pass_findings}),
+                        encoding="utf-8")
+    rc, _payload, err = run_json(
+        capsys, host, "review", run_id, rev2["attempt"]["id"], "--digest", digest2,
+        "--verdict", str(verdict2), "--usage", '{"input": 1000, "output": 500}')
+    assert rc == 0, err
+
+    data = status(capsys, host, run_id)
+    row = task_row(data, "t1")
+    # CLI JSON deep-cleans untrusted text (multiline): newline kept, other
+    # control/bidi characters become U+FFFD.
+    expected_fail = {"attempt": rev1["attempt"]["id"], "digest": digest1, "verdict": "fail",
+                     "findings": [
+                         {"severity": "high", "file": None, "line": 3,
+                          "problem": "bad\nline��end"},
+                         {"severity": "medium", "file": "src/a.py", "line": None,
+                          "problem": "x" * 300},
+                         "plain\nstring�v�w"]}
+    expected_pass = {"attempt": rev2["attempt"]["id"], "digest": digest2, "verdict": "pass",
+                     "findings": pass_findings}
+    assert row["reviews"] == [expected_fail, expected_pass]
+    assert row["reviews"] == data["state"]["tasks"]["t1"]["reviews"]
+    for entry in row["reviews"]:
+        assert set(entry) == {"attempt", "digest", "verdict", "findings"}
+
+    rc, out, err = run_cli(capsys, host, "status", run_id)
+    assert rc == 0, err
+    lines = out.splitlines()
+    assert chr(0x202E) not in out and chr(1) not in out
+    long_line = ("  medium src/a.py:- " + "x" * 300)[:200]
+    expected_lines = [
+        f"review t1 {rev1['attempt']['id']} fail findings=3",
+        "  high -:3 bad line  end",
+        long_line,
+        "  plain string v w",
+        f"review t1 {rev2['attempt']['id']} pass findings=2",
+        "  low src/a.py:- minor",
+        "  looks fine",
+    ]
+    budget_idx = next(i for i, line in enumerate(lines)
+                      if line.startswith("tokens committed:"))
+    task_idx = next(i for i, line in enumerate(lines) if line.startswith("t1 "))
+    assert lines[budget_idx - len(expected_lines):budget_idx] == expected_lines
+    assert budget_idx - len(expected_lines) == task_idx + 1
+    assert len(long_line) == 200
+    finding_lines = [line for line in expected_lines if line.startswith("  ")]
+    assert all(len(line) <= 200 for line in finding_lines)
+    for line in finding_lines:
+        assert all(ord(ch) >= 32 and not (127 <= ord(ch) < 160) for ch in line)

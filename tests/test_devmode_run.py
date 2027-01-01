@@ -814,3 +814,48 @@ def test_a_review_under_way_still_counts_when_the_run_pauses(tmp_path):
     state = store.load(run_id)
     assert state["status"] == "paused" and state["tasks"]["t1"]["status"] == "blocked"
     assert state["tasks"]["t1"]["review"]["verdict"] == "fail"
+
+
+def test_reviews_keep_every_round(tmp_path):
+    store = make_store(tmp_path)
+    run_id = store.create(contract(tasks=[task("t1", ["src/a.py"])], max_corrections=2))["id"]
+    state = store.load(run_id)
+    assert state["tasks"]["t1"]["reviews"] == [] and state["tasks"]["t1"]["review"] is None
+
+    attempt = store.start_attempt(run_id, "t1", "implementer", decision(), 1000)
+    digest1 = hashlib.sha256(b"patch-one").hexdigest()
+    store.finish_attempt(run_id, attempt["id"], "submitted", usage(), patch=b"patch-one")
+    store.record_checks(run_id, "t1", digest1, check_results(True))
+    fail_findings = [{"severity": "high", "file": "src/a.py", "line": 3,
+                      "problem": "breaks auth"}, "and this"]
+    rev1 = store.start_attempt(run_id, "t1", "reviewer", decision("p/rev", "fam-r"), 500)
+    state = store.record_review(run_id, rev1["id"], digest1, "fail", fail_findings, usage())
+    fail_entry = {"attempt": rev1["id"], "digest": digest1, "verdict": "fail",
+                  "findings": fail_findings}
+    assert state["tasks"]["t1"]["reviews"] == [fail_entry]
+    assert set(state["tasks"]["t1"]["reviews"][0]) == {"attempt", "digest", "verdict", "findings"}
+    assert state["tasks"]["t1"]["review"] == {**fail_entry, "model": "p/rev", "family": "fam-r"}
+
+    corrector = store.start_attempt(run_id, "t1", "corrector", decision(), 1000)
+    digest2 = hashlib.sha256(b"patch-two").hexdigest()
+    state = store.finish_attempt(run_id, corrector["id"], "submitted", usage(), patch=b"patch-two")
+    assert state["tasks"]["t1"]["review"] is None
+    assert state["tasks"]["t1"]["reviews"] == [fail_entry]
+
+    store.record_checks(run_id, "t1", digest2, check_results(True))
+    pass_findings = [{"severity": "low", "file": None, "line": None, "problem": "minor"},
+                     "looks fine"]
+    rev2 = store.start_attempt(run_id, "t1", "reviewer", decision("p/rev", "fam-r"), 500)
+    state = store.record_review(run_id, rev2["id"], digest2, "pass", pass_findings, usage())
+    pass_entry = {"attempt": rev2["id"], "digest": digest2, "verdict": "pass",
+                  "findings": pass_findings}
+    assert state["tasks"]["t1"]["reviews"] == [fail_entry, pass_entry]
+    for entry in state["tasks"]["t1"]["reviews"]:
+        assert set(entry) == {"attempt", "digest", "verdict", "findings"}
+    assert state["tasks"]["t1"]["review"] == {**pass_entry, "model": "p/rev", "family": "fam-r"}
+
+    loaded = store.load(run_id)
+    assert loaded["tasks"]["t1"]["reviews"] == [fail_entry, pass_entry]
+    assert loaded["tasks"]["t1"]["review"] == {**pass_entry, "model": "p/rev", "family": "fam-r"}
+    reduced = reduce(_events(tmp_path, run_id))
+    assert reduced["tasks"]["t1"]["reviews"] == [fail_entry, pass_entry]

@@ -416,7 +416,7 @@ def reduce(events):
                 tasks[ct["id"]] = {"id": ct["id"], "kind": ct["kind"], "status": "pending",
                                    "digest": None, "patchDigest": None, "corrections": 0,
                                    "extraCorrections": 0, "checks": None, "checksDigest": None,
-                                   "review": None, "attempts": []}
+                                   "review": None, "reviews": [], "attempts": []}
             state = {"id": run_id, "status": "active", "contract": contract,
                      "contractDigest": contract_digest, "createdAt": at, "tasks": tasks,
                      "attempts": [], "grant": None, "integration": None,
@@ -607,6 +607,9 @@ def _apply_review(state, event, at):
     _apply_settle(state, att, outcome, failure, usage, None, at, True, "state")
     task["review"] = {"attempt": att["id"], "digest": event["digest"], "verdict": verdict,
                       "findings": findings, "model": att["model"], "family": att["family"]}
+    task["reviews"].append(
+        {"attempt": att["id"], "digest": event["digest"], "verdict": verdict,
+         "findings": copy.deepcopy(findings)})
     if verdict == "pass":
         task["status"] = "approved"
     else:

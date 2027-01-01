@@ -171,6 +171,10 @@ review, and `blocked`. Run states: `active`, `paused`, `awaiting-human`, `accept
 - `record_checks(id, task, digest, results)`; `record_review(id, attempt, digest, verdict, findings, usage)`: both must
   name the task's current digest. A new patch voids earlier checks and reviews. Findings are strings or
   `{"severity": "high|medium|low", "file", "line", "problem"}`, at most 50; a `pass` cannot carry a high finding.
+  Every task's run state also preserves `reviews`: one `{attempt, digest, verdict, findings}` entry per recorded
+  review, oldest first, rebuilt from the events; `review` stays the verdict object for the current change (null once a
+  new change is submitted) and submitting a new change does not clear `reviews`. `brain dev status` shows the
+  preserved reviews in its JSON `tasks` entries and as review/finding lines in its text output.
 - After `maxCorrections` corrections a further failure pauses the run for a human; `resume` allows each blocked task one
   more. Corrections are never reset. Budgets are not extended: reject the run and plan a new one.
 - An attempt left open by a crash is `open`: it keeps its token reservation, counts as an attempt, is never repeated
