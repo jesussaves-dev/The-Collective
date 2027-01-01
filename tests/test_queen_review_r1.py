@@ -250,3 +250,46 @@ def test_a_link_planted_while_claude_runs_voids_its_answer(cenv, tmp_path):
     said = cenv.run()[0]
     t.join()
     assert isinstance(said, str) and "changed while the program ran" in said, said
+
+
+# -- R1-4: the process-group reaper is what ends a drone the shell left behind --
+
+STUBBORN = ("import os, signal, sys, time\n"
+            "signal.signal(signal.SIGTERM, lambda *_: None)\n"
+            "open(sys.argv[1], 'w').write(str(os.getpid()))\n"
+            "while True: time.sleep(0.1)\n")
+
+
+def test_a_drone_whose_shell_exits_on_the_stop_is_still_ended(hub, monkeypatch, tmp_path):
+    """`trap exit TERM; cmd & wait $!`: the shell exits at once on the stop
+    and the drone, which ignores SIGTERM, is left in the group. Only the
+    reaper (_end_drone_group, _group_alive) ends it: the shell's prompt exit
+    means no SIGKILL on a wait timeout either."""
+    script, pidfile = tmp_path / "stubborn.py", tmp_path / "drone.pid"
+    script.write_text(STUBBORN)
+    monkeypatch.setenv("BORG_DRONE_CMD", f"trap 'exit 143' TERM; {sys.executable} {script} {pidfile} & wait $!")
+    code, out = hub.deploy("g", [{"tasks": [{"id": "b1", "role": "builder", "title": "change"}]}])
+    assert code == 0, out
+    sid = out["id"]
+    hub.start(sid)
+    assert _wait_for(lambda: pidfile.exists() and pidfile.read_text().strip())
+    pid = int(pidfile.read_text())
+    try:
+        hub.stop(sid, "the human said stop")
+        assert _wait_for(lambda: not _alive(pid), 15), "the drone outlived the stop: the group was not reaped"
+        hub.wait(sid, 10)
+    finally:
+        if _alive(pid):
+            os.kill(pid, signal.SIGKILL)
+
+
+def test_the_group_check_sees_a_live_member(tmp_path):
+    from harness.memory import load_brain_module
+    brain = load_brain_module()
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+    try:
+        assert brain._group_alive(proc.pid) is True
+    finally:
+        proc.kill()
+        proc.wait()
+    assert brain._group_alive(proc.pid) is False
