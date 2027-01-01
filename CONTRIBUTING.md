@@ -58,6 +58,10 @@ python3 -m pytest -q tests
 node --test tests/*.mjs
 ```
 
+Run the Node suites from a shell without exported `BORG_*`, `BRAIN_*` or
+`UNIMATRIX_*` variables: an exported `BORG_SWARM_DIR` would send their test
+missions to that store. The Python suites drop these variables themselves.
+
 Synthetic benchmarks, if your change touches retrieval or graph code:
 
 ```sh
