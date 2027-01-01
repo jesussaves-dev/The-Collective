@@ -108,10 +108,11 @@ class Env:
         self._last_step = step
         return A.totp(self.key(), step)
 
-    def start(self):
+    def start(self, detached=False):
+        out = subprocess.DEVNULL if detached else subprocess.PIPE
         self.proc = subprocess.Popen(as_user(DAEMON_USER) + [sys.executable, "-I", str(REPO / "authority" / "authority.py"),
                                                              "serve", "--config", self.config],
-                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                                     stdout=out, stderr=out, start_new_session=detached)
         deadline = time.time() + 15
         while time.time() < deadline:
             if os.path.exists(self.socket):
@@ -123,7 +124,7 @@ class Env:
                 except OSError:
                     pass
             if self.proc.poll() is not None:
-                raise RuntimeError(self.proc.stderr.read().decode())
+                raise RuntimeError(self.proc.stderr.read().decode() if self.proc.stderr else "daemon exited")
             time.sleep(0.05)
         raise RuntimeError("daemon did not start")
 
@@ -152,3 +153,36 @@ class Env:
         """Run python `code` as the agent uid; returns CompletedProcess."""
         return subprocess.run(as_user(self.agent.pw_name) + [sys.executable, "-I", "-c", code],
                               capture_output=True, text=True, timeout=timeout, env=env or {"PATH": "/usr/bin:/bin"})
+
+
+def _cli(argv):
+    """For the Node tests (tests/test_authority_omp.mjs):
+    up [--level N] [--no-daemon]  -> JSON {root, config, socket, secret, pid}
+    down ROOT PID [--users]       -> stops the daemon, removes the directory (and the test users)."""
+    import signal
+    if argv[0] == "up":
+        level = int(argv[argv.index("--level") + 1]) if "--level" in argv else 1
+        e = Env(level=level).enroll()
+        if "--no-daemon" not in argv:
+            e.start(detached=True)
+        print(json.dumps({"root": str(e.root), "config": e.config, "socket": e.socket, "secret": e.secret,
+                          "pid": e.proc.pid if e.proc else None}))
+        return 0
+    if argv[0] == "down":
+        root, pid = argv[1], int(argv[2])
+        if pid:
+            try:
+                os.killpg(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        if Path(root).name.startswith("authority-") and Path(root).parent == Path(tempfile.gettempdir()):
+            shutil.rmtree(root, ignore_errors=True)
+        if "--users" in argv:
+            for name in (DAEMON_USER, AGENT_USER, HUMAN_USER):
+                remove_user(name)
+        return 0
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(_cli(sys.argv[1:]))
