@@ -1,0 +1,156 @@
+# Development mode
+
+Architect → contract → inexpensive implementer → checks → independent reviewer → bounded correction → human.
+
+`devmode/` is a library of records and rules. It is not a scheduler, daemon, memory or authorization system: work is
+executed by existing missions (`brain swarm`) or by whichever agent session asks for the next step, and protected
+actions go through the Collective's existing gates. The workflow is adapted from ideas in OpenFactory (MIT, Agently);
+no OpenFactory code is included.
+
+## Rules every module follows
+
+- Python standard library only. No module imports `brain` or `harness`; what they need from there (command
+  authorization, sandboxed execution, human approval) is passed in as a callable. No network access.
+- Errors a caller can act on are `devmode.DevError(code, message)`. Records from outside (contracts, registry, reports)
+  are data: unknown fields, wrong types, NaN/infinite/negative numbers and booleans used as numbers are refused.
+- No provider, model or vendor name in code, apart from the default `disabledFamilies: ["claude"]`.
+- Unknown is never zero: an unknown price, cost or token count stays `None` and is reported as unknown.
+- No record contains prompts, model output, credentials or file contents; reports carry digests, counts and short
+  findings.
+
+## Contract (`contract.py`)
+
+```json
+{"version": 1, "id": "slug", "title": "...", "goal": "...", "repository": "/abs/path", "base": "<40 hex>",
+ "tasks": [{"id": "slug", "kind": "implement|test|docs|refactor|fix|investigate", "goal": "...",
+            "owns": ["src/a.py", "docs/"], "reads": ["src/b.py"], "dependsOn": [], "nonGoals": [],
+            "acceptance": ["..."], "checks": ["unit"], "risk": "low|medium|high", "sensitive": []}],
+ "checks": [{"id": "unit", "argv": ["python3", "-m", "pytest", "-q", "tests/test_a.py"], "timeoutSeconds": 120}],
+ "review": {"independence": "family|model", "maxCorrections": 1},
+ "budget": {"maxTokens": 400000, "maxUsd": null, "maxAttempts": 8}}
+```
+
+- `validate(raw) -> dict`: normalized copy with defaults filled in, or `DevError("contract", ...)` naming the field.
+  Defaults: `reads/dependsOn/nonGoals/sensitive` empty, `risk` low, review `{family, 1}`, `maxAttempts` 8.
+  Required: everything else, except that `maxTokens` and `maxUsd` may be null (not both).
+- Limits: 1–16 tasks, 1–50 `owns` (none for `investigate`), 1–10 `acceptance`, 1–10 checks per contract, at least one
+  check per task except `investigate`, strings ≤ 2000 characters, goal ≤ 4000, `maxCorrections` 0–3, `maxAttempts`
+  1–50, `timeoutSeconds` 1–600. Slugs: `[a-z0-9][a-z0-9-]{0,47}`.
+- Paths are relative POSIX paths in normal form; a trailing `/` owns a directory. Refused: absolute, `..`, `.`, empty
+  parts, backslash, control characters, glob characters, and any part equal to `.git` (any letter case).
+- Dependencies exist and are acyclic. Two tasks with overlapping `owns` must be ordered by `dependsOn` (transitively),
+  so unordered tasks can run in parallel.
+- `digest(contract)`: sha256 hex of canonical JSON of the normalized contract.
+- `owns(task, path) -> bool`.
+- `classify(task) -> {"class": "routine|moderate|complex|sensitive", "reasons": [...]}`: any `sensitive` tag or a path
+  part that names authorization, credentials, sandboxing, boot, migration or update code → sensitive; risk high,
+  > 8 owned entries or an owned top-level directory → complex; risk medium, kinds `implement`/`refactor` with > 3 owned
+  entries, or > 2 dependencies → moderate; else routine. A contract author cannot lower a class, only raise it.
+- `brief(contract, task_id, role, *, findings=None, digest=None) -> str`: the complete prompt for `implementer`,
+  `corrector` or `reviewer`; deterministic; at most 8000 characters (refuse rather than truncate).
+
+## Workflows (`workflow.py`)
+
+A workflow is a JSON template with parameters that compiles to a contract. `compile_workflow(template, params) -> dict`
+(a validated contract), `load_builtin(name)`, `builtin_names()`. Templates live in `devmode/workflows/*.json`:
+`{"version": 1, "name", "description", "params": {"name": {"type": "string|path|paths|argv|sha|integer",
+"required": true, "default": ...}}, "contract": {...}}`. A string that is exactly `"${name}"` is replaced by the value
+with its type; `${name}` inside a longer string accepts only `string`, `path`, `sha`, `integer`. One pass: substituted
+values are never expanded again. No expressions, conditions, loops, environment or file access. Unknown, missing or
+unused parameters are refused. Built in: `feature` (implement → tests → docs), `bugfix`, `docs`.
+
+## Models (`models.py`)
+
+Operator-owned registry, `dev-models.json` beside `borg-settings.json`; no registry, no selection.
+
+```json
+{"version": 1,
+ "policy": {"disabledFamilies": ["claude"], "roles": {"implementer": {"capabilities": ["code", "tools"], "prefer": []}}},
+ "models": [{"id": "provider/model", "family": "slug", "tier": "economy|standard|premium",
+             "capabilities": ["code", "tools", "review"], "contextTokens": 200000,
+             "price": {"input": 0.1, "cachedInput": 0.01, "output": 0.4}, "billing": "metered|subscription",
+             "trainsOnData": false, "source": "operator", "observed": "2027-01-01"}]}
+```
+
+- Prices are USD per million tokens or null. A missing tier is `premium`; `trainsOnData` other than `false` excludes
+  the model.
+- `load_registry(raw) -> registry` validates. `select(registry, role, task_class, *, needed_tokens, max_usd=None,
+  exclude_models=(), exclude_families=(), min_tier=None, grant=None, outcomes=None) -> {"model": entry|None,
+  "refusal": code|None, "estimateUsd": n|None, "considered": [{"id", "verdict", "reason"}]}`.
+  Roles: `implementer`, `corrector`, `reviewer`. Class → starting tier: routine, moderate: economy; complex, sensitive:
+  standard. Cheapest suitable tier first; within a tier: the role's `prefer` order, then expected cost per accepted
+  result (known before unknown), then id. Acceptance rates count only from 5 recorded attempts. With `max_usd` set, a
+  metered model with an unknown price is not eligible. A subscription model's marginal cost is 0 and labelled as such.
+- `grant` is `{"families": [...], "maxTokens": n, "maxUsd": n|None}`, recorded by a human gate. Without one, no premium
+  model and no disabled family is ever returned: the refusal is `needs-premium-approval` if one would have qualified,
+  else `no-model`.
+- `escalate(registry, role, task_class, failure, current, **same) -> decision`: failure `quality` → next tier up;
+  `transport`, `quota` → another model of the same tier, never a higher one; `budget`, `refused` → no model. The result
+  adds `"escalation": {"from", "to", "why"}`.
+
+## Usage (`usage.py`)
+
+A usage record: `{"input", "cachedInput", "output"}` token counts or None, `"usd"` or None, `"basis":
+"actual|estimated|subscription|unknown"`, `"source": "ledger|reported|none"`. `cachedInput` is part of `input`.
+
+- `normalize(raw) -> usage`; `price(usage, model_entry) -> usage` fills `usd` from prices, basis `estimated`, only when
+  input and output are known, never replacing an actual cost.
+- `totals(attempts) -> {"tokens", "usd", "unknownTokens", "unknownUsd", "byModel", "byRole", "byTier"}`: unknown
+  entries are counted, not added as zero.
+- `remaining(budget, attempts) -> {"tokens", "usd", "attempts", "exhausted": [..]}`. An attempt with unknown usage
+  counts as its `reservedTokens`.
+- `forecast(attempts, remaining_steps) -> {"tokens", "usd", "basis", "samples"}`; None with fewer than 3 samples of the
+  role.
+- `effectiveness(run_summaries, baseline=None) -> dict`: premium share of tokens, accepted at first review, corrections,
+  tokens per accepted task. Savings are only given against a supplied baseline of the same work.
+
+## Workspace (`workspace.py`)
+
+- `create(repo, base, dest, patches=()) -> Path`: independent clone (`--no-hardlinks`, no remotes, no alternates) at
+  detached `base` with `patches` applied. The source repository's working tree, index, refs, config and worktree list
+  do not change.
+- `collect(repo, base, patches, checkout, owned) -> {"patch": bytes, "digest", "files": [...]}`: compares the files in
+  `checkout` with base + patches using only the trusted repository's git directory, a temporary index and a temporary
+  object directory. The checkout's own `.git`, attributes filters, hooks and config are never executed. `owned` is a
+  predicate; a change outside it is `DevError("ownership")`. Refused: gitlinks, submodules, nested `.git`, symlinks
+  pointing outside the tree, special files, patch > 2 MiB, > 200 files. Ignored files are reported, not collected.
+- `digest(patch) -> sha256 hex`.
+- `verify(repo, base, patches, checks, runner, dest) -> [{"id", "ok", "exit", "seconds", "outputSha256", "tail"}]`:
+  runs each check in a fresh checkout. `runner(argv, cwd, timeout) -> (exit, output bytes)` is supplied by the caller,
+  which authorizes and sandboxes it; a runner that raises is a failed check. `tail` ≤ 2000 characters.
+
+## Runs (`run.py`)
+
+`RunStore(directory)`; one run is `<directory>/<id>/events.jsonl`, append-only, each line with `seq`, `at`, `prev`
+(sha256 of the previous line), fsynced under an exclusive `flock`. Files 0600, directories 0700. State is
+`reduce(events)`; nothing else is stored, apart from patches as `<id>/patches/<digest>.patch`. An incomplete last line
+is a crash during append and is dropped on the next append; any other damage is `DevError("corrupt")` and the run is
+read-only. The hash chain detects damage, not tampering by the same user.
+
+Task states: `pending → implementing → submitted → verified → approved`, with `correcting` after a failed check or
+review, and `blocked`. Run states: `active`, `paused`, `awaiting-human`, `accepted`, `rejected`.
+
+- `create(contract) -> state`; `load(id)`; `list()`.
+- `start_attempt(id, task, role, decision, reserved_tokens) -> attempt`: the intent is on disk before anything is
+  launched. Refused when dependencies are not approved, the budget would be exceeded, the task has an open attempt, or
+  the role does not match the task state. A reviewer's model must differ from that of every implementer and corrector of
+  the task, and its family too under `independence: family`.
+- `finish_attempt(id, attempt, outcome, usage, patch=None)`; outcome `submitted|failed|refused`, failure kind
+  `quality|transport|quota|budget`.
+- `record_checks(id, task, digest, results)`; `record_review(id, attempt, digest, verdict, findings, usage)`: both must
+  name the task's current digest. A new patch voids earlier checks and reviews.
+- After `maxCorrections` corrections a further failure pauses the run for a human. Corrections are never reset.
+- An attempt left open by a crash is `unknown`: it keeps its token reservation, counts as an attempt, is never repeated
+  automatically, and is settled by `reconcile(id, attempt, outcome, usage)`.
+- `next_steps(state) -> [{"action": "implement|check|review|correct|integrate|human|reconcile", "task", ...}]`: all
+  steps that can go ahead now, so unordered tasks run in parallel.
+- `record_integration(id, digest, results)`: all approved patches together on the base, all checks; only then
+  `awaiting-human`.
+- `decide(id, decision, digest, authorize)`: `accept`, `reject`, `resume` or `premium`. `authorize(action, run_id,
+  digest) -> identity` is the Collective's human gate and raises to refuse. Accepting records the decision; it does not
+  merge, push or install anything.
+
+## Command line (`cli.py`)
+
+`brain dev plan|start|next|brief|checkout|submit|check|review|integrate|decide|status|usage|models|workflows`, JSON with
+`--json`. OMP and the standalone harness use the same command and the same store (`<swarm store>/dev/`).
