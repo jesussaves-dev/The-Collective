@@ -3,8 +3,8 @@
 Standalone Borg harness at `~/unimatrix`, modelled on the qualified
 production baseline `ce1404eb0b5b14ea52a96813909cde8b5e087984`
 (tag `borg-v1.0.0-qualified`, `~/collective`). Architecture:
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Provenance: [BASELINE.md](BASELINE.md).
-Identity: [README.md](README.md).
+[docs/ARCHITECTURE.md](ARCHITECTURE.md). Provenance: [BASELINE.md](BASELINE.md).
+Identity: [README.md](README-standalone.md).
 
 ## Global rules — checkpoints, budgets, waves
 

@@ -1,6 +1,8 @@
 # A-3: a real human authorization boundary for privileged gates
 
-Status: implemented in this candidate, simulated-tested only. A live
+Status: implemented, tested with simulations and in one staging run in a
+disposable virtual machine (2027-01-01, commit `d3b00bd`: the runbook's test
+matrix, eight simultaneous spends of one ticket, and a rollback). A live
 privileged install (below) is still required before this can be called
 qualified on real hardware.
 

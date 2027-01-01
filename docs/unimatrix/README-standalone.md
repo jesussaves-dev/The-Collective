@@ -25,7 +25,7 @@ touch production without a separate, explicit human approval (see
 
 Full provenance, borrowed evidence, and the committed synthetic fixture are
 recorded in [BASELINE.md](BASELINE.md). Architecture and the
-documented-vs-undocumented boundary are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md);
+documented-vs-undocumented boundary are in [docs/ARCHITECTURE.md](ARCHITECTURE.md);
 milestones M0–M6 with testable exit gates are in [MASTER_PLAN.md](MASTER_PLAN.md).
 
 ## Isolation rules (non-negotiable)
@@ -44,10 +44,10 @@ milestones M0–M6 with testable exit gates are in [MASTER_PLAN.md](MASTER_PLAN.
    documented OMP hooks (`session.compacting`, `context`,
    `before_agent_start`). The baseline's undocumented
    `session_before_compact` mutable-array splice is forbidden/gated — see
-   [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#documented-vs-undocumented-boundary).
+   [docs/ARCHITECTURE.md](ARCHITECTURE.md#documented-vs-undocumented-boundary).
 5. **Checkpoint on every gate.** Every milestone gate writes a checkpoint
    (pass, fail, or blocked) before work proceeds — see
-   [MASTER_PLAN.md](MASTER_PLAN.md#global-rules-checkpoints-budgets-waves).
+   [MASTER_PLAN.md](MASTER_PLAN.md#global-rules--checkpoints-budgets-waves).
 
 ## Status
 

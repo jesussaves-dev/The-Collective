@@ -1,4 +1,6 @@
-# Installing, migrating to and rolling back the Ascension candidate
+# Migrating an existing Collective, and rolling back
+
+For a new install use `install.sh` and the [user guide](../USER-GUIDE.md).
 
 **Status:** the migration was rehearsed on a restored copy of the owner's
 `~/collective`; see the last section of QUALIFICATION.md. Every step that
@@ -40,13 +42,12 @@ user, loopback only; the access URL with its token is written to that file
 SIGTERM, which parks running missions until you start them again.
 Not tested under a real `openrc-run` (see REPORT.md).
 
-## Fresh install (development / evaluation)
+## Evaluating from a checkout without installing
 
 ```sh
-git clone <your copy of The-Collective> ~/collective-dev
+git clone https://github.com/jesussaves-dev/The-Collective.git ~/collective-dev
 cd ~/collective-dev
-git checkout ascension/collective-unimatrix
-python3 -m pytest -q tests          # expect: all pass (7 skips)
+python3 -m pytest -q tests          # expect: all pass; skips name what the host lacks
 node --test tests/*.mjs             # expect: all pass
 scripts/seed_dev_vault.sh /tmp/collective-dev-vault   # or use fixtures/vault-synthetic
 bin/brain --root /tmp/collective-dev-root doctor

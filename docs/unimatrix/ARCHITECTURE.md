@@ -5,7 +5,7 @@ Standalone Borg harness, modelled on the production baseline at
 `~/collective`). This document defines the layering, the
 documented-vs-undocumented interface boundary, and what is deliberately
 **not** carried forward. Milestones and gates live in
-[`../MASTER_PLAN.md`](../MASTER_PLAN.md).
+[`../MASTER_PLAN.md`](MASTER_PLAN.md).
 
 ## Layers
 
