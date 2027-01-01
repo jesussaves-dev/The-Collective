@@ -3134,8 +3134,10 @@ def _objective_note(path_arg, project):
         return None
     return p
 
-def checkpoint(objective_path, summary, title="", source="", project=None):
+def checkpoint(objective_path, summary, title="", source="", project=None, reported=False):
     """Persist one explicitly supplied progress handoff linked to an objective (1.2/1.3).
+    `reported`: written by a model's tool (a drone, the Queen, an OMP agent),
+    whose named source nobody checked, so it is saved as a hypothesis.
     Repeated checkpoints for the same objective & title update the canonical checkpoint note
     in place (vault history retains prior snapshots) instead of spawning conflicting siblings.
     """
@@ -3152,7 +3154,7 @@ def checkpoint(objective_path, summary, title="", source="", project=None):
     obj_link = f"[[{p.relative_to(VAULT.resolve()).with_suffix('')}]]"
     cp_title = title.strip() or f"Checkpoint {p.stem}"
     src = source.strip()
-    status = "verified" if src else "hypothesis"
+    status = "verified" if src and not reported else "hypothesis"
     problem = why_not_verified(src, "") if status == "verified" else ""
     if problem:
         status = "hypothesis"
@@ -7311,8 +7313,13 @@ def _reap_orphan_drone(t):
     now = _proc_start(ident["pid"])
     if now is not None and now != ident["start"]:
         return  # the pid names another process: the drone's group emptied long ago
+    # Prove the drone's processes once: after SIGTERM the leader and the
+    # marked members may be gone, and a member that cleared its environment
+    # and ignores SIGTERM could no longer be proven for the SIGKILL.
+    leader = _verified_same_process(ident)
+    members = list(_drone_members(ident))
     for sig in (signal.SIGTERM, signal.SIGKILL):
-        if _verified_same_process(ident):
+        if leader and _verified_same_process(ident):
             try:
                 os.killpg(ident.get("pgid", ident["pid"]), sig)
             except OSError:
@@ -7320,14 +7327,14 @@ def _reap_orphan_drone(t):
                     os.kill(ident["pid"], sig)
                 except OSError:
                     pass
-        for pid, start in _drone_members(ident):
+        for pid, start in members:
             if _proc_start(pid) == start:  # still that process
                 try:
                     os.kill(pid, sig)
                 except OSError:
                     pass
         for _ in range(20):
-            if not _verified_same_process(ident) and not _drone_members(ident):
+            if not _verified_same_process(ident) and not any(_proc_start(p) == st for p, st in members):
                 return
             time.sleep(0.05)
 
@@ -9975,7 +9982,16 @@ def _nested_workspace(old_cwd, cwd):
     if not (isinstance(old_cwd, str) and old_cwd and "\0" not in old_cwd):
         return False
     a, b = _workspace(old_cwd), _workspace(cwd)
-    return a == b or a.startswith(b.rstrip("/") + "/") or b.startswith(a.rstrip("/") + "/")
+    if a == b:
+        return True
+    # The filesystem root, the home directory and the directories above it are
+    # no project (install_refusal refuses them as drone workspaces): a stop
+    # recorded there holds only that exact spelling, or it would hold every
+    # workspace on the machine.
+    home = _workspace(os.path.expanduser("~"))
+    if any(p == "/" or p == home or home.startswith(p.rstrip("/") + "/") for p in (a, b)):
+        return False
+    return a.startswith(b.rstrip("/") + "/") or b.startswith(a.rstrip("/") + "/")
 
 
 def _queen_dispatched(t):
@@ -10044,13 +10060,15 @@ def queen_hold(store, cwd, single=False, reading=False):
             if _nested_workspace(old.get("cwd"), cwd) and (old.get("stopRequested") or (old.get("halted") and not reader)) \
                     and not _queen_may_replace(old):
                 return f"mission {old.get('id')} in {old.get('cwd')}, which contains or lies inside this workspace, is " \
-                       "stopped or halted; an operator must resume or clear it before a new one", None
+                       "stopped or halted; an operator must resume it (`brain swarm resume ID` in a terminal, the web UI, " \
+                       "or `/drones recover` in OMP) before a new one", None
             continue
         running = any(t.get("status") == "running" for _w, t in _all_tasks(old))
         if old.get("stopRequested") or (old.get("halted") and not reader):
             if not _queen_may_replace(old):
-                return f"mission {old.get('id')} in this workspace is stopped or halted; an operator must resume or " \
-                       "clear it before a new one", None
+                return f"mission {old.get('id')} in this workspace is stopped or halted; an operator must resume it " \
+                       "(`brain swarm resume ID` in a terminal, the web UI, or `/drones recover` in OMP) before a new " \
+                       "one", None
             if reading:
                 continue
             # Not only live ones: what a lost drone ran into is unknown.
@@ -10062,15 +10080,14 @@ def queen_hold(store, cwd, single=False, reading=False):
                 unaudited = _queen_unaudited(old)
                 if unaudited:
                     return f"mission {old.get('id')} worked on {', '.join(unaudited)} and no auditor has reviewed it; " \
-                           "a new mission would leave that change unreviewed. Only an operator can resume or clear " \
-                           "it", None
+                           "a new mission would leave that change unreviewed. Only an operator can resume it", None
                 replaces = old.get("id")
         elif reading or not old.get("active") or single:
             continue
         elif (any(t.get("requiresApproval") for _w, t in _all_tasks(old)) if reader else _queen_obstacle(old)):
             return f"mission {old.get('id')} in this workspace waits for the human's decision or has met a failure or " \
                    "refusal; a new mission would displace it. Let it end, or tell the user what it needs: only an " \
-                   "operator can approve, resume or clear it", None
+                   "operator can approve or resume it", None
         elif old.get("origin") not in ("queen", "queen-drone"):
             return f"mission {old.get('id')} in this workspace was deployed by a person; a new mission would displace " \
                    "it. Let it end, or tell the user: only a person can stop or replace it", None
@@ -10912,8 +10929,9 @@ def _queen_command(a, store):
         print(json.dumps({"ok": False, "refused": True,
                           "reason": f"mission {', '.join(held)} in this workspace (or one inside or around it) is stopped "
                                     "or halted; replacing it is a "
-                                    "human act: run `brain swarm deploy` in an interactive terminal, or resume or "
-                                    "clear it in the web UI / OMP"}))
+                                    "human act: resume it with `brain swarm resume ID` in an interactive terminal, "
+                                    "the web UI or `/drones recover` in OMP, or run `brain swarm deploy` in an "
+                                    "interactive terminal"}))
         return 3
     if a.sw_cmd == "deploy":
         plan = None
@@ -11166,6 +11184,8 @@ def main(argv=None):
     p = sub.add_parser("checkpoint", help="persist a progress handoff linked to an objective")
     p.add_argument("objective"); p.add_argument("--summary"); p.add_argument("--file")
     p.add_argument("--title", default=""); p.add_argument("--source", default=""); p.add_argument("--project")
+    p.add_argument("--reported", action="store_true",
+                   help="written by a model's tool: the source is its claim, so the note stays a hypothesis")
     p = sub.add_parser("capture", help="structured milestone capture through triage (2.1)")
     p.add_argument("--title", required=True); p.add_argument("--body"); p.add_argument("--file")
     p.add_argument("--project"); p.add_argument("--type", default="handoff",
@@ -11405,7 +11425,7 @@ def main(argv=None):
         triage(a.title, body, a.project, a.outcome); return 0
     if a.cmd == "checkpoint":
         body = a.summary or (Path(a.file).read_text() if a.file else sys.stdin.read())
-        return checkpoint(a.objective, body, a.title, a.source, a.project)
+        return checkpoint(a.objective, body, a.title, a.source, a.project, reported=a.reported)
     if a.cmd == "capture":
         body = a.body if a.body is not None else (Path(a.file).read_text() if a.file else sys.stdin.read())
         tags = [t.strip() for t in a.tags.split(",") if t.strip()]

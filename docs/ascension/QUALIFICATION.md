@@ -1,5 +1,13 @@
 # Production qualification report, 2026-12-31
 
+> **Superseded for `candidate/queen-evolution` by the independent audit of 2027-01-01**
+> (`docs/ascension/AUDIT-2027-01-01.md`, branch `audit/queen-evolution-security`). That audit found the
+> candidate's own suite failing on a host whose `/bin/sh` is dash (1314 passed, 1 failed), its endurance
+> script stale, and about 30 defects (12 high), and gives a NO-GO until the owner decides how the OMP main
+> agent is bounded. Tests on the fixed branch: 1861 Python passed, 9 skipped; 184 Node passed. Reviews:
+> four independent audits and four review rounds of the fixes (NOT READY three times, then READY). The
+> counts and verdicts below are the earlier report's, kept as they were.
+
 Branch `integrate/final-ascension`. The owner approved the cutover for supervised use; see the last section.
 
 ## Verdict
@@ -51,12 +59,12 @@ and the reviewer's objection was right.
 ## What Wave 3 showed
 
 Of six questions, five drones answered; checked against the source by the operating assistant, all five are right. The
-sixth (Mini Flip) gave no report; the assistant answered it from the source. This is not the mission's independent
+sixth gave no report; the assistant answered it from the source. This is not the mission's independent
 review, which did not complete.
 
 | | Defect | Evidence | Effect |
 |---|---|---|---|
-| D1 | A tool call written as plain text is accepted as a drone's report. | `g1-miniflip` is `done` with a `<tool_calls…>` text as its result | A task without an answer counts as finished |
+| D1 | A tool call written as plain text is accepted as a drone's report. | `g1-sixth` is `done` with a `<tool_calls…>` text as its result | A task without an answer counts as finished |
 | D2 | Reviewers get earlier reports without the tasks' titles or questions. | Both reviewers searched for the titles; no file or note holds them | `audit-b` spent all its tool calls on that and opened no cited line. The brief also wrongly told them to look at the titles |
 | D3 | Every step pays for the whole conversation again, and the rule keeps two such prompts plus the report. | Tools withdrawn after 2 steps (`g1`), 4 (`audit-a`) and 5 (`audit-b`) with 25,000 tokens each | Three reports per reviewer do not fit in 25,000 tokens. The same rule stopped Mission II's drone |
 
@@ -66,12 +74,12 @@ Wave 3 stays recorded as unverified. The fixes came afterwards.
 
 **Why tools ended early.** The rule that withdraws them (keep one more round and the report) is sound. What led to it was
 not: one round of results could take nearly all the remaining room, several calls of one round each got that room, search
-and memory tools had no cap, and tool descriptions a read-only drone does not need were resent on every call. `g1-miniflip`
+and memory tools had no cap, and tool descriptions a read-only drone does not need were resent on every call. `g1-sixth`
 reached the rule after two steps with 60% of its 25,000 tokens unused.
 
 - **D1:** a final text that is an unexecuted tool call gets one correction, then the task fails. The Queen checks every
   executor she launches. Work that is done without a valid report cannot be verified. Run over the 12 reports recorded
-  in earlier missions, the check refuses exactly one, the Mini Flip text.
+  in earlier missions, the check refuses exactly one, that text.
 - **D2:** a reviewer's brief holds, per task, the question, acceptance criteria, report and cited evidence, or says that
   there is no valid report. Plans may give tasks `acceptance` and reviewers a `reviews` list; a plan whose final reviewers
   miss a task is refused. The approval gate reads the criteria too.
@@ -204,11 +212,10 @@ Corrections made during the comparison, all of them disclosed because they chang
 - A command that hangs is now stopped after 120 seconds instead of 300.
 
 Reviews: two security reviews and one code review, from the source only. The first security review had six findings and the second,
-on the replacement rule, eight; five of the code review's six were accepted. Fixed with tests, except:
-
-- The Queen can replace an active mission that waits for an approval by planning a new one. She did so three times in the software
-  runs. The refused command stays refused, but the new mission starts with fresh limits. This was so before stage 3.
-- `/drones stop` in OMP ends a mission without a halt, so the Queen may start another one. This was so before, too.
+on the replacement rule, eight; five of the code review's six were accepted. All accepted findings are fixed with tests. Three
+older gaps were closed afterwards, before deployment (rules in ARCHITECTURE.md): the Queen can no longer replace a running mission
+that waits for a human (she did so three times in the software runs above), `/drones stop` holds her until an explicit resume, and
+a drone may delete its own scratch directories.
 
 Tests on `8c642b3`: 1265 Python passed, 1 skipped (three of them only without `BRAIN_NO_METRICS` in the shell, which switches off
 what they test); 99 Node passed; web interface check passed.
@@ -221,8 +228,11 @@ Limits:
 - Missions often end `unverified` although the work is right: in the software runs nine did, each because a few quotations were
   joined or shortened by the drone. The Queen is told to check those lines herself.
 - The approval check stopped 33 of 1,150 commands in one comparison, all harmless: removal of a drone's own scratch directory, paths
-  named `deploy/`, commands it cannot parse. It was not relaxed; drones are told which command forms end a task. In four of the
-  twenty final software runs it still stopped an auditor, so those changes were right but at first not audited.
+  named `deploy/`, commands it cannot parse. In four of the twenty final software runs it stopped an auditor, so those changes were
+  right but at first not audited. The classifier is unchanged. A drone may now delete its own scratch directories, and a command the
+  classifier cannot read at all is refused without running; the third one in a task waits for a person, as the first one did before.
+  This matters more since a waiting mission cannot be replaced: in a trial, one search pattern with a backquote held a workspace
+  through the five following requests.
 
 ## Known limits
 

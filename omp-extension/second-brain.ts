@@ -338,9 +338,11 @@ export default function (pi: ExtensionAPI) {
     objective: string,
     summary: string,
     source = "",
+    reported = false,
   ): Promise<{ ok: boolean; detail: string }> {
     const args = ["checkpoint", objective, "--summary", summary];
     if (source) args.push("--source", source);
+    if (reported) args.push("--reported"); // a model's tool: its source is a claim, so the note stays a hypothesis
     const r = await pi.exec(BRAIN, args, { cwd: cwdOf(ctx), timeout: 3000 });
     if (r.code !== 0) {
       const rawErr = sanitizeSingleLine(r.stderr || r.stdout || "CLI returned non-zero");
@@ -638,7 +640,7 @@ export default function (pi: ExtensionAPI) {
         };
       }
       try {
-        const res = await checkpointViaCli(ctx, objective, summary, strField(params, "source"));
+        const res = await checkpointViaCli(ctx, objective, summary, strField(params, "source"), true);
         return {
           content: [{ type: "text", text: res.ok ? "checkpoint saved" : `checkpoint failed: ${res.detail}` }],
           details: { code: res.ok ? 0 : 1, isError: !res.ok },

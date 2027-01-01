@@ -485,10 +485,13 @@ class SharedMemoryClient:
         summary: str,
         source: str = "",
         project: Optional[str] = None,
+        reported: bool = False,
     ) -> tuple[int, str, str]:
         args = ["checkpoint", objective, "--summary", summary]
         if source:
             args.extend(["--source", source])
+        if reported:
+            args.append("--reported")
         proj = project if project is not None else self.project
         if proj:
             args.extend(["--project", proj])
@@ -624,7 +627,7 @@ def register_collective_tools(registry: Any, client: SharedMemoryClient, bound_o
         obj = objective or (bound_objective or "")
         if not obj or not body:
             return json.dumps({"error": "checkpoint requires an objective and summary body", "code": 2})
-        rc, out, err = client.checkpoint(obj, body, source=source)
+        rc, out, err = client.checkpoint(obj, body, source=source, reported=True)  # a model's claim
         msg = (out + err).strip()
         if rc != 0:
             return json.dumps({"error": msg or "checkpoint failed", "code": rc})
