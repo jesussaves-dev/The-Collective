@@ -586,7 +586,10 @@ test('no other mission takes the guard off a drone at work, and settling its tas
     await t.commands.drones.handler('deploy --concurrency 1 --budget 5 guarded', ctx);
     assert.equal((await t.spawn(ctx, 'gw-1'))?.block, undefined);
     const { id, waves } = t.disk();
-    const other = { ...t.disk(), id: 'other', active: false, halted: true };
+    // A halted mission of its own, not a second claim on this drone's task:
+    // a task recorded running would (rightly) hold a later deploy --new (A-1).
+    const other = { ...t.disk(), id: 'other', active: false, halted: true,
+      waves: waves.map(w => ({ ...w, tasks: w.tasks.map(({ ownerPid, ownerSession, heartbeatAt, startedAt, jobId, ...x }) => ({ ...x, status: 'pending' })) })) };
     writeFileSync(join(t.swarmDir, 'other.json'), JSON.stringify(other));
     const mission = () => JSON.parse(readFileSync(join(t.swarmDir, `${id}.json`), 'utf8'));
     for (const stopped of [false, true]) {
