@@ -7,7 +7,9 @@ import signal
 import subprocess
 import sys
 import textwrap
+import threading
 import time
+import types
 from pathlib import Path
 
 import pytest
@@ -105,6 +107,55 @@ def test_crashed_runner_is_detected_orphans_are_ended_and_the_mission_finishes(e
     sw = load(env, sid)
     assert [t["status"] for t in sw["waves"][0]["tasks"]] == ["done", "done"]
     assert sw["lastCheckpoint"].startswith("All waves complete; unverified: no independent review")
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
+def test_a_signalled_command_line_runner_leaves_the_mission_for_a_person(env, sig):
+    sid = deploy(env, n=1)
+    env["flag"].write_text("hold")
+    cli = [sys.executable, str(REPO / "brain" / "brain.py"), "swarm", "run", sid]
+    runner = subprocess.Popen(cli, env=os.environ.copy(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    assert wait_for(lambda: len(drone_pids(env)) == 1)
+    runner.send_signal(sig)
+    runner.wait(timeout=20)
+    assert load(env, sid)["parked"] and B.queen_recover(env["store"]) == [sid]
+    env["flag"].unlink()
+    assert subprocess.run(cli, env=os.environ.copy(), capture_output=True, timeout=20).returncode == 3
+    assert load(env, sid)["waves"][0]["tasks"][0]["status"] == "pending"
+
+
+def test_a_failed_run_is_an_interruption_and_a_finished_or_web_stopped_one_is_not(env, monkeypatch):
+    sid = deploy(env, n=1)
+    real = B._queen_run_loop
+    monkeypatch.setattr(B, "_queen_run_loop", lambda *a: 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        B.queen_run(env["store"], sid)
+    assert load(env, sid)["parked"]
+    monkeypatch.setattr(B, "_queen_run_loop", real)
+    stopped = threading.Event()
+    stopped.set()
+    B.queen_run(env["store"], sid, run_stop=stopped, restart=True)
+    assert "parked" not in load(env, sid)
+    assert B.queen_run(env["store"], sid)[0] == 0
+    assert "parked" not in load(env, sid)
+
+
+def test_shutdown_marks_every_mission_before_it_stops_one(tmp_path):
+    from harness.missions import MissionHub
+    hub, log = MissionHub(tmp_path), []
+    for sid in ("a", "b"):
+        thread = types.SimpleNamespace(is_alive=lambda: True, join=lambda timeout: None)
+        hub._runners[sid] = (thread, types.SimpleNamespace(set=lambda sid=sid: log.append(f"stop {sid}")))
+
+    class Kernel:
+        _QueenLockUnavailable = B._QueenLockUnavailable
+
+        def queen_park(self, store, sid, reason):
+            log.append(f"park {sid}")
+            raise B._QueenLockUnavailable("held")
+    hub.brain = Kernel()
+    hub.shutdown()
+    assert log == ["park a", "park b", "stop a", "stop b"]
 
 
 @pytest.mark.parametrize("settings, starts", [

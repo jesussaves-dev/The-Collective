@@ -233,8 +233,9 @@ provider workload; not yet performed):
    (issue and consume forms, no wildcards), approver passphrase in
    `/etc/shadow`;
 2. `requireApprovalBroker: true` in the root config (with the env pin
-   as belt-and-braces) and `BORG_APPROVAL_BROKER_CMD` pointing at the
-   scoped entry, on a real terminal (Artix/OpenRC host);
+   as belt-and-braces) and `brokerCmd` in that same root
+   config naming the scoped entry (`BORG_APPROVAL_BROKER_CMD` is ignored
+   while a root config exists), on a real terminal (Artix/OpenRC host);
 3. one live approve/resume/claude-on flow through the broker, a
    forged-ticket refusal, and a replay-after-rollback refusal, on
    that host.

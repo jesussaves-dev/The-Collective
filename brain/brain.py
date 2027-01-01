@@ -10198,6 +10198,7 @@ def _queen_install_signal_handler():
         pass
 
 
+        signal.signal(signal.SIGINT, _handler)  # as an exception it would wait for the drones
 def _queen_id():
     n = int(time.time() * 1000)
     digits = "0123456789abcdefghijklmnopqrstuvwxyz"
@@ -10765,15 +10766,19 @@ def queen_run(store, sid, timeout=None, run_stop=None, on_event=None, layout=Non
     if why:
         return 3, {"ok": False, "refused": True, "reason": why}
     try:
-        return _queen_run_loop(store, sid, timeout, stop, on_event, layout)
+        code, out = _queen_run_loop(store, sid, timeout, stop, on_event, layout)
+        cut = _queen_stop.is_set() or bool(out.get("locked"))
+        return code, out
     finally:
-        _queen_mark_runner(store, sid, False)
+        _queen_mark_runner(store, sid, False, cut=cut)
+    cut = True  # an exception: the run ended, the mission did not
 
 
-def _queen_mark_runner(store, sid, running, restart=False, ticket=None):
+def _queen_mark_runner(store, sid, running, restart=False, ticket=None, cut=False):
     """Record which process drives a mission, so after a crash or restart the
     next interface can tell a dead runner from a live one. Returns why this
-    process may not drive it, or None."""
+    process may not drive it, or None. `cut`: this run was ended by a signal
+    or a fault, so a mission still active is left marked as interrupted."""
     try:
         with _SwarmLock(store):
             sw = _load_swarm(store, sid)
@@ -10800,6 +10805,8 @@ def _queen_mark_runner(store, sid, running, restart=False, ticket=None):
     except _QueenLockUnavailable:
         if running:  # cannot tell who drives it: do not risk a second runner
             return f"mission {sid}: the mission store is locked, so its runner cannot be checked; try again"
+                if cut and sw.get("active") and not sw.get("halted") and not sw.get("stopRequested"):
+                    sw["parked"] = {"at": _iso_now(), "reason": "its run was interrupted"}
     return None
 
 
@@ -10933,7 +10940,7 @@ def _queen_run_loop(store, sid, timeout, stop, on_event, layout):
                 if not waiting:
                     _save_swarm(store, sw)
         except _QueenLockUnavailable as e:
-            return 3, {"ok": False, "reason": str(e)}
+            return 3, {"ok": False, "locked": True, "reason": str(e)}
         if not bound:
             if waiting:  # drones elsewhere hold the budget; they settle or time out
                 stop.wait(1.0)
@@ -11036,12 +11043,6 @@ def queen_resume(store, sid, reset_failures=False, ticket=None):
             sw = _load_swarm(store, sid)
             if sw is None:
                 return 2, {"ok": False, "reason": f"no swarm '{sid}'"}
-            if _approval_broker_required(store):
-                ok, why = verify_approval_ticket(ticket, "resume", sid, None,
-                                                  "reset-failures:1" if reset_failures else "reset-failures:0", store,
-                                                  spend_at_broker=True)
-                if not ok:
-                    return 3, {"ok": False, "refused": True, "reason": why}
             if int(sw.get("failures") or 0) >= int(sw.get("maxFailures") or 4) and not reset_failures:
                 return 3, {"ok": False, "refused": True,
                            "reason": "circuit breaker tripped; resume with reset_failures to clear it"}
@@ -11052,6 +11053,12 @@ def queen_resume(store, sid, reset_failures=False, ticket=None):
                 sw["failures"] = 0
             for k in ("haltKind", "haltedAt", "verification", "checkpoint", "stoppedBy", "routingReleased"):
                 sw.pop(k, None)
+            if _approval_broker_required(store):  # last: a refused resume spends no ticket
+                ok, why = verify_approval_ticket(ticket, "resume", sid, None,
+                                                  "reset-failures:1" if reset_failures else "reset-failures:0", store,
+                                                  spend_at_broker=True)
+                if not ok:
+                    return 3, {"ok": False, "refused": True, "reason": why}
             sw.pop("stopRequested", None)
             sw["active"] = True
             sw["halted"] = False

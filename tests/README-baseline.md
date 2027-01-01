@@ -17,8 +17,10 @@ Adaptations vs upstream (only these):
 
 `test_brain.py` reads the metrics it causes, so its setUp removes
 `BRAIN_NO_METRICS`; the suite gives the same result with and without it. Harness tests strip
-`BRAIN_*`/`GIT_*` themselves. Unset `UNIMATRIX_ROOT/VAULT/DB` when running
-the full suite (they are part of the port's configuration surface).
+`BRAIN_*`/`GIT_*` themselves. Unset `UNIMATRIX_ROOT/VAULT/DB` and
+`COLLECTIVE_ROOT` when running the full suite (they are part of the port's
+configuration surface), and keep the checkout outside the temporary directory,
+which the sandbox hides as a whole.
 
 Upstream telemetry is fail-silent (`BRAIN_NO_METRICS` opt-out) and writes
 only beside the (temp) index DB; the standalone suite makes no network
