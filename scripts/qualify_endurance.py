@@ -127,10 +127,13 @@ def main() -> int:
             elapsed = time.monotonic() - t0
             store = hub.store
             swarms = [json.loads((store / f"{sid}.json").read_text()) for sid in ids]
-            done = [sw for sw in swarms if sw.get("lastCheckpoint") == "All waves complete"]
+            # Since stage 2 the checkpoint also names the verification verdict.
+            done = [sw for sw in swarms if str(sw.get("lastCheckpoint") or "").startswith("All waves complete")]
             running_left = sum(1 for sw in swarms for w in sw["waves"] for t in w["tasks"] if t.get("status") == "running")
             dispatches = sum(int(sw.get("dispatchesUsed") or 0) for sw in swarms)
-            ledger = (store / "usage-ledger.jsonl").read_text().splitlines() if (store / "usage-ledger.jsonl").exists() else []
+            ledger_all = (store / "usage-ledger.jsonl").read_text().splitlines() if (store / "usage-ledger.jsonl").exists() else []
+            # Since stage 1 every metered call adds reserve/call/release rows; one settle row stands for a dispatch.
+            ledger = [r for r in ledger_all if json.loads(r).get("kind") == "settle"]
             files_written = sum(1 for i in range(a.missions) if (wsroot / f"m{i:03d}" / "hello.txt").exists())
             time.sleep(1.0)
             report["missions"] = {

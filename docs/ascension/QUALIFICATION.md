@@ -1,5 +1,13 @@
 # Production qualification report, 2026-12-31
 
+> **Superseded for `candidate/queen-evolution` by the independent audit of 2027-01-01**
+> (`docs/ascension/AUDIT-2027-01-01.md`, branch `audit/queen-evolution-security`). That audit found the
+> candidate's own suite failing on a host whose `/bin/sh` is dash (1314 passed, 1 failed), its endurance
+> script stale, and about 30 defects (12 high), and gives a NO-GO until the owner decides how the OMP main
+> agent is bounded. Tests on the fixed branch: 1861 Python passed, 9 skipped; 184 Node passed. Reviews:
+> four independent audits and four review rounds of the fixes (NOT READY three times, then READY). The
+> counts and verdicts below are the earlier report's, kept as they were.
+
 Branch `integrate/final-ascension`. The owner approved the cutover for supervised use; see the last section.
 
 ## Verdict

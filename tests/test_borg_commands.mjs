@@ -441,8 +441,10 @@ test('/drones orchestrates waves, routes OpenCode Go-first, enforces human appro
     assert.ok(t.notices.at(-1)?.msg.includes('Verify Borg swarm'));
 
     // Fail-closed budget halt: deploy a 1-dispatch swarm, exhaust budget, verify BOTH 2nd AND 3rd spawns are blocked
-    // (--new: a plain deploy now resumes the existing swarm instead of replacing it)
-    await t.commands.drones.handler('deploy --new --budget 1 "Budget cap test"', ctx);
+    // (--new: a plain deploy now resumes the existing swarm instead of replacing it;
+    // --supersede: the builder above began work no auditor has finished reviewing, so the
+    // operator must say explicitly that it may be replaced unreviewed)
+    await t.commands.drones.handler('deploy --supersede --budget 1 "Budget cap test"', ctx);
     const d1 = await spawnTask('scout', 'First dispatch', ['antigravity-cli/gemini-4-hydrogen:low']);
     assert.equal(d1?.block, undefined);
     const first = `tc-${callSeq}`;
@@ -842,10 +844,18 @@ test('nested drone bash may spend a matching single-use approval exactly once', 
     // Approve the gated task (first wave-add id) -> nested command spends it once.
     await t.commands.drones.handler('approve w1-t3', ctx);
     assert.equal(t.notices.at(-1)?.level, 'info');
-    const allowed = await t.emit('tool_call', { toolCallId: 'nest-2', toolName: 'bash', input: { command: contained } }, subCtx);
+    // Only the drone bound to w1-t3 may spend its approval (audit B-4): a
+    // subagent that cannot be told apart spends nothing.
+    const unbound = await t.emit('tool_call', { toolCallId: 'nest-1b', toolName: 'bash', input: { command: contained } }, subCtx);
+    assert.equal(unbound?.block, true);
+    await t.emit('tool_call', { toolCallId: 'spawn-1', toolName: 'task', input: { tasks: [{ agent: 'task', name: 'w1-t3', task: 'rm -rf /tmp/x' }] } }, ctx);
+    const spawned = await t.emit('before_subagent_spawn', { agent: 'task', patterns: ['antigravity-cli/gemini-4-hydrogen:medium'], parentToolCallId: 'spawn-1', itemIndex: 0 }, ctx);
+    assert.equal(spawned?.block, undefined);
+    const drone = t.makeCtx({ agent: { kind: 'subagent', name: 'task' }, parentToolCallId: 'spawn-1', itemIndex: 0 });
+    const allowed = await t.emit('tool_call', { toolCallId: 'nest-2', toolName: 'bash', input: { command: contained } }, drone);
     assert.equal(allowed?.block, undefined);
     // Single-use: second identical nested command blocked again.
-    const blocked2 = await t.emit('tool_call', { toolCallId: 'nest-3', toolName: 'bash', input: { command: contained } }, subCtx);
+    const blocked2 = await t.emit('tool_call', { toolCallId: 'nest-3', toolName: 'bash', input: { command: contained } }, drone);
     assert.equal(blocked2?.block, true);
   } finally {
     t.cleanup();
@@ -1230,7 +1240,7 @@ test('every drone tool is classified: other command runners refused, every path 
   }
 });
 
-test('cancelling one OMP drone does not halt a sibling that shares its agent type', async () => {
+test('cancelling one OMP drone does not halt an identified sibling that shares its agent type; an unidentified one fails closed', async () => {
   const t = setupEnv();
   try {
     const ctx = t.makeCtx();
@@ -1255,8 +1265,13 @@ test('cancelling one OMP drone does not halt a sibling that shares its agent typ
     writeFileSync(join(t.swarmDir, file), JSON.stringify(sw));
     await new Promise(r => setTimeout(r, 1100));
     const write = (c, p) => t.emit('tool_call', { toolCallId: `w-${Math.random()}`, toolName: 'write', input: { path: p } }, c);
-    // Only the name is known and two drones share it: nobody is halted by mistake.
-    assert.equal((await write(t.makeCtx({ agent: { kind: 'subagent', name: 'task' } }), 'b.txt'))?.block, undefined);
+    // Only the name is known and two drones share it: it may be the cancelled
+    // one, so the cancel reaches it (fail closed, B-10). A sibling is refused
+    // its tools until the cancelled drone has reported; a cancel that reaches
+    // no drone would let the cancelled one work on.
+    const ambiguous = await write(t.makeCtx({ agent: { kind: 'subagent', name: 'task' } }), 'b.txt');
+    assert.equal(ambiguous?.block, true);
+    assert.match(ambiguous.reason, /cancelled task/);
     // When the host says which spawn a subagent came from, the cancel reaches exactly that drone.
     const a = await write(t.makeCtx({ agent: { kind: 'subagent', name: 'task' }, parentToolCallId: idA, itemIndex: 0 }), 'a.txt');
     assert.equal(a?.block, true);

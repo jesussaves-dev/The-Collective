@@ -62,8 +62,9 @@ def _figures(response) -> tuple:
     tel, use = telemetry or {}, usage or {}
     p = tel.get("prompt_tokens", use.get("prompt_tokens", use.get("input_tokens")))
     c = tel.get("completion_tokens", use.get("completion_tokens", use.get("output_tokens")))
-    return ((p if isinstance(p, int) else None), (c if isinstance(c, int) else None), tel.get("cost"), tel.get("model"),
-            tel.get("cached_tokens"))
+    # A negative count is no count: it would close a reservation as nothing spent.
+    count = lambda v: v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None  # noqa: E731
+    return count(p), count(c), tel.get("cost"), tel.get("model"), tel.get("cached_tokens")
 
 
 class MeteredProvider(_PromptEstimate):
@@ -149,7 +150,10 @@ class MeteredProvider(_PromptEstimate):
         size = len(json.dumps([messages, tools or []]).encode("utf-8"))
         prompt = self._estimate(size)
         grant = self._reserve(prompt) if self.brain is not None else None
-        kwargs = {"max_tokens": grant["completionTokens"]} if grant and grant["limited"] else {}
+        # Where a token or spending limit was checked against this call, it
+        # assumed this many output tokens: the provider is told so. With no
+        # limit at all the answer is not shortened.
+        kwargs = {"max_tokens": grant["completionTokens"]} if grant and (grant["limited"] or grant.get("priced")) else {}
         left = self.seconds_left()
         if left is not None and left <= 0:  # used up while waiting for the reservation
             if grant:

@@ -15,6 +15,7 @@ any other work of a mission.
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
 import queue
@@ -44,8 +45,10 @@ _ENV = re.compile(r"^(PATH|HOME|USER|LOGNAME|SHELL|LANG|LC_\w+|TZ|TERM|TMPDIR|XD
                   r"SSL_CERT_(FILE|DIR)|NODE_EXTRA_CA_CERTS|(HTTPS?|ALL|NO)_PROXY)$", re.I)
 # drone.SECRET_FILE and drone.PROTECTED_DIRS as the program's own deny rules.
 _SECRET_NAMES = (".env", ".env.*", "*.pem", "*.key", "id_rsa*", "id_ed25519*", "id_ecdsa*", ".netrc", ".pgpass",
-                 "credentials", "credentials.json", "*.p12", "*.pfx", ".npmrc", ".pypirc")
-_CLOSED_DIRS = (".git", ".unimatrix", ".brain")
+                 "credentials", "credentials.json", "*.p12", "*.pfx", ".npmrc", ".pypirc", ".mcp.json")
+# .claude: the program's own project configuration, which a drone could write.
+_CLOSED_DIRS = (".git", ".unimatrix", ".brain", ".claude")
+_WALK_LIMIT = 200_000  # entries of the workspace looked at before a run
 _REVISION = re.compile(r"[A-Za-z0-9_][\w./^~@{}-]{0,99}")
 
 
@@ -57,6 +60,13 @@ def enabled(settings: dict, session_id: Optional[str] = None) -> bool:
     """`session_id` None: in any conversation."""
     return settings.get("claudeMode") is True and (
         session_id is None or settings.get("claudeSession") in (None, session_id))
+
+
+def enabled_for(settings: dict, session_id: Optional[str]) -> bool:
+    """For work started from `session_id` (None: from no conversation). When
+    a person switched Claude mode on for one conversation only, work from
+    anywhere else does not get it."""
+    return settings.get("claudeMode") is True and settings.get("claudeSession") in (None, session_id)
 
 
 def _program(workspace: Path) -> str:
@@ -114,12 +124,134 @@ def sign_in(workspace: Path) -> dict:
     return {"method": method, "plan": said.get("subscriptionType"), "problem": problem}
 
 
+def _private_dirs() -> list:
+    """What is closed to Claude wherever the workspace is: the harness's
+    own configuration (provider keys, the web UI's address and token) and
+    OMP's sessions and settings."""
+    from .preferences import path as preferences_path
+    return [preferences_path().parent, Path.home() / ".omp"]
+
+
 def _deny(closed: Iterable[Path], workspace: Path) -> list:
     ws = workspace.resolve()
-    inside = [p for p in (Path(c).resolve() for c in closed) if ws in p.parents]
-    rules = [f"**/{n}" for n in _SECRET_NAMES] + [f"**/{d}/**" for d in _CLOSED_DIRS]
-    rules += [r for p in inside for r in (f"/{p}", f"/{p}/**")]  # //absolute/path
+    rules = [f"**/{n}" for n in _SECRET_NAMES] + [f"**/{d}/**" for d in (*_CLOSED_DIRS, *_UNWALKED)]
+    seen: set = set()
+    for c in [*closed, *_private_dirs()]:
+        p = Path(c).resolve()
+        # A closed directory that holds the workspace would close all of it.
+        if p == ws or p in ws.parents or p in seen:
+            continue
+        seen.add(p)
+        rules += [f"/{p}", f"/{p}/**"]  # //absolute/path
     return [f"{tool}({r})" for tool in ("Read", "Edit") for r in rules]
+
+
+# Outside the workspace, links may lead to public system files (a virtual
+# environment's bin/python3 -> /usr/bin/python3), never into these.
+_SYSTEM_CLOSED = ("/proc", "/sys", "/dev", "/run", "/var/run", "/root", "/boot")
+_LINK_OK = ("/dev/null",)
+# Where a link out of the workspace may lead at all (an allowlist: /etc,
+# /var/lib, other users' homes and the like are refused): the system's
+# toolchain trees, and the interpreters and tools a version manager keeps
+# under HOME (uv and pyenv virtual environments link there). Secret or closed
+# names and the closed directories below stay refused inside them.
+_LINK_SYSTEM = ("/usr", "/opt", "/nix/store", "/gnu/store", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32")
+_LINK_HOME = (".pyenv/versions", ".local/share/uv/python", ".local/share/uv/tools", ".local/share/mise/installs",
+              ".asdf/installs", ".rustup/toolchains", ".cargo/bin", ".nvm/versions", ".volta/tools")
+# Not walked (a package tree can hold hundreds of thousands of entries, each
+# a link a drone could plant): closed to the program by a deny rule instead.
+_UNWALKED = ("node_modules",)
+
+
+def _closed_roots(closed: Iterable[Path]) -> list:
+    """Where no link out of the workspace may lead: HOME, the directories
+    closed by the deny rules, this install, the shared temp dirs (the
+    sandbox hides them from drones too) and the system's private trees."""
+    roots = [Path.home(), *closed, *_private_dirs(), sandbox.INSTALL_ROOT, *sandbox.HIDE_ALWAYS,
+             tempfile.gettempdir(), *_SYSTEM_CLOSED]
+    out: list = []
+    for r in roots:
+        p = Path(os.path.realpath(r))
+        if p not in out:
+            out.append(p)
+    return out
+
+
+def _under(real: Path, roots: Iterable[str]) -> Optional[Path]:
+    for r in roots:
+        p = Path(os.path.realpath(r))
+        if real == p or p in real.parents:
+            return p
+    return None
+
+
+def _link_refusal(real: Path, roots: list) -> Optional[str]:
+    if str(real) in _LINK_OK:
+        return None
+    for part in real.parts[1:]:
+        if part.lower() in _CLOSED_DIRS or any(fnmatch.fnmatch(part.lower(), n) for n in _SECRET_NAMES):
+            return "a file the program may not read"
+    home = Path(os.path.realpath(Path.home()))
+    toolchain = _under(real, [str(home / d) for d in _LINK_HOME])
+    if toolchain is None and _under(real, _LINK_SYSTEM) is None:
+        return f"{real}, which is not a system or version-manager toolchain path"
+    for r in roots:
+        if toolchain is not None and r == home:
+            continue  # HOME stays closed; only the toolchain trees in it are open
+        if real == r or r in real.parents:
+            return f"{r}, which is closed to the program"
+        if real in r.parents:
+            return f"{real}, which holds {r}"
+    return None
+
+
+def workspace_refusal(workspace: Path, closed: Iterable[Path] = ()) -> Optional[str]:
+    """Why the program may not be started in this workspace: it reads a
+    project configuration of its own (.claude/) that a drone could have
+    written, and it follows links, which its deny rules name by their own
+    path, to what lies outside. A link out is refused when it leads into
+    HOME, a closed directory, temp or a private system tree, or holds one
+    of them, or leads anywhere but a system toolchain tree (/usr, /opt,
+    /nix/store, /lib...) or a version manager's interpreters under HOME."""
+    ws = Path(workspace).resolve()
+    roots = _closed_roots(closed)
+    seen, stack = 0, [ws]
+    while stack:
+        here = stack.pop()
+        try:
+            entries = list(os.scandir(here))
+        except OSError:
+            continue
+        for entry in entries:
+            seen += 1
+            if seen > _WALK_LIMIT:
+                return f"the workspace has more than {_WALK_LIMIT} files to check for links leading out of it"
+            rel = os.path.relpath(entry.path, ws)
+            if entry.name.lower() == ".claude":
+                return f"the workspace holds {rel}, the program's own configuration, which drones can write"
+            try:
+                if entry.is_symlink():
+                    real = Path(os.path.realpath(entry.path))
+                    if real != ws and ws not in real.parents:
+                        why = _link_refusal(real, roots)
+                        if why:
+                            return f"{rel} in the workspace is a link to a place outside it: {why}"
+                elif entry.is_dir(follow_symlinks=False) and entry.name != ".git" and entry.name not in _UNWALKED:
+                    stack.append(Path(entry.path))
+            except OSError:
+                continue
+    return None
+
+
+def other_drones_here(brain: Any, store: Optional[Path], workspace: Path, own: tuple = (None, None)) -> list:
+    """Live drones of any mission in this workspace but `own` (mission, task).
+    Claude runs outside the sandbox and follows links: a drone at work beside
+    it could plant one after the workspace was checked."""
+    if store is None:
+        return []
+    swarms, _ = brain.queen_list(store, cwd=str(workspace))
+    return [f"{sw.get('id')}/{t.get('id')}" for sw in swarms for _w, t in brain._all_tasks(sw)
+            if brain._is_live_owner(t) and (sw.get("id"), t.get("id")) != tuple(own)]
 
 
 def _count(usage: Any) -> tuple:
@@ -145,6 +277,13 @@ def run(prompt: str, workspace: Path, *, record: Callable[[dict], None], schema:
     limit; raises ClaudeUnavailable. `record` gets what it used, also when it
     failed or was stopped."""
     workspace = Path(workspace)
+    from .provider import offline
+    if offline():  # before `claude auth status` too
+        raise ClaudeUnavailable("this is a rehearsal: nothing may leave this machine, and Claude runs at Anthropic")
+    closed = list(closed)
+    why = workspace_refusal(workspace, closed)
+    if why:
+        raise ClaudeUnavailable(why)
     account = sign_in(workspace)
     if account["problem"]:
         raise ClaudeUnavailable(account["problem"])
@@ -236,6 +375,10 @@ def run(prompt: str, workspace: Path, *, record: Callable[[dict], None], schema:
                             "estimate": cost if type(cost) in (int, float) else None})
     if why:
         raise ClaudeUnavailable(why)
+    changed = workspace_refusal(workspace, closed)  # a link planted while it ran: found, not prevented
+    if changed:
+        raise ClaudeUnavailable(f"the workspace changed while the program ran ({changed}); what it read through that "
+                                "is unknown, so its answer is not used")
     text = result.get("result") if isinstance(result.get("result"), str) else ""
     if not result:
         raise ClaudeUnavailable(f"the program ended without a result{': ' + stray if stray else ''}")
@@ -269,11 +412,21 @@ def work(brain: Any, ctx: Any, prompt: str, *, seconds: Optional[float], label: 
     try:
         if not ctx.writer:
             raise ClaudeUnavailable("this role changes no files")
-        if ctx.store is None or not enabled(brain.borg_settings(ctx.store)):
+        mission = brain._load_swarm(ctx.store, ctx.swarm) if ctx.store is not None and ctx.swarm else None
+        if mission is None or not enabled(brain.borg_settings(ctx.store)):
             raise ClaudeUnavailable("Claude mode is off")
+        if not enabled_for(brain.borg_settings(ctx.store), mission.get("claudeSession")):
+            raise ClaudeUnavailable("Claude mode is on only for another conversation than the one that deployed this "
+                                    "mission")
+        if mission.get("rehearsal"):
+            raise ClaudeUnavailable("this mission is a rehearsal: nothing may leave this machine")
         why = sandbox.install_refusal(ctx.cwd)
         if why:
             raise ClaudeUnavailable(why)
+        others = other_drones_here(brain, ctx.store, ctx.cwd, (ctx.swarm, ctx.task))
+        if others:
+            raise ClaudeUnavailable(f"other drones are at work in this workspace ({', '.join(others[:4])}), and "
+                                    "Claude, which runs outside the sandbox, could follow a link one of them plants")
         before = sandbox.git_snapshot(ctx.cwd)
         try:
             done = run(_WORK + prompt, ctx.cwd, write=True, closed=[*closed, *ctx.hidden_paths()], cancel=ctx.cancel,
@@ -407,7 +560,13 @@ def register_claude_tools(registry: Any, hub: Any, session_id: Optional[str], ca
     def ask(what: str, prompt: str, schema: dict) -> dict:
         if not enabled(hub.settings(), session_id):
             raise ClaudeUnavailable("a person has switched Claude mode off")
-        why = sandbox.store_refusal(hub.workspace, hub.store) or sandbox.install_refusal(hub.workspace)
+        # A workspace a person stopped gets nothing started in it, a read-only Claude run included.
+        why = brain.queen_hold(hub.store, str(hub.workspace), reading=True)[0] \
+            or sandbox.store_refusal(hub.workspace, hub.store) or sandbox.install_refusal(hub.workspace)
+        others = not why and other_drones_here(brain, hub.store, hub.workspace)
+        if others:
+            why = (f"drones are at work in this workspace ({', '.join(others[:4])}), and Claude, which runs outside "
+                   "the sandbox, could follow a link one of them plants; ask again when they have ended")
         if why:
             raise ClaudeUnavailable(why)
         if brain.find_secrets(prompt):
@@ -443,7 +602,7 @@ def register_claude_tools(registry: Any, hub: Any, session_id: Optional[str], ca
         if done["limit"]:
             out["plan_limit"] = done["limit"]
         if waves and deploy:
-            code, made = hub.deploy(str(task).strip()[:2000], waves, origin="queen")
+            code, made = hub.deploy(str(task).strip()[:2000], waves, origin="queen", session=session_id)
             if code:
                 out["not_deployed"] = made.get("reason")
             else:
@@ -455,7 +614,8 @@ def register_claude_tools(registry: Any, hub: Any, session_id: Optional[str], ca
         names = [str(p) for p in paths or []][:50]
         material = ""
         if mission_id:
-            view = hub.get(mission_id)
+            sw = brain._load_swarm(hub.store, str(mission_id))
+            view = hub.get(mission_id) if sw and brain._same_workspace(sw.get("cwd"), hub.workspace) else None
             if not view:
                 return {"error": "no such mission"}
             tasks = [{k: t.get(k) for k in ("id", "role", "title", "acceptance", "result") if t.get(k)}
