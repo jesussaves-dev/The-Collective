@@ -4929,7 +4929,7 @@ def _s_safe_read_git(argv: list) -> bool:
         return False
     sub = argv[i]
     rest = argv[i + 1:]
-    if _s_dangerous_git_flag(rest):
+    if _s_dangerous_git_flag(rest) or _s_git_command_values(sub, rest):
         return False
     if sub in _S_SAFE_GIT_READ_SUBCMDS:
         return True
@@ -5327,10 +5327,81 @@ _S_SSH_VALUE_FLAGS = "bceilmopBDEFIJLOQRSwW"
 _S_SSH_LOCAL_COMMAND = _lazy_re(r"^\s*(?:proxycommand|localcommand|knownhostscommand|remotecommand|permitlocalcommand)",
                                 re.I)
 _S_RM_LONG_DANGEROUS = _lazy_re(r"^--(?:r|re|rec|recu|recur|recurs|recursi|recursiv|recursive|no-preserve-root)$")
-_S_GIT_EXEC_CONFIG = _lazy_re(r"^(?:alias\.|core\.(?:hookspath|fsmonitor|sshcommand|pager|editor|askpass|gitproxy|worktree)"
+_S_GIT_EXEC_CONFIG = _lazy_re(r"^(?:alias\.|core\.(?:hookspath|fsmonitor|sshcommand|pager|editor|askpass|gitproxy|worktree"
+                                r"|alternaterefscommand)"
                                 r"|include\.|includeif\.|url\.|uploadpack\.|receivepack\.|protocol\.|credential\."
-                                r"|sequence\.editor|gpg\.program|filter\.|diff\.[^.=]+\.(?:textconv|command)"
-                                r"|merge\.[^.=]+\.driver|[^=]*\.(?:helper|command|cmd)(?:=|$))", re.I)
+                                r"|sequence\.editor|gpg\.(?:[^.=]+\.)?(?:program|defaultkeycommand)|filter\."
+                                r"|diff\.(?:external|[^.=]+\.(?:textconv|command))"
+                                r"|merge\.[^.=]+\.driver|pager\.|remote\.[^=]*\.(?:uploadpack|receivepack)|sendemail\.[^=]*cmd"
+                                r"|interactive\.difffilter|web\.browser|imap\.tunnel|init\.templatedir|instaweb\.(?:httpd|browser)"
+                                r"|submodule\.[^=]*\.update|(?:diff|merge)tool\.[^.=]+\.path|(?:browser|man)\.[^.=]+\.path"
+                                r"|[^=]*\.(?:helper|command|cmd)(?:=|$))", re.I | re.A)
+# Options whose value git runs as a command, by subcommand (router.ts
+# GIT_CMD_OPTS): long/short option -> git appends arguments of its own;
+# stop: short options whose value is the rest of the word; optional: the
+# value is only ever attached.
+_S_GIT_CMD_OPTS = {
+    "grep": ({"open-files-in-pager": True}, {"O": True}, "ABCefm", True),
+    "clone": ({"upload-pack": True}, {"u": True}, "objc", False),
+    "ls-remote": ({"upload-pack": True, "exec": True}, {"u": True}, "o", False),
+    "fetch": ({"upload-pack": True}, {}, "o", False),
+    "pull": ({"upload-pack": True}, {}, "osX", False),
+    "fetch-pack": ({"upload-pack": True, "exec": True}, {}, "", False),
+    "push": ({"receive-pack": True, "exec": True}, {}, "o", False),
+    "send-pack": ({"receive-pack": True, "exec": True}, {}, "", False),
+    "archive": ({"exec": True}, {}, "o", False),
+    "rebase": ({"exec": False}, {"x": False}, "sSXC", False),
+    "difftool": ({"extcmd": True}, {"x": True}, "t", False),
+    "filter-branch": ({"env-filter": False, "tree-filter": False, "index-filter": False, "parent-filter": False,
+                       "msg-filter": False, "commit-filter": False, "tag-name-filter": False}, {}, "", False),
+    "instaweb": ({"httpd": True, "browser": True}, {"d": True, "b": True}, "mp", False),
+}
+
+
+def _s_git_command_values(sub, sub_args):
+    """The commands git runs from its subcommand's options: [(command,
+    appended)], and `git bisect run CMD...`. Mirrors router.ts gitCommandValues."""
+    out = []
+    if sub == "bisect":
+        k = next((n for n, a in enumerate(sub_args) if not a.startswith("-")), -1)
+        if k >= 0 and sub_args[k] == "run" and k + 1 < len(sub_args):
+            out.append((" ".join(sub_args[k + 1:]), False))
+        return out
+    spec = _S_GIT_CMD_OPTS.get(sub)
+    if spec is None:
+        return out
+    long_opts, short_opts, stop, optional = spec
+    j = 0
+    while j < len(sub_args):
+        a = sub_args[j]
+        if a == "--":
+            break
+        if a.startswith("--"):
+            eq = a.find("=")
+            name = a[2:eq] if eq >= 0 else a[2:]
+            opt = next((o for o in long_opts if o.startswith(name)), None) if name else None
+            if opt is not None:
+                if eq >= 0:
+                    out.append((a[eq + 1:], long_opts[opt]))
+                elif not optional and j + 1 < len(sub_args):
+                    j += 1
+                    out.append((sub_args[j], long_opts[opt]))
+            j += 1
+            continue
+        if len(a) >= 2 and a[0] == "-":
+            for k in range(1, len(a)):
+                if a[k] in short_opts:
+                    rest = a[k + 1:]
+                    if rest:
+                        out.append((rest, short_opts[a[k]]))
+                    elif not optional and j + 1 < len(sub_args):
+                        j += 1
+                        out.append((sub_args[j], short_opts[a[k]]))
+                    break
+                if a[k] in stop:
+                    break
+        j += 1
+    return out
 _S_GH_MUTATING_HOSTS = frozenset({"pr", "issue", "release", "repo", "label", "secret", "variable", "workflow", "run",
                                   "gist", "cache", "ruleset", "project", "codespace", "ssh-key", "gpg-key", "extension"})
 _S_GH_MUTATING_VERB = _lazy_re(r"^(?:create|merge|close|comment|edit|upload|review|ready|reopen|delete|lock|unlock"
@@ -5573,6 +5644,7 @@ def _s_classify_tokens(tokens, depth, tail=False):
     privileged = False
     escalates = False
     appended = False
+    wrapped_appended = False
     while True:
         if i >= len(tokens) or not tokens[i]:
             break
@@ -5619,6 +5691,8 @@ def _s_classify_tokens(tokens, depth, tail=False):
         p = _s_peel_wrapper(tokens, i)
         if p is None:
             break
+        if appended:
+            wrapped_appended = True
         nxt, priv, inner, unclassifiable, esc = p
         if priv:
             privileged = True
@@ -5638,6 +5712,9 @@ def _s_classify_tokens(tokens, depth, tail=False):
         push(SENTINEL_LABEL_PRIVILEGED)
     exe = _s_exe_base(tokens[i] if i < len(tokens) else "").lower()
     args = tokens[i + 1:]
+    # `xargs env`, `xargs nohup`: the program itself is an appended word.
+    if not exe and wrapped_appended:
+        push(SENTINEL_LABEL_UNCLASSIFIABLE)
     if not exe:
         return reasons
     if appended and exe in _S_SENSITIVE_EXES:
@@ -5726,6 +5803,16 @@ def _s_classify_tokens(tokens, depth, tail=False):
                 push(SENTINEL_LABEL_UNCLASSIFIABLE)
         if any(_S_GIT_EXEC_ENV.match(a) for a in assigns):
             push(SENTINEL_LABEL_UNCLASSIFIABLE)
+        # A command git runs from an option is judged as a command line of
+        # its own; where git appends arguments to it, as xargs' command is.
+        for cmd, appended in _s_git_command_values(sub, sub_args):
+            if not appended:
+                for r in _s_classify_segments(cmd, depth + 1):
+                    push(r)
+            else:
+                for seg in sentinel_split_segments(cmd):
+                    for r in _s_classify_tokens(["xargs"] + _s_normalize_segment(_s_tokenize(seg.strip())), depth + 1):
+                        push(r)
         if sub == "config" and not any(re.match(r"^(?:--get|--get-all|--get-regexp|--list|-l|--show-origin)$", a)
                                        for a in sub_args) and any(_S_GIT_EXEC_CONFIG.search(a) for a in sub_args):
             push(SENTINEL_LABEL_UNCLASSIFIABLE)
@@ -6168,6 +6255,12 @@ def _s_segment_opacity(tokens, reasons, depth, piped=False):
     if exe == "git" and any((a == "-c" and j + 1 < len(args)) or a.startswith("--config-env") or a.startswith("--exec-path")
                             for j, a in enumerate(args)):
         opaque = True
+    if exe in ("git", "hub"):
+        sub_idx = (_s_operand_indices(args, _S_GIT_VALUE_OPTS) or [-1])[0]
+        if sub_idx >= 0:
+            for cmd, _appended in _s_git_command_values(args[sub_idx], args[sub_idx + 1:]):
+                for r in sentinel_authorize_command(cmd, depth + 1):
+                    _s_push(reasons, r)
     if exe in _S_INTERPRETERS or re.match(r"^python3\.\d+$", exe):
         ci = next((j for j, a in enumerate(args) if a in ("-c", "-e", "--eval", "-p", "--print", "-E")), -1)
         if ci >= 0:

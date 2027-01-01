@@ -749,7 +749,7 @@ function isSafeReadOnlyGit(argv: readonly string[]): boolean {
   if (i >= argv.length) return false;
   const sub = argv[i];
   const rest = argv.slice(i + 1);
-  if (hasDangerousGitSubFlag(rest)) return false;
+  if (hasDangerousGitSubFlag(rest) || gitCommandValues(sub, rest).length > 0) return false;
   if (Object.hasOwn(SAFE_GIT_READ_SUBCMDS, sub)) return true;
   if (sub === "reflog") {
     const firstPos = rest.find(a => !a.startsWith("-"));
@@ -1268,7 +1268,66 @@ const KUBE_VALUE_OPTS = new Set(["--context", "--namespace", "-n", "--kubeconfig
 const SSH_VALUE_FLAGS = "bceilmopBDEFIJLOQRSwW";
 const SSH_LOCAL_COMMAND = /^\s*(?:proxycommand|localcommand|knownhostscommand|remotecommand|permitlocalcommand)/i;
 const RM_LONG_DANGEROUS = /^--(?:r|re|rec|recu|recur|recurs|recursi|recursiv|recursive|no-preserve-root)$/;
-const GIT_EXEC_CONFIG = /^(?:alias\.|core\.(?:hookspath|fsmonitor|sshcommand|pager|editor|askpass|gitproxy|worktree)|include\.|includeif\.|url\.|uploadpack\.|receivepack\.|protocol\.|credential\.|sequence\.editor|gpg\.program|filter\.|diff\.[^.=]+\.(?:textconv|command)|merge\.[^.=]+\.driver|[^=]*\.(?:helper|command|cmd)(?:=|$))/i;
+const GIT_EXEC_CONFIG = /^(?:alias\.|core\.(?:hookspath|fsmonitor|sshcommand|pager|editor|askpass|gitproxy|worktree|alternaterefscommand)|include\.|includeif\.|url\.|uploadpack\.|receivepack\.|protocol\.|credential\.|sequence\.editor|gpg\.(?:[^.=]+\.)?(?:program|defaultkeycommand)|filter\.|diff\.(?:external|[^.=]+\.(?:textconv|command))|merge\.[^.=]+\.driver|pager\.|remote\.[^=]*\.(?:uploadpack|receivepack)|sendemail\.[^=]*cmd|interactive\.difffilter|web\.browser|imap\.tunnel|init\.templatedir|instaweb\.(?:httpd|browser)|submodule\.[^=]*\.update|(?:diff|merge)tool\.[^.=]+\.path|(?:browser|man)\.[^.=]+\.path|[^=]*\.(?:helper|command|cmd)(?:=|$))/i;
+/** Options whose value git runs as a command, by subcommand. long/short map
+ * an option (long options also by any prefix, as git takes them) to whether
+ * git appends arguments of its own to the command (file names, a repository
+ * path); stop: short options whose value is the rest of the word; optional:
+ * the value is only ever attached (`-O<cmd>`, `--open-files-in-pager=<cmd>`). */
+type GitCmdOpts = { long: Record<string, boolean>; short: Record<string, boolean>; stop: string; optional?: boolean };
+const GIT_CMD_OPTS: Record<string, GitCmdOpts> = {
+  grep: { long: { "open-files-in-pager": true }, short: { O: true }, stop: "ABCefm", optional: true },
+  clone: { long: { "upload-pack": true }, short: { u: true }, stop: "objc" },
+  "ls-remote": { long: { "upload-pack": true, exec: true }, short: { u: true }, stop: "o" },
+  fetch: { long: { "upload-pack": true }, short: {}, stop: "o" },
+  pull: { long: { "upload-pack": true }, short: {}, stop: "osX" },
+  "fetch-pack": { long: { "upload-pack": true, exec: true }, short: {}, stop: "" },
+  push: { long: { "receive-pack": true, exec: true }, short: {}, stop: "o" },
+  "send-pack": { long: { "receive-pack": true, exec: true }, short: {}, stop: "" },
+  archive: { long: { exec: true }, short: {}, stop: "o" },
+  rebase: { long: { exec: false }, short: { x: false }, stop: "sSXC" },
+  difftool: { long: { extcmd: true }, short: { x: true }, stop: "t" },
+  "filter-branch": { long: { "env-filter": false, "tree-filter": false, "index-filter": false, "parent-filter": false,
+    "msg-filter": false, "commit-filter": false, "tag-name-filter": false }, short: {}, stop: "" },
+  instaweb: { long: { httpd: true, browser: true }, short: { d: true, b: true }, stop: "mp" },
+};
+
+/** The commands git runs from its subcommand's options: [command, appended]
+ * (see GIT_CMD_OPTS), and `git bisect run CMD...`. */
+function gitCommandValues(sub: string, subArgs: readonly string[]): [string, boolean][] {
+  const out: [string, boolean][] = [];
+  if (sub === "bisect") {
+    const k = subArgs.findIndex(a => !a.startsWith("-"));
+    if (k >= 0 && subArgs[k] === "run" && k + 1 < subArgs.length) out.push([subArgs.slice(k + 1).join(" "), false]);
+    return out;
+  }
+  const spec = Object.hasOwn(GIT_CMD_OPTS, sub) ? GIT_CMD_OPTS[sub] : undefined;
+  if (!spec) return out;
+  for (let j = 0; j < subArgs.length; j++) {
+    const a = subArgs[j];
+    if (a === "--") break;
+    if (a.startsWith("--")) {
+      const eq = a.indexOf("=");
+      const name = a.slice(2, eq >= 0 ? eq : undefined);
+      const opt = name ? Object.keys(spec.long).find(o => o.startsWith(name)) : undefined;
+      if (opt === undefined) continue;
+      if (eq >= 0) out.push([a.slice(eq + 1), spec.long[opt]]);
+      else if (!spec.optional && j + 1 < subArgs.length) out.push([subArgs[++j], spec.long[opt]]);
+      continue;
+    }
+    if (a.length < 2 || a[0] !== "-") continue;
+    for (let k = 1; k < a.length; k++) {
+      if (Object.hasOwn(spec.short, a[k])) {
+        const rest = a.slice(k + 1);
+        if (rest) out.push([rest, spec.short[a[k]]]);
+        else if (!spec.optional && j + 1 < subArgs.length) out.push([subArgs[++j], spec.short[a[k]]]);
+        break;
+      }
+      if (spec.stop.includes(a[k])) break;
+    }
+  }
+  return out;
+}
 const GH_MUTATING_HOSTS = new Set(["pr", "issue", "release", "repo", "label", "secret", "variable", "workflow", "run", "gist", "cache", "ruleset", "project", "codespace", "ssh-key", "gpg-key", "extension"]);
 const GH_MUTATING_VERB = /^(?:create|merge|close|comment|edit|upload|review|ready|reopen|delete|lock|unlock|transfer|pin|unpin|develop|archive|unarchive|rename|fork|sync|set|remove|run|enable|disable|rerun|cancel|add|install|upgrade|clone-template|deploy-key)/;
 
@@ -1451,6 +1510,7 @@ function classifyTokens(tokens: string[], depth: number, tail = false): string[]
   let privileged = false;
   let escalates = false;
   let appended = false;
+  let wrappedAppended = false;
   for (;;) {
     const tok = tokens[i];
     if (!tok) break;
@@ -1494,6 +1554,7 @@ function classifyTokens(tokens: string[], depth: number, tail = false): string[]
     }
     const p = peelWrapper(tokens, i);
     if (!p) break;
+    if (appended) wrappedAppended = true;
     if (p.privileged) privileged = true;
     if (p.escalates) escalates = true;
     if (p.unclassifiable) push(LABEL_UNCLASSIFIABLE);
@@ -1508,6 +1569,8 @@ function classifyTokens(tokens: string[], depth: number, tail = false): string[]
   if (privileged && (tokens[i] || escalates)) push(LABEL_PRIVILEGED);
   const exe = exeBase(tokens[i] ?? "").toLowerCase();
   const args = tokens.slice(i + 1);
+  // `xargs env`, `xargs nohup`: the program itself is an appended word.
+  if (!exe && wrappedAppended) push(LABEL_UNCLASSIFIABLE);
   if (!exe) return reasons;
   if (appended && SENSITIVE_EXES.has(exe)) push(LABEL_UNCLASSIFIABLE);
   // The command word is built at run time (`$X args`, "$CMD", `{git,push}`,
@@ -1580,6 +1643,16 @@ function classifyTokens(tokens: string[], depth: number, tail = false): string[]
       if (a.startsWith("--exec-path=")) push(LABEL_UNCLASSIFIABLE);
     }
     if (assigns.some(a => GIT_EXEC_ENV.test(a))) push(LABEL_UNCLASSIFIABLE);
+    // A command git runs from an option is judged as a command line of its
+    // own (as `sh -c` code is). Where git appends arguments to it, they are
+    // not visible: judged as xargs' command is (a sensitive program, or one
+    // the arguments name, is unclassifiable).
+    for (const [cmd, appended] of gitCommandValues(sub, subArgs)) {
+      if (!appended) for (const r of classifySegments(cmd, depth + 1)) push(r);
+      else for (const seg of splitSegments(cmd)) {
+        for (const r of classifyTokens(["xargs", ...normalizeSegment(tokenizeCommand(seg.trim()))], depth + 1)) push(r);
+      }
+    }
     if (sub === "config" && !subArgs.some(a => /^(?:--get|--get-all|--get-regexp|--list|-l|--show-origin)$/.test(a)) &&
         subArgs.some(a => GIT_EXEC_CONFIG.test(a))) push(LABEL_UNCLASSIFIABLE);
     if (sub === "push") {
@@ -2012,6 +2085,12 @@ function segmentOpacity(tokens: string[], push: (r: string) => void, depth: numb
     }
   }
   if (exe === "git" && args.some((a, j) => (a === "-c" && args[j + 1]) || a.startsWith("--config-env") || a.startsWith("--exec-path"))) opaque = true;
+  if (exe === "git" || exe === "hub") {
+    const subIdx = operandIndices(args, GIT_VALUE_OPTS)[0] ?? -1;
+    if (subIdx >= 0) for (const [cmd] of gitCommandValues(args[subIdx], args.slice(subIdx + 1))) {
+      for (const r of authorizeCommand(cmd, depth + 1).reasons) push(r);
+    }
+  }
   if (INTERPRETERS.has(exe) || /^python3\.\d+$/.test(exe)) {
     const ci = args.findIndex(a => a === "-c" || a === "-e" || a === "--eval" || a === "-p" || a === "--print" || a === "-E");
     if (ci >= 0) {

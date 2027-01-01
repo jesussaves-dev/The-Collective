@@ -3624,6 +3624,447 @@
    "expect": [
     "privileged or block-device write"
    ]
+  },
+  {
+   "kind": "command",
+   "text": "git grep -O'rm -rf victim' needle",
+   "expect": [
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git grep -O\"rm -rf victim\" needle",
+   "expect": [
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git grep --open-files-in-pager='rm -rf victim' needle",
+   "expect": [
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git grep --open='rm -rf victim' needle",
+   "expect": [
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git grep -nO'sh -c x' needle",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git grep -Osh needle",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git grep -Oenv needle",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git grep -O'$X' needle",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git clone -u \"git push --force origin main\" . y",
+   "expect": [
+    "force push / history rewrite",
+    "opaque code execution (unclassifiable command)",
+    "remote git push"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git clone -u'rm -rf src' . y",
+   "expect": [
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git clone --upload-pack=\"rm -rf src\" . y",
+   "expect": [
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git clone --upload-pack \"rm -rf src\" . y",
+   "expect": [
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git clone -qu 'rm -rf src' . y",
+   "expect": [
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git fetch --upload-pack=\"git push -f\" .",
+   "expect": [
+    "force push / history rewrite",
+    "opaque code execution (unclassifiable command)",
+    "remote git push"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git pull --upload-pack='rm -r src' origin",
+   "expect": [
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git ls-remote --upload-pack=\"git push\" .",
+   "expect": [
+    "opaque code execution (unclassifiable command)",
+    "remote git push"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git ls-remote -u 'rm -rf x' .",
+   "expect": [
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git archive --remote=. --exec=\"git push\" HEAD",
+   "expect": [
+    "opaque code execution (unclassifiable command)",
+    "remote git push"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git archive --remote . --exec 'rm -rf x' HEAD",
+   "expect": [
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git send-pack --receive-pack='rm -rf x' origin",
+   "expect": [
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)",
+    "remote git push"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git fetch-pack --exec='rm -rf x' origin",
+   "expect": [
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git rebase -x 'git push --force' main",
+   "expect": [
+    "force push / history rewrite",
+    "remote git push"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git rebase --exec='rm -rf src' main",
+   "expect": [
+    "destructive file/disk removal"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git rebase -ix 'git push' main",
+   "expect": [
+    "remote git push"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git rebase -x \"$CMD\" main",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git bisect run rm -rf src",
+   "expect": [
+    "destructive file/disk removal"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git bisect run sh -c 'git push'",
+   "expect": [
+    "remote git push"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git difftool -x 'rm -rf' HEAD",
+   "expect": [
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git difftool --extcmd=sh HEAD",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git difftool -y -x python3 HEAD",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git filter-branch --tree-filter 'rm -rf secrets' HEAD",
+   "expect": [
+    "destructive file/disk removal",
+    "force push / history rewrite"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git submodule foreach 'rm -rf build'",
+   "expect": [
+    "destructive file/disk removal"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git instaweb --httpd='rm -rf x'",
+   "expect": [
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git -c diff.external='rm -rf x' diff",
+   "expect": [
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git -c diff.external=x diff",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git -c pager.log='rm -rf x' log",
+   "expect": [
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git config pager.diff 'rm -rf x'",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git config --global core.pager 'rm -rf ~'",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git -c gpg.ssh.program=x commit -S -m y",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git config remote.origin.uploadpack 'rm -rf x'",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git -c interactive.diffFilter=x add -p",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git -c core.alternateRefsCommand=x fetch",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git config submodule.x.update '!rm -rf y'",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "echo a | xargs env",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "printf \"%s\n\" a | xargs nohup",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git grep -O needle",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git grep -n -e foo -- '*.py'",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git grep -Oless needle",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git grep -eOops src",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git clone https://example.com/y.git",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git clone -o upstream -b main https://example.com/y.git",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git fetch -u origin",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git fetch --unshallow",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git rebase -x 'pytest -q' main",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git bisect run pytest -q tests/test_x.py",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git bisect start",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git bisect good HEAD~3",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git difftool -t meld HEAD",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git diff -O orderfile",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git log -p -S exec",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git archive -o out.tar HEAD",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git config --get pager.log",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git -c color.ui=never log",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "xargs grep -n foo",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "xargs -n1 echo",
+   "expect": []
   }
  ]
 }

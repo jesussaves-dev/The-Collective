@@ -68,3 +68,28 @@ def test_round3_past_64_kib_a_command_is_unclassifiable_without_analysis():
     assert B.sentinel_authorize_eval(f'sh("brain swarm approve"){pad}') == [UNCLASSIFIABLE, B.SENTINEL_SELF_GRANT]
     big = "cat > notes.md <<'EOF'\n" + "text\n" * 14000 + "EOF"
     assert B.sentinel_authorize_command(big) == [UNCLASSIFIABLE]
+
+
+# -- the round3 cases of classifier-boundary.json, category by category -------
+
+_CASES = [(cat, c) for cat, v in sorted(ROUND3.items()) for c in v["gated"]]
+_OPEN = [(cat, c) for cat, v in sorted(ROUND3.items()) for c in v["open"]]
+
+
+@pytest.mark.parametrize("cat,cmd", _CASES)
+def test_round3_gated_cases_need_a_human(cat, cmd):
+    assert B.sentinel_authorize_command(cmd), (cat, cmd)
+
+
+@pytest.mark.parametrize("cat,cmd", _OPEN)
+def test_round3_near_misses_stay_ungated(cat, cmd):
+    assert B.sentinel_authorize_command(cmd) == [], (cat, cmd)
+
+
+def test_round3_a_command_git_runs_from_an_option_is_judged_as_a_command():
+    a = B.sentinel_authorize_command
+    assert "destructive file/disk removal" in a("git grep -O'rm -rf victim' needle")
+    assert B.SENTINEL_LABEL_FORCE in a('git clone -u "git push --force origin main" . y')
+    assert "remote git push" in a("git rebase -x 'git push' main")
+    assert UNCLASSIFIABLE in a("git grep -Opython3 needle")
+    assert B.SENTINEL_SELF_GRANT in a("git rebase -x 'brain swarm approve' main")

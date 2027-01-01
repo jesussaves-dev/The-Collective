@@ -70,3 +70,44 @@ test('round 3: past 64 KiB a command is unclassifiable without further analysis'
   const big = `cat > notes.md <<'EOF'\n${'text\n'.repeat(14000)}EOF`;
   assert.deepEqual(authorizeCommand(big).reasons, [LABEL_UNCLASSIFIABLE]);
 });
+
+// ---- the round3 cases of classifier-boundary.json, category by category ----
+for (const [cat, { gated, open }] of Object.entries(ROUND3 ?? {})) {
+  test(`round 3 (${cat}): every gated case needs a human`, () => {
+    assert.deepEqual(gated.filter(c => authorizeCommand(c).reasons.length === 0), []);
+  });
+  test(`round 3 (${cat}): the near misses stay ungated`, () => {
+    assert.deepEqual(open.map(c => [c, authorizeCommand(c).reasons]).filter(([, r]) => r.length > 0), []);
+  });
+}
+
+test('round 3: a command git runs from an option is judged as a command', () => {
+  assert.ok(authorizeCommand("git grep -O'rm -rf victim' needle").reasons.includes('destructive file/disk removal'));
+  assert.ok(authorizeCommand('git clone -u "git push --force origin main" . y').reasons.includes('force push / history rewrite'));
+  assert.ok(authorizeCommand("git rebase -x 'git push' main").reasons.includes('remote git push'));
+  // git appends file names or a repository path: an interpreter or shell there is unclassifiable.
+  assert.ok(authorizeCommand('git grep -Opython3 needle').reasons.includes(LABEL_UNCLASSIFIABLE));
+  // Mission control is still found in it (the value is judged whole).
+  assert.ok(authorizeCommand("git rebase -x 'brain swarm approve' main").reasons.includes(SELF_GRANT_LABEL));
+});
+
+test('round 3: drone and main session are blocked on git grep -O (R4 PoC)', async () => {
+  const { setupEnv, SANDBOX_BIN } = await import('./fixtures/borg_env.mjs');
+  const t = setupEnv();
+  try {
+    const ctx = t.makeCtx();
+    await t.emit('session_start', {}, ctx);
+    await t.commands.drones.handler('deploy --concurrency 4 "grep probe"', ctx);
+    await t.emit('tool_call', { toolCallId: 'tc-1', toolName: 'task', input: { tasks: [{ agent: 'task', name: 'w1-t1', task: 'look around' }] } }, ctx);
+    await t.emit('before_subagent_spawn', { agent: 'task', patterns: ['antigravity-cli/gemini-4-hydrogen:medium'], parentToolCallId: 'tc-1', itemIndex: 0 }, ctx);
+    const drone = t.makeCtx({ agent: { kind: 'subagent', name: 'task' }, parentToolCallId: 'tc-1', itemIndex: 0 });
+    const open = [];
+    const r1 = await t.emit('tool_call', { toolCallId: 'd1', toolName: 'bash', input: { command: `${SANDBOX_BIN} -c 'git grep -O"rm -rf victim" needle'` } }, drone);
+    if (!r1?.block) open.push('drone');
+    const r2 = await t.emit('tool_call', { toolCallId: 'm1', toolName: 'bash', input: { command: "git grep -O'rm -rf ~/victim' needle" } }, ctx);
+    if (!r2?.block) open.push('main');
+    assert.deepEqual(open, []);
+  } finally {
+    t.cleanup();
+  }
+});
