@@ -79,10 +79,19 @@ LOCK_MAX = 900
 FREEZE_AFTER = 20             # wrong codes in all (a success does not reset it): decisions stop until root resets
 REQUEST_TTL = (60, 15 * 60, 3600)           # min, default, max (seconds)
 GRANT_TTL = (60, 24 * 3600, 24 * 3600)
-MAX_COMMAND = 16 * 1024
+MAX_COMMAND = 1000            # brain.py and drones.ts send the words of commands under 500 characters
+MAX_WORKSPACE = 512           # a workspace in a request or a stop (longer: refused; clients hold locally)
 MAX_STOPS = 2000
+PER_UID_STOPS = 100           # stops one uid other than root and the configured humans may have recorded
+SUMMARY_MAX = 200             # the requester's note, whitespace collapsed
+LIST_MAX = 20                 # entries of each list in a status answer (counts give the rest)
+PAGE_BYTES = 32 * 1024        # one page of `pending` / `stops` (the trusted client reads 64 KiB per answer; one request is at most 48 KiB)
+SAFE_OPS_PER_HOUR = 60        # logged safe-direction changes per hour from a uid that is not a person's
+READ_EVERY = 10               # seconds between two `verify` or `audit` reads of such a uid
+AUDIT_ROTATE = 8 * 1024 * 1024      # the log continues in a new file past this size (the chain carried over)
+AUDIT_MAX_FILES = 16                # rotated files kept before root must archive them
 AUDIT_SOFT_MAX = 64 * 1024 * 1024   # beyond this only decisions, stops and safe-direction changes are logged
-RESERVE_BYTES = 1024 * 1024         # disk kept back so a decision and a stop can always be logged
+RESERVE_BYTES = 1024 * 1024         # disk kept back so a person's decision or stop can always be logged
 REFUSAL_ROW_EVERY = 60              # refused reads/consumes: one audit row per uid and kind per minute
 KINDS = ("approve", "repo-read", "resume", "deploy-over-stop", "limits-raise", "claude-on", "internet-on",
          "switch-on", "providers-add")
@@ -95,7 +104,10 @@ SWITCHES = {"sandboxOff": "drones may run without the sandbox (droneSandbox \"of
             "harnessSource": "drones may read the harness source (allowHarnessSource)"}
 DEFAULT_PROVIDERS = ["opencode-go"]   # brain.py _BORG_DEFAULTS["subscriptionProviders"]
 # Operations that must be logged even when the disk is nearly full (the reserve is used for them).
-ESSENTIAL = ("decide", "stop", "feature-off", "limits-lower", "extend-revoke", "reset-failures", "repair-audit")
+ESSENTIAL = ("decide", "stop", "feature-off", "limits-lower", "extend-revoke", "reset-failures", "repair-audit",
+             "drop-stop", "clear-stops")
+# Read-only operations: never logged, never refused for disk space.
+READ_ONLY = ("status", "ping", "held", "get-request", "pending", "stops", "grant-query")
 
 # The operator's limits (brain.py _BUDGET_KEYS hard limits and _RUN_KEYS):
 # which direction is stricter, and the value that applies when none was
@@ -165,11 +177,13 @@ def hidden_chars(text):
     return out
 
 
-def terminal_safe(text):
-    """(text, escaped): brain.py terminal_safe."""
+def terminal_safe(text, always=False):
+    """(text, escaped): brain.py terminal_safe. `always`: escape backslashes,
+    line breaks and tabs even when nothing is hidden, so that two different
+    commands never look the same (a real line break and a backslash-n)."""
     text = str(text)
     hidden = hidden_chars(text)
-    if not any(hidden):
+    if not any(hidden) and not (always and any(c in _SHOWN_ESCAPES for c in text)):
         return text, False
     out = []
     for c, h in zip(text, hidden):
@@ -183,8 +197,26 @@ def terminal_safe(text):
     return "".join(out), True
 
 
-def shown(text):
-    return terminal_safe("" if text is None else text)[0]
+def shown(text, always=False):
+    return terminal_safe("" if text is None else text, always)[0]
+
+
+def exact(text):
+    """A command or a path as shown to the person deciding: every backslash,
+    line break and tab escaped (so the text is unambiguous), and, when it
+    holds characters outside ASCII (look-alikes are possible), a warning
+    with those characters escaped too."""
+    out = shown(text, True)
+    if out.isascii():
+        return out
+    return (f"{out} [CONTAINS NON-ASCII CHARACTERS, which may look like others; with them escaped: "
+            f"{out.encode('ascii', 'backslashreplace').decode('ascii')}]")
+
+
+def note(text):
+    """The requester's note as shown: quoted and escaped, so it cannot pass
+    for the daemon's own words."""
+    return json.dumps(" ".join(str(text).split())[:SUMMARY_MAX], ensure_ascii=True)
 
 
 def _printable(v, what, limit, allow=""):
@@ -290,6 +322,10 @@ def validate_config(cfg):
         return None, "a uid cannot be both human and agent"
     if out["agentUids"] and not out["humanUids"]:
         return None, "agentUids needs humanUids (level 2 names who decides)"
+    q = cfg.get("stopQueue")
+    if q is not None and not (isinstance(q, str) and q.startswith("/") and "\0" not in q and len(q) <= 200):
+        return None, "stopQueue must be an absolute path"
+    out["stopQueue"] = q and os.path.normpath(q)
     state = cfg.get("stateDir", DEFAULT_STATE_DIR)
     if not isinstance(state, str) or not state.startswith("/") or "\0" in state:
         return None, "stateDir must be an absolute path"
@@ -350,19 +386,22 @@ def _workspace(v, required=False):
         if required:
             raise Refused("workspace is required")
         return None
-    _printable(v, "workspace", 4096)
+    _printable(v, "workspace", MAX_WORKSPACE)
     if not v.startswith("/"):
         raise Refused("workspace must be an absolute path")
     return os.path.normpath(v)
 
 
 def _stop_workspace(v):
-    """A workspace in a stop: accepted whatever it holds (a stop is never
-    refused for its characters), escaped wherever it is shown."""
+    """A workspace in a stop: accepted whatever characters it holds (a stop
+    is never refused for them), escaped wherever it is shown; at most
+    MAX_WORKSPACE characters (longer: refused, and clients hold locally)."""
     if v is None or v == "":
         return None
-    if not isinstance(v, str) or not v.startswith("/") or "\0" in v or len(v) > 4096:
+    if not isinstance(v, str) or not v.startswith("/") or "\0" in v:
         raise Refused("workspace must be an absolute path")
+    if len(v) > MAX_WORKSPACE:
+        raise Refused(f"workspace is longer than {MAX_WORKSPACE} characters; not recorded (held locally)")
     return os.path.normpath(v)
 
 
@@ -519,7 +558,7 @@ def _fresh_state():
             "failuresTotal": 0, "frozenAt": None, "lockedUntil": 0, "lockouts": 0, "ceiling": {},
             "features": {"claude": {"on": False, "session": None}, "internet": {"on": False},
                          **{k: {"on": False} for k in SWITCHES}},
-            "providers": list(DEFAULT_PROVIDERS), "extends": {}, "auditSeq": 0, "auditHead": "0" * 64}
+            "providers": list(DEFAULT_PROVIDERS), "extends": {}, "queued": {}, "auditSeq": 0, "auditHead": "0" * 64}
 
 
 class CommitFailed(Exception):
@@ -543,8 +582,12 @@ class Authority:
         self.lock = threading.Lock()
         self._rows = []
         self._refusals = {}
+        self._safe_ops = {}       # uid -> times of logged safe-direction changes (not a person's uid)
+        self._reads = {}          # (uid, op) -> last verify/audit read (not a person's uid)
+        self.mem_stops = {}       # stops the disk could not take: held here until they can be logged
         self.low_space = False
         self.damaged = None       # the audit log could not be put back after a failed write
+        self.recovered = None     # what the start-up found in the log beyond the state (a crash)
         self.homes, self._homes_at = _homes(), time.monotonic()
         st = os.lstat(self.dir)
         if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
@@ -567,24 +610,179 @@ class Authority:
             self.s.setdefault(k, v)
         for k, v in base["features"].items():
             self.s["features"].setdefault(k, v)
-        ok, why = verify_chain(self.audit_path, None if fresh else self.s)
         self.s.pop("auditBroken", None)
+        ok, why, entries = scan_chain(self.audit_path)
+        if ok and fresh and (entries or _rotated_files(self.audit_path)):
+            ok, why = False, "the state is missing but the audit log has entries"
+        elif ok and not fresh:
+            ok, why = self._catch_up(entries)
         if not ok:
             # Keep serving (stops must still be recorded) but refuse every
             # decision until root repairs it (repair-audit), and say so.
             self.s["auditBroken"] = why
         self._ensure_reserve()
-        self.transact("daemon-start", lambda: self._audit("daemon-start", {"level": config["level"]}) or {})
+        peer = {"uid": os.geteuid(), "pid": os.getpid(), "gid": os.getegid()}
+        self.transact("daemon-start", lambda: self._audit("daemon-start", {"level": config["level"],
+                                                                           **({"recovered": self.recovered}
+                                                                              if self.recovered else {})}) or {}, peer)
+        self._queue_at = 0.0
+        self.scan_queue()
+
+    def scan_queue(self, force=True):
+        """Stops people gave while this daemon could not record them, from
+        the stop queue (configuration stopQueue: a root-owned sticky
+        directory; each uid writes only its own <uid>.<16 hex>.json). Each
+        entry is recorded once, as a stop by the file's owner (so at level 2
+        a person's queued stop is theirs, not the agent's, and the agent can
+        neither change nor remove it). The caller holds the lock, or this is
+        start-up. At most once a second unless forced."""
+        q = self.config.get("stopQueue")
+        t = time.monotonic()
+        if not q or (not force and t - self._queue_at < 1.0):
+            return
+        self._queue_at = t
+        try:
+            st = os.lstat(q)
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or not st.st_mode & stat.S_ISVTX or _safe_dirs(q):
+                return
+            names = sorted(os.listdir(q))[:4096]
+        except OSError:
+            return
+        for name in names:
+            m = re.fullmatch(r"([0-9]{1,10})\.[0-9a-f]{16}\.json", name)
+            if not m:
+                continue
+            try:
+                fd = os.open(os.path.join(q, name), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                with os.fdopen(fd, "rb") as f:
+                    fst = os.fstat(f.fileno())
+                    if not stat.S_ISREG(fst.st_mode) or fst.st_uid != int(m.group(1)) or fst.st_size > MAX_LINE:
+                        continue
+                    data = json.loads(f.read(MAX_LINE).decode("utf-8"))
+            except (OSError, ValueError, UnicodeDecodeError):
+                continue
+            owner = {"uid": fst.st_uid, "pid": 0, "gid": fst.st_gid, "queue": name}
+            for e in (data.get("stops") if isinstance(data, dict) else None) or []:
+                if not (isinstance(e, dict) and isinstance(e.get("qid"), str) and re.fullmatch(r"[0-9a-f]{16}", e["qid"])):
+                    continue
+                if e["qid"] in self.s["queued"]:
+                    continue
+                msg = {"mission": e.get("mission"), "workspace": e.get("workspace"),
+                       "reason": f"{str(e.get('reason') or 'stopped by operator')[:150]} (queued)"}
+                try:
+                    self.transact("stop", lambda: self._queued_stop(e["qid"], msg, owner), owner)
+                except Refused:
+                    pass   # not recorded now (disk, cap): tried again at the next scan
+
+    def _queued_stop(self, qid, msg, owner):
+        try:
+            out = self.op_stop(msg, owner)
+        except Refused as e:
+            if "must be" in str(e) or "needs" in str(e) or "not a valid" in str(e):
+                self.s["queued"][qid] = now()   # never a valid stop: do not try again
+                return {}
+            raise
+        self.s["queued"][qid] = now()
+        return out
+
+    def _catch_up(self, entries):
+        """At start-up, after a crash between the audit write and the state
+        write (kill -9, power loss): the log holds committed rows the state
+        does not. Those that only tighten or spend (used code steps, wrong
+        codes, stops, consumed grants, lowered limits, switches off, revoked
+        allowances) are applied again, so that no code is accepted twice and
+        nothing spent is spendable; the rest (a grant, a raise, a request)
+        is not: its caller never had an answer, and a person decides again.
+        The state then continues the chain from the log's last row.
+        (ok, why)."""
+        seq, head = int(self.s.get("auditSeq") or 0), self.s.get("auditHead") or "0" * 64
+        if not entries:
+            if seq == 0 or _rotated_ends_at(self.audit_path, seq, head):
+                return True, None
+            return False, "the log does not contain the last entry the daemon recorded (cut off or replaced)"
+        if seq == entries[0]["seq"] - 1 and head == entries[0]["row"].get("prev"):
+            i = -1
+        else:
+            i = next((n for n, e in enumerate(entries) if e["seq"] == seq and e["hash"] == head), None)
+            if i is None:
+                return False, "the log does not contain the last entry the daemon recorded (cut off or replaced)"
+        trailing = entries[i + 1:]
+        if not trailing:
+            return True, None
+        applied, skipped = [], []
+        for e in trailing:
+            (applied if self._replay(e["row"]) else skipped).append(e["seq"])
+        self.s["auditSeq"], self.s["auditHead"] = trailing[-1]["seq"], trailing[-1]["hash"]
+        self.recovered = {"rowsBeyondState": len(trailing), "appliedAgain": applied, "notApplied": skipped}
+        return True, None
+
+    def _replay(self, row):
+        """Apply one committed row the state lost (see _catch_up). True when
+        applied."""
+        ev, t = row.get("event"), now()
+        if ev == "decide" and isinstance(row.get("step"), int):
+            # The code's step is spent again. An approval's grant is not made
+            # again (the request stays pending: a person decides once more);
+            # a denial is kept.
+            self.s["usedSteps"][str(row["step"])] = row.get("request")
+            r = self.s["requests"].get(row.get("request"))
+            if r is not None and r.get("status") == "pending" and row.get("decision") == "denied":
+                r.update(status="denied", decidedAt=t)
+            return True
+        if ev == "decide-wrong-code":
+            self.s["failuresTotal"] = max(int(self.s.get("failuresTotal") or 0), int(row.get("failuresTotal") or 0))
+            if row.get("frozen"):
+                self.s["frozenAt"] = self.s.get("frozenAt") or t
+            if row.get("lockedUntil"):
+                try:
+                    until = datetime.datetime.fromisoformat(row["lockedUntil"]).timestamp()
+                except (TypeError, ValueError):
+                    until = t + LOCK_MAX
+                self.s["lockedUntil"] = max(self.s.get("lockedUntil") or 0, until)
+            return True
+        if ev == "stop" and isinstance(row.get("stop"), str):
+            self.s["stops"].setdefault(row["stop"], {"id": row["stop"], "mission": row.get("mission"),
+                                                     "workspace": row.get("workspace"), "reason": row.get("reason"),
+                                                     "at": t, "by": row.get("peer") or {}})
+            return True
+        if ev == "consume" and row.get("grant") in self.s["grants"]:
+            self.s["grants"][row["grant"]].update(spent=True, spentAt=t, spentBy=row.get("peer"))
+            return True
+        if ev == "limits-lower" and isinstance(row.get("limits"), dict):
+            for k, v in row["limits"].items():
+                if k in LIMIT_KEYS and stricter_or_equal(k, v, self.s["ceiling"].get(k, LIMIT_KEYS[k][1])):
+                    self.s["ceiling"][k] = v
+            return True
+        if ev == "feature-off" and row.get("feature") in self.s["features"]:
+            f = row["feature"]
+            self.s["features"][f] = {"on": False, **({"session": None} if f == "claude" else {})}
+            return True
+        if ev == "extend-revoke" and row.get("extend") in self.s["extends"]:
+            e = self.s["extends"][row["extend"]]
+            e["revoked"], e["until"] = True, min(e["until"], t)
+            return True
+        if ev in ("stop-dropped", "stops-cleared"):
+            for sid in row.get("stops") or []:
+                self.s["stops"].pop(sid, None)
+            return True
+        return False
+
+    def _is_person(self, peer):
+        """Root, this daemon's own user (only root can act as it) or a
+        configured human uid: whose decisions and stops may use the disk
+        reserve and are not rate-limited."""
+        uid = peer.get("uid")
+        return uid == 0 or uid == os.geteuid() or uid in self.config.get("humanUids", [])
 
     # -- transactions
-    def transact(self, op, fn):
+    def transact(self, op, fn, peer=None):
         before = json.dumps(self.s, sort_keys=True)
         self._rows = []
         try:
             out = fn()
         except Refused as e:
             if e.commit and self._changed(before):
-                self._commit(before, op)
+                self._commit(before, op, peer)
             else:
                 self.s = json.loads(before)
             raise
@@ -592,19 +790,22 @@ class Authority:
             self.s = json.loads(before)
             raise
         if self._changed(before):
-            self._commit(before, op)
+            self._commit(before, op, peer)
         return out
 
     def _changed(self, before):
         return bool(self._rows) or json.dumps(self.s, sort_keys=True) != before
 
-    def _commit(self, before, op):
+    def _commit(self, before, op, peer=None):
         try:
             self._write()
             return
         except OSError as e:
             err = e
-        if err.errno in (errno.ENOSPC, errno.EDQUOT) and op in ESSENTIAL and self._release_reserve():
+        # The reserve is for a person's decision or stop (and a decision at
+        # level 1, which needs the code): an agent uid cannot spend it.
+        person = peer is None or self._is_person(peer) or op == "decide"
+        if err.errno in (errno.ENOSPC, errno.EDQUOT) and op in ESSENTIAL and person and self._release_reserve():
             try:
                 self._write()
                 return
@@ -655,6 +856,36 @@ class Authority:
         except OSError as e:
             self.damaged = f"the audit log could not be put back after a failed write ({e.strerror})"
 
+    def _maybe_rotate(self):
+        """Past AUDIT_ROTATE the log continues in a new file: the old one is
+        kept as audit.log.<its last entry's number>, and the new one starts
+        with an "audit-continued" row that carries the chain (its `prev` is
+        the old file's last hash) and the old file's sha256. Past
+        AUDIT_MAX_FILES rotated files nothing is rotated: root archives them."""
+        try:
+            size = os.path.getsize(self.audit_path)
+        except OSError:
+            return
+        seq = int(self.s.get("auditSeq") or 0)
+        rotated = f"{self.audit_path}.{seq:012d}"
+        if size < AUDIT_ROTATE or self.s.get("auditBroken") or self.damaged or os.path.lexists(rotated) \
+                or len(_rotated_files(self.audit_path)) >= AUDIT_MAX_FILES:
+            return
+        h = hashlib.sha256()
+        with open(self.audit_path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        os.rename(self.audit_path, rotated)
+        _fsync_dir(self.dir)
+        try:
+            self.transact("audit-rotate", lambda: self._audit(
+                "audit-continued", {"previousFile": os.path.basename(rotated), "previousSha256": h.hexdigest(),
+                                    "previousEntries": seq}) or {})
+        except (Refused, OSError):
+            if not os.path.exists(self.audit_path) or os.path.getsize(self.audit_path) == 0:
+                os.replace(rotated, self.audit_path)
+                _fsync_dir(self.dir)
+
     def _ensure_reserve(self):
         try:
             if os.path.getsize(self.reserve_path) >= RESERVE_BYTES:
@@ -681,15 +912,23 @@ class Authority:
     def _publish_snapshot(self):
         """A world-readable copy of the limits a person allowed (no
         secrets, no grants), for clients to keep ordinary work within them
-        while the daemon cannot be reached. Best effort."""
+        while the daemon cannot be reached. When it cannot be written, the
+        old one is removed: a stale snapshot could be looser than a limit
+        lowered since (clients then use the settings file, clamped)."""
         if not self.snapshot_path:
             return
-        snap = {"version": 1, "level": self.config["level"], "at": iso(now()),
+        snap = {"version": 1, "level": self.config["level"], "at": iso(now()), "auditSeq": self.s.get("auditSeq"),
                 "ceiling": {k: self.s["ceiling"].get(k, LIMIT_KEYS[k][1]) for k in LIMIT_KEYS}}
         try:
             _write_atomic(self.snapshot_path, json.dumps(snap, sort_keys=True).encode("utf-8"), mode=0o644)
         except OSError:
-            pass
+            try:
+                os.unlink(self.snapshot_path)
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                print(f"collective authority: the limits snapshot could not be written or removed ({e.strerror})",
+                      file=sys.stderr, flush=True)
 
     # -- the log
     def _audit(self, event, fields, peer=None):
@@ -703,17 +942,37 @@ class Authority:
 
     def _refusal(self, event, fields, peer):
         """Refusals anyone can cause at will: one row per uid and kind per
-        minute, counting the ones not written, so no peer can grow the log."""
+        minute; the ones not written are counted and written later
+        (flush_refusals: every REFUSAL_ROW_EVERY seconds and at shutdown), so
+        no peer can grow the log and no count is lost."""
         key = (peer.get("uid"), event)
         t = time.monotonic()
         last = self._refusals.get(key)
         if last and t - last[0] < REFUSAL_ROW_EVERY:
             last[1] += 1
+            last[2] = peer
             return
-        self._refusals[key] = [t, 0]
+        self._refusals[key] = [t, 0, peer]
         if len(self._refusals) > 10000:
-            self._refusals = {key: self._refusals[key]}
+            self._flush_refusal_rows(force=True)
+            self._refusals = {key: self._refusals.get(key, [t, 0, peer])}
         self._audit(event, {**fields, "notLoggedBefore": last[1] if last else 0}, peer)
+
+    def _flush_refusal_rows(self, force=False):
+        t = time.monotonic()
+        for key, v in list(self._refusals.items()):
+            if v[1] and (force or t - v[0] >= REFUSAL_ROW_EVERY):
+                self._audit("refusals-not-logged", {"kind": key[1], "count": v[1]}, v[2])
+                v[0], v[1] = t, 0
+
+    def flush_refusals(self, force=False):
+        """Write the counts of refusals not logged one by one (a timer in
+        serve calls this; shutdown calls it with force)."""
+        with self.lock:
+            try:
+                self.transact("refusals", lambda: self._flush_refusal_rows(force) or {})
+            except (Refused, OSError):
+                pass
 
     # -- housekeeping
     def _prune(self, t):
@@ -730,6 +989,7 @@ class Authority:
                 del self.s["extends"][gid]
         cur = int(t // STEP)
         self.s["usedSteps"] = {k: v for k, v in self.s["usedSteps"].items() if int(k) >= cur - WINDOW - 2}
+        self.s["queued"] = {k: v for k, v in self.s["queued"].items() if t - v < 30 * 24 * 3600}
 
     def _new_id(self, table):
         while True:
@@ -741,13 +1001,22 @@ class Authority:
         s = self.s["stops"].get(sid)
         if not s:
             return f"stop {sid} (gone)"
-        return (f"stop {sid} (mission {shown(s.get('mission') or '-')} in {shown(s.get('workspace') or '-')}: "
-                f"{shown(s.get('reason') or 'stop')})")
+        return (f"stop {sid} (mission {shown(s.get('mission') or '-')} in {exact(s.get('workspace') or '-')}: "
+                f"{note(s.get('reason') or 'stop')})")
+
+    def _stops_text(self, ids, empty):
+        """At most LIST_MAX stops named, then how many more."""
+        ids = list(ids)
+        if not ids:
+            return empty
+        more = len(ids) - LIST_MAX
+        return "; ".join(self._stop_text(x) for x in ids[:LIST_MAX]) + (
+            f"; and {more} more (list them all: authority.py stops)" if more > 0 else "")
 
     # -- descriptions: what the human approves, in the daemon's words
     def describe(self, r):
-        k, ws = r["kind"], shown(r.get("workspace") or "(no workspace)")
-        said = f' The requesting program adds: "{shown(r["summary"])}".' if r.get("summary") else ""
+        k, ws = r["kind"], exact(r.get("workspace") or "(no workspace)")
+        said = f" Requester's note (not checked): {note(r['summary'])}." if r.get("summary") else ""
         ttl = (f" This request expires at {iso(r['expires'])}" if r.get("expires") else "")
         if k in CONSUMABLE or k == "repo-read":
             ttl += f"; once approved it is valid for {r.get('grantTtl', GRANT_TTL[1]) / 3600:g} h"
@@ -756,7 +1025,8 @@ class Authority:
         if k == "approve":
             labels = ", ".join(shown(x) for x in r["labels"]) or "(no labels)"
             if r.get("command"):
-                what = f"only this command (digest {r['digest']}): {shown(r['command'])}"
+                what = (f"only exactly this command, character for character (digest {r['digest']}; shown with \\n "
+                        f"for a line break, \\t for a tab, \\\\ for a backslash): {exact(r['command'])}")
             elif r.get("digest"):
                 what = (f"only the command with digest {r['digest']}. ITS WORDS WERE NOT GIVEN TO THIS SERVICE (cut at "
                         "500 characters or withheld by the secret scanner), so what you would approve cannot be "
@@ -769,10 +1039,10 @@ class Authority:
             return (f"GRANT mission {shown(r['mission'])} read access ({shown(r['task'])}, path digest "
                     f"{r.get('digest')}).{ttl}{said}")
         if k in ("resume", "deploy-over-stop"):
-            cleared = "; ".join(self._stop_text(x) for x in r.get("clears") or []) or "none (nothing is stopped here)"
+            cleared = self._stops_text(r.get("clears") or [], "none (nothing is stopped here)")
             stay = [x for x in r.get("stays") or [] if x in self.s["stops"]]
             left = (f" These stops also hold it and are NOT lifted by this decision (each needs its own): "
-                    f"{'; '.join(self._stop_text(x) for x in stay)}." if stay else "")
+                    f"{self._stops_text(stay, '')}." if stay else "")
             if k == "resume":
                 return (f"RESUME mission {shown(r['mission'])} in {ws}: lifts exactly these stops: {cleared}. A stop "
                         f"recorded after this request is not lifted.{left}{ttl}{said}")
@@ -801,7 +1071,14 @@ class Authority:
             return (f"COUNT AS SUBSCRIPTION (no cost per token, so cost limits do not count them): {names}.{ttl}{said}")
         return k
 
-    def _public_request(self, r):
+    def _public_request(self, r, brief=False):
+        """A request as clients see it. `brief`: without its words and
+        description (a status answer stays small; `get-request` and
+        `pending` give the whole of it)."""
+        if brief:
+            out = {k: r.get(k) for k in ("id", "kind", "mission", "task", "status")}
+            out["expires"] = iso(r["expires"])
+            return out
         out = {k: r.get(k) for k in ("id", "kind", "mission", "task", "workspace", "digest", "labels", "summary",
                                      "params", "status", "clears", "command")}
         out.update(created=iso(r["created"]), expires=iso(r["expires"]), description=self.describe(r),
@@ -813,6 +1090,7 @@ class Authority:
     def _public_grant(self, g):
         out = {k: g.get(k) for k in ("id", "kind", "request", "mission", "task", "workspace", "digest", "labels",
                                      "spent")}
+        out["exactCommand"] = g.get("command") is not None
         out["expires"] = iso(g["expires"])
         return out
 
@@ -820,28 +1098,42 @@ class Authority:
     def handle(self, msg, peer):
         op = msg.get("op")
         fn = {"request": self.op_request, "decide": self.op_decide, "consume": self.op_consume,
-              "stop": self.op_stop, "status": self.op_status, "audit": self.op_audit, "verify": self.op_verify,
+              "stop": self.op_stop, "status": self.op_status, "held": self.op_held,
+              "get-request": self.op_get_request, "pending": self.op_pending, "stops": self.op_stops,
+              "grant-query": self.op_grant_query,
               "limits-lower": self.op_limits_lower, "feature-off": self.op_feature_off,
               "extend-revoke": self.op_extend_revoke, "ping": self.op_ping,
-              "reset-failures": self.op_reset_failures, "repair-audit": self.op_repair_audit}.get(op)
+              "reset-failures": self.op_reset_failures, "repair-audit": self.op_repair_audit,
+              "drop-stop": self.op_drop_stop, "clear-stops": self.op_clear_stops}.get(op)
+        if op in ("audit", "verify"):
+            return self._read_log(op, msg, peer)
         if fn is None:
             raise Refused("unknown op")
         with self.lock:
             t = now()
             if time.monotonic() - self._homes_at > 60:
                 self.homes, self._homes_at = _homes(), time.monotonic()
+            if op not in READ_ONLY:
+                self._maybe_rotate()
+            if op in ("held", "status", "request", "consume", "stop"):
+                self.scan_queue(force=False)
 
             def run():
                 self._prune(t)
-                if op not in ESSENTIAL and op not in ("status", "audit", "verify", "ping"):
+                if op not in ESSENTIAL and op not in READ_ONLY:
                     self._space_gate(op, peer)
                 return fn(msg, peer)
-            return self.transact(op, run)
+            try:
+                return self.transact(op, run, peer)
+            except Refused as e:
+                if op == "stop" and str(e).startswith("the authority service could not record this"):
+                    return self._stop_in_memory(msg, peer, str(e))
+                raise
 
     def _space_gate(self, op, peer):
-        """Low on disk, or the log past its soft size: only what must always
-        be recorded goes on (decisions, stops, safe-direction changes), and
-        a request from someone who may decide."""
+        """Low on disk, or the log past its soft size (or too many rotated
+        files): only what must always be recorded goes on (decisions, stops,
+        safe-direction changes), and a request from someone who may decide."""
         big = False
         try:
             big = os.path.getsize(self.audit_path) > AUDIT_SOFT_MAX
@@ -852,6 +1144,40 @@ class Authority:
                 return
             raise Refused("the authority service is low on disk space (or its log is full): only decisions, stops "
                           "and changes in the safe direction are accepted until root frees space")
+
+    def _safe_op_allowed(self, peer):
+        """A logged change in the safe direction from a uid that is not a
+        person's: at most SAFE_OPS_PER_HOUR an hour (a person is never
+        limited; stops have their own cap)."""
+        if self._is_person(peer):
+            return
+        t = time.monotonic()
+        times = [x for x in self._safe_ops.get(peer.get("uid"), []) if t - x < 3600]
+        if len(times) >= SAFE_OPS_PER_HOUR:
+            self._safe_ops[peer.get("uid")] = times
+            self._refusal("safe-op-limited", {}, peer)
+            raise Refused(f"this user made {SAFE_OPS_PER_HOUR} such changes in the last hour; try later", commit=True)
+        times.append(t)
+        self._safe_ops[peer.get("uid")] = times
+        if len(self._safe_ops) > 10000:
+            self._safe_ops = {peer.get("uid"): times}
+
+    def _stop_in_memory(self, msg, peer, why):
+        """A stop the disk could not take (full, and the reserve is not for
+        this uid or is spent): the daemon holds it in memory (every `held`
+        answer counts it) and says it is not logged, so that the client
+        keeps it as unconfirmed and sends it again."""
+        try:
+            mission, ws = _opt_id(msg.get("mission"), "mission"), _stop_workspace(msg.get("workspace"))
+        except Refused:
+            raise Refused(why)
+        key = (mission, ws)
+        if key not in self.mem_stops and len(self.mem_stops) < MAX_STOPS:
+            self.mem_stops[key] = {"id": "memory", "mission": mission, "workspace": ws,
+                                   "reason": shown(str(msg.get("reason") or "stopped by operator")[:200]), "at": now(),
+                                   "by": peer}
+        raise Refused(f"{why}. The daemon holds this stop in memory until it can be logged (not across a restart); "
+                      "it is not recorded yet, so the client keeps it and sends it again")
 
     def op_ping(self, msg, peer):
         return {"ok": True, "level": self.config["level"], "peer": peer}
@@ -881,7 +1207,8 @@ class Authority:
         r = {"kind": kind, "mission": _opt_id(msg.get("mission"), "mission"), "task": _opt_id(msg.get("task"), "task"),
              "workspace": _workspace(msg.get("workspace")), "digest": _digest(msg.get("digest")),
              "labels": _labels(msg.get("labels")), "params": {}, "command": None,
-             "summary": _printable(summary, "summary", 2000)[:500] if summary not in (None, "") else ""}
+             "summary": " ".join(_printable(summary, "summary", 2000).split())[:SUMMARY_MAX]
+             if summary not in (None, "") else ""}
         if kind in ("approve", "repo-read") and not (r["mission"] and r["task"]):
             raise Refused(f"{kind} needs mission and task")
         if kind == "approve":
@@ -945,6 +1272,9 @@ class Authority:
         r.update(id=self._new_id("requests"), key=key, status="pending", created=t,
                  expires=t + _ttl(msg.get("ttl"), REQUEST_TTL), grantTtl=_ttl(msg.get("grantTtl"), GRANT_TTL),
                  requestedBy=peer)
+        if len(json.dumps(self._public_request(r))) > MAX_LINE * 3 // 4:
+            # Every answer that carries it must stay within a client's limit.
+            raise Refused("this request would be too long to show in full (words, workspace or stops); nothing was filed")
         self.s["requests"][r["id"]] = r
         self._audit("request", {"request": r["id"], "kind": kind, "description": self.describe(r)}, peer)
         return {"ok": True, "request": self._public_request(r)}
@@ -1009,7 +1339,7 @@ class Authority:
         if decision == "approve":
             out.update(self._apply(r, t))
         out["request"] = self._public_request(r)
-        self._audit("decide", {"request": rid, "decision": r["status"], "description": self.describe(r),
+        self._audit("decide", {"request": rid, "decision": r["status"], "description": self.describe(r), "step": step,
                                **{k: out[k] for k in ("grant", "cleared") if k in out}}, peer)
         return out
 
@@ -1036,7 +1366,8 @@ class Authority:
         if k in CONSUMABLE or k == "repo-read":
             g = {"id": self._new_id("grants"), "kind": k, "request": r["id"], "mission": r.get("mission"),
                  "task": r.get("task"), "workspace": r.get("workspace"), "digest": r.get("digest"),
-                 "labels": r.get("labels") or [], "spent": False, "expires": t + r["grantTtl"], "created": t}
+                 "labels": r.get("labels") or [], "command": r.get("command"), "spent": False,
+                 "expires": t + r["grantTtl"], "created": t}
             self.s["grants"][g["id"]] = g
             out["grant"] = g["id"]
         if k in ("resume", "deploy-over-stop"):
@@ -1083,6 +1414,9 @@ class Authority:
         mission, task = _opt_id(msg.get("mission"), "mission"), _opt_id(msg.get("task"), "task")
         digest, labels = _digest(msg.get("digest")), _labels(msg.get("labels"))
         ws = _stop_workspace(msg.get("workspace"))
+        command = msg.get("command")
+        if command is not None and not (isinstance(command, str) and len(command) <= 64 * 1024):
+            raise Refused("command must be text")
         t = now()
         for g in sorted(self.s["grants"].values(), key=lambda x: x["created"]):
             if g["kind"] != kind or g["spent"] or g["expires"] <= t:
@@ -1091,6 +1425,11 @@ class Authority:
                 if g["mission"] != mission or g["task"] != task or not labels or not set(labels) <= set(g["labels"]):
                     continue
                 if g["digest"] and g["digest"] != digest:
+                    continue
+                # The words the person read are bound exactly, character for
+                # character (the digest alone would let another spacing of
+                # them through: in `python3 -c` indentation is meaning).
+                if g.get("command") is not None and command != g["command"]:
                     continue
                 if g.get("workspace") != ws:
                     continue
@@ -1101,7 +1440,8 @@ class Authority:
                 continue
             g.update(spent=True, spentAt=t, spentBy=peer)
             self._audit("consume", {"grant": g["id"], "kind": kind, "mission": mission, "task": task,
-                                    "digest": digest, "labels": labels, "workspace": ws}, peer)
+                                    "digest": digest, "labels": labels, "workspace": ws,
+                                    "exactCommand": g.get("command") is not None}, peer)
             return {"ok": True, "grant": g["id"]}
         self._refusal("consume-refused", {"kind": kind, "mission": mission, "task": task, "digest": digest,
                                           "labels": labels, "workspace": ws}, peer)
@@ -1116,13 +1456,94 @@ class Authority:
         sid = next((k for k, s in self.s["stops"].items() if s.get("mission") == mission and s.get("workspace") == ws),
                    None)
         if sid is not None:
+            self.mem_stops.pop((mission, ws), None)
             return {"ok": True, "stop": sid, "existing": True}   # already held: nothing new to log
         if len(self.s["stops"]) >= MAX_STOPS:
             raise Refused(f"{MAX_STOPS} stops are recorded already; clients hold locally until some are lifted")
+        if not self._is_person(peer):
+            mine = sum(1 for s in self.s["stops"].values() if (s.get("by") or {}).get("uid") == peer.get("uid"))
+            if mine >= PER_UID_STOPS:
+                raise Refused(f"this user has {PER_UID_STOPS} stops recorded already; not recorded (held locally; "
+                              "root can clear them: authority.py clear-stops --uid UID)")
         sid = self._new_id("stops")
         self.s["stops"][sid] = {"id": sid, "mission": mission, "workspace": ws, "reason": reason, "at": t, "by": peer}
         self._audit("stop", {"stop": sid, "mission": mission, "workspace": ws, "reason": reason}, peer)
+        self.mem_stops.pop((mission, ws), None)
         return {"ok": True, "stop": sid}
+
+    def _public_stop(self, s):
+        return {**{k: s.get(k) for k in ("id", "mission", "workspace", "reason")}, "at": iso(s["at"]),
+                "by": (s.get("by") or {}).get("uid")}
+
+    def op_held(self, msg, peer):
+        """Is this workspace (or what lies inside or around it, not at / or
+        a home directory) or this mission held by a stop? Only the stops that
+        hold it are named (at most LIST_MAX), with their count."""
+        mission, ws = _opt_id(msg.get("mission"), "mission"), _stop_workspace(msg.get("workspace"))
+        if not mission and not ws:
+            raise Refused("held needs mission, workspace or both")
+        hits = [s for s in sorted([*self.s["stops"].values(), *self.mem_stops.values()], key=lambda x: x.get("at", 0))
+                if (mission and s.get("mission") == mission) or (ws and nested(s.get("workspace"), ws, self.homes))]
+        return {"ok": True, "held": bool(hits), "count": len(hits), "stops": [self._public_stop(s) for s in hits[:LIST_MAX]]}
+
+    def op_get_request(self, msg, peer):
+        r = self.s["requests"].get(msg.get("id")) if isinstance(msg.get("id"), str) else None
+        if r is None:
+            raise Refused("no such request")
+        return {"ok": True, "request": self._public_request(r)}
+
+    def _page(self, items, msg, render):
+        """One page of a long list, at most PAGE_BYTES: (entries, next offset or None)."""
+        off = msg.get("offset", 0)
+        if type(off) is not int or off < 0:
+            raise Refused("offset is a whole number from 0")
+        out, size = [], 0
+        for i in range(off, len(items)):
+            x = render(items[i])
+            n = len(json.dumps(x))
+            if out and size + n > PAGE_BYTES:
+                return out, i
+            out.append(x)
+            size += n
+        return out, None
+
+    def op_pending(self, msg, peer):
+        items = sorted((r for r in self.s["requests"].values() if r["status"] == "pending"), key=lambda r: r["created"])
+        page, nxt = self._page(items, msg, self._public_request)
+        return {"ok": True, "pending": page, "next": nxt, "total": len(items)}
+
+    def op_stops(self, msg, peer):
+        items = sorted(self.s["stops"].values(), key=lambda s: s.get("at", 0))
+        page, nxt = self._page(items, msg, self._public_stop)
+        return {"ok": True, "stops": page, "next": nxt, "total": len(items), "inMemory": len(self.mem_stops)}
+
+    def op_grant_query(self, msg, peer):
+        """Does an unspent, unexpired grant bind exactly this? approve:
+        mission, task, workspace, labels (those asked about within the
+        grant's), command digest (and words, when the grant has them);
+        repo-read: mission, task repo:NAME and path digest. Nothing is spent."""
+        kind = msg.get("kind")
+        if kind not in ("approve", "repo-read"):
+            raise Refused("kind is approve or repo-read")
+        mission, task = _opt_id(msg.get("mission"), "mission"), _opt_id(msg.get("task"), "task")
+        digest, labels, ws = _digest(msg.get("digest")), _labels(msg.get("labels")), _stop_workspace(msg.get("workspace"))
+        command = msg.get("command")
+        t = now()
+        for g in self.s["grants"].values():
+            if g["kind"] != kind or g["spent"] or g["expires"] <= t or g["mission"] != mission or g["task"] != task:
+                continue
+            if kind == "repo-read":
+                if g["digest"] == digest:
+                    return {"ok": True, "match": True, "grant": g["id"]}
+                continue
+            if g.get("workspace") != ws or not set(labels) <= set(g["labels"]):
+                continue
+            if g["digest"] and g["digest"] != digest:
+                continue
+            if g.get("command") is not None and command is not None and command != g["command"]:
+                continue
+            return {"ok": True, "match": True, "grant": g["id"]}
+        return {"ok": True, "match": False}
 
     def op_limits_lower(self, msg, peer):
         new = _limits(msg.get("limits"))
@@ -1130,15 +1551,23 @@ class Authority:
         for key, v in new.items():
             if not stricter_or_equal(key, v, cur.get(key, LIMIT_KEYS[key][1])):
                 raise Refused(f"{key}: {v} is not lower than what a human allowed; raising needs a code")
-        cur.update(new)
-        self._audit("limits-lower", {"limits": new}, peer)
+        changed = {k: v for k, v in new.items() if cur.get(k, LIMIT_KEYS[k][1]) != v}
+        if not changed:
+            return {"ok": True, "ceiling": dict(cur), "unchanged": True}   # a no-op: nothing to log
+        self._safe_op_allowed(peer)
+        cur.update(changed)
+        self._audit("limits-lower", {"limits": changed}, peer)
         return {"ok": True, "ceiling": dict(cur)}
 
     def op_feature_off(self, msg, peer):
         f = msg.get("feature")
         if f not in ("claude", "internet", *SWITCHES):
             raise Refused("feature is one of: claude, internet, " + ", ".join(SWITCHES))
-        self.s["features"][f] = {"on": False, **({"session": None} if f == "claude" else {})}
+        off = {"on": False, **({"session": None} if f == "claude" else {})}
+        if self.s["features"].get(f) == off:
+            return {"ok": True, "features": dict(self.s["features"]), "unchanged": True}
+        self._safe_op_allowed(peer)
+        self.s["features"][f] = off
         self._audit("feature-off", {"feature": f}, peer)
         return {"ok": True, "features": dict(self.s["features"])}
 
@@ -1146,6 +1575,9 @@ class Authority:
         e = self.s["extends"].get(msg.get("id")) if isinstance(msg.get("id"), str) else None
         if e is None:
             raise Refused("no such allowance")
+        if e.get("revoked"):
+            return {"ok": True, "extend": self._public_extend(e), "unchanged": True}
+        self._safe_op_allowed(peer)
         e["revoked"], e["until"] = True, min(e["until"], now())
         self._audit("extend-revoke", {"extend": e["id"]}, peer)
         return {"ok": True, "extend": self._public_extend(e)}
@@ -1153,6 +1585,32 @@ class Authority:
     def _root_only(self, peer, what):
         if peer.get("uid") != 0:
             raise Refused(f"{what} is for root only (sudo)")
+
+    def op_drop_stop(self, msg, peer):
+        """Root only, for recovery: remove one recorded stop (logged)."""
+        self._root_only(peer, "drop-stop")
+        sid = msg.get("id")
+        if not isinstance(sid, str) or sid not in self.s["stops"]:
+            raise Refused("no such stop")
+        s = self.s["stops"].pop(sid)
+        self._audit("stop-dropped", {"stops": [sid], "mission": s.get("mission"), "workspace": s.get("workspace")},
+                    peer)
+        return {"ok": True, "dropped": [sid]}
+
+    def op_clear_stops(self, msg, peer):
+        """Root only, for recovery: remove every stop one uid recorded (an
+        agent user that filled its quota; logged)."""
+        self._root_only(peer, "clear-stops")
+        uid = msg.get("uid")
+        if type(uid) is not int or uid < 0:
+            raise Refused("uid must be a number")
+        ids = sorted(k for k, s in self.s["stops"].items() if (s.get("by") or {}).get("uid") == uid)
+        for k in ids:
+            del self.s["stops"][k]
+        self.mem_stops = {k: v for k, v in self.mem_stops.items() if (v.get("by") or {}).get("uid") != uid}
+        if ids:
+            self._audit("stops-cleared", {"uid": uid, "stops": ids}, peer)
+        return {"ok": True, "dropped": ids}
 
     def op_reset_failures(self, msg, peer):
         self._root_only(peer, "reset-failures")
@@ -1186,48 +1644,136 @@ class Authority:
         return {"ok": True, "repaired": True, "keptAs": kept}
 
     def op_status(self, msg, peer):
+        """A summary, small whatever was recorded: at most LIST_MAX entries
+        of each list (the newest pending requests, briefly; the oldest
+        stops; unspent grants) and the counts. The whole of a request:
+        `get-request`; every pending request or stop: `pending`, `stops`
+        (paged); whether something is held: `held`; whether a grant binds
+        something: `grant-query`."""
         t = now()
         ceiling = {k: self.s["ceiling"].get(k, LIMIT_KEYS[k][1]) for k in LIMIT_KEYS}
+        pending = sorted((r for r in self.s["requests"].values() if r["status"] == "pending"), key=lambda r: r["created"])
+        stops = sorted(self.s["stops"].values(), key=lambda s: s.get("at", 0))
+        grants = sorted((g for g in self.s["grants"].values() if not g["spent"] and g["expires"] > t),
+                        key=lambda g: g["created"])
+        approved = [g for g in grants if g["kind"] == "approve"]
         return {"ok": True, "level": self.config["level"], "daemonUid": os.geteuid(), "peer": peer,
-                "pending": [self._public_request(r) for r in self.s["requests"].values() if r["status"] == "pending"],
-                "grants": [self._public_grant(g) for g in self.s["grants"].values()
-                           if not g["spent"] and g["expires"] > t],
-                "approvedTasks": sorted({(g["mission"], g["task"]) for g in self.s["grants"].values()
-                                         if g["kind"] == "approve" and g["expires"] > t}),
-                "stops": [{**{k: s.get(k) for k in ("id", "mission", "workspace", "reason")}, "at": iso(s["at"])}
-                          for s in self.s["stops"].values()],
+                "pending": [self._public_request(r, brief=True) for r in pending[-LIST_MAX:]],
+                "pendingCount": len(pending),
+                "grants": [self._public_grant(g) for g in grants[:LIST_MAX]], "grantsCount": len(grants),
+                # Unspent approvals with what binds them (spent ones no longer approve anything).
+                "approvedTasks": [{k: g.get(k) for k in ("mission", "task", "workspace", "digest", "labels")}
+                                  for g in approved[:LIST_MAX]],
+                "stops": [self._public_stop(s) for s in stops[:LIST_MAX]], "stopsCount": len(stops),
+                "stopsInMemory": len(self.mem_stops),
                 "ceiling": ceiling, "features": self.s["features"], "providers": list(self.s["providers"]),
                 "extends": [self._public_extend(e) for e in self.s["extends"].values() if e["until"] > t],
                 "lockedUntil": iso(self.s["lockedUntil"]) if self.s["lockedUntil"] > t else None,
                 "failuresTotal": self.s.get("failuresTotal", 0),
                 "decisionsFrozen": iso(self.s["frozenAt"]) if self.s.get("frozenAt") else None,
                 "auditBroken": self.s.get("auditBroken") or self.damaged, "lowSpace": self.low_space,
+                "recovered": self.recovered,
                 "seedEnrolled": os.path.exists(_seed_path(self.dir)),
                 "ttl": {"requestMaxSeconds": REQUEST_TTL[2], "grantMaxSeconds": GRANT_TTL[2]}}
 
-    def op_audit(self, msg, peer):
+    def _read_log(self, op, msg, peer):
+        """`audit` and `verify`: the file is opened and the recorded head
+        taken under the lock, and read and hashed outside it (a long log
+        never holds up a decision or a stop). A uid that is not a person's
+        may read once every READ_EVERY seconds."""
         n = msg.get("last", 50)
-        if type(n) is not int or not 1 <= n <= 1000:
+        if op == "audit" and (type(n) is not int or not 1 <= n <= 1000):
             raise Refused("last is 1 to 1000")
-        try:
-            with open(self.audit_path, "rb") as f:
-                size = os.fstat(f.fileno()).st_size
-                f.seek(max(0, size - 4 * 1024 * 1024))
-                lines = f.read().decode("ascii", "replace").splitlines()[-n:]
-        except FileNotFoundError:
-            lines = []
-        out = []
-        for x in lines:
+        if not self._is_person(peer):
+            t = time.monotonic()
+            key = (peer.get("uid"), op)
+            last = self._reads.get(key)
+            if last and t - last < READ_EVERY:
+                raise Refused(f"{op} is answered once every {READ_EVERY} seconds for this user; try again shortly")
+            self._reads[key] = t
+            if len(self._reads) > 10000:
+                self._reads = {key: t}
+        with self.lock:
+            head = {"auditSeq": self.s.get("auditSeq"), "auditHead": self.s.get("auditHead")}
+            damaged = self.damaged
             try:
-                out.append(json.loads(x))
-            except ValueError:
-                out.append({"unreadable": x[:200]})
-        return {"ok": True, "lines": out}
+                f = open(self.audit_path, "rb")
+                size = os.fstat(f.fileno()).st_size
+            except FileNotFoundError:
+                f, size = None, 0
+        try:
+            if op == "audit":
+                if f is None:
+                    return {"ok": True, "lines": []}
+                f.seek(max(0, size - 4 * 1024 * 1024))
+                lines = f.read(size - f.tell()).decode("ascii", "replace").splitlines()[-n:]
+                out = []
+                for x in lines:
+                    try:
+                        out.append(json.loads(x))
+                    except ValueError:
+                        out.append({"unreadable": x[:200]})
+                return {"ok": True, "lines": out}
+            data = f.read(size) if f is not None else b""
+        finally:
+            if f is not None:
+                f.close()
+        ok, why, _entries = scan_chain(self.audit_path, data=data)
+        if ok:
+            ok, why = _head_in(self.audit_path, _entries, head)
+        return {"ok": True, "valid": ok and not damaged, "why": why or damaged, "entries": head["auditSeq"],
+                "head": head["auditHead"]}
 
-    def op_verify(self, msg, peer):
-        ok, why = verify_chain(self.audit_path, self.s)
-        return {"ok": True, "valid": ok and not self.damaged, "why": why or self.damaged, "entries": self.s.get("auditSeq"),
-                "head": self.s.get("auditHead")}
+
+def _fsync_dir(d):
+    dfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
+def _rotated_files(audit_path):
+    """The log files rotated out (audit.log.<12 digits>), oldest first."""
+    d, base = os.path.dirname(audit_path), os.path.basename(audit_path)
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return []
+    return sorted(os.path.join(d, x) for x in names if re.fullmatch(re.escape(base) + r"\.[0-9]{12}", x))
+
+
+def _last_line_hash(path):
+    with open(path, "rb") as f:
+        size = os.fstat(f.fileno()).st_size
+        f.seek(max(0, size - 256 * 1024))
+        lines = [x for x in f.read().split(b"\n") if x]
+    return hashlib.sha256(lines[-1]).hexdigest() if lines else None
+
+
+def _rotated_ends_at(audit_path, seq, head):
+    """The current log is empty after a rotation: the recorded head must be
+    the last line of the file rotated at that entry."""
+    p = f"{audit_path}.{int(seq):012d}"
+    try:
+        return _last_line_hash(p) == head
+    except OSError:
+        return False
+
+
+def _head_in(path, entries, state):
+    """Is the state's recorded head one of the entries (or where they start,
+    or the end of the file rotated just before)? (ok, why)"""
+    seq, head = int(state.get("auditSeq") or 0), state.get("auditHead")
+    if not seq:
+        return True, None
+    if any(e["seq"] == seq and e["hash"] == head for e in entries):
+        return True, None
+    if entries and entries[0]["seq"] - 1 == seq and entries[0]["row"].get("prev") == head:
+        return True, None
+    if not entries and _rotated_ends_at(path, seq, head):
+        return True, None
+    return False, "the log does not contain the last entry the daemon recorded (cut off or replaced)"
 
 
 def _write_all(fd, data):
@@ -1242,33 +1788,77 @@ def _next_utc_day(t):
     return (d + datetime.timedelta(days=1)).timestamp()
 
 
-def verify_chain(path, state=None):
-    """(valid, why). Each line must name the sha256 of the line before it,
-    sequence numbers must run 1, 2, 3..., the file must end with a whole
-    line (a torn write is found), and the state's recorded head must be one
-    of the lines (so a cut-off tail is found)."""
-    prev, seq, heads = "0" * 64, 0, {}
-    try:
-        with open(path, "rb") as f:
-            data = f.read()
-    except FileNotFoundError:
-        data = b""
+def scan_chain(path, data=None):
+    """(valid, why, entries). Each line must name the sha256 of the line
+    before it, sequence numbers must run on by one, and the file must end
+    with a whole line (a torn write is found). The file starts at entry 1,
+    or, after a rotation, with an "audit-continued" row whose `prev` is the
+    last hash of the file rotated out (verify --all checks that link).
+    entries: [{"seq", "hash", "row"}]."""
+    if data is None:
+        try:
+            with open(path, "rb") as f:
+                data = f.read()
+        except FileNotFoundError:
+            data = b""
     if data and not data.endswith(b"\n"):
-        return False, "the last line is incomplete (a write was torn)"
+        return False, "the last line is incomplete (a write was torn)", []
+    prev, seq, entries = None, None, []
     for n, raw in enumerate(data.split(b"\n"), 1):
         if not raw:
             continue
         try:
             row = json.loads(raw.decode("ascii"))
         except (ValueError, UnicodeDecodeError):
-            return False, f"line {n} is not a JSON record"
+            return False, f"line {n} is not a JSON record", []
+        if seq is None and isinstance(row, dict):
+            if row.get("seq") == 1:
+                prev, seq = "0" * 64, 0
+            elif row.get("event") == "audit-continued" and type(row.get("seq")) is int and row["seq"] > 1:
+                prev, seq = row.get("prev"), row["seq"] - 1
+            else:
+                return False, f"line {n} neither starts the log nor continues a rotated one", []
         if not isinstance(row, dict) or row.get("prev") != prev or row.get("seq") != seq + 1:
-            return False, f"line {n} does not follow line {n - 1} (edited, removed or reordered)"
+            return False, f"line {n} does not follow line {n - 1} (edited, removed or reordered)", []
         prev, seq = hashlib.sha256(raw).hexdigest(), seq + 1
-        heads[seq] = prev
-    if state is not None and state.get("auditSeq"):
-        if heads.get(state["auditSeq"]) != state.get("auditHead"):
-            return False, "the log does not contain the last entry the daemon recorded (cut off or replaced)"
+        entries.append({"seq": seq, "hash": prev, "row": row})
+    return True, None, entries
+
+
+def verify_chain(path, state=None):
+    """(valid, why): scan_chain, and the state's recorded head must be one
+    of the entries (so a cut-off tail is found)."""
+    ok, why, entries = scan_chain(path)
+    if not ok or state is None:
+        return ok, why
+    return _head_in(path, entries, state)
+
+
+def verify_all(path, state=None):
+    """Offline: every rotated file and the current one, each continuing the
+    one before (its first row's `prev` is the last hash of the previous
+    file, and names that file's sha256)."""
+    files = [*_rotated_files(path), path]
+    last = None
+    for p in files:
+        try:
+            with open(p, "rb") as f:
+                data = f.read()
+        except FileNotFoundError:
+            data = b""
+        ok, why, entries = scan_chain(p, data=data)
+        if not ok:
+            return False, f"{os.path.basename(p)}: {why}"
+        if entries and last is not None:
+            first = entries[0]["row"]
+            if (entries[0]["seq"] != last["seq"] + 1 or first.get("prev") != last["hash"]
+                    or first.get("previousSha256") != last["sha256"]):
+                return False, f"{os.path.basename(p)} does not continue the file before it"
+        if entries:
+            last = {"seq": entries[-1]["seq"], "hash": entries[-1]["hash"], "sha256": hashlib.sha256(data).hexdigest()}
+    if state is not None:
+        ok, why, entries = scan_chain(path)
+        return _head_in(path, entries, state)
     return True, None
 
 
@@ -1389,6 +1979,14 @@ def serve(config, config_path=CONFIG_PATH):
 
     signal.signal(signal.SIGTERM, _term)
     signal.signal(signal.SIGINT, _term)
+
+    def _flusher():
+        # Counts of refusals not logged one by one are written every minute.
+        while not stopping.wait(REFUSAL_ROW_EVERY / 2):
+            auth.flush_refusals()
+            with auth.lock:
+                auth.scan_queue()
+    threading.Thread(target=_flusher, daemon=True).start()
     print(f"collective authority: level {config['level']}, socket {path}", file=sys.stderr, flush=True)
     while not stopping.is_set():
         try:
@@ -1416,6 +2014,7 @@ def serve(config, config_path=CONFIG_PATH):
         os.unlink(path)
     except OSError:
         pass
+    auth.flush_refusals(force=True)
     return 0
 
 
@@ -1479,9 +2078,9 @@ def _client_main(args, config_path=CONFIG_PATH):
         return 3
     try:
         if args.cmd == "decide":
-            st = call(cfg, {"op": "status"})
-            r = next((x for x in st.get("pending", []) if x["id"] == args.request), None)
-            if r is None:
+            got = call(cfg, {"op": "get-request", "id": args.request})
+            r = got.get("request") if got.get("ok") else None
+            if r is None or r.get("status") != "pending":
                 print(f"no pending request {shown(args.request)}", file=sys.stderr)
                 return 2
             print(shown(r["description"]))
@@ -1490,14 +2089,31 @@ def _client_main(args, config_path=CONFIG_PATH):
                 return 3
             out = call(cfg, {"op": "decide", "request": args.request, "code": code,
                              "decision": "deny" if args.deny else "approve"})
+            if out.get("ok"):
+                # What was decided, in the daemon's words (its answer, not what was printed above).
+                print(f"{out.get('decision', '').upper()}: {shown((out.get('request') or {}).get('description'))}")
         elif args.cmd == "audit":
             out = call(cfg, {"op": "audit", "last": args.last})
         elif args.cmd in ("reset-failures", "repair-audit"):
             out = call(cfg, {"op": args.cmd})
+        elif args.cmd == "drop-stop":
+            out = call(cfg, {"op": "drop-stop", "id": args.id})
+        elif args.cmd == "clear-stops":
+            out = call(cfg, {"op": "clear-stops", "uid": args.uid})
+        elif args.cmd in ("pending", "stops"):
+            # Every page (each answer stays under the client's 64 KiB limit).
+            items, off = [], 0
+            while off is not None:
+                page = call(cfg, {"op": args.cmd, "offset": off})
+                if not page.get("ok"):
+                    out = page
+                    break
+                items += page.get(args.cmd) or []
+                off = page.get("next")
+            else:
+                out = {"ok": True, args.cmd: items}
         else:
             out = call(cfg, {"op": "status"})
-            if args.cmd == "pending":
-                out = {"ok": out["ok"], "pending": out.get("pending", [])}
     except Unreachable as e:
         print(shown(str(e)), file=sys.stderr)
         return 3
@@ -1516,8 +2132,10 @@ def main(argv=None):
     e.add_argument("--force", action="store_true", help="replace an enrolled seed (lost phone)")
     v = sub.add_parser("verify", help="check the audit chain offline (as the configured user)")
     v.add_argument("--config", default=CONFIG_PATH)
+    v.add_argument("--all", action="store_true", help="also every rotated log file and their links")
     sub.add_parser("status", help="ask the daemon (trusted client)")
-    sub.add_parser("pending", help="pending requests (trusted client)")
+    sub.add_parser("pending", help="every pending request, in full (trusted client)")
+    sub.add_parser("stops", help="every recorded stop (trusted client)")
     a = sub.add_parser("audit", help="last audit entries (trusted client)")
     a.add_argument("--last", type=int, default=50)
     d = sub.add_parser("decide", help="approve or deny one request with a code (trusted client)")
@@ -1525,8 +2143,13 @@ def main(argv=None):
     d.add_argument("--deny", action="store_true")
     sub.add_parser("reset-failures", help="root only: end a freeze after too many wrong codes")
     sub.add_parser("repair-audit", help="root only: keep a broken audit log aside and start a new chain")
+    ds = sub.add_parser("drop-stop", help="root only: remove one recorded stop (recovery; logged)")
+    ds.add_argument("id")
+    cs = sub.add_parser("clear-stops", help="root only: remove every stop one uid recorded (recovery; logged)")
+    cs.add_argument("--uid", type=int, required=True)
     args = p.parse_args(argv)
-    if args.cmd in ("status", "pending", "audit", "decide", "reset-failures", "repair-audit"):
+    if args.cmd in ("status", "pending", "stops", "audit", "decide", "reset-failures", "repair-audit", "drop-stop",
+                    "clear-stops"):
         return _client_main(args)
     cfg, why = load_config(args.config)
     if cfg is None:
@@ -1544,7 +2167,8 @@ def main(argv=None):
         if getattr(err, "errno", None) in (errno.EACCES, errno.EPERM):
             print("run verify as the daemon user", file=sys.stderr)
             return 2
-    ok, why = verify_chain(os.path.join(cfg["stateDir"], "audit.log"), st)
+    log = os.path.join(cfg["stateDir"], "audit.log")
+    ok, why = verify_all(log, st) if args.all else verify_chain(log, st)
     print("audit chain valid" if ok else f"audit chain BROKEN: {why}")
     return 0 if ok else 1
 
