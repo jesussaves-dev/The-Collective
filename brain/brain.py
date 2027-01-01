@@ -7311,8 +7311,13 @@ def _reap_orphan_drone(t):
     now = _proc_start(ident["pid"])
     if now is not None and now != ident["start"]:
         return  # the pid names another process: the drone's group emptied long ago
+    # Prove the drone's processes once: after SIGTERM the leader and the
+    # marked members may be gone, and a member that cleared its environment
+    # and ignores SIGTERM could no longer be proven for the SIGKILL.
+    leader = _verified_same_process(ident)
+    members = list(_drone_members(ident))
     for sig in (signal.SIGTERM, signal.SIGKILL):
-        if _verified_same_process(ident):
+        if leader and _verified_same_process(ident):
             try:
                 os.killpg(ident.get("pgid", ident["pid"]), sig)
             except OSError:
@@ -7320,14 +7325,14 @@ def _reap_orphan_drone(t):
                     os.kill(ident["pid"], sig)
                 except OSError:
                     pass
-        for pid, start in _drone_members(ident):
+        for pid, start in members:
             if _proc_start(pid) == start:  # still that process
                 try:
                     os.kill(pid, sig)
                 except OSError:
                     pass
         for _ in range(20):
-            if not _verified_same_process(ident) and not _drone_members(ident):
+            if not _verified_same_process(ident) and not any(_proc_start(p) == st for p, st in members):
                 return
             time.sleep(0.05)
 
@@ -9972,7 +9977,16 @@ def _nested_workspace(old_cwd, cwd):
     if not (isinstance(old_cwd, str) and old_cwd and "\0" not in old_cwd):
         return False
     a, b = _workspace(old_cwd), _workspace(cwd)
-    return a == b or a.startswith(b.rstrip("/") + "/") or b.startswith(a.rstrip("/") + "/")
+    if a == b:
+        return True
+    # The filesystem root, the home directory and the directories above it are
+    # no project (install_refusal refuses them as drone workspaces): a stop
+    # recorded there holds only that exact spelling, or it would hold every
+    # workspace on the machine.
+    home = _workspace(os.path.expanduser("~"))
+    if any(p == "/" or p == home or home.startswith(p.rstrip("/") + "/") for p in (a, b)):
+        return False
+    return a.startswith(b.rstrip("/") + "/") or b.startswith(a.rstrip("/") + "/")
 
 
 def _queen_dispatched(t):
@@ -10041,13 +10055,15 @@ def queen_hold(store, cwd, single=False, reading=False):
             if _nested_workspace(old.get("cwd"), cwd) and (old.get("stopRequested") or (old.get("halted") and not reader)) \
                     and not _queen_may_replace(old):
                 return f"mission {old.get('id')} in {old.get('cwd')}, which contains or lies inside this workspace, is " \
-                       "stopped or halted; an operator must resume or clear it before a new one", None
+                       "stopped or halted; an operator must resume it (`brain swarm resume ID` in a terminal, the web UI, " \
+                       "or `/drones recover` in OMP) before a new one", None
             continue
         running = any(t.get("status") == "running" for _w, t in _all_tasks(old))
         if old.get("stopRequested") or (old.get("halted") and not reader):
             if not _queen_may_replace(old):
-                return f"mission {old.get('id')} in this workspace is stopped or halted; an operator must resume or " \
-                       "clear it before a new one", None
+                return f"mission {old.get('id')} in this workspace is stopped or halted; an operator must resume it " \
+                       "(`brain swarm resume ID` in a terminal, the web UI, or `/drones recover` in OMP) before a new " \
+                       "one", None
             if reading:
                 continue
             # Not only live ones: what a lost drone ran into is unknown.
@@ -10059,15 +10075,14 @@ def queen_hold(store, cwd, single=False, reading=False):
                 unaudited = _queen_unaudited(old)
                 if unaudited:
                     return f"mission {old.get('id')} worked on {', '.join(unaudited)} and no auditor has reviewed it; " \
-                           "a new mission would leave that change unreviewed. Only an operator can resume or clear " \
-                           "it", None
+                           "a new mission would leave that change unreviewed. Only an operator can resume it", None
                 replaces = old.get("id")
         elif reading or not old.get("active") or single:
             continue
         elif (any(t.get("requiresApproval") for _w, t in _all_tasks(old)) if reader else _queen_obstacle(old)):
             return f"mission {old.get('id')} in this workspace waits for the human's decision or has met a failure or " \
                    "refusal; a new mission would displace it. Let it end, or tell the user what it needs: only an " \
-                   "operator can approve, resume or clear it", None
+                   "operator can approve or resume it", None
         elif old.get("origin") not in ("queen", "queen-drone"):
             return f"mission {old.get('id')} in this workspace was deployed by a person; a new mission would displace " \
                    "it. Let it end, or tell the user: only a person can stop or replace it", None
@@ -10888,8 +10903,9 @@ def _queen_command(a, store):
         print(json.dumps({"ok": False, "refused": True,
                           "reason": f"mission {', '.join(held)} in this workspace (or one inside or around it) is stopped "
                                     "or halted; replacing it is a "
-                                    "human act: run `brain swarm deploy` in an interactive terminal, or resume or "
-                                    "clear it in the web UI / OMP"}))
+                                    "human act: resume it with `brain swarm resume ID` in an interactive terminal, "
+                                    "the web UI or `/drones recover` in OMP, or run `brain swarm deploy` in an "
+                                    "interactive terminal"}))
         return 3
     if a.sw_cmd == "deploy":
         plan = None
