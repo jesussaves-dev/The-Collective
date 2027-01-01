@@ -4593,6 +4593,402 @@ def _store_exposed(store, cwd):
             "files beside it; use another BORG_SWARM_DIR or another workspace")
 
 
+# --- Authority: human-only decisions outside the operator's uid -------------
+# docs/security/THREAT-MODEL-AUTHORITY.md, docs/security/AUTHORITY.md.
+# Level 0 (no root-owned /etc/collective/authority.json): today's behaviour;
+# every surface says "authorization not enforced (single user)". Level 1/2:
+# approvals, resumes, deploys over a stop, limit raises and Claude/internet
+# access are decided by authority/authority.py, a daemon running as its own
+# user, with a one-time code only the operator's phone produces; stops are
+# recorded there; every consumer asks it and fails closed when it cannot.
+# The path is a constant on purpose: no environment variable or flag an agent
+# could set moves it (tests monkeypatch the module attribute).
+
+AUTHORITY_CONFIG = "/etc/collective/authority.json"
+AUTHORITY_TIMEOUT = 5.0
+AUTHORITY_NOT_ENFORCED = "authorization not enforced (single user)"
+_AUTH_MAX_LINE = 64 * 1024
+_AUTH_HARD_LIMITS = ("queenMaxTokensPerDay", "queenMaxCostUsdPerDay", "globalMaxTokensPerDay",
+                     "globalMaxCostUsdPerDay", "maxTokens", "maxCostUsd")
+_AUTH_RUN_LIMITS = ("maxConcurrency", "maxDispatches", "maxFailures", "maxWaves", "reserveReview", "taskRetries",
+                    "droneTimeoutSeconds")
+
+
+class AuthorityUnavailable(Exception):
+    """Authorization is enforced but cannot be verified: fail closed."""
+
+
+def _authority_safe_dirs(path):
+    """Mirrors authority.py _safe_dirs: every directory above the file is
+    root-owned and writable by nobody else (root-owned sticky ones pass)."""
+    d = os.path.dirname(path)
+    while True:
+        try:
+            st = os.lstat(d)
+        except OSError as e:
+            return f"{d}: {e.strerror}"
+        if not stat.S_ISDIR(st.st_mode):
+            return f"{d} is not a directory"
+        if st.st_uid != 0:
+            return f"{d} is not owned by root"
+        if st.st_mode & 0o022 and not st.st_mode & stat.S_ISVTX:
+            return f"{d} is writable by group or others"
+        if d == "/":
+            return None
+        d = os.path.dirname(d)
+
+
+def authority_config():
+    """None: not enforced (the file does not exist). Otherwise a dict; with
+    "invalid" when the file exists but cannot be trusted (not root-owned,
+    writable by others, a link, unreadable, malformed): enforced, and every
+    check fails closed. Mirrors authority.py load_config."""
+    path = AUTHORITY_CONFIG
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        return {"invalid": f"{path}: {e.strerror}"}
+    why = None
+    if not stat.S_ISREG(st.st_mode):
+        why = f"{path} is not a regular file"
+    elif st.st_uid != 0:
+        why = f"{path} is not owned by root"
+    elif st.st_mode & 0o022:
+        why = f"{path} is writable by group or others"
+    else:
+        why = _authority_safe_dirs(path)
+    if why:
+        return {"invalid": why}
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as f:
+            raw = f.read(_AUTH_MAX_LINE + 1)
+        cfg = json.loads(raw.decode("utf-8")) if len(raw) <= _AUTH_MAX_LINE else None
+    except (OSError, ValueError, UnicodeDecodeError) as e:
+        return {"invalid": f"{path} cannot be read ({type(e).__name__})"}
+    sock = cfg.get("socket") if isinstance(cfg, dict) else None
+    user = cfg.get("daemonUser") if isinstance(cfg, dict) else None
+    if not (isinstance(sock, str) and sock.startswith("/") and "\0" not in sock and len(sock) <= 100):
+        return {"invalid": "socket must be an absolute path"}
+    if not (isinstance(user, str) and re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", user)):
+        return {"invalid": "daemonUser must be a user name"}
+    out = {"socket": os.path.normpath(sock), "daemonUser": user}
+    for key in ("humanUids", "agentUids"):
+        v = cfg.get(key, [])
+        if not isinstance(v, list) or not all(type(u) is int and u >= 0 for u in v):
+            return {"invalid": f"{key} must be a list of uids"}
+        out[key] = v
+    if set(out["humanUids"]) & set(out["agentUids"]) or (out["agentUids"] and not out["humanUids"]):
+        return {"invalid": "humanUids and agentUids are inconsistent"}
+    out["level"] = 2 if out["agentUids"] else 1
+    return out
+
+
+def authority_enforced():
+    return authority_config() is not None
+
+
+def authority_call(op, **fields):
+    """One request to the daemon. Raises AuthorityUnavailable when it is not
+    enforced validly, cannot be reached, is served by anyone but the
+    configured daemon user (SO_PEERCRED), or gives no valid answer."""
+    import pwd
+    import socket as _socket
+    import struct as _struct
+    cfg = authority_config()
+    if cfg is None:
+        raise AuthorityUnavailable("authorization is not enforced here")
+    if "invalid" in cfg:
+        raise AuthorityUnavailable(f"the authorization configuration cannot be trusted: {cfg['invalid']}")
+    try:
+        want = pwd.getpwnam(cfg["daemonUser"]).pw_uid
+    except KeyError:
+        raise AuthorityUnavailable(f"there is no user {cfg['daemonUser']}")
+    s = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+    try:
+        s.settimeout(AUTHORITY_TIMEOUT)
+        s.connect(cfg["socket"])
+        _pid, uid, _gid = _struct.unpack("3i", s.getsockopt(_socket.SOL_SOCKET, _socket.SO_PEERCRED,
+                                                            _struct.calcsize("3i")))
+        if uid != want:
+            raise AuthorityUnavailable(f"{cfg['socket']} is served by uid {uid}, not by {cfg['daemonUser']}: "
+                                       "refusing to trust it")
+        s.sendall(json.dumps({"op": op, **fields}).encode("utf-8") + b"\n")
+        buf, deadline = b"", time.monotonic() + AUTHORITY_TIMEOUT
+        while b"\n" not in buf:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("no answer in time")
+            s.settimeout(left)
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+            if len(buf) > 4 * _AUTH_MAX_LINE:
+                raise ValueError("answer too large")
+        out = json.loads(buf.split(b"\n", 1)[0].decode("utf-8"))
+        if not isinstance(out, dict) or not isinstance(out.get("ok"), bool):
+            raise ValueError("not an answer")
+        return out
+    except AuthorityUnavailable:
+        raise
+    except (OSError, ValueError, UnicodeDecodeError) as e:
+        raise AuthorityUnavailable(f"the authorization service cannot be reached ({type(e).__name__})")
+    finally:
+        s.close()
+
+
+def authority_status():
+    """None at level 0; the daemon's status otherwise (raises
+    AuthorityUnavailable)."""
+    if not authority_enforced():
+        return None
+    out = authority_call("status")
+    if not out.get("ok"):
+        raise AuthorityUnavailable(out.get("reason") or "the authorization service refused to answer")
+    return out
+
+
+def authority_label():
+    """What every surface that shows authority state says about it."""
+    cfg = authority_config()
+    if cfg is None:
+        return AUTHORITY_NOT_ENFORCED
+    try:
+        st = authority_status()
+    except AuthorityUnavailable as e:
+        return f"authorization enforced but not verifiable ({e}): nothing is approved, every workspace is held"
+    n = len(st.get("pending") or [])
+    extra = "" if not st.get("auditBroken") else f"; AUDIT LOG BROKEN: {st['auditBroken']}"
+    return f"authorization enforced (level {st.get('level')}), {n} pending request{'s' * (n != 1)}{extra}"
+
+
+def _authority_home():
+    import pwd
+    try:
+        return os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir)
+    except KeyError:
+        return "/"
+
+
+def _authority_nested(a, b):
+    """Same directory, inside or around, except at / and the real home
+    directory (from the password database, not HOME): a stop there holds
+    only that exact directory."""
+    if not (isinstance(a, str) and a and isinstance(b, str) and b):
+        return False
+    a, b = os.path.normpath(a), os.path.normpath(b)
+    if a == b:
+        return True
+    home = _authority_home()
+    if any(p == "/" or p == home or home.startswith(p.rstrip("/") + "/") for p in (a, b)):
+        return False
+    return a.startswith(b.rstrip("/") + "/") or b.startswith(a.rstrip("/") + "/")
+
+
+def authority_held(cwd=None, mission=None, status=None):
+    """Level 0: None. Enforced: why nothing may start in `cwd` (or for
+    `mission`): a stop the daemon recorded for it, or one inside or around
+    it, or the daemon cannot be verified. None when free."""
+    try:
+        st = status or authority_status()
+    except AuthorityUnavailable as e:
+        return f"{e}; authorization is enforced, so nothing starts until it can be verified"
+    if st is None:
+        return None
+    ws = _workspace(cwd) if cwd else None
+    for s in st.get("stops") or []:
+        if (mission and s.get("mission") == mission) or (ws and _authority_nested(s.get("workspace"), ws)):
+            return (f"stopped by the operator ({s.get('reason') or 'stop'}; mission {s.get('mission') or '-'} in "
+                    f"{s.get('workspace') or '-'}), recorded by the authorization service: only a person with the "
+                    "one-time code can resume it")
+    return None
+
+
+def authority_task_approved(sw, task, status=None):
+    """A gated task counts as approved when the store says so and, if
+    authorization is enforced, the daemon holds an approval for it (the
+    store flag is only a mirror there)."""
+    if not (task.get("approved") and task.get("requiresApproval")):
+        return bool(task.get("approved"))
+    try:
+        st = status or authority_status()
+    except AuthorityUnavailable:
+        return False
+    if st is None:
+        return True
+    return [sw.get("id"), task.get("id")] in [list(x) for x in st.get("approvedTasks") or []]
+
+
+def authority_consume(kind, mission=None, task=None, digest=None, labels=None, workspace=None):
+    """Spend one matching approval at the daemon. (True, None) or (False, why).
+    Never raises."""
+    try:
+        out = authority_call("consume", kind=kind, mission=mission, task=task, digest=digest,
+                             labels=list(labels or []), workspace=workspace)
+    except AuthorityUnavailable as e:
+        return False, str(e)
+    return (True, None) if out.get("ok") else (False, out.get("reason") or "refused")
+
+
+def authority_stop(mission=None, workspace=None, reason="stopped by operator"):
+    """Record a stop at the daemon (anyone may; stopping is the safe
+    direction). False when not enforced or not reachable; never raises: the
+    local stop stands either way."""
+    if not authority_enforced():
+        return False
+    try:
+        return bool(authority_call("stop", mission=mission, workspace=workspace, reason=str(reason)[:200]).get("ok"))
+    except AuthorityUnavailable:
+        return False
+
+
+def _authority_read_code(prompt="One-time code from your authenticator: "):
+    import getpass
+    try:
+        if sys.stdin.isatty():
+            return getpass.getpass(prompt).strip()
+        print(prompt, end="", file=sys.stderr, flush=True)
+        return sys.stdin.readline().strip()
+    except (EOFError, KeyboardInterrupt):
+        return ""
+
+
+def authority_human_act(fields, code=None, ask=None, decision="approve"):
+    """Enforced only: file (or find) the daemon request `fields` describe and
+    decide it with `code`, or with the one `ask(request)` returns. (0, the
+    daemon's decision) when approved; (4, needsCode + the request) when no
+    code was given; (3, refusal) otherwise. Never raises."""
+    try:
+        rq = authority_call("request", **fields)
+        if not rq.get("ok"):
+            return 3, {"ok": False, "refused": True, "reason": rq.get("reason")}
+        req = rq["request"]
+        if code is None and ask is not None:
+            code = ask(req)
+        if not code:
+            return 4, {"ok": False, "needsCode": True, "request": req,
+                       "reason": "a person must give the one-time code for: " + req["description"]}
+        d = authority_call("decide", request=req["id"], code=str(code).strip(), decision=decision)
+    except AuthorityUnavailable as e:
+        return 3, {"ok": False, "refused": True, "reason": str(e)}
+    if not d.get("ok"):
+        return 3, {"ok": False, "refused": True, "reason": d.get("reason"), "request": req}
+    if d.get("decision") != "approved":
+        return 3, {"ok": False, "refused": True, "reason": f"request {req['id']} was {d.get('decision')}",
+                   "request": d.get("request")}
+    return 0, d
+
+
+def authority_task_fields(sw, task_id):
+    """The daemon request that approving `task_id` (a gated task, or
+    repo:NAME) of mission `sw` is. None if there is nothing to approve."""
+    if str(task_id).startswith("repo:"):
+        repo = next((r for r in sw.get("repositories") or [] if isinstance(r, dict)
+                     and f"repo:{r.get('name')}" == task_id), None)
+        if repo is None:
+            return None
+        return {"kind": "repo-read", "mission": sw.get("id"), "task": task_id, "workspace": _workspace(sw.get("cwd")),
+                "digest": "sha256:" + hashlib.sha256(str(repo.get("path")).encode("utf-8", "replace")).hexdigest(),
+                "summary": f"read {str(repo.get('path'))[:300]}"}
+    _w, task = _find_task(sw, task_id)
+    if task is None or not task.get("requiresApproval"):
+        return None
+    shown = task.get("blockedCommand")
+    return {"kind": "approve", "mission": sw.get("id"), "task": str(task_id), "workspace": _workspace(sw.get("cwd")),
+            "digest": task.get("blockedCommandDigest") or None, "labels": list(task.get("approvalReasons") or []),
+            "summary": (f"command: {shown}" if shown else f"task: {task.get('title')}")[:500]}
+
+
+def _authority_repo_in(st, sw, repo):
+    want = "sha256:" + hashlib.sha256(str(repo.get("path")).encode("utf-8", "replace")).hexdigest()
+    return any(g.get("kind") == "repo-read" and g.get("mission") == sw.get("id")
+               and g.get("task") == f"repo:{repo.get('name')}" and g.get("digest") == want
+               for g in st.get("grants") or [])
+
+
+def authority_repo_granted(sw, repo):
+    """Level 0: the store's flag. Enforced: the daemon also holds a standing
+    repo-read grant for this mission, name and path."""
+    if repo.get("granted") is not True:
+        return False
+    try:
+        st = authority_status()
+    except AuthorityUnavailable:
+        return False
+    return st is None or _authority_repo_in(st, sw, repo)
+
+
+def _authority_snapshot():
+    """One look at the daemon for a dispatch decision: {"status": None} at
+    level 0, {"status": st} when enforced, {"held": why} when it cannot be
+    verified."""
+    try:
+        return {"status": authority_status()}
+    except AuthorityUnavailable as e:
+        return {"status": None, "held": f"{e}; authorization is enforced, so nothing starts until it can be verified"}
+
+
+def _authority_stricter(key, a, b):
+    if key == "reserveReview":
+        return max(a, b)
+    if a is None:
+        return b
+    if b is None:
+        return a
+    return min(a, b)
+
+
+def _authority_clamp_settings(out, broken):
+    """Enforced: the limits the settings file gives are capped by what a
+    person allowed at the daemon (a raise written into the file is not
+    honoured), and Claude mode and internet access are on only when the
+    daemon says a person switched them on. Not verifiable: drones and the
+    Queen are refused provider calls, both features are off."""
+    try:
+        st = authority_status()
+    except AuthorityUnavailable as e:
+        for pool in ("global", "queen"):
+            broken[pool] = f"authorization cannot be verified ({e})"
+            out.update({f"{pool}MaxCostUsdPerDay": 0.0, f"{pool}MaxTokensPerDay": 1})
+        out.update(maxTokens=1, maxCostUsd=0.0, claudeMode=False, claudeSession=None, internetAccess=False)
+        return
+    if st is None:
+        return
+    ceiling = st.get("ceiling") or {}
+    for key in _AUTH_HARD_LIMITS:
+        out[key] = _authority_stricter(key, out[key], ceiling.get(key))
+    for key in _AUTH_RUN_LIMITS:
+        cap = ceiling.get(key)
+        out[key] = _authority_stricter(key, out[key], _BORG_DEFAULTS[key] if cap is None else cap)
+    feats = st.get("features") or {}
+    claude = feats.get("claude") or {}
+    if not claude.get("on"):
+        out.update(claudeMode=False, claudeSession=None)
+    elif claude.get("session") and out.get("claudeSession") not in (None, claude["session"]):
+        out.update(claudeMode=False, claudeSession=None)
+    elif claude.get("session"):
+        out["claudeSession"] = claude["session"]
+    if not (feats.get("internet") or {}).get("on"):
+        out["internetAccess"] = False
+
+
+def _authority_limit_changes(store, changes):
+    """Split a limits change into what lowers (anyone) and what raises (a
+    person with the code), against the limits in force now."""
+    now_ = budget_limits(store)
+    lower, raise_ = {}, {}
+    for k, v in changes.items():
+        if k not in (*_AUTH_HARD_LIMITS, *_AUTH_RUN_LIMITS):
+            continue  # notice levels inform and never refuse: not a limit
+        new = _BORG_DEFAULTS[k] if (k in _AUTH_RUN_LIMITS and v is None) else v
+        strict = _authority_stricter(k, new, now_[k]) == new if new is not None else now_[k] is None
+        (lower if strict else raise_)[k] = v
+    return lower, raise_
+
+
 def swarm_store_dir():
     return Path(os.environ.get("BORG_SWARM_DIR") or DB.parent / "swarms")
 
@@ -7618,6 +8014,8 @@ def borg_settings(store=None):
                 and math.isfinite(row[k]) and row[k] >= 0 for k in ("input", "output")):
             prices[str(model)[:120]] = {"input": float(row["input"]), "output": float(row["output"])}
     out["tokenPrices"] = prices
+    if authority_enforced():
+        _authority_clamp_settings(out, broken)
     return out
 
 
@@ -7819,6 +8217,22 @@ def _budget_grants(store):
         out[e["id"]] = {"id": e["id"], "pool": e["pool"], "mission": mission, "from": at, "until": until,
                         "tokens": tokens, "usd": usd, "usedTokens": _ledger_num(e.get("usedTokens")),
                         "usedUsd": _ledger_num(e.get("usedUsd"), float)}
+    if authority_enforced():
+        # Only allowances a person approved at the daemon count, as it
+        # recorded them (a row written into the file is not honoured).
+        try:
+            allowed = {e["id"]: e for e in (authority_status() or {}).get("extends") or [] if not e.get("revoked")}
+        except AuthorityUnavailable:
+            allowed = {}
+        kept = {}
+        for gid, g in out.items():
+            e = allowed.get(gid)
+            if e is None or e.get("pool") != g["pool"] or e.get("mission") != g["mission"]:
+                continue
+            until = when(e.get("until"))
+            kept[gid] = {**g, "tokens": e.get("tokens"), "usd": e.get("usd"),
+                         "until": min(g["until"], until) if until else g["from"]}
+        out = kept
     return list(out.values())
 
 
@@ -7863,7 +8277,8 @@ def _tokens_used(scan, pool="global"):
     return scan["promptTokens"] + scan["completionTokens"] + sum(r["tokens"] for r in scan["open"].values())
 
 
-def queen_budget_extend(store, reason, tokens=None, usd=None, pool="global", mission=None, hours=24, by="terminal"):
+def queen_budget_extend(store, reason, tokens=None, usd=None, pool="global", mission=None, hours=24, by="terminal",
+                        authority_id=None):
     """HUMAN-ONLY: allow more than the daily limits, once. Caller: `brain
     swarm extend` (typed confirmation in a terminal). Never exposed as a tool;
     the Queen and drones are refused it (SENTINEL_SELF_GRANT)."""
@@ -7903,7 +8318,8 @@ def queen_budget_extend(store, reason, tokens=None, usd=None, pool="global", mis
             scan = _day_limits(store, st, None, pool)["scan"]
             spent = _spent_usd(scan) if pool == "global" else scan["queenCostUsd"] + scan["queenEstimatedCostUsd"]
             until = (datetime.now(timezone.utc) + timedelta(hours=hours)).isoformat() if mission else _next_utc_day(now)
-            row = {"at": now, "kind": "grant", "id": os.urandom(4).hex(), "pool": pool, "mission": mission or None,
+            row = {"at": now, "kind": "grant", "id": authority_id or os.urandom(4).hex(), "pool": pool,
+                   "mission": mission or None,
                    **{k: v for k, v in given.items() if v is not None}, "until": until, "reason": reason,
                    "by": str(by)[:120], "usedTokens": _tokens_used(scan, pool), "usedUsd": round(spent, 6)}
             _grant_write(store, row)
@@ -8473,6 +8889,9 @@ def queen_meter_reserve(store, sid, task_id, attempt, prompt_tokens, completion_
                 return no("stopped", "drone", "this drone no longer owns its task")
             if sw.get("stopRequested") or task.get("cancelRequested"):
                 return no("stopped", "drone", "stopped by operator")
+            held = authority_held(sw.get("cwd"), sid)
+            if held:
+                return no("stopped", "drone", held)
             st = borg_settings(store)
             m = _meter_of(task)
             scan, day = _ledger_scan(store), _day_limits(store, st, sid)
@@ -10044,6 +10463,9 @@ def queen_hold(store, cwd, single=False, reading=False):
     without a mission); then only a stop or halt that is not hers holds."""
     replaces = None
     cwd = _workspace(cwd)
+    held = authority_held(cwd)
+    if held:
+        return held, None
     for p in sorted(Path(store).glob("*.json")) if Path(store).is_dir() else []:
         try:
             old = json.loads(p.read_text())
@@ -10123,9 +10545,13 @@ def _repositories(paths):
     return out
 
 
-def ungranted(sw):
-    """Repositories a mission asked to read and no person has decided on."""
-    return [r for r in sw.get("repositories") or [] if isinstance(r, dict) and r.get("granted") is not True]
+def ungranted(sw, status=None):
+    """Repositories a mission asked to read and no person has decided on.
+    `status`: the authorization daemon's (enforced): a store flag it holds
+    no grant for does not count as decided."""
+    repos = [r for r in sw.get("repositories") or [] if isinstance(r, dict)]
+    return [r for r in repos if r.get("granted") is not True
+            or (status is not None and not _authority_repo_in(status, sw, r))]
 
 
 def _grant_wait(sw):
@@ -10149,6 +10575,11 @@ def queen_deploy(store, goal, cwd=None, plan=None, new=False, budget=None, concu
     why = _store_exposed(store, cwd)
     if why:
         return 2, {"ok": False, "reason": why}
+    held = authority_held(cwd)
+    if held:
+        return 2, {"ok": False, "refused": True, "needsCode": True,
+                   "reason": f"{held}. Deploying over it needs the one-time code (brain swarm deploy in a terminal, "
+                             "the web UI, or /drones deploy --supersede with the code in OMP)"}
     try:
         Path(cwd).mkdir(parents=True, exist_ok=True)
     except OSError:
@@ -10301,8 +10732,12 @@ def queen_dispatch(store, sid, agent="task", task_text="", timeout=None, run_sto
                 return 2, {"ok": False, "reason": f"no swarm '{sid}'"}
             if sw.get("halted") or not sw.get("active"):
                 return 3, {"ok": False, "reason": sw.get("haltReason") or "swarm not active"}
+            auth = _authority_snapshot()
+            held = auth.get("held") or authority_held(sw.get("cwd"), sid, auth.get("status"))
+            if held:
+                return 3, {"ok": False, "refused": True, "reason": held}
             _reset_stale_running(sw, store)
-            if ungranted(sw):
+            if ungranted(sw, auth.get("status")):
                 return 3, {"ok": False, "refused": True, "reason": _grant_wait(sw)}
             refusal = _queen_refusal(sw, role, store)
             if refusal:
@@ -10316,7 +10751,8 @@ def queen_dispatch(store, sid, agent="task", task_text="", timeout=None, run_sto
             wave = waves[cur - 1] if 1 <= cur <= len(waves) else None
             if wave is None:
                 return 3, {"ok": False, "reason": "no current wave"}
-            if any(t.get("requiresApproval") and not t.get("approved") for t in wave.get("tasks") or []):
+            if any(t.get("requiresApproval") and not authority_task_approved(sw, t, auth.get("status"))
+                   for t in wave.get("tasks") or []):
                 return 3, {"ok": False, "refused": True, "reason": f"wave {cur} awaits human approval"}
             gate = sentinel_staging_reasons(task_text, "subagent")
             task = next((t for t in wave.get("tasks") or []
@@ -10463,12 +10899,18 @@ def _queen_run_loop(store, sid, timeout, stop, on_event, layout):
                     return 2, {"ok": False, "reason": f"no swarm '{sid}'"}
                 if sw.get("halted") or not sw.get("active") or sw.get("stopRequested"):
                     break
+                auth = _authority_snapshot()
+                held = auth.get("held") or authority_held(sw.get("cwd"), sid, auth.get("status"))
+                if held:
+                    # Nothing starts; the store is left as it is (the daemon's
+                    # stop, or its absence, is the authority, not this copy).
+                    break
                 _reset_stale_running(sw, store)
                 waves = sw.get("waves") or []
                 cur = int(sw.get("currentWave") or 1)
                 if not (1 <= cur <= len(waves)):
                     break
-                if ungranted(sw):
+                if ungranted(sw, auth.get("status")):
                     sw["lastCheckpoint"] = _grant_wait(sw)
                     _save_swarm(store, sw)
                     break
@@ -10487,7 +10929,7 @@ def _queen_run_loop(store, sid, timeout, stop, on_event, layout):
                     if stuck or not sw.get("active"):
                         break
                     continue
-                if any(t.get("requiresApproval") and not t.get("approved")
+                if any(t.get("requiresApproval") and not authority_task_approved(sw, t, auth.get("status"))
                        for t in wave.get("tasks") or []):
                     break
                 slots = int(sw.get("maxConcurrency") or 3) - _live_running_count(sw)
@@ -10613,7 +11055,12 @@ def queen_stop(store, sid, reason="stopped by operator", by="operator"):
             running = [t.get("id") for _w, t in _all_tasks(sw) if t.get("status") == "running"]
             sw["lastCheckpoint"] = f"Stopped: {sw['haltReason']}" + (f"; terminating {', '.join(running)}" if running else "")
             _save_swarm(store, sw)
-            return 0, {"ok": True, "id": sid, "terminating": running, "state": _swarm_summary(sw)}
+            out = {"ok": True, "id": sid, "terminating": running, "state": _swarm_summary(sw)}
+            if by != "queen" and authority_enforced():
+                # Anyone may record a stop; only a person with the code lifts it.
+                out["authority"] = "stop recorded" if authority_stop(sid, _workspace(sw.get("cwd") or "/"), reason) \
+                    else "stop NOT recorded (service unreachable); stopped here, and held while it is unreachable"
+            return 0, out
     except _QueenLockUnavailable as e:
         return 3, {"ok": False, "refused": True, "reason": str(e)}
 
@@ -10627,6 +11074,16 @@ def queen_resume(store, sid, reset_failures=False):
             sw = _load_swarm(store, sid)
             if sw is None:
                 return 2, {"ok": False, "reason": f"no swarm '{sid}'"}
+            if authority_enforced():
+                held = authority_held(sw.get("cwd"), sid)
+                if held:
+                    return 3, {"ok": False, "refused": True, "needsCode": True, "reason": held}
+                ok, why = authority_consume("resume", mission=sid)
+                if not ok:
+                    return 3, {"ok": False, "refused": True, "needsCode": True,
+                               "reason": f"resuming is a human act: no approved resume for {sid} ({why}); "
+                                         "approve one with the one-time code (brain swarm resume in a terminal, "
+                                         "the web UI, /drones recover in OMP)"}
             if int(sw.get("failures") or 0) >= int(sw.get("maxFailures") or 4) and not reset_failures:
                 return 3, {"ok": False, "refused": True,
                            "reason": "circuit breaker tripped; resume with reset_failures to clear it"}
@@ -10757,6 +11214,14 @@ def queen_consume_approval(store, sid, reasons, task_id=None, command=None):
             if sw is None:
                 return None
             t = sentinel_consume_approval(sw, list(reasons), task_id, command)
+            if t is not None and authority_enforced():
+                # The store's flag is a mirror: the approval is spent at the
+                # daemon, bound to mission, task, command digest and labels.
+                ok, _why = authority_consume("approve", mission=sid, task=t.get("id"),
+                                             digest=sentinel_command_digest(command) if command is not None else None,
+                                             labels=list(reasons), workspace=_workspace(sw.get("cwd") or "/"))
+                if not ok:
+                    return None
             if t is not None:
                 _save_swarm(store, sw)
                 return t.get("id")
@@ -10800,8 +11265,16 @@ def _cli_layout():
     return {"root": str(ROOT), "vault": str(VAULT), "db": str(DB)}
 
 
+def _authority_ask(req):
+    """Show the daemon's own words for what is decided, then read the code."""
+    print(f"Authorization request {req['id']}: {req['description']}", file=sys.stderr)
+    return _authority_read_code()
+
+
 def _extend_command(a, store):
     """`brain swarm extend`: a human act, like approve."""
+    if authority_enforced():
+        return _extend_authorized(a, store)
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         print(json.dumps({"ok": False, "refused": True,
                           "reason": "extending a budget is a human act: run `brain swarm extend` in an interactive terminal"}))
@@ -10834,6 +11307,34 @@ def _extend_command(a, store):
     return rc
 
 
+def _extend_authorized(a, store):
+    """Enforced authorization: the allowance is approved at the daemon with
+    the one-time code and recorded there; ending one needs no code."""
+    if a.revoke:
+        try:
+            r = authority_call("extend-revoke", id=a.revoke)
+        except AuthorityUnavailable as e:
+            r = {"ok": False, "reason": str(e)}
+        rc, out = queen_budget_revoke(store, a.revoke)
+        out["authority"] = r
+        print(json.dumps(out))
+        return rc
+    pool = "queen" if a.pool == "queen" else "global"
+    if (a.tokens is None and a.usd is None) or not a.reason.strip():
+        print("brain swarm extend: say how much and why (--tokens N or --usd N, --reason TEXT)", file=sys.stderr)
+        return 2
+    ext = {"pool": pool, "mission": a.mission or None, "tokens": a.tokens, "usd": a.usd, "hours": a.hours}
+    rc, d = authority_human_act({"kind": "limits-raise", "params": {"extend": ext}, "summary": a.reason[:300]},
+                                ask=_authority_ask)
+    if rc:
+        print(json.dumps(d))
+        return 3
+    rc, out = queen_budget_extend(store, a.reason, a.tokens, a.usd, pool, a.mission, a.hours, by="authority",
+                                  authority_id=d["extend"]["id"])
+    print(json.dumps(out))
+    return rc
+
+
 def _limits_command(a, store):
     """`brain swarm limits` shows the daily budgets. `brain swarm set-limits`
     changes them, a human act: a verb of its own, so that the self-grant rule
@@ -10862,6 +11363,27 @@ def _limits_command(a, store):
     if not changes:
         print("brain swarm set-limits: name at least one budget, see --help", file=sys.stderr)
         return 2
+    if authority_enforced():
+        # Lowering is free (recorded at the daemon so a file edit cannot undo
+        # it); raising needs the one-time code. The file follows.
+        lower, raise_ = _authority_limit_changes(store, changes)
+        try:
+            if lower:
+                r = authority_call("limits-lower", limits=lower)
+                if not r.get("ok"):
+                    print(json.dumps({"ok": False, "refused": True, "reason": r.get("reason")}))
+                    return 3
+        except AuthorityUnavailable as e:
+            print(json.dumps({"ok": False, "refused": True, "reason": str(e)}))
+            return 3
+        if raise_:
+            rc, d = authority_human_act({"kind": "limits-raise", "params": {"limits": raise_}}, ask=_authority_ask)
+            if rc:
+                print(json.dumps(d))
+                return 3
+        rc, out = budget_limits_set(store, changes)
+        print(json.dumps(out))
+        return rc
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         print(json.dumps({"ok": False, "refused": True, "reason": "changing a budget is a human act: run `brain swarm "
                           "set-limits` in an interactive terminal, or use the web settings"}))
@@ -10896,8 +11418,70 @@ def _stopped_missions(store, cwd):
     return out
 
 
+def _authority_queen_command(a, store):
+    """Enforced authorization: the human acts of `brain swarm` are decided by
+    the daemon with the one-time code (the terminal test proves nothing: any
+    program can open a pseudo-terminal). None: nothing to decide here, carry
+    on as usual."""
+    if a.sw_cmd == "deploy":
+        cwd = _workspace(a.cwd or os.getcwd())
+        stopped = _stopped_missions(store, cwd)
+        if not (stopped or authority_held(cwd)):
+            return None
+        rc, d = authority_human_act({"kind": "deploy-over-stop", "workspace": cwd,
+                                     "summary": f"deploy {str(a.goal)[:200]!r} over {', '.join(stopped) or 'a stop'}"},
+                                    ask=_authority_ask)
+        if rc == 0:
+            ok, why = authority_consume("deploy-over-stop", workspace=cwd)
+            if ok:
+                return None  # approved: the deploy goes ahead
+            d = {"ok": False, "refused": True, "reason": why}
+        print(json.dumps(d))
+        return 3
+    if a.sw_cmd == "resume":
+        sw = _load_swarm(store, a.id)
+        if sw is None:
+            print(json.dumps({"ok": False, "reason": f"no swarm '{a.id}'"}))
+            return 2
+        rc, d = authority_human_act({"kind": "resume", "mission": a.id, "workspace": _workspace(sw.get("cwd") or "/"),
+                                     "summary": "resume" + (" and clear the circuit breaker" if a.reset_failures else "")},
+                                    ask=_authority_ask)
+        if rc:
+            print(json.dumps(d))
+            return 3
+        rc, out = queen_resume(store, a.id, a.reset_failures)
+        print(json.dumps(out))
+        return rc
+    if a.sw_cmd == "approve":
+        sw = _load_swarm(store, a.id)
+        fields = authority_task_fields(sw, a.task_id) if sw else None
+        if fields is None:
+            print(json.dumps({"ok": False, "reason": "no such swarm/task, or it needs no approval"}))
+            return 2
+        _w, task = _find_task(sw, a.task_id)
+        for line in approval_scope(task) if task else []:
+            print(line, file=sys.stderr)
+        rc, d = authority_human_act(fields, ask=_authority_ask)
+        if rc:
+            print(json.dumps(d))
+            return 3
+        if fields["kind"] == "repo-read":
+            rc, out = queen_approve(store, a.id, a.task_id, actor="authority")
+        else:
+            rc, out = queen_approve(store, a.id, a.task_id, actor="authority",
+                                    shown=(task.get("blockedCommand"), task.get("blockedCommandDigest")))
+        out["authority"] = d.get("request", {}).get("description")
+        print(json.dumps(out))
+        return rc
+    return None
+
+
 def _queen_command(a, store):
-    if a.sw_cmd == "deploy" and not (sys.stdin.isatty() and sys.stdout.isatty()) and _stopped_missions(store, a.cwd):
+    if authority_enforced() and a.sw_cmd in ("deploy", "resume", "approve"):
+        rc = _authority_queen_command(a, store)
+        if rc is not None:
+            return rc
+    elif a.sw_cmd == "deploy" and not (sys.stdin.isatty() and sys.stdout.isatty()) and _stopped_missions(store, a.cwd):
         # After a stop the Queen starts nothing until a person resumes: a
         # deploy here would supersede the stopped mission, so it is the same
         # human act as resume (the OMP main agent's shell is the Queen's).
@@ -10936,7 +11520,10 @@ def _queen_command(a, store):
     elif a.sw_cmd == "stop":
         rc, out = queen_stop(store, a.id, a.reason or "stopped by operator")
     elif a.sw_cmd in ("resume", "recover") and (a.sw_cmd == "resume" or a.run) \
-            and not (sys.stdin.isatty() and sys.stdout.isatty()):
+            and not authority_enforced() and not (sys.stdin.isatty() and sys.stdout.isatty()):
+        # Enforced authorization: resume is decided above with the code;
+        # recover --run only continues missions nobody stopped or halted, and
+        # every dispatch asks the daemon, so the terminal test adds nothing.
         # No weaker than approve: a resume lifts a person's stop (and with
         # --reset-failures a breaker), and recover --run starts drones.
         print(json.dumps({"ok": False, "refused": True,
@@ -10956,6 +11543,8 @@ def _queen_command(a, store):
     elif a.sw_cmd in ("limits", "set-limits"):
         return _limits_command(a, store)
     elif a.sw_cmd == "approve":
+        if authority_enforced():
+            return 3  # decided above; not reached
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
             print(json.dumps({"ok": False, "refused": True,
                               "reason": "approval is a human act: run `brain swarm approve` in an interactive "
@@ -11014,13 +11603,70 @@ def _swarm_command(a):
             print(f"no swarm '{a.id}' in {store}", file=sys.stderr)
             return 2
         print(json.dumps(found, indent=2))
+        print(f"authority: {authority_label()}", file=sys.stderr)
         return 0
     if getattr(a, "cwd", None):
         swarms = [s for s in swarms if _same_workspace(s.get("cwd"), a.cwd)]
     print(json.dumps({"store": str(store), "settings": settings, "effective": borg_settings(store),
-                      "today": global_usage(store), "skipped": skipped,
+                      "today": global_usage(store), "skipped": skipped, "authority": authority_label(),
                       "swarms": [_swarm_summary(s) for s in swarms]}, indent=2))
     return 0
+
+
+def _authority_command(a):
+    """`brain authority ...`: the client of the authorization daemon (the
+    OMP extension goes through it: Node has no SO_PEERCRED)."""
+    def say(obj, rc=0):
+        print(json.dumps(obj, sort_keys=True))
+        return rc
+    enforced = authority_enforced()
+    if a.au_cmd == "status":
+        if not enforced:
+            return say({"ok": True, "enforced": False, "level": 0, "label": AUTHORITY_NOT_ENFORCED})
+        try:
+            st = authority_status()
+        except AuthorityUnavailable as e:
+            return say({"ok": False, "enforced": True, "level": None, "label": authority_label(), "reason": str(e)}, 3)
+        return say({**st, "enforced": True, "label": authority_label()})
+    if a.au_cmd == "held":
+        why = authority_held(a.workspace, a.mission)
+        return say({"ok": True, "enforced": enforced, "held": bool(why), "reason": why,
+                    "label": AUTHORITY_NOT_ENFORCED if not enforced else None})
+    if not enforced:
+        return say({"ok": False, "enforced": False, "reason": AUTHORITY_NOT_ENFORCED}, 2)
+    if a.au_cmd in ("request", "decide") and os.environ.get("BORG_DRONE") == "1":
+        return say({"ok": False, "refused": True, "reason": "a drone files no authorization requests"}, 3)
+    try:
+        if a.au_cmd == "request":
+            params = json.loads(a.params) if a.params else None
+            fields = {"kind": a.kind, "mission": a.mission, "task": a.task, "workspace": a.workspace and _workspace(a.workspace),
+                      "digest": a.digest, "labels": a.label or [], "summary": a.summary, "params": params, "ttl": a.ttl}
+            out = authority_call("request", **{k: v for k, v in fields.items() if v is not None})
+        elif a.au_cmd == "decide":
+            code = a.code
+            if code in (None, "-"):
+                code = _authority_read_code() if a.code is None else sys.stdin.readline().strip()
+            out = authority_call("decide", request=a.request, code=code, decision="deny" if a.deny else "approve")
+        elif a.au_cmd == "consume":
+            ok, why = authority_consume(a.kind, a.mission, a.task, a.digest, a.label or [],
+                                        a.workspace and _workspace(a.workspace))
+            out = {"ok": ok, **({} if ok else {"reason": why})}
+        elif a.au_cmd == "stop":
+            if not (a.mission or a.workspace):
+                return say({"ok": False, "reason": "give --mission, --workspace or both"}, 2)
+            out = authority_call("stop", mission=a.mission, workspace=a.workspace and _workspace(a.workspace),
+                                 reason=a.reason)
+        elif a.au_cmd == "audit":
+            out = authority_call("audit", last=a.last)
+        else:
+            out = authority_call("verify")
+            if out.get("ok") and not out.get("valid"):
+                return say(out, 1)
+    except AuthorityUnavailable as e:
+        return say({"ok": False, "reason": str(e)}, 3)
+    except ValueError as e:
+        return say({"ok": False, "reason": f"invalid input: {e}"}, 2)
+    return say(out, 0 if out.get("ok") else 3)
 
 
 def _receipt_args(p):
@@ -11273,6 +11919,32 @@ def main(argv=None):
     p = sw_sub.add_parser("recover", help="continue missions whose runner ended (crash, shutdown, reboot)")
     p.add_argument("--run", action="store_true", help="drive the recovered missions in this process")
 
+    au = sub.add_parser("authority", help="human-only authorization (docs/security/AUTHORITY.md)")
+    au_sub = au.add_subparsers(dest="au_cmd", required=True)
+    au_sub.add_parser("status", help="level, pending requests, grants, stops (JSON)")
+    p = au_sub.add_parser("held", help="is this workspace or mission held by a recorded stop (JSON)")
+    p.add_argument("--workspace"); p.add_argument("--mission")
+    p = au_sub.add_parser("request", help="file a request for a human decision (JSON)")
+    p.add_argument("--kind", required=True)
+    for opt in ("--mission", "--task", "--workspace", "--digest", "--summary", "--params"):
+        p.add_argument(opt)
+    p.add_argument("--label", action="append")
+    p.add_argument("--ttl", type=float)
+    p = au_sub.add_parser("decide", help="approve (or --deny) a request with the one-time code")
+    p.add_argument("request")
+    p.add_argument("--code", help="the code; '-' reads it from stdin; omitted: asked for")
+    p.add_argument("--deny", action="store_true")
+    p = au_sub.add_parser("consume", help="spend one matching approval (exit 0 only if spent)")
+    p.add_argument("--kind", default="approve", choices=("approve", "resume", "deploy-over-stop"))
+    for opt in ("--mission", "--task", "--workspace", "--digest"):
+        p.add_argument(opt)
+    p.add_argument("--label", action="append")
+    p = au_sub.add_parser("stop", help="record a stop (anyone may)")
+    p.add_argument("--mission"); p.add_argument("--workspace"); p.add_argument("--reason", default="stopped by operator")
+    p = au_sub.add_parser("audit", help="last entries of the daemon's audit log")
+    p.add_argument("--last", type=int, default=50)
+    au_sub.add_parser("verify", help="check the audit log's hash chain")
+
     a = ap.parse_args(argv)
     _root = a.root or os.environ.get("UNIMATRIX_ROOT") or os.environ.get("COLLECTIVE_ROOT") or None
     _vault = a.vault or os.environ.get("UNIMATRIX_VAULT") or os.environ.get("COLLECTIVE_VAULT") or None
@@ -11318,6 +11990,8 @@ def main(argv=None):
         return 0
     if a.cmd == "swarm":
         return _swarm_command(a)
+    if a.cmd == "authority":
+        return _authority_command(a)
     if a.cmd == "evidence":
         report = sys.stdin.read()
         got = [] if find_secrets(report) else check_evidence(report, a.cwd)

@@ -706,8 +706,9 @@ def run_drone(prompt_text: str, role: str, cwd: Path, *, store: Optional[Path] =
     private = [*protected, Path(mem_root) / "backups", Path(mem_root) / "sessions", *sandbox.collective_hidden_paths(),
                *([store] if store else [])]
     for repo in record.get("repositories") or []:
-        if repo.get("granted") is not True:
-            continue
+        granted = getattr(brain, "authority_repo_granted", None)
+        if repo.get("granted") is not True or (granted is not None and not granted(record, repo)):
+            continue  # enforced authorization: the store's flag alone grants nothing
         if settings.get("allowRepositories") is not True:
             lost.append(f"{repo.get('path')}: the operator switched off reading other repositories")
             continue
