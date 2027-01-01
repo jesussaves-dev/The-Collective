@@ -235,3 +235,62 @@ def test_the_queens_own_tools_still_correct_her_own_stop(hub):
     code, out2 = hub.deploy("M2", LOOK, origin="queen")
     assert code == 0, out2
     assert "Superseded" in str(_load(hub, sid).get("lastCheckpoint"))
+
+
+# -- R3-4: the orphan reaper signals only processes bearing the drone's mark -----
+
+def test_a_process_whose_session_reuses_a_dead_drones_pid_is_not_signalled():
+    """An unrelated double-forked daemon whose session id equals the pid a
+    stale drone record names (its leader gone) must survive the reaper."""
+    import subprocess
+    import time as _time
+    from harness.memory import load_brain_module
+    brain = load_brain_module()
+    r, w = os.pipe()
+    mid = os.fork()
+    if mid == 0:  # pragma: no cover - child
+        os.setsid()
+        if os.fork() == 0:
+            os.write(w, str(os.getsid(0)).encode())
+            _time.sleep(30)
+            os._exit(0)
+        os._exit(0)
+    sid = int(os.read(r, 32))
+    os.waitpid(mid, 0)
+    os.close(r)
+    os.close(w)
+    daemon = [int(e) for e in os.listdir("/proc") if e.isdigit()
+              and Path(f"/proc/{e}/stat").read_text().rsplit(")", 1)[1].split()[3] == str(sid)]
+    assert daemon and not os.path.exists(f"/proc/{sid}")  # the leader is gone, its session lives on
+    try:
+        # A drone record naming that number, as if the kernel had reused it.
+        gone = subprocess.Popen(["true"])
+        gone.wait()
+        ident = dict(brain._process_identity(gone.pid) or {}, pid=sid, pgid=sid, mark="m1/b1/0011223344556677")
+        ident["start"] = "1"  # started at boot: every member is "no earlier"
+        brain._reap_orphan_drone({"status": "running", "drone": ident})
+        _time.sleep(0.3)
+        for d in daemon:
+            assert os.path.exists(f"/proc/{d}") and \
+                Path(f"/proc/{d}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z", "an unrelated process was killed"
+    finally:
+        for d in daemon:
+            try:
+                os.kill(d, 9)
+            except OSError:
+                pass
+
+
+def test_a_drone_is_started_with_a_mark_naming_its_mission_and_task(hub, monkeypatch, tmp_path):
+    seen = tmp_path / "env.txt"
+    script = tmp_path / "d.py"
+    script.write_text("import json, os, sys\n"
+                      f"open({str(seen)!r}, 'w').write(os.environ.get('BORG_DRONE_MARK', ''))\n"
+                      "json.dump({'summary': 'done\\nOUTCOME: ANSWERED'}, open(sys.argv[1], 'w'))\n")
+    monkeypatch.setenv("BORG_DRONE_CMD", f"{sys.executable} {script} {{result}}")
+    code, out = hub.deploy("g", [{"tasks": [{"id": "g1", "role": "gatherer", "title": "read"}]}])
+    sid = out["id"]
+    hub.start(sid)
+    hub.wait(sid, 15)
+    mark = seen.read_text()
+    assert mark.startswith(f"{sid}/g1/") and len(mark) > len(f"{sid}/g1/") + 8, mark

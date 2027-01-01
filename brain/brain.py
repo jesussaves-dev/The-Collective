@@ -6517,13 +6517,30 @@ def _verified_same_process(ident):
             and _same_live_process(ident) and _proc_start(ident["pid"]) == ident["start"])
 
 
+_DRONE_MARK = "BORG_DRONE_MARK"
+
+
+def _bears_drone_mark(pid, mark):
+    """Was process `pid` started as the drone that `mark` names (its
+    environment carries the mark), under this user? Unreadable: no."""
+    try:
+        if os.stat(f"/proc/{pid}").st_uid != os.getuid():
+            return False
+        env = Path(f"/proc/{pid}/environ").read_bytes()
+    except OSError:
+        return False
+    return f"{_DRONE_MARK}={mark}".encode() in env.split(b"\0")
+
+
 def _drone_members(ident):
     """Live processes left of a drone: those in its process group or
     session (it runs in a session of its own), started no earlier than its
-    leader. A pid is not handed out again while a group or session still
-    bears it, so once the leader is gone these are the drone's."""
-    pgid, since = ident.get("pgid", ident.get("pid")), ident.get("start")
-    if not isinstance(pgid, int) or pgid <= 0 or not str(since or "").isdigit():
+    leader, whose environment carries the drone's mark, of this user. Once
+    the leader is gone its group or session id may be borne by an unrelated
+    process whose own pid reused the number: the mark tells them apart. A
+    record without a mark (older ones) names no member."""
+    pgid, since, mark = ident.get("pgid", ident.get("pid")), ident.get("start"), ident.get("mark")
+    if not isinstance(pgid, int) or pgid <= 0 or not str(since or "").isdigit() or not isinstance(mark, str) or not mark:
         return []
     out = []
     try:
@@ -6537,7 +6554,8 @@ def _drone_members(ident):
             f = Path(entry.path, "stat").read_text().rsplit(")", 1)[1].split()
         except (OSError, IndexError):
             continue
-        if len(f) > 19 and f[0] != "Z" and str(pgid) in (f[2], f[3]) and int(f[19]) >= int(since):
+        if len(f) > 19 and f[0] != "Z" and str(pgid) in (f[2], f[3]) and int(f[19]) >= int(since) \
+                and _bears_drone_mark(int(entry.name), mark):
             out.append((int(entry.name), f[19]))
     return out
 
@@ -8686,7 +8704,11 @@ def _queen_run_subprocess(sw, task, prompt_path, result_path=None, store=None, l
     template = os.environ.get("BORG_DRONE_CMD", "")
     cwd = os.path.abspath(sw["cwd"]) if sw.get("cwd") else None
     # A rehearsal stays one wherever it is resumed from.
-    env = dict(os.environ, UNIMATRIX_OFFLINE="1") if sw.get("rehearsal") else None
+    env = dict(os.environ, UNIMATRIX_OFFLINE="1") if sw.get("rehearsal") else dict(os.environ)
+    # What the orphan reaper looks for before it signals a process of this
+    # drone's group or session: a pid number alone may have been reused.
+    mark = f"{sw.get('id')}/{task.get('id')}/{os.urandom(8).hex()}"
+    env[_DRONE_MARK] = mark
     if template:
         subs = {"{prompt}": prompt_path, "{cwd}": str(sw.get("cwd") or ""), "{result}": result_path or "",
                 "{role}": str(task.get("role") or ""), "{swarm}": str(sw.get("id") or ""),
@@ -8703,6 +8725,7 @@ def _queen_run_subprocess(sw, task, prompt_path, result_path=None, store=None, l
                                 stderr=subprocess.DEVNULL, start_new_session=True)
         try:
             proc.shell_wrapped = True
+            proc.drone_mark = mark
         except AttributeError:  # a stand-in for Popen
             pass
         return proc
@@ -8721,6 +8744,7 @@ def _queen_run_subprocess(sw, task, prompt_path, result_path=None, store=None, l
         proc = subprocess.Popen(argv, cwd=cwd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                 start_new_session=True)
         proc.native = True
+        proc.drone_mark = mark
         return proc
     ext = Path(__file__).resolve().parents[1] / "omp-extension" / "second-brain.ts"
     # --untrusted-project, started outside it: nothing in the workspace, which
@@ -8732,7 +8756,7 @@ def _queen_run_subprocess(sw, task, prompt_path, result_path=None, store=None, l
     # The OMP session is itself the drone: the extension then requires every
     # shell command to go through bin/borg-sandbox, refuses eval and
     # out-of-workspace writes, and spends only this task's approval.
-    env = dict(os.environ, BORG_DRONE="1", BORG_SWARM_ID=str(sw.get("id") or ""),
+    env = dict(os.environ, BORG_DRONE="1", BORG_DRONE_MARK=mark, BORG_SWARM_ID=str(sw.get("id") or ""),
                BORG_TASK_ID=str(task.get("id") or ""), BORG_SWARM_DIR=os.path.abspath(store or swarm_store_dir()),
                BORG_SANDBOX="off" if os.environ.get("BORG_SANDBOX") == "off" else "auto")
     if layout:
@@ -8742,6 +8766,7 @@ def _queen_run_subprocess(sw, task, prompt_path, result_path=None, store=None, l
     proc = subprocess.Popen(argv, cwd="/", env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                             start_new_session=True)
     proc.omp_report = _OmpReport(proc.stdout, "off" not in (env["BORG_SANDBOX"], borg_settings(store)["droneSandbox"]))
+    proc.drone_mark = mark
     return proc
 
 
@@ -8872,6 +8897,8 @@ def _queen_execute(store, sid, task_id, prompt_text, timeout_s=None, run_stop=No
             _wb, tb = _find_task(sw_b, task_id) if sw_b else (None, None)
             if tb is not None and tb.get("status") == "running":
                 tb["drone"] = _process_identity(proc.pid)
+                if isinstance(getattr(proc, "drone_mark", None), str):
+                    tb["drone"]["mark"] = proc.drone_mark
                 try:
                     tb["drone"]["pgid"] = os.getpgid(proc.pid)  # its own session: the leader's pid
                 except OSError:
