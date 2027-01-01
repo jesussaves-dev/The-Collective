@@ -175,7 +175,19 @@ value, requires the broker; in operator settings a missing key leaves it
 off and any value other than `false` turns it on. `brain.py` and the OMP
 extension read both files by this rule (shared vectors:
 `tests/fixtures/broker-policy.json`). `recover --run` exits 3 with
-`refused: true` when any recovered mission was refused its ticket. The broker executable itself
+`refused: true` when any recovered mission was refused its ticket; a
+refused mission is parked so that it can be recovered again. A ticket
+that is not a JSON object is a refusal, not an absent ticket. A settings
+path that exists but cannot be read, including a dangling or looping
+link, requires the broker.
+
+Open, found by review and not decided here: `recover` without `--run`
+followed by `brain swarm run ID` starts drones with neither a terminal
+nor a ticket; `drones.ts` and `brain.py` default to different mission
+stores when `BORG_SWARM_DIR` is unset; the sandbox does not hide a
+`$TMPDIR` outside `/tmp`, `/var/tmp`, `/run/user` and `/dev/shm`.
+
+The broker executable itself
 (`brokerCmd` in the root config) is pinned the same way: when a root
 config is present, `BORG_APPROVAL_BROKER_CMD` from the process
 environment is ignored for both issue and consume, so a fake consume

@@ -4,10 +4,10 @@
 // shown when the task recorded one (A-5).
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { setupEnv, SANDBOX_BIN, SANDBOX_AVAILABLE } from './fixtures/borg_env.mjs';
-import { brokerPolicyRequires, droneReadRefusal } from '../omp-extension/borg/router.ts';
+import { brokerPolicyRequires, droneReadRefusal, droneWorkspaceRefusal, strictUtf8 } from '../omp-extension/borg/router.ts';
 
 test('broker policy: the shared vectors give the same answer as brain.py', () => {
   const vectors = JSON.parse(readFileSync(new URL('./fixtures/broker-policy.json', import.meta.url), 'utf8'));
@@ -15,6 +15,32 @@ test('broker policy: the shared vectors give the same answer as brain.py', () =>
     assert.equal(brokerPolicyRequires(v.policy, 'root'), v.root, `root ${JSON.stringify(v.policy)}`);
     assert.equal(brokerPolicyRequires(v.policy, 'settings'), v.settings, `settings ${JSON.stringify(v.policy)}`);
   }
+});
+
+test('broker policy text that Python refuses is refused here too', () => {
+  for (const bytes of [[0x7b, 0x22, 0xff, 0x22, 0x3a, 0x31, 0x7d], [0xef, 0xbb, 0xbf, 0x7b, 0x7d]]) {
+    assert.throws(() => JSON.parse(strictUtf8(Uint8Array.from(bytes))));
+  }
+  assert.deepEqual(JSON.parse(strictUtf8(new TextEncoder().encode('{"ä":1}'))), { ä: 1 });
+});
+
+test('a broker settings link that leads nowhere requires the broker', async () => {
+  const t = setupEnv();
+  const settings = join(dirname(t.swarmDir), 'borg-settings.json');
+  const ctx = t.makeCtx();
+  await t.emit('session_start', {}, ctx);
+  await t.commands.drones.handler('deploy --concurrency 4 "approval policy"', ctx);
+  await t.commands.drones.handler('wave add task "npm publish" --files package.json', ctx);
+  rmSync(settings, { force: true });
+  symlinkSync(join(dirname(t.swarmDir), 'nowhere.json'), settings);
+  await t.commands.drones.handler('approve w1-t3', ctx);
+  const sw = disk(t);
+  assert.ok(sw.waves[0].tasks.every(task => !task.approved), 'nothing was approved without the broker');
+});
+
+test('a workspace that is or contains the home directory is no workspace for drones', () => {
+  for (const ws of ['/', '/home', '/home/u']) assert.ok(droneWorkspaceRefusal(ws, '/home/u'), ws);
+  for (const ws of ['/home/u/project', '/home/user2', '/srv/x']) assert.equal(droneWorkspaceRefusal(ws, '/home/u'), null, ws);
 });
 
 test('a drone reads nothing in a temp root outside its workspace, at any depth', () => {

@@ -31,7 +31,9 @@ import {
   dronePathArgs,
   droneOpaquePath,
   droneReadRefusal,
+  droneWorkspaceRefusal,
   droneWritePathArgs,
+  strictUtf8,
   authorizeEval,
   effectivePolicy,
   noteWriterModel,
@@ -1313,7 +1315,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
       return { present: true, require: true };
     }
     try {
-      const parsed: unknown = JSON.parse(readFileSync(p, "utf8"));
+      const parsed: unknown = JSON.parse(strictUtf8(readFileSync(p)));
       const raw = rec(parsed);
       return {
         present: true,
@@ -1344,8 +1346,9 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     if (root.present) return root.require;
     try {
       const p = join(dirname(swarmDirOf()), "borg-settings.json");
-      if (!existsSync(p)) return false;
-      return brokerPolicyRequires(JSON.parse(readFileSync(p, "utf8")), "settings");
+      try { lstatSync(p); } // not existsSync: a link that leads nowhere is not an absent file
+      catch (e) { return (e as NodeJS.ErrnoException)?.code !== "ENOENT"; }
+      return brokerPolicyRequires(JSON.parse(strictUtf8(readFileSync(p))), "settings");
     } catch {
       return true;
     }
@@ -2524,7 +2527,9 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     const index = dirname(swarmDirOf());
     const own = ["vault", ".unimatrix"].map(d => join(dirname(index), d));
     const vaults = [process.env.UNIMATRIX_VAULT, process.env.COLLECTIVE_VAULT].filter((v): v is string => !!v);
-    return [index, ...own, ...vaults, homedir(), tmpdir()].map(realOrSelf);
+    // The shared roots again, resolved: droneReadRefusal names them literally.
+    const shared = ["/tmp", "/var/tmp", "/dev/shm", "/run/user"];
+    return [index, ...own, ...vaults, homedir(), tmpdir(), ...shared].map(realOrSelf);
   }
 
   /** Does a path a main-session tool writes lead into the mission store (index/swarms) or onto its budget or settings file, however it is spelled (relative, ~, `..`, through a link)? Lexical only for a shell: `sed -i` on the store from bash is not seen here. */
@@ -2615,6 +2620,8 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     if ((cls === "write" || name === "bash") && storeExposed(cwd)) {
       return `Drone ${toolName} refused: the mission store ${swarmDirOf()} lies directly in the workspace or is reached through a link in it, so drones could write the budget files beside it`;
     }
+    const unfit = droneWorkspaceRefusal(cwd, realOrSelf(homedir()));
+    if (unfit) return `Drone ${toolName} refused: ${unfit}`;
     const all = droneHiddenRoots();
     if (search && paths.length === 0) paths.push("."); // the host's default
     // Writes: roots that contain the workspace would refuse every write, so

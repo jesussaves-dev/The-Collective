@@ -2943,6 +2943,21 @@ export function brokerPolicyRequires(raw: unknown, source: "root" | "settings"):
   return v === undefined ? source === "root" : v !== false;
 }
 
+/** Workspaces that would open everything the operator has to a drone's file
+ * tools; the sandboxed shell refuses them too (install_refusal in
+ * harness/sandbox.py). Both paths already resolved. */
+export function droneWorkspaceRefusal(cwd: string, home: string): string | null {
+  return cwd === "/" || home === cwd || home.startsWith(`${cwd}/`)
+    ? `the workspace ${cwd} is or contains your home directory; give drones a project directory`
+    : null;
+}
+
+/** UTF-8 or an exception, never replacement characters; a byte order mark
+ * stays and fails to parse, as in brain.py _read_policy_json. */
+export function strictUtf8(bytes: Uint8Array): string {
+  return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+}
+
 /** Why a drone may not read `path` (null when it may): the operator's home
  * outside the workspace, process environments, and the Collective's own
  * store, index and vault are as invisible to the file tools as they are to

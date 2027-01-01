@@ -456,6 +456,41 @@ def test_recover_run_reports_a_refused_mission_as_refused(monkeypatch, tmp_path,
     assert out["runs"]["m1"]["ok"] is True and out["runs"]["m2"]["refused"] is True
 
 
+@pytest.mark.parametrize("value", ["null", "[]", "0", "false", '"x"', "{"])
+def test_a_ticket_that_is_no_object_is_a_problem_not_an_absent_broker(value, monkeypatch, tmp_path):
+    monkeypatch.setenv("BORG_REQUIRE_APPROVAL_BROKER", "1")
+    monkeypatch.setenv("BORG_APPROVAL_TICKET", value)
+    ticket, problem = B._cli_approval_ticket("recover-run", "m1", None, "", tmp_path / "swarms")
+    assert ticket is None and problem
+
+
+def test_recover_run_with_a_null_ticket_starts_nothing_and_stays_recoverable(monkeypatch, tmp_path, capsys):
+    store = tmp_path / "swarms"
+    store.mkdir()
+    (store / "m1.json").write_text(json.dumps({"id": "m1", "active": True, "parked": True, "waves": []}))
+    monkeypatch.setenv("BORG_REQUIRE_APPROVAL_BROKER", "1")
+    monkeypatch.setenv("BORG_APPROVAL_TICKET", "null")
+    monkeypatch.setattr(B, "queen_run", lambda *_a, **_k: pytest.fail("drones were started"))
+    for stream in (sys.stdin, sys.stdout):
+        monkeypatch.setattr(stream, "isatty", lambda: True, raising=False)
+    rc = B._queen_command(SimpleNamespace(sw_cmd="recover", run=True), store)
+    assert rc == 3 and json.loads(capsys.readouterr().out)["refused"] is True
+    assert B.queen_recover(store) == ["m1"]
+
+
+@pytest.mark.parametrize("content", [b'{"requireApprovalBroker": false, "x": NaN}', b'{"x": "\xff"}',
+                                     b'\xef\xbb\xbf{}', "dangling", "loop"])
+def test_unreadable_broker_settings_require_the_broker(content, monkeypatch, tmp_path):
+    monkeypatch.delenv("BORG_REQUIRE_APPROVAL_BROKER", raising=False)
+    monkeypatch.setattr(B, "_root_broker_config", lambda: (False, {}))
+    settings = tmp_path / "borg-settings.json"
+    if isinstance(content, bytes):
+        settings.write_bytes(content)
+    else:
+        settings.symlink_to(settings if content == "loop" else tmp_path / "nowhere")
+    assert B._approval_broker_required(tmp_path / "swarms") is True
+
+
 def test_precreated_marker_from_interruption_counts_as_consumed(broker_env):
     ticket = _approved_task(broker_env, nonce="c0ffee00c0ffee00c0ffee07")
     consumed = broker_env["tmp"] / "consumed"

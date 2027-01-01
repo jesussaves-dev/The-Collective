@@ -7167,6 +7167,17 @@ def sentinel_consume_approval(sw, reasons, task_id=None, command=None):
 _ROOT_BROKER_CONFIG = "/etc/collective/approval-broker.json"
 
 
+def _read_policy_json(path):
+    """A broker policy object, or ValueError: strict where Python's parser is
+    laxer than the OMP extension's (NaN, Infinity), so both read one file alike."""
+    def refuse(token):
+        raise ValueError(f"{token} is not JSON")
+    raw = json.loads(path.read_text(encoding="utf-8"), parse_constant=refuse)
+    if not isinstance(raw, dict):
+        raise ValueError("not an object")
+    return raw
+
+
 def _root_broker_config():
     """(trusted, cfg): the root-owned broker config is authoritative for
     whether broker enforcement is on. Trusted only when file and parent
@@ -7187,12 +7198,9 @@ def _root_broker_config():
             or not _stat.S_ISREG(st.st_mode)):
         return True, {"requireApprovalBroker": True}
     try:
-        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict):
-            raise ValueError("not an object")
+        return True, _read_policy_json(cfg_path)
     except (OSError, ValueError, RecursionError):
         return True, {"requireApprovalBroker": True}
-    return True, raw
 
 
 def _broker_cmd():
@@ -7225,14 +7233,11 @@ def _approval_broker_required(store=None):
             return cfg.get("requireApprovalBroker") is not False
         store_dir = Path(store) if store is not None else swarm_store_dir()
         settings_file = store_dir.parent / "borg-settings.json"
-        if settings_file.exists():
-            try:
-                raw = json.loads(settings_file.read_text(encoding="utf-8"))
-                if not isinstance(raw, dict):
-                    raise ValueError("not an object")
-            except (OSError, ValueError, RecursionError):
-                return True
-        return bool(borg_settings(store).get("requireApprovalBroker"))
+        try:
+            settings_file.lstat()  # not exists(): a link that leads nowhere is not an absent file
+        except FileNotFoundError:
+            return False
+        return _read_policy_json(settings_file).get("requireApprovalBroker", False) is not False
     except Exception:
         return True
 
@@ -7412,15 +7417,19 @@ def _cli_approval_ticket(action, sid, task_id, digest, store):
     """(ticket-or-None, problem): obtain a broker ticket in the CLI. From
     BORG_APPROVAL_TICKET (JSON), or by running BORG_APPROVAL_BROKER_CMD
     (production: a sudoers-scoped broker entry) with the payload on stdin;
-    the broker prompts on /dev/tty and prints the ticket JSON on stdout."""
+    the broker prompts on /dev/tty and prints the ticket JSON on stdout.
+    (None, "") means only that no broker is required."""
     if not _approval_broker_required(store):
         return None, ""
     env_ticket = os.environ.get("BORG_APPROVAL_TICKET")
     if env_ticket:
         try:
-            return json.loads(env_ticket), ""
+            ticket = json.loads(env_ticket)
         except ValueError:
-            return None, "BORG_APPROVAL_TICKET is not valid JSON"
+            ticket = None
+        if not isinstance(ticket, dict):
+            return None, "BORG_APPROVAL_TICKET is not a ticket (a JSON object)"
+        return ticket, ""
     cmd = _broker_cmd()
     if not cmd:
         return None, ("approval broker required (requireApprovalBroker) but neither "
@@ -11301,6 +11310,20 @@ def _stopped_missions(store, cwd):
     return out
 
 
+def _park_unapproved(store, sid):
+    """Put a recovered mission back as it was found, so that a later
+    `recover --run` with a valid approval finds it again."""
+    try:
+        with _SwarmLock(store):
+            sw = _load_swarm(store, sid)
+            if sw and sw.get("active") and not sw.get("runner"):
+                sw["parked"] = True
+                sw["lastCheckpoint"] = "Recovered, not run: waiting for an approved `brain swarm recover --run`"
+                _save_swarm(store, sw)
+    except _QueenLockUnavailable:
+        pass
+
+
 def _queen_command(a, store):
     if a.sw_cmd == "deploy" and not (sys.stdin.isatty() and sys.stdout.isatty()) and _stopped_missions(store, a.cwd):
         # After a stop the Queen starts nothing until a person resumes: a
@@ -11360,21 +11383,24 @@ def _queen_command(a, store):
         out = {"ok": True, "recovered": sids}
         if a.run:
             out["runs"] = {}
+            unapproved = []
             for sid in sids:
                 ticket, problem = _cli_approval_ticket("recover-run", sid, None, "", store)
-                if problem:
-                    out["runs"][sid] = {"ok": False, "refused": True, "reason": problem}
-                    continue
-                if ticket is not None:
+                if not problem and ticket is not None:
                     ok, why = verify_approval_ticket(ticket, "recover-run", sid, None, "", store,
                                                      spend_at_broker=True)
-                    if not ok:
-                        out["runs"][sid] = {"ok": False, "refused": True, "reason": why}
-                        continue
+                    problem = "" if ok else why
+                if problem:
+                    unapproved.append(sid)
+                    out["runs"][sid] = {"ok": False, "refused": True, "reason": problem}
+                    _park_unapproved(store, sid)
+                    continue
                 out["runs"][sid] = queen_run(store, sid, layout=_cli_layout())[1]
             refused = [sid for sid, r in out["runs"].items() if r.get("refused")]
             if refused:
-                out.update(ok=False, refused=True, reason=f"not run, no valid approval: {', '.join(refused)}")
+                out.update(ok=False, refused=True, reason="; ".join(
+                    ([f"not run, no valid approval: {', '.join(unapproved)}"] if unapproved else [])
+                    + [f"{sid}: {out['runs'][sid].get('reason') or 'refused'}" for sid in refused if sid not in unapproved]))
         rc = 3 if out.get("refused") else 0
     elif a.sw_cmd == "extend":
         return _extend_command(a, store)
