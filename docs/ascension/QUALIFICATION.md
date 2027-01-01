@@ -163,6 +163,65 @@ Limits of the evidence check:
   directories, other than worktrees, and paths named like credentials are left unchecked.
 - OMP's own drones cannot prove a command's output, and their missions are never `verified`. `/assimilate` takes no evidence yet.
 
+## Evolution of the Queen, stage 3 (branch `feat/queen-evolution`, December 31)
+
+The Queen now chooses between answering herself, one reading drone and a mission. Her prompt only grows, her tool list stays the
+same, old context is condensed only between turns, and `unimatrix usage` shows cache, cost and waiting time. Claude mode exists and
+is off. Nothing here is in production.
+
+**Comparison with real models** (`scripts/bench_queen.py`, twelve tasks, five of them software changes graded by hidden tests; every
+role on deepseek-v4.1-flash through the Go plan; three cold runs each, one repeat in the same root called warm; list prices):
+
+| system | set | fully right | fresh input | cached input | output | hit rate | cost per run | median s | drones |
+|---|---|---|---|---|---|---|---|---|---|
+| new Queen | cold, all | 36/36 | 17,234 | 97,564 | 9,260 | 85% | $0.0084 | 33 | 1.0 |
+| stages 0 to 2 | cold, all | 33/36 | 44,622 | 220,882 | 21,319 | 83% | $0.0201 | 119 | 3.8 |
+| single agent | cold, all | 36/36 | 6,618 | 39,723 | 3,505 | 86% | $0.0032 | 24 | 0 |
+| new Queen | cold, software | 15/15 | 34,437 | 180,804 | 19,711 | 84% | $0.0175 | 97 | 2.4 |
+| stages 0 to 2 | cold, software | 15/15 | 47,452 | 240,768 | 25,302 | 84% | $0.0230 | 137 | 3.4 |
+| single agent | cold, software | 15/15 | 7,255 | 50,142 | 5,795 | 87% | $0.0047 | 34 | 0 |
+| new Queen | warm, all | 12/12 | 16,137 | 78,955 | 7,886 | 83% | $0.0074 | 33 | 0.8 |
+| stages 0 to 2 | warm, all | 9/12 | 39,363 | 193,600 | 19,316 | 83% | $0.0181 | 63 | 2.8 |
+| single agent | warm, all | 12/12 | 6,168 | 38,443 | 3,560 | 86% | $0.0032 | 23 | 0 |
+
+How to read it:
+
+- On tasks of this size a single agent is as accurate as the Queen and faster. On software changes the difference is the price of
+  the independent auditor, which every change must pass. The tasks are too small to show where a mission pays off.
+- No cache loss was recorded in any run. "Cold" still shares prefixes the provider had cached for earlier runs.
+- No repeat was faster or better than the first run for the new Queen, so learning from use is not shown.
+- The sample is small, and one model graded the reasoning of its own kind (new 4.44 of 5, old 4.14, single 4.72 cold).
+
+Corrections made during the comparison, all of them disclosed because they changed numbers:
+
+- Two graders were wrong: a port task had two defensible answers, and `20%` was not accepted for `20`. The port task was rerun for
+  every system and the recorded answers were graded again.
+- An earlier version of the new Queen failed one software task cold and warm (14 of 15, 4 of 5). She had not been told that an
+  auditor was added to her plan, stopped her mission to add one, and was then locked out. She now sees the final plan, and may
+  replace a mission she stopped herself once (see "How a mission ends" in `ARCHITECTURE.md`). Only the software tasks of the new
+  Queen were rerun after that. They ran before the exception was tightened after review.
+- A command that hangs is now stopped after 120 seconds instead of 300.
+
+Reviews: two security reviews and one code review, from the source only. The first security review had six findings and the second,
+on the replacement rule, eight; five of the code review's six were accepted. Fixed with tests, except:
+
+- The Queen can replace an active mission that waits for an approval by planning a new one, and did so twice in the comparison. The
+  refused command stays refused, but the new mission starts with fresh limits. This was so before stage 3.
+- `/drones stop` in OMP ends a mission without a halt, so the Queen may start another one. This was so before, too.
+
+Tests on `8c642b3`: 1265 Python passed, 1 skipped (three of them only without `BRAIN_NO_METRICS` in the shell, which switches off
+what they test); 99 Node passed; web interface check passed.
+
+Limits:
+
+- Claude mode has not run with an account. Everything up to the sign-in check was tried with the installed program, the rest with a
+  stand-in. Its own file reading does not hide credentials that stand in ordinary files. Use beyond the plan is noticed only after
+  the request, so extra usage should be off in the account.
+- Missions often end `unverified` although the work is right: in the software runs nine did, each because a few quotations were
+  joined or shortened by the drone. The Queen is told to check those lines herself.
+- The approval check stopped 33 of 1,150 commands in one comparison, all harmless: removal of a drone's own scratch directory, paths
+  named `deploy/`, commands it cannot parse. It was not relaxed; drones are told which command forms end a task.
+
 ## Known limits
 
 - Token use reported by OMP is a lower bound. Under limits OMP drones are refused unless `allowUnmeteredDrones` is set; they can
