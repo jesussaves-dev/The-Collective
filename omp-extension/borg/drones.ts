@@ -1089,6 +1089,22 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     }
   }
 
+  /** Per-mission limits borg-settings.json sets for every new mission (as brain.py swarm_create). */
+  function missionLimitDefaults(): Pick<SwarmState, "maxCostUsd" | "maxTokens"> {
+    const out: Pick<SwarmState, "maxCostUsd" | "maxTokens"> = {};
+    try {
+      const raw = rec(JSON.parse(readFileSync(join(dirname(swarmDirOf()), "borg-settings.json"), "utf8")));
+      const cost = raw.maxCostUsd;
+      const tok = raw.maxTokens;
+      if (typeof cost === "number" && Number.isFinite(cost) && cost >= 0) out.maxCostUsd = cost;
+      if (typeof tok === "number" && Number.isInteger(tok) && tok > 0) out.maxTokens = tok;
+      // An invalid value is not lifted here: globalLimits turns it into a refusal.
+    } catch {
+      // No settings: no per-mission limit.
+    }
+    return out;
+  }
+
   function globalLimits(mission: string): GlobalLimits {
     const out: GlobalLimits = {};
     try {
@@ -2736,6 +2752,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
           objective: deps.stateFor(ctx).objective,
           lastCheckpoint: null,
           updatedAt: new Date().toISOString(),
+          ...missionLimitDefaults(),
         };
         // Tombstone any superseded on-disk swarm for this cwd so the store never
         // holds two ACTIVE records for one working directory.

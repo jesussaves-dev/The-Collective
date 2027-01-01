@@ -295,3 +295,21 @@ test('B-7: a drone of an ended session that never reports stops holding the guar
     t.cleanup();
   }
 });
+
+test('B-9: /drones deploy takes the per-mission limits of borg-settings.json', async () => {
+  const t = setupEnv();
+  try {
+    mkdirSync(t.swarmDir, { recursive: true });
+    writeFileSync(join(dirname(t.swarmDir), 'borg-settings.json'), JSON.stringify({ maxCostUsd: 1, maxTokens: 5000 }));
+    const ctx = t.ctxFor();
+    await t.emit('session_start', {}, ctx);
+    await t.commands.drones.handler('deploy "budget"', ctx);
+    const sw = t.disk();
+    assert.deepEqual([sw.maxCostUsd, sw.maxTokens], [1, 5000]);
+    const r = await t.spawn(ctx, 'tc-1');
+    assert.equal(r?.block, true, 'OMP drones report no usage, so a limited mission refuses them');
+    assert.match(r.reason, /do not report usage/);
+  } finally {
+    t.cleanup();
+  }
+});
