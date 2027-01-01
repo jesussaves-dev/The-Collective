@@ -7200,9 +7200,10 @@ def _broker_cmd():
     config is authoritative: only its `brokerCmd` is trusted, and a
     present-but-untrusted config or a trusted config without brokerCmd
     fails closed (None). The env override is trusted only when no root
-    config exists (simulated/manual deployments): the OMP/brain process
-    env is attacker-controlled, so a fake consume helper injected via
-    BORG_APPROVAL_BROKER_CMD must never attest consumption."""
+    config exists (simulated/manual deployments); a settings-only
+    deployment without a root config therefore still trusts env for
+    consumption (documented residual in A3-AUTHORIZATION.md) — broker-
+    required live installs must ship the root config."""
     present, cfg = _root_broker_config()
     if present:
         cmd = cfg.get("brokerCmd")

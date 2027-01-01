@@ -174,7 +174,13 @@ config is present, `BORG_APPROVAL_BROKER_CMD` from the process
 environment is ignored for both issue and consume, so a fake consume
 helper injected via env cannot attest consumption (independent
 re-review Finding A). The env command is trusted only when no root
-config exists (simulated/manual deployments).
+config exists (simulated/manual deployments). Residual: a
+settings-only deployment (broker required via `borg-settings.json`
+with no root config) still trusts the env broker command for
+consumption, so a fake env helper can replay a spent ticket within
+its TTL there. Broker-required deployments must therefore install
+the root config (as the live plan does); settings-only mode is for
+manual/simulated use.
 
 ## Qualification status and live-install requirements
 
