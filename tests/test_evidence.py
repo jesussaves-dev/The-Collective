@@ -124,6 +124,7 @@ def test_commands_that_print_nothing_or_are_shortened(brain, tmp_path):
     def said(line):
         return brain.check_evidence(line, tmp_path, commands=ran)[0]["authentic"]
     assert said('EVIDENCE: $ git diff -- a.py => "(no output, exit 0)"') is True
+    assert said('EVIDENCE: $ git diff -- a.py => "(no output, exit 1)"') is False
     assert said('EVIDENCE: $ make test => "(no output)"') is False
     assert said('EVIDENCE: $ git status => "(no output)"') is False
     assert said('EVIDENCE: $ python3 - <<E ... E => "everything is fine here"') is None

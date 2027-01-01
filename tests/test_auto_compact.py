@@ -33,6 +33,18 @@ def test_history_beyond_the_limit_is_compacted_extractively(tmp_path):
     assert auto_compact(store, sid, limit=10_000) is False
 
 
+def test_a_decision_said_while_calling_a_tool_is_kept(tmp_path):
+    store = SessionStore(tmp_path)
+    store.append("s", {"type": "user", "content": "choose a store"})
+    store.append("s", {"type": "assistant", "content": "Decision: sqlite FTS5, no server.",
+                       "tool_calls": [{"id": "c", "name": "read_file", "arguments": {"path": "a.py"}}]})
+    for i in range(12):
+        store.append("s", {"type": "user", "content": f"q{i} " + "x" * 900})
+        store.append("s", {"type": "assistant", "content": f"a{i}"})
+    assert auto_compact(store, "s", 8000)
+    assert "Decision: sqlite FTS5" in str(store.load("s")[-1].get("summary"))
+
+
 def test_short_sessions_and_disabled_limit_are_left_alone(tmp_path):
     store = SessionStore(tmp_path)
     store.append("s", {"type": "user", "content": "hi"})

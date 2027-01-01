@@ -224,7 +224,7 @@ def test_plan_becomes_a_mission_claude_writes_a_drone_checks_an_auditor_reviews(
     roles, view = _mission(env, monkeypatch, write={"by-claude.txt": "x"})
     assert view["state"] == "COMPLETE" and set(roles) == {"builder", "auditor"}
     assert roles["builder"]["engine"] == "claude" and "engine" not in roles["auditor"]
-    assert roles["builder"]["result"].startswith("Written by Claude (claude-test), checked and finished by")
+    assert roles["builder"]["result"].startswith("First written by Claude (claude-test); checking and finishing it")
     plan, work = env.calls()
     assert plan["argv"][plan["argv"].index("--tools") + 1] == "Read,Grep,Glob"
     assert "THE TASK" in work["prompt"] and "WRITE the greeting" in work["prompt"]

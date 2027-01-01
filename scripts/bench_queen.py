@@ -282,7 +282,8 @@ def judge(args) -> int:
 def report(args) -> int:
     rows, judged = _rows(args.out), _rows(args.out, "judged.jsonl")
     for r in rows:  # by list price, the same way for every system
-        r["cost"] = sum(a * b for a, b in zip(PRICES[r["model"]], (r["fresh"], r["cached"], r["output"]))) / 1e6
+        price = PRICES.get(r["model"], (float("nan"),) * 3)
+        r["cost"] = sum(a * b for a, b in zip(price, (r["fresh"], r["cached"], r["output"]))) / 1e6
     marks = {(j["task"], j["run"], j["warm"], s): m["reasoning"] for j in judged for s, m in j["marks"].items()}
     for warm in (False, True):
         for kind in ("all", "lookup", "sequential", "parallel", "memory", "software"):

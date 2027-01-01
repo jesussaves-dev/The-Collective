@@ -84,7 +84,7 @@ def _ledger(tail: list, before: Any) -> dict:
             for call in ev.get("tool_calls") or []:
                 if isinstance(call, dict):
                     calls[call.get("id")] = call
-            for statement in _STATEMENT.findall(text) if not ev.get("tool_calls") else ():
+            for statement in _STATEMENT.findall(text):  # also of a message that goes on to call tools
                 put("statements", statement.strip(), statement)
         elif kind == "context":
             for path, passage in passages(text):

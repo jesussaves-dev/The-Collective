@@ -330,14 +330,17 @@ class MissionHub:
                 return True
         return False
 
-    def wait(self, sid: str, seconds: float = 60.0) -> Optional[dict]:
-        """Wait for this mission to settle, whichever process drives it.
+    def wait(self, sid: str, seconds: float = 60.0, cancel: Any = None) -> Optional[dict]:
+        """Wait for this mission to settle, whichever process drives it, or
+        until `cancel` is set; the mission itself goes on.
 
         A local runner is joined in slices; with no local runner (another
         interface started the mission) the store is polled instead of
         returning a still-running snapshot at once."""
         deadline = time.monotonic() + max(0.0, min(float(seconds), 600.0))
         while True:
+            if cancel is not None and cancel.is_set():
+                return self.get(sid)
             with self._lock:
                 r = self._runners.get(sid)
             if r and r[0].is_alive():
@@ -510,7 +513,7 @@ def register_mission_tools(registry: Any, hub: MissionHub, live: Optional[Any] =
             return {"error": out.get("reason") or "refused"}
         sid = out["id"]
         hub.start(sid)
-        view = hub.wait(sid, float(max(10, min(int(seconds), 600)))) or {}
+        view = hub.wait(sid, float(max(10, min(int(seconds), 600))), cancel) or {}
         done = next((t for w in view.get("waves") or [] for t in w.get("tasks") or []), {})
         answer = {"mission": sid, "status": done.get("status"), "outcome": done.get("outcome"),
                   "report": _reference(done.get("result"), 6000) if done.get("result") else None,
@@ -528,7 +531,7 @@ def register_mission_tools(registry: Any, hub: MissionHub, live: Optional[Any] =
                              for m in hub.list(10)], "live_drones": hub.live_drones()}
 
     def mission_wait(mission_id: str, seconds: int = 90):
-        return _brief(hub.wait(mission_id, float(max(1, min(int(seconds), 300)))))
+        return _brief(hub.wait(mission_id, float(max(1, min(int(seconds), 300))), cancel))
 
     def mission_stop(mission_id: str, reason: str = "stopped by the Queen"):
         code, out = hub.stop(mission_id, reason)

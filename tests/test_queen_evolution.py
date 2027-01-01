@@ -3,6 +3,7 @@ Synthetic provider and drones (SIMULATION, not a live-model qualification)."""
 import json
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -212,6 +213,19 @@ def test_a_reading_job_runs_only_where_its_shell_can_be_taken_away(hub, monkeypa
     monkeypatch.setattr(hub.brain, "queen_deploy", lambda *a, **kw: given.update(kw) or real(*a, **kw))
     wave = [{"tasks": [{"role": "gatherer", "title": "look"}]}]
     assert hub.deploy("look", wave, origin="queen-drone", executor="omp")[0] == 0 and given["executor"] == "unimatrix"
+
+
+def test_ending_the_turn_ends_the_wait_but_not_the_drone(hub, monkeypatch):
+    slow = hub.root / "slow.py"
+    slow.write_text("import json, sys, time\ntime.sleep(6)\njson.dump({'summary': 'found'}, open(sys.argv[1], 'w'))\n")
+    monkeypatch.setenv("BORG_DRONE_CMD", f"{sys.executable} {slow} {{result}}")
+    reg, cancel = ToolRegistry(), threading.Event()
+    register_mission_tools(reg, hub, cancel=cancel)
+    threading.Timer(1, cancel.set).start()
+    began = time.monotonic()
+    out = _call(reg, "drone_run", task="look")
+    assert time.monotonic() - began < 4 and "still running" in out["note"]
+    assert hub.wait(out["mission"], 20)["state"] == "COMPLETE"
 
 
 @pytest.mark.parametrize("waves", [

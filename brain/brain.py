@@ -2393,7 +2393,7 @@ _DRONE_TOOL = _lazy_re(r"(?:list_dir|read_file|search_text|run_command|write_fil
                        r"|(?:web|memory|collective|unimatrix)_\w+)(?![\w./-])")
 
 
-_NOTHING_PRINTED = _lazy_re(r"\W{0,2}(?:no|empty) output(?:, exit(?: code)? \d+)?\W{0,2}", re.I)
+_NOTHING_PRINTED = _lazy_re(r"\W{0,2}(?:no|empty) output(?:, exit(?: code)? (\d+))?\W{0,2}", re.I)
 
 
 def _check_command(r, commands):
@@ -2415,12 +2415,19 @@ def _check_command(r, commands):
         alone = "\n" not in command.strip() and part.fullmatch(flat)
         (ran if flat == r["command"] else longer if alone else others).append((flat, code, output))
     unsure = None
-    if _NOTHING_PRINTED.fullmatch(r["quote"]) and (ran or longer):
+    nothing = _NOTHING_PRINTED.fullmatch(r["quote"])
+    if nothing and (ran or longer):
         flat, code, output = (ran or longer)[0]
         if output.strip():
             raise _NotRead(False, "it did print something")
+        if not isinstance(code, int) or (flat != r["command"] and "|" in flat):  # a pipe has the last one's code
+            code = None
+        if nothing[1] and code is None:
+            raise _NotRead(None, "its exit code is not on record")
+        if nothing[1] and int(nothing[1]) != code:
+            raise _NotRead(False, f"its exit code was {code}")
         r.update(authentic=True, output=sha(output))
-        if isinstance(code, int):
+        if code is not None:
             r["exit"] = code
         return
     for flat, code, output in [*ran, *longer, *others]:
