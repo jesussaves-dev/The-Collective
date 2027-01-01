@@ -140,3 +140,113 @@ def test_a_command_the_drone_cannot_close_the_block_with(hub):
     _w, task = hub.brain._find_task(sw, "b1")
     text = _prompt(hub.brain, sw, task)
     assert text.count("REFERENCE>>>") == 1 and text.count("<<<REFERENCE") == 1
+
+
+# -- R1-3: Claude mode refuses rigged workspaces, not ordinary ones ------------
+
+import test_claude_mode as tcm  # noqa: E402
+from harness import claude_mode  # noqa: E402
+from test_queen_lifecycle_fixes import cenv, _work  # noqa: E402,F401
+
+SYSTEM_FILE = next((p for p in ("/usr/bin/env", "/usr/bin/python3", "/bin/sh") if os.path.exists(p)), None)
+
+
+@pytest.mark.skipif(SYSTEM_FILE is None, reason="no system file to link to")
+def test_a_virtual_environment_linking_to_the_system_python_runs_claude(cenv):
+    venv = cenv.work / ".venv" / "bin"
+    venv.mkdir(parents=True)
+    os.symlink(SYSTEM_FILE, venv / "python3")
+    os.symlink("python3", venv / "python")
+    os.symlink("/dev/null", cenv.work / "ignored.log")
+    done, _used = cenv.run()
+    assert isinstance(done, dict), done
+    assert len(cenv.calls()) == 1
+
+
+def test_a_large_node_modules_is_not_walked_but_closed(cenv, monkeypatch, tmp_path):
+    monkeypatch.setattr(claude_mode, "_WALK_LIMIT", 50)
+    secret = tmp_path / "cfg" / "unimatrix"
+    secret.mkdir(parents=True)
+    pkg = cenv.work / "node_modules" / "pkg"
+    pkg.mkdir(parents=True)
+    for n in range(120):
+        (pkg / f"f{n}.js").write_text("x")
+    os.symlink(secret, cenv.work / "node_modules" / "evil")  # not walked: closed by a rule instead
+    (cenv.work / "src.js").write_text("x")
+    done, _used = cenv.run()
+    assert isinstance(done, dict), done
+    argv = cenv.calls()[0]["argv"]
+    assert "Read(**/node_modules/**)" in argv and "Edit(**/node_modules/**)" in argv
+    # The cap still holds for the rest of the workspace.
+    for n in range(60):
+        (cenv.work / f"s{n}.txt").write_text("x")
+    assert "more than 50 files" in cenv.run()[0]
+
+
+@pytest.mark.parametrize("target", ["/", "/proc/self/environ", "home"])
+def test_links_into_home_or_private_system_trees_are_refused(cenv, target):
+    if target == "home":
+        assert claude_mode._link_refusal(Path.home().resolve() / ".ssh" / "config", claude_mode._closed_roots([]))
+        assert claude_mode._link_refusal(Path("/usr/bin"), claude_mode._closed_roots([])) is None
+        return
+    os.symlink(target, cenv.work / "data")
+    said = cenv.run()[0]
+    assert isinstance(said, str) and "link to a place outside" in said, said
+    assert cenv.calls() == []
+
+
+def _live_drone(hub, cwd, tid="b9"):
+    code, out = hub.brain.queen_deploy(hub.store, "other work", cwd=str(cwd), new=True,
+                                       plan={"waves": [{"tasks": [{"id": tid, "role": "builder", "title": "edit"}]}]})
+    assert code == 0, out
+    with hub.brain._SwarmLock(hub.store):
+        sw = hub.brain._load_swarm(hub.store, out["id"])
+        _w, t = hub.brain._find_task(sw, tid)
+        t.update(status="running", ownerPid=os.getpid(), ownerSession="test", heartbeatAt=hub.brain._iso_now(),
+                 startedAt=hub.brain._iso_now())
+        hub.brain._save_swarm(hub.store, sw)
+    return out["id"]
+
+
+def test_claude_is_not_started_beside_another_live_drone_in_its_workspace(cenv):
+    cenv.on()
+    code, out = cenv.hub.deploy("g", tcm.PLAN["waves"], origin="brain-cli")
+    assert code == 0, out
+    # Its own drone is running: that is no obstacle (checked in the next step).
+    _live_drone(cenv.hub, cenv.work)
+    cenv.act(write={"by-claude.txt": "x"})
+    _prompt, line = _work(cenv, out["id"])
+    assert "other drones are at work" in line, line
+    said = tcm._call(cenv.tools(), "claude_plan", task="x", deploy=False)
+    assert "drones are at work" in said, said
+    assert cenv.calls() == []
+
+
+def test_a_drones_own_running_task_does_not_hold_its_claude_run(cenv):
+    cenv.on()
+    code, out = cenv.hub.deploy("g", tcm.PLAN["waves"], origin="brain-cli")
+    sid = out["id"]
+    first = _tasks(_load(cenv.hub, sid))[0]["id"]
+    with cenv.hub.brain._SwarmLock(cenv.hub.store):
+        sw = cenv.hub.brain._load_swarm(cenv.hub.store, sid)
+        _w, t = cenv.hub.brain._find_task(sw, first)
+        t.update(status="running", ownerPid=os.getpid(), heartbeatAt=cenv.hub.brain._iso_now())
+        cenv.hub.brain._save_swarm(cenv.hub.store, sw)
+    elsewhere = cenv.work.parent / "elsewhere"
+    elsewhere.mkdir()
+    _live_drone(cenv.hub, elsewhere, "x1")  # a drone of another workspace holds nothing here
+    cenv.act(write={"by-claude.txt": "x"})
+    _prompt, line = _work(cenv, sid, task=first)
+    assert line.startswith("First written by Claude"), line
+
+
+def test_a_link_planted_while_claude_runs_voids_its_answer(cenv, tmp_path):
+    import threading
+    secret = tmp_path / "cfg" / "unimatrix"
+    secret.mkdir(parents=True)
+    cenv.act(sleep=1.0)
+    t = threading.Timer(0.4, lambda: os.symlink(secret, cenv.work / "planted"))
+    t.start()
+    said = cenv.run()[0]
+    t.join()
+    assert isinstance(said, str) and "changed while the program ran" in said, said
