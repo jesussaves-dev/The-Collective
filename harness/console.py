@@ -48,7 +48,7 @@ class Turn:
     def __init__(self, root, args, prompt, again=None):
         import subprocess
         import tempfile
-        cmd = [sys.executable, str(Path(__file__).resolve().parents[1] / 'bin/unimatrix'),
+        cmd = [sys.executable, '-I', str(Path(__file__).resolve().parents[1] / 'bin/unimatrix'),
                'chat', '--root', str(root), '--session', args.session,
                '--budget', str(args.budget), '--binding', args.binding]
         if args.max_steps:
