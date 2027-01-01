@@ -4964,6 +4964,130 @@
    "expect": [
     "remote publication / deployment"
    ]
+  },
+  {
+   "kind": "command",
+   "text": "brain `echo swarm` run swarm-1",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "brain $(printf swarm) approve t1",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "S=swarm; brain $S stop",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "brain \"$CMD\" x",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "python3 brain/brain.py $(echo swarm) run x",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "./bin/brain ${V} x",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "brain --root /r $(printf swarm) resume",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "brain --root=$R $V x",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "printf 'swarm\\0deploy\\0--new\\0x' | xargs -0 brain",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "echo swarm run | xargs brain",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "xargs bin/brain < verbs.txt",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "unimatrix $(echo internet) on",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "grep -rn brain $DIR",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "brain search \"$Q\"",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "brain --root \"$R\" search x",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "brain --root=$R search x",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "echo brain $x",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "ls | xargs grep -l brain",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "xargs brain remember < notes.txt",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "brain resume $PROJECT",
+   "expect": []
   }
  ]
 }

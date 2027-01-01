@@ -398,7 +398,7 @@
    ]
   },
   "self_grant_mentions": {
-   "note": "Self-grant (human-only, never approvable) is now judged without the words that are only text for a person: the -m/--message value of git commit/tag/notes/stash/merge and gh --title/--body/--notes/--description values, in a simple segment without $ or a backquote. gated: must carry the self-grant label; open: must not (they may still need approval for other reasons, e.g. gh pr create). Still refused (conservative): the same commit inside sh -c or behind a wrapper (env git ...).",
+   "note": "Self-grant (human-only, never approvable) is now judged without the words that are only text for a person: the -m/--message value of git commit/tag/notes/stash/merge and gh --title/--body/--notes/--description values, in a simple segment without $ or a backquote. gated: must carry the self-grant label; open: must not (they may still need approval for other reasons, e.g. gh pr create). Still refused (conservative): the same commit inside sh -c or behind a wrapper (env git ...). Also self-grant: brain/unimatrix in command position whose subcommand is built at run time (brain `echo swarm` run, brain $S stop) or supplied by xargs (... | xargs -0 brain); a variable argument after a visible subcommand (brain search \"$Q\") is not.",
    "gated": [
     "brain swarm run",
     "git commit -m x && brain swarm run",
@@ -409,7 +409,19 @@
     "env git commit -m 'swarm run'",
     "echo 'swarm run' | sh",
     "gh pr create --title t --body b; unimatrix claude on",
-    "printf '%s' '/drones approve'"
+    "printf '%s' '/drones approve'",
+    "brain `echo swarm` run swarm-1",
+    "brain $(printf swarm) approve t1",
+    "S=swarm; brain $S stop",
+    "brain \"$CMD\" x",
+    "python3 brain/brain.py $(echo swarm) run x",
+    "./bin/brain ${V} x",
+    "brain --root /r $(printf swarm) resume",
+    "brain --root=$R $V x",
+    "printf 'swarm\\0deploy\\0--new\\0x' | xargs -0 brain",
+    "echo swarm run | xargs brain",
+    "xargs bin/brain < verbs.txt",
+    "unimatrix $(echo internet) on"
    ],
    "open": [
     "git commit -m 'document brain swarm run'",
@@ -423,7 +435,15 @@
     "git -C repo commit -q -m 'swarm approve docs'",
     "gh pr create --title 'docs: brain swarm run' --body 'Explains /drones approve'",
     "gh release create v1 --notes 'unimatrix claude on is human-only'",
-    "gh issue create -t 'swarm stop' -b 'drones approve flow'"
+    "gh issue create -t 'swarm stop' -b 'drones approve flow'",
+    "grep -rn brain $DIR",
+    "brain search \"$Q\"",
+    "brain --root \"$R\" search x",
+    "brain --root=$R search x",
+    "echo brain $x",
+    "ls | xargs grep -l brain",
+    "xargs brain remember < notes.txt",
+    "brain resume $PROJECT"
    ]
   }
  }
