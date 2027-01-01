@@ -197,6 +197,43 @@ export function sameWorkspace(stored: unknown, cwd: string): boolean {
     (stored === cwd || workspaceOf(stored) === workspaceOf(cwd));
 }
 
+const BLOCKED_COMMAND_MAX = 500; // brain.py _BLOCKED_COMMAND_MAX
+const UNPRINTABLE = /[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}\p{Zl}\p{Zp}]/u;
+const SHOWN_ESCAPES: Record<string, string> = { "\n": "\\n", "\r": "\\r", "\t": "\\t", "\\": "\\\\" };
+
+/** Text as it may be shown to the operator (brain.py terminal_safe): control, format (bidi), private and unassigned characters and line separators as escapes; when any is escaped, backslashes are doubled. */
+export function terminalSafe(text: string): { text: string; escaped: boolean } {
+  if (!UNPRINTABLE.test(text)) return { text, escaped: false };
+  let out = "";
+  for (const c of text) {
+    if (c in SHOWN_ESCAPES) out += SHOWN_ESCAPES[c];
+    else if (UNPRINTABLE.test(c)) {
+      const n = c.codePointAt(0) ?? 0;
+      out += n < 0x100 ? `\\x${n.toString(16).padStart(2, "0")}` : n < 0x10000 ? `\\u${n.toString(16).padStart(4, "0")}` : `\\U${n.toString(16).padStart(8, "0")}`;
+    } else out += c;
+  }
+  return { text: out, escaped: true };
+}
+
+/** What an approval of this task covers, for the operator deciding it (brain.py approval_scope): the exact blocked command (escaped), or why it is not shown. */
+export function approvalScope(t: { blockedCommand?: unknown; blockedCommandDigest?: unknown }): string {
+  const shown = typeof t.blockedCommand === "string" ? t.blockedCommand : "";
+  const digest = typeof t.blockedCommandDigest === "string" && t.blockedCommandDigest !== "";
+  if (!shown) {
+    return digest ? "covers one command whose words were not recorded; it cannot be shown"
+      : "no blocked command is recorded: covers any one command gated for these reasons";
+  }
+  if (shown.startsWith("[blocked command withheld")) {
+    return "the blocked command is withheld: the Collective secret scanner flagged it, so it is not shown; " +
+      (digest ? "the approval covers only that command (by its digest)" : "no digest was recorded, so no command will match this approval");
+  }
+  const safe = terminalSafe(shown);
+  const cut = shown.length >= BLOCKED_COMMAND_MAX;
+  const head = cut ? `covers one command; only its first ${BLOCKED_COMMAND_MAX} characters were recorded${digest ? " (the whole command is bound by its digest)" : ""}`
+    : "covers exactly this command (the re-run drone is told to run it verbatim)";
+  return `${head}${safe.escaped ? " (control characters shown escaped, backslashes doubled)" : ""}: ${safe.text}${cut ? " [...cut]" : ""}`;
+}
+
 const REVIEW_ROLES = new Set(["auditor", "sentinel"]); // brain.py _QUEEN_REVIEW_ROLES
 
 function allTasks(sw: SwarmState): Array<Record<string, unknown>> {
@@ -924,6 +961,21 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
 
   function loadDiskSwarmById(id: string): SwarmState | null {
     return readDiskSwarms().find(s => s.id === id) ?? null;
+  }
+
+  /** Take the blocked commands a drone recorded in the store (brain.py writes them) into `sw`, so that what the operator is shown is what an approval will be bound to (persistSwarm merges the same fields). */
+  function refreshBlockedCommands(sw: SwarmState): void {
+    const disk = loadDiskSwarmById(sw.id);
+    if (!disk) return;
+    sw.waves.forEach((w, wi) => w.tasks.forEach(task => {
+      const dt = disk.waves[wi]?.tasks.find(x => x.id === task.id) as Record<string, unknown> | undefined;
+      if (!dt) return;
+      const t = task as unknown as Record<string, unknown>;
+      for (const k of ["blockedCommand", "blockedCommandDigest"]) {
+        if (dt[k] === undefined) delete t[k];
+        else t[k] = dt[k];
+      }
+    }));
   }
 
   // --- Cross-process store lock ---------------------------------------------
@@ -2848,6 +2900,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
         if (!sw) {
           lines.push("swarm: idle (default OMP / omp-hybrid / omp-go routing undisturbed)");
         } else {
+          refreshBlockedCommands(sw);
           const wave = sw.waves[sw.currentWave - 1];
           const status = swarmStatusLabel(sw);
           lines.push(
@@ -2862,7 +2915,8 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
           for (const t of wave?.tasks ?? []) {
             const gateTag = t.requiresApproval ? (t.approved ? " [APPROVED]" : ` [NEEDS APPROVAL: ${(t.approvalReasons ?? []).join(", ")}]`) : "";
             const runTag = t.model ? ` <${t.jobId ? `${t.jobId}@` : ""}${t.model}>` : "";
-            lines.push(`  - ${t.id} (${t.role}) [${t.status}] ${t.title}${runTag}${gateTag}`);
+            lines.push(`  - ${t.id} (${t.role}) [${t.status}] ${terminalSafe(String(t.title)).text}${runTag}${gateTag}`);
+            if (t.requiresApproval && !t.approvedConsumed) lines.push(`      approval ${approvalScope(t)}`);
           }
           if (sw.lastCheckpoint) lines.push(`last checkpoint: ${sw.lastCheckpoint}`);
         }
@@ -3066,6 +3120,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
           notify(ctx, `Task '${taskId}' does not require human approval.`, "warning");
           return;
         }
+        refreshBlockedCommands(sw); // the approval is bound to the store's blocked command: name that one
         target.approved = true;
         // A new approval carries its own time (as brain.py swarm approve), or
         // the store's copy of the one spent before would be merged back in
@@ -3075,7 +3130,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
         if (target.status === "blocked-approval") target.status = "pending";
         const cpNote = await checkpointSwarm(ctx, sw, `Human approved task ${taskId} (${(target.approvalReasons ?? []).join(", ")})`);
         if (sw.active && sw.autonomy) maybeAutoAdvanceWave(ctx, sw);
-        notify(ctx, `Approved ${taskId} (single-use) in ${sw.id}. ${cpNote}`, "info");
+        notify(ctx, `Approved ${taskId} (single-use) in ${sw.id}; the approval ${approvalScope(target)}. ${cpNote}`, "info");
         return;
       }
 

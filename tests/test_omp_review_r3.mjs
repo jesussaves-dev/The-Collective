@@ -52,3 +52,43 @@ test('R3-1/R3-7: an auditor of an earlier wave does not cover a later builder; a
     t.cleanup();
   }
 });
+
+test('R3-2: /drones status and /drones approve show the blocked command the approval covers, escaped', async () => {
+  const t = setupEnv();
+  try {
+    const ctx = t.makeCtx();
+    await t.emit('session_start', {}, ctx);
+    await t.commands.drones.handler('deploy --concurrency 4 "gate probe"', ctx);
+    await t.commands.drones.handler('wave add task "rm -rf build" --files build', ctx); // w1-t3, gated
+    const sw = disk(t);
+    const first = sw.waves[sw.currentWave - 1].tasks.find(x => x.requiresApproval);
+    assert.ok(first, JSON.stringify(sw.waves[0].tasks));
+    const shown = 'rm -rf ./src\r\x1b[2Kls ./build\u202e # \\x1b';
+    // what a drone blocked at the execution boundary records (brain.py writes it; OMP merges it)
+    Object.assign(first, { blockedCommand: shown, blockedCommandDigest: 'sha256:' + '0'.repeat(64) });
+    writeDisk(t, sw);
+    await t.commands.drones.handler('status', ctx);
+    const status = t.notices.at(-1).msg;
+    assert.ok(status.includes('rm -rf ./src\\r\\x1b[2Kls ./build\\u202e # \\\\x1b'), status);
+    assert.ok(!status.includes('\x1b') && !status.includes('\u202e') && !status.includes('\r'), JSON.stringify(status));
+    assert.match(status, /escaped/);
+    await t.commands.drones.handler(`approve ${first.id}`, ctx);
+    const approved = t.notices.at(-1).msg;
+    assert.match(approved, new RegExp(`Approved ${first.id}`));
+    assert.ok(approved.includes('rm -rf ./src\\r\\x1b[2Kls ./build'), approved);
+
+    // withheld and cut commands are said to be so
+    const again = disk(t);
+    const t0 = again.waves[again.currentWave - 1].tasks.find(x => x.id === first.id);
+    Object.assign(t0, { blockedCommand: '[blocked command withheld: secret scanner]' });
+    writeDisk(t, again);
+    await t.commands.drones.handler('status', ctx);
+    assert.match(t.notices.at(-1).msg, /withheld: the Collective secret scanner/);
+    Object.assign(t0, { blockedCommand: 'echo ' + 'a'.repeat(495) });
+    writeDisk(t, again);
+    await t.commands.drones.handler('status', ctx);
+    assert.match(t.notices.at(-1).msg, /first 500 characters[^\n]*\[\.\.\.cut\]/);
+  } finally {
+    t.cleanup();
+  }
+});

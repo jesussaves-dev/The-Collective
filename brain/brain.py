@@ -8443,6 +8443,53 @@ EVIDENCE_RULE = ("Prove what you report. Below each statement that rests on a fi
                  "A program compares the words with the source, so copy them; ... may stand for words you leave out.")
 
 
+_UNPRINTABLE = ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp")
+_SHOWN_ESCAPES = {"\n": "\\n", "\r": "\\r", "\t": "\\t", "\\": "\\\\"}
+
+
+def terminal_safe(text):
+    """(text as it may be shown in a terminal, whether anything was escaped).
+    Control, format (bidi), private and unassigned characters and line
+    separators are shown as escapes, so that a command can neither redraw the
+    screen nor hide part of itself; when any is escaped, backslashes are
+    doubled so that an escape cannot pass for the character it stands for."""
+    import unicodedata
+    if not any(unicodedata.category(c) in _UNPRINTABLE for c in text):
+        return text, False
+    out = []
+    for c in text:
+        if c in _SHOWN_ESCAPES:
+            out.append(_SHOWN_ESCAPES[c])
+        elif unicodedata.category(c) in _UNPRINTABLE:
+            n = ord(c)
+            out.append(f"\\x{n:02x}" if n < 0x100 else f"\\u{n:04x}" if n < 0x10000 else f"\\U{n:08x}")
+        else:
+            out.append(c)
+    return "".join(out), True
+
+
+def approval_scope(task):
+    """Lines telling the person who approves `task` what the approval covers:
+    the exact command it is bound to (escaped), or why that is not shown."""
+    shown, digest = task.get("blockedCommand"), task.get("blockedCommandDigest")
+    if not isinstance(shown, str) or not shown:
+        if digest:
+            return ["The approval covers one command whose words were not recorded; it cannot be shown."]
+        return ["No blocked command is recorded: the approval covers any one command gated for the reasons above."]
+    if shown.startswith("[blocked command withheld"):
+        return ["The blocked command is withheld: the Collective secret scanner flagged it, so it is not shown. "
+                + ("The approval covers only that command (by its digest)." if digest
+                   else "No digest was recorded, so no command will match this approval.")]
+    text, escaped = terminal_safe(shown)
+    cut = len(shown) >= _BLOCKED_COMMAND_MAX
+    head = "The approval covers exactly this command, which the re-run drone is told to run verbatim"
+    if cut:
+        head = (f"The approval covers one command; only its first {_BLOCKED_COMMAND_MAX} characters were recorded and "
+                "are shown" + (" (the whole command is bound by its digest)" if digest else ""))
+    notes = ([" (control characters shown escaped, backslashes doubled)"] if escaped else []) + [":"]
+    return [head + "".join(notes), "    " + text + (" [...cut]" if cut else "")]
+
+
 def _approved_command(task):
     """The command a person approved for this task and no drone has run yet,
     when the approval is bound to one whole command."""
@@ -9801,11 +9848,13 @@ def _queen_decide_repository(store, sid, name, grant, actor):
         return 0, {"ok": True, "taskId": f"repo:{name}", "path": repo["path"], "granted": grant}
 
 
-def queen_approve(store, sid, task_id, actor="operator"):
+def queen_approve(store, sid, task_id, actor="operator", shown=None):
     """HUMAN-ONLY approval of one gated task (single use at the boundary), or,
     as `repo:NAME`, of a mission's request to read another repository.
     Callers: interactive `brain swarm approve` (TTY confirmation), the
-    token-protected web UI, OMP's /drones approve. Never exposed as a tool."""
+    token-protected web UI, OMP's /drones approve. Never exposed as a tool.
+    `shown`: the (blockedCommand, blockedCommandDigest) the person was shown;
+    if the task now records another, nothing is approved."""
     store = Path(store)
     try:
         if str(task_id).startswith("repo:"):
@@ -9821,6 +9870,9 @@ def queen_approve(store, sid, task_id, actor="operator"):
                 return 3, {"ok": False, "refused": True, "reason": f"task {task_id} does not require approval"}
             if task.get("rejected"):
                 return 3, {"ok": False, "refused": True, "reason": f"task {task_id} was rejected; revise the plan"}
+            if shown is not None and (task.get("blockedCommand"), task.get("blockedCommandDigest")) != tuple(shown):
+                return 3, {"ok": False, "refused": True, "reason": f"the command task {task_id} is blocked on changed "
+                                                                    "after it was shown; nothing was approved, look again"}
             if task.get("approved") and not task.get("approvedConsumed"):
                 return 0, {"ok": True, "taskId": task_id, "already": True}
             task["approved"] = True
@@ -10066,13 +10118,17 @@ def _queen_command(a, store):
             print(f"Let the drones of this mission read {repo['path']} (read only, without hidden files, credential files "
                   "and the Collective's own data)", file=sys.stderr)
         else:
-            print(f"Approve task {a.task_id} ({task.get('role')}): {task.get('title')}", file=sys.stderr)
+            print(f"Approve task {a.task_id} ({task.get('role')}): {terminal_safe(str(task.get('title')))[0]}",
+                  file=sys.stderr)
             print(f"Gated for: {', '.join(task.get('approvalReasons') or ['(no reasons recorded)'])}", file=sys.stderr)
+            for line in approval_scope(task):
+                print(line, file=sys.stderr)
         typed = input(f"Type the task id ({a.task_id}) to approve: ").strip()
         if typed != a.task_id:
             print(json.dumps({"ok": False, "refused": True, "reason": "confirmation did not match"}))
             return 3
-        rc, out = queen_approve(store, a.id, a.task_id, actor="terminal")
+        rc, out = queen_approve(store, a.id, a.task_id, actor="terminal",
+                                shown=None if repo else (task.get("blockedCommand"), task.get("blockedCommandDigest")))
     else:
         return 2
     print(json.dumps(out))
