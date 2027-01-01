@@ -103,12 +103,14 @@ class History(Case):
         p = self.vault / self.rel
         p.write_text(p.read_text() + 'Unsaved evidence.\n')
         before = p.read_bytes()
-        (self.root / 'bin').mkdir()
-        r = self.run_cli('update', self.rel, '--status', 'stale', PATH=str(self.root / 'bin'))
+        lock = self.vault / '.brain/history.git/refs/heads/main.lock'  # git cannot move the branch
+        lock.touch()
+        r = self.run_cli('update', self.rel, '--status', 'stale')
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual(p.read_bytes(), before)
-        r = self.save('Other', 'Adds a file, loses nothing.', PATH=str(self.root / 'bin'))
+        r = self.save('Other', 'Adds a file, loses nothing.')
         self.assertIn('history', r.stderr)
+        lock.unlink()
         self.assertEqual(json.loads(self.ok('doctor').stdout)['history']['pending'],
                          [self.rel, 'projects/bananaos/other.md'])
 

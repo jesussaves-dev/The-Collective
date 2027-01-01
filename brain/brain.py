@@ -5607,6 +5607,26 @@ _S_RM_LONG_DANGEROUS = _lazy_re(r"^--(?:r|re|rec|recu|recur|recurs|recursi|recur
 # Git also accepts any unambiguous start of a long option.
 _S_CHECKOUT_DISCARD = _lazy_re(r"^(?:\.{1,2}/?$|:/$|--f|-[qltdmp23]*[Bf])")
 _S_SWITCH_DISCARD = _lazy_re(r"^(?:--f|--di|-[qtdm]*[Cf])")
+_S_BRANCH_FORCE = _lazy_re(r"^(?:-[arvqlidmc]*[DMCf]|--forc)")
+_S_RESTORE_WORKTREE = _lazy_re(r"^(?:--w|-[a-zA-Z]*W)")
+_S_CHECKOUT_CREATE = _lazy_re(r"^(?:-[qltdmpf23]*b|-[qldmpf23]*t|--or|--tr)")
+_S_FILE_OPERAND = _lazy_re(r"/$|[^/]\.[A-Za-z][A-Za-z0-9]{0,4}$")  # `app.ts`, `src/`; not `main`, `v1.2`
+
+def _s_checkout_files(sub_args):
+    """`git checkout [<tree>] <path>...` overwrites files even without `--`.
+    One operand can be a branch or a file: only the look of it tells."""
+    if any(_S_CHECKOUT_CREATE.search(a) for a in sub_args):
+        return False
+    operands, j = [], 0
+    while j < len(sub_args):
+        after = _s_skip_redirect(sub_args, j)
+        if after == j:
+            after += 1
+            if not sub_args[j].startswith("-"):
+                operands.append(sub_args[j])
+        j = after
+    return len(operands) > 1 or any(_S_FILE_OPERAND.search(a) for a in operands)
+
 _S_GIT_EXEC_CONFIG = _lazy_re(r"^(?:alias\.|core\.(?:hookspath|fsmonitor|sshcommand|pager|editor|askpass|gitproxy|worktree"
                                 r"|alternaterefscommand)"
                                 r"|include\.|includeif\.|url\.|uploadpack\.|receivepack\.|protocol\.|credential\."
@@ -6119,7 +6139,7 @@ def _s_classify_tokens(tokens, depth, tail=False):
             push(SENTINEL_LABEL_FORCE)
         elif sub == "rm" and "--cached" not in sub_args:
             push(SENTINEL_LABEL_REMOVAL)  # deletes the working-tree files
-        elif sub == "checkout" and any(_S_CHECKOUT_DISCARD.match(a) for a in sub_args):
+        elif sub == "checkout" and (any(_S_CHECKOUT_DISCARD.match(a) for a in sub_args) or _s_checkout_files(sub_args)):
             push(SENTINEL_LABEL_DESTRUCTIVE_GIT)
         elif sub == "switch" and any(_S_SWITCH_DISCARD.match(a) for a in sub_args):
             push(SENTINEL_LABEL_DESTRUCTIVE_GIT)
@@ -6129,28 +6149,24 @@ def _s_classify_tokens(tokens, depth, tail=False):
             push(SENTINEL_LABEL_DESTRUCTIVE_GIT)
         elif (sub == "gc" and any(a.startswith("--prune") for a in sub_args)) or sub == "prune":
             push(SENTINEL_LABEL_DESTRUCTIVE_GIT)
-        elif sub == "branch" and (has_flag(r"^-[a-zA-Z]*[DMC]") or (
-                any(a in ("-d", "--delete", "-m", "--move") for a in sub_args)
-                and any(a in ("-f", "--force") for a in sub_args))):
+        elif sub == "branch" and any(_S_BRANCH_FORCE.match(a) for a in sub_args):
             push(SENTINEL_LABEL_DESTRUCTIVE_GIT)
         elif sub == "worktree" and "remove" in sub_args and any(a in ("-f", "--force") for a in sub_args):
             push(SENTINEL_LABEL_DESTRUCTIVE_GIT)
         elif sub == "merge":
             push(SENTINEL_LABEL_MERGE)
-        elif sub == "reset" and has_flag(r"^--hard($|\s)"):
+        elif sub == "reset" and has_flag(r"^--(?:ha|me)"):
             push(SENTINEL_LABEL_DESTRUCTIVE_GIT)
         elif sub == "checkout" and any(a in ("--", "--ours", "--theirs") or a.startswith("--pathspec-from-file") for a in args):
             push(SENTINEL_LABEL_DESTRUCTIVE_GIT)
-        elif sub == "tag" and any(a in ("-d", "--delete") for a in args):
+        elif sub == "tag" and has_flag(r"^(?:-[as]*[df]|--de|--forc)"):
             push(SENTINEL_LABEL_DESTRUCTIVE_GIT)
         elif sub == "clean" and has_flag(r"^-.*f"):
-            push(SENTINEL_LABEL_DESTRUCTIVE_GIT)
-        elif sub == "branch" and has_flag(r"^-D($|\s)"):
             push(SENTINEL_LABEL_DESTRUCTIVE_GIT)
         elif sub == "stash" and ((args.index("stash") + 1 < len(args) and args[args.index("stash") + 1] == "drop") or "clear" in args):
             push(SENTINEL_LABEL_DESTRUCTIVE_GIT)
         elif sub == "restore" and not (any(a in ("--staged", "-S") for a in sub_args)
-                                       and not any(a in ("--worktree", "-W") for a in sub_args)):
+                                       and not any(_S_RESTORE_WORKTREE.match(a) for a in sub_args)):
             push(SENTINEL_LABEL_DESTRUCTIVE_GIT)
         elif sub == "send-email":
             push(SENTINEL_LABEL_PUBLICATION)

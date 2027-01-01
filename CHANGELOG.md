@@ -30,8 +30,9 @@ Everything below is new compared with the earlier `main` snapshot.
 
 - Security: a drone can no longer plant `.git/config.worktree` for git on the
   host to read later; trusted git commands no longer come from the caller's
-  `PATH`; `git checkout -B` and the short and joined forms of
-  `git checkout -f` and `git switch -C` now need approval.
+  `PATH`; `git checkout -B`, `git checkout <commit> <file>`, `git branch -f`,
+  `git tag -f`, `git reset --merge` and joined or shortened options of these
+  commands now need approval.
 - A vault, index or root that is reached through a symbolic link now leads the
   OMP extension to the same mission store as `brain` and `unimatrix`.
 

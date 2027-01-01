@@ -5988,6 +5988,157 @@
    "kind": "command",
    "text": "git commit -m 'document dev decide'",
    "expect": []
+  },
+  {
+   "text": "git checkout HEAD file",
+   "kind": "command",
+   "expect": [
+    "destructive git reset/clean/discard"
+   ]
+  },
+  {
+   "text": "git checkout HEAD~1 -q src/app.ts",
+   "kind": "command",
+   "expect": [
+    "destructive git reset/clean/discard"
+   ]
+  },
+  {
+   "text": "git checkout src/app.ts",
+   "kind": "command",
+   "expect": [
+    "destructive git reset/clean/discard"
+   ]
+  },
+  {
+   "text": "git checkout src/",
+   "kind": "command",
+   "expect": [
+    "destructive git reset/clean/discard"
+   ]
+  },
+  {
+   "text": "git checkout main",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "git checkout main 2>&1",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "git checkout main > /dev/null",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "git checkout release/v1.2",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "git checkout -b topic origin/main",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "git checkout -t origin/main",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "git checkout --orphan pages main",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "git restore --staged -qW file",
+   "kind": "command",
+   "expect": [
+    "destructive git reset/clean/discard"
+   ]
+  },
+  {
+   "text": "git restore --staged --work file",
+   "kind": "command",
+   "expect": [
+    "destructive git reset/clean/discard"
+   ]
+  },
+  {
+   "text": "git branch -f main HEAD~3",
+   "kind": "command",
+   "expect": [
+    "destructive git reset/clean/discard"
+   ]
+  },
+  {
+   "text": "git branch --force main HEAD~3",
+   "kind": "command",
+   "expect": [
+    "destructive git reset/clean/discard"
+   ]
+  },
+  {
+   "text": "git branch -qf main HEAD~3",
+   "kind": "command",
+   "expect": [
+    "destructive git reset/clean/discard"
+   ]
+  },
+  {
+   "text": "git branch --format=x",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "git -C sub branch -a",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "git branch -u origin/fix",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "git reset --har HEAD~1",
+   "kind": "command",
+   "expect": [
+    "destructive git reset/clean/discard"
+   ]
+  },
+  {
+   "text": "git reset --merge HEAD~1",
+   "kind": "command",
+   "expect": [
+    "destructive git reset/clean/discard"
+   ]
+  },
+  {
+   "text": "git reset --soft HEAD~1",
+   "kind": "command",
+   "expect": []
+  },
+  {
+   "text": "git tag -f v1",
+   "kind": "command",
+   "expect": [
+    "destructive git reset/clean/discard"
+   ]
+  },
+  {
+   "text": "git tag --del v1",
+   "kind": "command",
+   "expect": [
+    "destructive git reset/clean/discard"
+   ]
+  },
+  {
+   "text": "git rebase main",
+   "kind": "command",
+   "expect": []
   }
  ]
 }

@@ -50,6 +50,12 @@ The Collective is a local-first tool for one operator on one machine.
   writable path. Home, the vault, the index, the mission store and
   credential files are hidden. Network access stays available in the
   sandbox. Credentials do not.
+- The Sentinel is a check on command text, not a boundary. It cannot know
+  every way to change a file, and it cannot always tell a file from a branch.
+  It does not stop a local `git rebase`, `git commit --amend` or `git pull`:
+  git keeps the earlier commits in the reflog, and publishing them needs a
+  push, which is stopped. The sandbox is the boundary: a drone can damage
+  its workspace, so keep work you care about committed.
 - The standalone Queen has structured tools and no shell. She has no
   approval tool. Changes go through missions with an independent reviewer.
 - The web UI binds loopback and needs a per-run token. The token in the

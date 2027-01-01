@@ -1281,6 +1281,20 @@ const RM_LONG_DANGEROUS = /^--(?:r|re|rec|recu|recur|recurs|recursi|recursiv|rec
 // Git also accepts any unambiguous start of a long option.
 const CHECKOUT_DISCARD = /^(?:\.{1,2}\/?$|:\/$|--f|-[qltdmp23]*[Bf])/;
 const SWITCH_DISCARD = /^(?:--f|--di|-[qtdm]*[Cf])/;
+const CHECKOUT_CREATE = /^(?:-[qltdmpf23]*b|-[qldmpf23]*t|--or|--tr)/;
+const FILE_OPERAND = /\/$|[^/]\.[A-Za-z][A-Za-z0-9]{0,4}$/; // `app.ts`, `src/`; not `main`, `v1.2`
+/** `git checkout [<tree>] <path>...` overwrites files even without `--`.
+ * One operand can be a branch or a file: only the look of it tells. */
+function checkoutFiles(subArgs: string[]): boolean {
+  if (subArgs.some(a => CHECKOUT_CREATE.test(a))) return false;
+  const operands: string[] = [];
+  for (let j = 0; j < subArgs.length;) {
+    const after = skipRedirect(subArgs, j);
+    if (after === j && !subArgs[j].startsWith("-")) operands.push(subArgs[j]);
+    j = after === j ? j + 1 : after;
+  }
+  return operands.length > 1 || operands.some(a => FILE_OPERAND.test(a));
+}
 const GIT_EXEC_CONFIG = /^(?:alias\.|core\.(?:hookspath|fsmonitor|sshcommand|pager|editor|askpass|gitproxy|worktree|alternaterefscommand)|include\.|includeif\.|url\.|uploadpack\.|receivepack\.|protocol\.|credential\.|sequence\.editor|gpg\.(?:[^.=]+\.)?(?:program|defaultkeycommand)|filter\.|diff\.(?:external|[^.=]+\.(?:textconv|command))|merge\.[^.=]+\.driver|pager\.|remote\.[^=]*\.(?:uploadpack|receivepack)|sendemail\.[^=]*cmd|interactive\.difffilter|web\.browser|imap\.tunnel|init\.templatedir|instaweb\.(?:httpd|browser)|submodule\.[^=]*\.update|(?:diff|merge)tool\.[^.=]+\.path|(?:browser|man)\.[^.=]+\.path|[^=]*\.(?:helper|command|cmd)(?:=|$))/i;
 /** Options whose value git runs as a command, by subcommand. long/short map
  * an option (long options also by any prefix, as git takes them) to whether
@@ -1683,21 +1697,20 @@ function classifyTokens(tokens: string[], depth: number, tail = false): string[]
     } else if ((sub === "subtree" && subArgs.includes("push")) || sub === "send-pack") push("remote git push");
     else if (sub === "filter-branch" || sub === "filter-repo") push(LABEL_FORCE);
     else if (sub === "rm" && !subArgs.includes("--cached")) push(LABEL_REMOVAL); // deletes the working-tree files
-    else if (sub === "checkout" && subArgs.some(a => CHECKOUT_DISCARD.test(a))) push(LABEL_DESTRUCTIVE_GIT);
+    else if (sub === "checkout" && (subArgs.some(a => CHECKOUT_DISCARD.test(a)) || checkoutFiles(subArgs))) push(LABEL_DESTRUCTIVE_GIT);
     else if (sub === "switch" && subArgs.some(a => SWITCH_DISCARD.test(a))) push(LABEL_DESTRUCTIVE_GIT);
     else if (sub === "update-ref" && subArgs.some(a => a === "-d" || a === "--stdin")) push(LABEL_DESTRUCTIVE_GIT);
     else if (sub === "reflog" && subArgs.some(a => a === "expire" || a === "delete")) push(LABEL_DESTRUCTIVE_GIT);
     else if ((sub === "gc" && subArgs.some(a => a.startsWith("--prune"))) || sub === "prune") push(LABEL_DESTRUCTIVE_GIT);
-    else if (sub === "branch" && (hasFlag(/^-[a-zA-Z]*[DMC]/) || (subArgs.some(a => a === "-d" || a === "--delete" || a === "-m" || a === "--move") && subArgs.some(a => a === "-f" || a === "--force")))) push(LABEL_DESTRUCTIVE_GIT);
+    else if (sub === "branch" && subArgs.some(a => /^(?:-[arvqlidmc]*[DMCf]|--forc)/.test(a))) push(LABEL_DESTRUCTIVE_GIT);
     else if (sub === "worktree" && subArgs.includes("remove") && subArgs.some(a => a === "-f" || a === "--force")) push(LABEL_DESTRUCTIVE_GIT);
     else if (sub === "merge") push("branch merge");
-    else if (sub === "reset" && hasFlag(/^--hard($|\s)/)) push(LABEL_DESTRUCTIVE_GIT);
+    else if (sub === "reset" && hasFlag(/^--(?:ha|me)/)) push(LABEL_DESTRUCTIVE_GIT);
     else if (sub === "checkout" && args.some(a => a === "--" || a === "--ours" || a === "--theirs" || a.startsWith("--pathspec-from-file"))) push(LABEL_DESTRUCTIVE_GIT);
-    else if (sub === "tag" && args.some(a => a === "-d" || a === "--delete")) push(LABEL_DESTRUCTIVE_GIT);
+    else if (sub === "tag" && hasFlag(/^(?:-[as]*[df]|--de|--forc)/)) push(LABEL_DESTRUCTIVE_GIT);
     else if (sub === "clean" && hasFlag(/^-.*f/)) push(LABEL_DESTRUCTIVE_GIT);
-    else if (sub === "branch" && hasFlag(/^-D($|\s)/)) push(LABEL_DESTRUCTIVE_GIT);
     else if (sub === "stash" && (args[args.indexOf("stash") + 1] === "drop" || args.includes("clear"))) push(LABEL_DESTRUCTIVE_GIT);
-    else if (sub === "restore" && !(subArgs.some(a => a === "--staged" || a === "-S") && !subArgs.some(a => a === "--worktree" || a === "-W"))) push(LABEL_DESTRUCTIVE_GIT);
+    else if (sub === "restore" && !(subArgs.some(a => a === "--staged" || a === "-S") && !subArgs.some(a => /^(?:--w|-[a-zA-Z]*W)/.test(a)))) push(LABEL_DESTRUCTIVE_GIT);
     else if (sub === "send-email") push(LABEL_PUBLICATION);
     else if (sub === "submodule" && subArgs.includes("foreach")) {
       const rest = subArgs.slice(subArgs.indexOf("foreach") + 1).filter((a, k, arr) => k >= arr.findIndex(x => !x.startsWith("-")));
