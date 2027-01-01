@@ -14,7 +14,7 @@ namespace sandbox in which:
   own result/prompt files and the store are invisible;
 * a new PID namespace hides the Queen and other processes, and a private
   /dev (its own devpts instance) the operator's terminals and devices;
-  /sys is read-only;
+  /sys is read-only and the command holds no capabilities;
 * the workspace's git directory is pinned in place (it cannot be renamed,
   removed or replaced) and its config, hooks, info, modules and worktree
   metadata are read-only, so a drone cannot plant config that runs code the
@@ -131,7 +131,7 @@ def unshare_argv(command: str, workspace: Path, hide: list[Path]) -> list[str]:
     workspace's git control files read-only, and give it a private /dev. The
     command then runs in an inner user + mount namespace, where every mount
     above is *locked*: it cannot be unmounted or remounted to reveal what it
-    hides."""
+    hides; and it holds no capability, so it cannot mount over the view."""
     q = shlex.quote
     stage = _staging_dir(workspace)
     if stage is None:
@@ -208,7 +208,15 @@ def unshare_argv(command: str, workspace: Path, hide: list[Path]) -> list[str]:
     unshare = system_tool("unshare") or "/usr/bin/unshare"
     envbin = system_tool("env") or "/usr/bin/env"
     bash = system_tool("bash") or "/bin/bash"
-    lines.append(f'exec {q(unshare)} --user --map-root-user --mount {q(envbin)} -u BORG_SANDBOX_CMD '
+    # The command keeps no capability (as under bubblewrap): otherwise, root of
+    # its own namespace, it could mount over the view it was given, e.g. the
+    # workspace over /tmp, where the scratch-cleanup exemption would then
+    # delete workspace files.
+    setpriv = system_tool("setpriv")
+    if not setpriv:
+        raise RuntimeError("no setpriv (util-linux) to drop the contained command's capabilities")
+    lines.append(f'exec {q(unshare)} --user --map-root-user --mount {q(setpriv)} --inh-caps=-all '
+                 f'--bounding-set=-all {q(envbin)} -u BORG_SANDBOX_CMD '
                  f'-u BORG_INNER_PATH PATH="$BORG_INNER_PATH" {q(bash)} -c "$BORG_SANDBOX_CMD"')
     script = "\n".join(lines)
     return [unshare, "--user", "--map-root-user", "--mount", "--pid", "--fork", "--kill-child",

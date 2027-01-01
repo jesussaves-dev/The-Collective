@@ -141,3 +141,27 @@ print(json.dumps({"rc": r.returncode, "err": r.stderr[-500:],
     assert r.returncode == 0, r.stderr
     res = json.loads(r.stdout.strip().splitlines()[-1])
     assert res["writable"] == [], res
+
+
+# -- C-5 (part): the scratch-cleanup exemption --------------------------------
+
+@needs_backend
+def test_scratch_cleanup_cannot_reach_the_workspace_through_a_mount_over_tmp(box):
+    """A script the drone wrote (the gate never reads it) mounts the workspace
+    over /tmp; the exempted `rm -rf /tmp/src` must not then delete src/."""
+    (box["work"] / "src" / "sub").mkdir(parents=True)
+    (box["work"] / "src" / "a.py").write_text("uncommitted work\n")
+    (box["work"] / "setup.sh").write_text('mount --bind "$PWD" /tmp\nmount --rbind "$PWD" /tmp\n')
+    cmd = "bash setup.sh; rm -rf /tmp/src"
+    assert S.scratch_cleanup(cmd, box["work"])[1] == "bash setup.sh; :"  # still exempt from the gate
+    out, ctx = shell(box, cmd)
+    assert not ctx.blocked, out
+    assert (box["work"] / "src" / "a.py").read_text() == "uncommitted work\n", out
+
+
+@needs_backend
+def test_the_contained_command_holds_no_capabilities(box):
+    """As with bubblewrap: no capability, so no mount of its own over the view."""
+    out, _ = shell(box, "grep -E '^Cap(Eff|Prm|Bnd|Amb)' /proc/self/status")
+    caps = dict(line.split(":") for line in out["output"].splitlines() if line.startswith("Cap"))
+    assert caps and all(int(v.strip(), 16) == 0 for v in caps.values()), out
