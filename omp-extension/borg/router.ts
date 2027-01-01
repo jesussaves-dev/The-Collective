@@ -886,6 +886,7 @@ export type WaveTask = {
   /** What the approval covers: "shown-command" (the blocked command above)
    * or "pre-run" (label match only, given before the task ran). */
   approvalScope?: string;
+  approvalTicketSha?: string;
   /** "blocked": the drone ended and said it could not answer. */
   status: "pending" | "running" | "done" | "failed" | "blocked" | "blocked-approval";
   outcome?: "answered" | "blocked" | "failed" | "cancelled" | "unstated";
@@ -2679,7 +2680,7 @@ export function normalizeApprovedCommand(command: string): string {
       if (c === '"') inDouble = false;
       continue;
     }
-    if (c === " " || c === "\t" || c === "\f" || c === "\v") { pending = true; continue; }
+    if (c === " " || c === "\t") { pending = true; continue; }
     if (c === "\n") { pending = false; out += "\n"; continue; }
     if (pending && out && out[out.length - 1] !== "\n") out += " ";
     pending = false;

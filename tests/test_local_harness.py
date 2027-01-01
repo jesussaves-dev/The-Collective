@@ -33,7 +33,7 @@ class _RaceBrain:
     def _load_swarm(self, store, sid):
         return {"id": sid, "active": True, "halted": False}
 
-    def queen_approve(self, store, sid, task_id, actor="op"):
+    def queen_approve(self, store, sid, task_id, actor="op", **_kw):
         return 0, {"ok": True}
 
     def queen_park(self, store, sid, reason):

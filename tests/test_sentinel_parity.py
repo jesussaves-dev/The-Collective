@@ -43,7 +43,7 @@ def test_self_grant_borg_settings_and_internet_on():
 
 def test_self_grant_can_never_be_satisfied():
     sw = {"currentWave": 1, "waves": [{"tasks": [{
-        "id": "t", "requiresApproval": True, "approved": True,
+        "id": "t", "requiresApproval": True, "approved": True, "approvalScope": "pre-run",
         "approvalReasons": [B.SENTINEL_SELF_GRANT, "remote git push"]}]}]}
     assert B.sentinel_consume_approval(sw, [B.SENTINEL_SELF_GRANT]) is None
     assert B.sentinel_consume_approval(sw, ["remote git push"])["id"] == "t"

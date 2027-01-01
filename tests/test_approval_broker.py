@@ -103,7 +103,7 @@ def test_broker_refuses_a_wrong_passphrase_and_a_wrong_code(broker_env):
 def test_broker_refuses_a_group_readable_key_outside_test_mode(broker_env):
     os.chmod(broker_env["key"], 0o644)
     ran = issue(broker_env, extra_env={"BORG_APPROVAL_TEST_STDIN": ""})
-    assert ran.returncode == 3 and "group/world-readable" in ran.stderr
+    assert ran.returncode == 3 and "0600" in ran.stderr
 
 
 # -- verification in brain.py ----------------------------------------------
@@ -185,6 +185,47 @@ def test_claude_on_requires_a_ticket_but_off_does_not(broker_env, tmp_path):
     assert B.borg_settings(store)["claudeMode"]
     rc, out = B.claude_set(store, False)
     assert rc == 0, out
+
+
+def test_a_ledger_inside_the_store_is_not_trusted(broker_env, monkeypatch):
+    # Outside simulated test mode, an attacker-written ledger inside the
+    # operator-writable store proves nothing (the A-3 trust root).
+    store = broker_env["store"]
+    ticket = ticket_from(issue(broker_env))
+    monkeypatch.delenv("BORG_APPROVAL_TEST_STDIN")
+    monkeypatch.setenv("BORG_APPROVAL_LEDGER", str(store / "approval-tickets.jsonl"))
+    (store / "approval-tickets.jsonl").write_text(broker_env["ledger"].read_text())
+    ok, why = B.verify_approval_ticket(ticket, "approve", "m1", "t1", "sha256:abc", store)
+    assert not ok and "store" in why, why
+
+
+def test_the_broker_ignores_a_caller_supplied_ledger_path(broker_env, tmp_path):
+    ran = issue(broker_env, extra_env={"BORG_APPROVAL_LEDGER": str(broker_env["ledger"])})
+    assert ran.returncode == 0, ran.stderr
+    # payload.ledger is ignored: a decoy path in the request never appears.
+    decoy = tmp_path / "decoy.jsonl"
+    payload = {"action": "approve", "swarm": "m1", "task": "t1", "digest": "sha256:abc",
+               "ledger": str(decoy)}
+    env = dict(os.environ)
+    env["BORG_APPROVAL_FIXED_NONCE"] = "9999999999999999999999"
+    ran = subprocess.run([sys.executable, str(BROKER)],
+                         input=json.dumps(payload) + "\n999999\n" + PASSPHRASE + "\n",
+                         capture_output=True, text=True, env=env, timeout=30)
+    assert ran.returncode == 0, ran.stderr
+    assert not decoy.exists()
+
+
+def test_resume_ticket_is_bound_to_reset_failures(broker_env):
+    store = broker_env["store"]
+    sw = {"id": "m1", "active": False, "halted": True, "failures": 9, "maxFailures": 4,
+          "currentWave": 1, "waves": [{"tasks": []}]}
+    (store / "m1.json").write_text(json.dumps(sw))
+    ticket = ticket_from(issue(broker_env, action="resume", task="", digest="reset-failures:0",
+                               nonce="5555555555555555555555"))
+    rc, out = B.queen_resume(store, "m1", reset_failures=True, ticket=ticket)
+    assert rc == 3 and "does not match" in out["reason"], out
+    rc, out = B.queen_resume(store, "m1", reset_failures=False, ticket=ticket)
+    assert rc == 3 and "circuit breaker" in out["reason"], out  # ticket spent-check passed, breaker refuses
 
 
 def test_cli_ticket_from_broker_command(broker_env, monkeypatch):

@@ -568,6 +568,7 @@ export type BorgSettings = {
   maxFailures: number;
   maxWaves: number;
   reserveReview: number;
+  requireApprovalBroker: boolean;
 };
 
 export const DEFAULT_BORG_SETTINGS: BorgSettings = {
@@ -577,7 +578,21 @@ export const DEFAULT_BORG_SETTINGS: BorgSettings = {
   maxFailures: DEFAULT_MAX_FAILURES,
   maxWaves: DEFAULT_MAX_WAVES,
   reserveReview: 1,
+  requireApprovalBroker: false,
 };
+
+function approvalTicketInLedger(sha: unknown): boolean {
+  if (typeof sha !== "string" || !sha) return false;
+  try {
+    const p = process.env.BORG_APPROVAL_LEDGER || "/var/lib/borg/approval-tickets.jsonl";
+    for (const line of readFileSync(p, "utf8").split("\n")) {
+      if (!line.trim()) continue;
+      const e = rec(JSON.parse(line));
+      if (e.ticketSha256 === sha) return true;
+    }
+  } catch { /* unreadable ledger: fail closed under broker mode */ }
+  return false;
+}
 
 export type DronesController = {
   restoreSwarm: (ctx: unknown) => SwarmState | null;
@@ -762,9 +777,15 @@ export function mergeMonotonicFacts(ours: SwarmState, disk: SwarmState, resumed 
       if (typeof dt.approvedBy === "string") t.approvedBy = dt.approvedBy;
       if (dt.approvedConsumed === true) t.approvedConsumed = true;
       else delete t.approvedConsumed;
+      if (typeof dt.approvalScope === "string") t.approvalScope = dt.approvalScope;
+      else delete t.approvalScope;
+      if (typeof dt.approvalTicketSha === "string") t.approvalTicketSha = dt.approvalTicketSha;
+      else delete t.approvalTicketSha;
     } else {
       if (dt.approved === true && t.rejected !== true) t.approved = true;
       if (dt.approvedConsumed === true && dt.approvedAt === t.approvedAt) t.approvedConsumed = true;
+      if (t.approvalScope === undefined && typeof dt.approvalScope === "string") t.approvalScope = dt.approvalScope;
+      if (t.approvalTicketSha === undefined && typeof dt.approvalTicketSha === "string") t.approvalTicketSha = dt.approvalTicketSha;
     }
     if (dt.cancelRequested === true) t.cancelRequested = true;
     // Written only by the Python metering of a running drone: a stale copy
@@ -1269,6 +1290,20 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     heartbeatTimer.unref?.();
   }
 
+  /** Broker mode (A-3): approvals/resumes must carry a broker-issued ticket.
+   * Fail closed: an unreadable/corrupt settings file counts as required. */
+  function brokerRequired(): boolean {
+    if (process.env.BORG_REQUIRE_APPROVAL_BROKER === "1") return true;
+    try {
+      const p = join(dirname(swarmDirOf()), "borg-settings.json");
+      if (!existsSync(p)) return false;
+      const raw = rec(JSON.parse(readFileSync(p, "utf8")));
+      return raw.requireApprovalBroker === true;
+    } catch {
+      return true;
+    }
+  }
+
   function loadBorgSettings(): BorgSettings {
     try {
       const p = join(dirname(swarmDirOf()), "borg-settings.json");
@@ -1286,6 +1321,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
         maxFailures: num("maxFailures"),
         maxWaves: num("maxWaves"),
         reserveReview: num("reserveReview"),
+        requireApprovalBroker: raw.requireApprovalBroker === true,
       };
     } catch {
       return { ...DEFAULT_BORG_SETTINGS };
@@ -1958,6 +1994,12 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
       if (!reasons.every(r => allowed.includes(r))) continue;
       if (q.peek) return t;
       if (!approvalCovers(t, q.command)) continue;
+      // Broker mode: a store-flag approval with no broker-issued ticket
+      // recorded in the trusted ledger is a same-uid store edit. Mirrors
+      // queen_consume_approval. swarmDirOf may throw in bare unit contexts.
+      let broker = false;
+      try { broker = brokerRequired(); } catch { broker = false; }
+      if (broker && !approvalTicketInLedger(t.approvalTicketSha)) continue;
       t.approvedConsumed = true;
       return t;
     }
@@ -3199,6 +3241,10 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
       }
 
       if (sub === "approve") {
+        if (brokerRequired()) {
+          notify(ctx, "Nothing approved: requireApprovalBroker is on; approvals need a broker-issued ticket via `brain swarm approve` (A-3).", "warning");
+          return;
+        }
         const sw = currentSwarm(ctx);
         const taskId = rest[0];
         if (!sw || !taskId) {
@@ -3382,6 +3428,10 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
       }
 
       if (sub === "recover") {
+        if (brokerRequired()) {
+          notify(ctx, "Recover refused: requireApprovalBroker is on; resume/recover need a broker-issued ticket via `brain swarm resume` (A-3).", "warning");
+          return;
+        }
         let sw: SwarmState | null;
         const recoverId = rest[0];
         if (recoverId) {

@@ -125,7 +125,7 @@ def test_sandbox_setting_parsing(box):
 def test_approval_is_bound_to_its_task(box):
     sid = "m-bind"
     sw = {"id": sid, "status": "active", "currentWave": 1, "waves": [{"tasks": [
-        {"id": "a", "status": "running", "requiresApproval": True, "approved": True,
+        {"id": "a", "status": "running", "requiresApproval": True, "approved": True, "approvalScope": "pre-run",
          "approvalReasons": ["push"]},
         {"id": "b", "status": "running"}]}]}
     (box["store"] / f"{sid}.json").write_text(json.dumps(sw))

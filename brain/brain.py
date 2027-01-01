@@ -7069,7 +7069,7 @@ def sentinel_normalize_command(command):
                 in_double = False
             i += 1
             continue
-        if c in " \t\f\v":
+        if c in " \t":
             pending = True
             i += 1
             continue
@@ -7167,18 +7167,83 @@ def _approval_broker_required(store=None):
     if os.environ.get("BORG_REQUIRE_APPROVAL_BROKER") == "1":
         return True
     try:
+        store_dir = Path(store) if store is not None else swarm_store_dir()
+        settings_file = store_dir.parent / "borg-settings.json"
+        if settings_file.exists():
+            try:
+                raw = json.loads(settings_file.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict):
+                    raise ValueError("not an object")
+            except (OSError, ValueError, RecursionError):
+                # A settings file that exists but cannot be read or parsed
+                # must never silently disarm the broker gate.
+                return True
         return bool(borg_settings(store).get("requireApprovalBroker"))
     except Exception:
-        return False
+        return True
+
+
+_DEFAULT_APPROVAL_LEDGER = "/var/lib/borg/approval-tickets.jsonl"
 
 
 def _approval_ledger_path(store):
+    # Production default is a root-owned path outside the operator-writable
+    # swarm store; the env override is for root-owned configuration and tests.
     env = os.environ.get("BORG_APPROVAL_LEDGER")
-    return Path(env) if env else Path(store) / "approval-tickets.jsonl"
+    return Path(env) if env else Path(_DEFAULT_APPROVAL_LEDGER)
+
+
+def _approval_ledger_trusted(store):
+    """(ok, reason): the issued-ticket ledger is the trust root. Outside
+    simulated test mode it must exist, be root-owned, not group/world-
+    writable, and not live inside the operator-writable swarm store."""
+    if os.environ.get("BORG_APPROVAL_TEST_STDIN"):
+        return True, ""
+    ledger = _approval_ledger_path(store)
+    try:
+        store_resolved = Path(store).resolve()
+        ledger_resolved = ledger.resolve()
+        if ledger_resolved == store_resolved or store_resolved in ledger_resolved.parents:
+            return False, "approval ledger is inside the operator-writable swarm store; it must be root-owned outside it"
+        lst = ledger.lstat()
+        pst = ledger.parent.lstat()
+    except OSError as exc:
+        return False, f"approval ledger {ledger} is unavailable: {exc}"
+    import stat as _stat
+    if not _stat.S_ISREG(lst.st_mode):
+        return False, "approval ledger is not a regular file"
+    if lst.st_uid != 0 or (lst.st_mode & 0o022):
+        return False, "approval ledger must be root-owned and not group/world-writable"
+    if pst.st_uid != 0 or (pst.st_mode & 0o022):
+        return False, "approval ledger directory must be root-owned and not group/world-writable"
+    return True, ""
 
 
 def _approval_spent_path(store):
     return Path(store) / "approval-tickets-spent.jsonl"
+
+
+def _approval_ticket_in_ledger(store, sha):
+    """True when a broker-issued ticket with this sha is in the trusted ledger."""
+    if not sha or not isinstance(sha, str):
+        return False
+    trusted, _why = _approval_ledger_trusted(store)
+    if not trusted:
+        return False
+    try:
+        ledger = _approval_ledger_path(store)
+        if not ledger.exists():
+            return False
+        for line in ledger.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if entry.get("ticketSha256") == sha:
+                return True
+    except OSError:
+        return False
+    return False
 
 
 def _approval_ticket_sha(ticket):
@@ -7203,6 +7268,9 @@ def verify_approval_ticket(ticket, action, swarm, task, digest, store):
     if not nonce:
         return False, "approval ticket has no nonce"
     sha = _approval_ticket_sha(ticket)
+    trusted, why = _approval_ledger_trusted(store)
+    if not trusted:
+        return False, why
     try:
         ledger = _approval_ledger_path(store)
         issued = False
@@ -7217,16 +7285,20 @@ def verify_approval_ticket(ticket, action, swarm, task, digest, store):
                     break
         if not issued:
             return False, "approval ticket is not in the broker ledger (the broker did not issue it)"
+        # Spend under an exclusive flock so concurrent callers (claude_set,
+        # recover --run run outside the swarm lock) cannot spend one ticket
+        # twice. Truncating the spent ledger remains a documented residual.
         spent_path = _approval_spent_path(store)
-        if spent_path.exists():
-            for line in spent_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        with open(spent_path, "a+", encoding="utf-8") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            fh.seek(0)
+            for line in fh.read().splitlines():
                 try:
                     entry = json.loads(line)
                 except ValueError:
                     continue
                 if entry.get("nonce") == nonce:
                     return False, "approval ticket already spent"
-        with open(spent_path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps({"nonce": nonce, "ticketSha256": sha, "spentAt": _iso_now()}) + "\n")
             fh.flush()
             os.fsync(fh.fileno())
@@ -7253,7 +7325,7 @@ def _cli_approval_ticket(action, sid, task_id, digest, store):
         return None, ("approval broker required (requireApprovalBroker) but neither "
                       "BORG_APPROVAL_TICKET nor BORG_APPROVAL_BROKER_CMD is set")
     payload = {"action": action, "swarm": sid or "", "task": task_id or None,
-               "digest": digest or "", "ledger": str(_approval_ledger_path(store))}
+               "digest": digest or ""}
     try:
         ran = subprocess.run(shlex.split(cmd), input=json.dumps(payload) + "\n",
                              capture_output=True, text=True, timeout=300)
@@ -10813,7 +10885,8 @@ def queen_resume(store, sid, reset_failures=False, ticket=None):
             if sw is None:
                 return 2, {"ok": False, "reason": f"no swarm '{sid}'"}
             if _approval_broker_required(store):
-                ok, why = verify_approval_ticket(ticket, "resume", sid, None, "", store)
+                ok, why = verify_approval_ticket(ticket, "resume", sid, None,
+                                                  "reset-failures:1" if reset_failures else "reset-failures:0", store)
                 if not ok:
                     return 3, {"ok": False, "refused": True, "reason": why}
             if int(sw.get("failures") or 0) >= int(sw.get("maxFailures") or 4) and not reset_failures:
@@ -10872,6 +10945,10 @@ def queen_approve(store, sid, task_id, actor="operator", shown=None, pre_run=Fal
     store = Path(store)
     try:
         if str(task_id).startswith("repo:"):
+            if _approval_broker_required(store):
+                ok, why = verify_approval_ticket(ticket, "approve", sid, str(task_id), f"repo:{task_id[5:]}", store)
+                if not ok:
+                    return 3, {"ok": False, "refused": True, "reason": why}
             return _queen_decide_repository(store, sid, task_id[5:], True, actor)
         with _SwarmLock(store):
             sw = _load_swarm(store, sid)
@@ -10888,14 +10965,24 @@ def queen_approve(store, sid, task_id, actor="operator", shown=None, pre_run=Fal
                 return 3, {"ok": False, "refused": True, "reason": f"the command task {task_id} is blocked on changed "
                                                                     "after it was shown; nothing was approved, look again"}
             blocked = bool(task.get("blockedCommand") or task.get("blockedCommandDigest"))
+            if not blocked and not pre_run and not task.get("approved"):
+                return 3, {"ok": False, "refused": True,
+                           "reason": "no blocked command was shown for this task: a label-only approval must be "
+                                     "given explicitly as a pre-run approval by a caller that showed the reasons"}
+            ticket_sha = ""
             if _approval_broker_required(store):
                 digest = task.get("blockedCommandDigest") or ("label:" + ",".join(sorted(task.get("approvalReasons") or [])))
                 ok, why = verify_approval_ticket(ticket, "approve", sid, task_id, digest, store)
                 if not ok:
                     return 3, {"ok": False, "refused": True, "reason": why}
+                ticket_sha = _approval_ticket_sha(ticket)
             if task.get("approved") and not task.get("approvedConsumed"):
+                if ticket_sha:
+                    task["approvalTicketSha"] = ticket_sha
                 if not blocked and pre_run and task.get("approvalScope") != "pre-run":
                     task["approvalScope"] = "pre-run"
+                    _save_swarm(store, sw)
+                elif ticket_sha:
                     _save_swarm(store, sw)
                 return 0, {"ok": True, "taskId": task_id, "already": True}
             if not blocked and not pre_run:
@@ -10903,6 +10990,8 @@ def queen_approve(store, sid, task_id, actor="operator", shown=None, pre_run=Fal
                            "reason": "no blocked command was shown for this task: a label-only approval must be "
                                      "given explicitly as a pre-run approval by a caller that showed the reasons"}
             task["approvalScope"] = "shown-command" if blocked else "pre-run"
+            if ticket_sha:
+                task["approvalTicketSha"] = ticket_sha
             task["approved"] = True
             task.pop("approvedConsumed", None)
             task["approvedBy"] = str(actor)[:40]
@@ -10961,6 +11050,11 @@ def queen_consume_approval(store, sid, reasons, task_id=None, command=None):
                 return None
             t = sentinel_consume_approval(sw, list(reasons), task_id, command)
             if t is not None:
+                if _approval_broker_required(store) and not _approval_ticket_in_ledger(store, t.get("approvalTicketSha")):
+                    # Broker mode: a store-flag approval with no broker-issued
+                    # ticket recorded is a same-uid store edit, not a human act.
+                    t["approvedConsumed"] = False
+                    return None
                 _save_swarm(store, sw)
                 return t.get("id")
             return None
@@ -11147,7 +11241,8 @@ def _queen_command(a, store):
                                     "run it in an interactive terminal, or use the web UI / OMP /drones recover"}))
         return 3
     elif a.sw_cmd == "resume":
-        ticket, problem = _cli_approval_ticket("resume", a.id, None, "", store)
+        ticket, problem = _cli_approval_ticket("resume", a.id, None,
+                                               "reset-failures:1" if a.reset_failures else "reset-failures:0", store)
         if problem:
             print(json.dumps({"ok": False, "refused": True, "reason": problem}))
             return 3
@@ -11200,12 +11295,14 @@ def _queen_command(a, store):
             print(json.dumps({"ok": False, "refused": True, "reason": "confirmation did not match"}))
             return 3
         ticket = None
-        if not repo:
+        if repo:
+            ticket, problem = _cli_approval_ticket("approve", a.id, a.task_id, f"repo:{repo.get('name')}", store)
+        else:
             digest = task.get("blockedCommandDigest") or ("label:" + ",".join(sorted(task.get("approvalReasons") or [])))
             ticket, problem = _cli_approval_ticket("approve", a.id, a.task_id, digest, store)
-            if problem:
-                print(json.dumps({"ok": False, "refused": True, "reason": problem}))
-                return 3
+        if problem:
+            print(json.dumps({"ok": False, "refused": True, "reason": problem}))
+            return 3
         rc, out = queen_approve(store, a.id, a.task_id, actor="terminal",
                                 shown=None if repo else (task.get("blockedCommand"), task.get("blockedCommandDigest")),
                                 pre_run=not bool(task.get("blockedCommand") or task.get("blockedCommandDigest")),

@@ -22,7 +22,9 @@ sudoers-scoped entry point, e.g.
 
 - holds an HMAC key (`BORG_APPROVAL_KEY`, mode 0600, owned by the broker
   user; the broker refuses a group/world-readable key);
-- holds an append-only ticket ledger the operator's uid cannot write;
+- holds an append-only ticket ledger the operator's uid cannot write
+  (path from the broker's own root-owned environment only — never from
+  the request payload; opened `O_NOFOLLOW` after owner/mode checks);
 - shows the exact action (approve/resume/recover-run/claude-on, swarm,
   task, bound digest) on `/dev/tty`;
 - requires the approver to type back a one-time code printed on the tty
@@ -32,13 +34,26 @@ sudoers-scoped entry point, e.g.
   ledger (nonce + sha256 of the whole ticket, fsynced) before printing.
 
 `brain.py` verifies a presented ticket against the broker ledger,
-the binding, expiry, and a spent-nonce ledger (`verify_approval_ticket`).
+the binding, expiry, and a spent-nonce ledger (`verify_approval_ticket`,
+spending under an exclusive flock). The ledger must be root-owned,
+not group/world-writable, and outside the operator-writable swarm
+store (default `/var/lib/borg/approval-tickets.jsonl`), or verification
+refuses. A settings file that exists but cannot be read or parsed
+counts as broker-required (fail closed, never silently disarmed).
 Gates wired behind the `requireApprovalBroker` setting (default off =
 legacy TTY behavior; `BORG_REQUIRE_APPROVAL_BROKER=1` also enables):
 
 - `queen_approve` (CLI `brain swarm approve`; ticket action `approve`,
-  bound to the blocked-command digest or, for label-only, the reasons);
-- `queen_resume` (action `resume`);
+  bound to the blocked-command digest or, for label-only, the reasons;
+  `repo:` read grants are gated the same way, bound to `repo:<name>`);
+  on success the task records `approvalTicketSha`, and the execution
+  boundary (`queen_consume_approval` / OMP `consumeMatchingApproval`)
+  only spends a broker-mode approval whose ticket sha is in the trusted
+  ledger — a same-uid store edit that sets `approved:true` spends
+  nothing. OMP `/drones approve` and `/drones recover` refuse outright
+  in broker mode (CLI/broker only);
+- `queen_resume` (action `resume`, bound to `reset-failures:0|1` so a
+  plain-resume ticket cannot clear a tripped breaker);
 - CLI `recover --run` (action `recover-run`, spent per mission);
 - `claude_set(on)` (action `claude-on`; turning off never needs one),
   including the `unimatrix claude on` CLI path.
@@ -52,7 +67,10 @@ Residuals, honestly: the spent-nonce ledger is operator-writable, so a
 same-uid attacker who truncates it could replay a ticket inside its
 120 s life. Forgery is closed (ledger + key are outside operator
 reach); replay is bounded by expiry. Fully closing replay needs the
-broker (root daemon) to also own consumption.
+broker (root daemon) to also own consumption. Broker test hooks
+(stdin prompts, env passphrase hash, fixed nonce) are refused when
+the broker runs as root, and the HMAC key must be a broker-owned
+0600 regular file.
 
 ## Approval scope tightening (same change set)
 
@@ -118,11 +136,14 @@ key, `BORG_APPROVAL_PASSPHRASE_HASH`, and stdin prompts.
 
 Before claiming live qualification, an operator must install and prove:
 
-1. root-owned broker key (0600) and append-only ledger, sudoers-scoped
-   entry for the broker only, approver passphrase in `/etc/shadow`;
+1. root-owned broker key (0600) and append-only ledger outside the
+   swarm store (root-owned parent dir, ledger readable by the
+   operator uid at 0644 so `brain.py`/OMP can verify membership),
+   sudoers-scoped entry for the broker only, approver passphrase in
+   `/etc/shadow`;
 2. `requireApprovalBroker: true` in `borg-settings.json` (or the env
-   override) with `BORG_APPROVAL_BROKER_CMD` pointing at the scoped
-   entry, on a real terminal (Artix/OpenRC host);
+   override) with `BORG_APPROVAL_BROKER_CMD`/`BORG_APPROVAL_LEDGER`
+   pointing at the scoped entry, on a real terminal (Artix/OpenRC host);
 3. one live approve/resume/claude-on flow through the broker, plus a
    forged-ticket refusal, on that host.
 

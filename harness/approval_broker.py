@@ -76,18 +76,37 @@ def _canonical(obj):
     return json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
+TEST_ENV_VARS = ("BORG_APPROVAL_TEST_STDIN", "BORG_APPROVAL_PASSPHRASE_HASH", "BORG_APPROVAL_FIXED_NONCE")
+
+
+def _test_mode():
+    return bool(os.environ.get("BORG_APPROVAL_TEST_STDIN"))
+
+
+def _refuse_test_hooks_at_root():
+    """Test hooks (stdin prompts, env passphrase hash, fixed nonce) must
+    never be honored by a privileged broker: under sudo an inherited or
+    env_keep-propagated variable would otherwise bypass /dev/tty and
+    /etc/shadow."""
+    if os.geteuid() == 0 and any(os.environ.get(k) for k in TEST_ENV_VARS):
+        raise BrokerRefused("test-mode approval env vars are refused when running as root")
+
+
 def load_key(path):
-    """The broker HMAC key. Refuses a key other users can read (the
-    operator's own shell must not be able to sign tickets), except in
-    test mode."""
+    """The broker HMAC key. Outside test mode it must be a regular file
+    owned by the broker's user, mode 0600, no symlinks: the operator's
+    own shell must not be able to read or replace it to sign tickets."""
     p = Path(path)
     try:
-        mode = p.stat().st_mode
+        st = p.lstat()
     except OSError as exc:
         raise BrokerRefused(f"approval key {path} cannot be read: {exc}") from exc
-    if mode & (stat.S_IRGRP | stat.S_IROTH) and not os.environ.get("BORG_APPROVAL_TEST_STDIN"):
-        raise BrokerRefused(f"approval key {path} is group/world-readable (mode {oct(stat.S_IMODE(mode))}); "
-                            "it must be readable only by the broker's user")
+    if not _test_mode():
+        if not stat.S_ISREG(st.st_mode):
+            raise BrokerRefused(f"approval key {path} is not a regular file")
+        if st.st_uid != os.geteuid() or (st.st_mode & 0o077):
+            raise BrokerRefused(f"approval key {path} must be owned by the broker's user with mode 0600 "
+                                f"(uid {st.st_uid}, mode {oct(stat.S_IMODE(st.st_mode))})")
     key = p.read_bytes().strip()
     if len(key) < 16:
         raise BrokerRefused("approval key is too short (need at least 16 bytes)")
@@ -110,7 +129,8 @@ def verify_passphrase(passphrase, user):
     /etc/shadow entry, which only root can check."""
     if not passphrase:
         return False
-    test_hash = os.environ.get("BORG_APPROVAL_PASSPHRASE_HASH")
+    _refuse_test_hooks_at_root()
+    test_hash = os.environ.get("BORG_APPROVAL_PASSPHRASE_HASH") if _test_mode() else None
     if test_hash:
         return hmac.compare_digest(_libcrypt(passphrase, test_hash), test_hash)
     if os.geteuid() != 0:
@@ -136,11 +156,31 @@ def append_ledger(ledger_path, ticket):
              "action": ticket["action"], "swarm": ticket["swarm"], "task": ticket["task"],
              "issuedAt": datetime.now(timezone.utc).isoformat()}
     path = Path(ledger_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(entry, sort_keys=True) + "\n")
-        fh.flush()
-        os.fsync(fh.fileno())
+    if _test_mode():
+        path.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        try:
+            pst = path.parent.lstat()
+        except OSError as exc:
+            raise BrokerRefused(f"approval ledger directory {path.parent} is unavailable: {exc}") from exc
+        if pst.st_uid != os.geteuid() or (pst.st_mode & 0o022):
+            raise BrokerRefused(f"approval ledger directory {path.parent} must be owned by the broker's "
+                                "user and not group/world-writable")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o644)
+    try:
+        if not _test_mode():
+            fst = os.fstat(fd)
+            if fst.st_uid != os.geteuid() or (fst.st_mode & 0o022):
+                raise BrokerRefused(f"approval ledger {path} must be owned by the broker's user and not "
+                                    "group/world-writable")
+        with os.fdopen(fd, "a", encoding="utf-8") as fh:
+            fd = -1
+            fh.write(json.dumps(entry, sort_keys=True) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+    finally:
+        if fd >= 0:
+            os.close(fd)
     return entry
 
 
@@ -170,17 +210,18 @@ def _describe(payload):
     action, swarm, task, digest = (payload.get("action"), payload.get("swarm") or "",
                                    payload.get("task") or "", payload.get("digest") or "")
     what = {"approve": f"APPROVE task {task} in mission {swarm}",
-            "resume": f"RESUME mission {swarm}",
+            "resume": f"RESUME mission {swarm} ({digest})",
             "recover-run": f"RUN recovered mission {swarm}",
-            "claude-on": "turn Claude mode ON"}.get(action, action)
+            "claude-on": f"turn Claude mode ON for {task or 'all conversations'}"}.get(action, action)
     return f"{what}\nbound digest: {digest}\nThis ticket is single-use and expires in {TICKET_TTL_SECONDS} seconds."
 
 
 def main(stdin=None, stdout=None):
     stdin = stdin or sys.stdin
     stdout = stdout or sys.stdout
-    test_stdin = bool(os.environ.get("BORG_APPROVAL_TEST_STDIN"))
+    test_stdin = _test_mode()
     try:
+        _refuse_test_hooks_at_root()
         first = stdin.readline()
         if not first.strip():
             raise BrokerRefused("no request on stdin")
@@ -190,14 +231,17 @@ def main(stdin=None, stdout=None):
             raise BrokerRefused(f"request is not JSON: {exc}") from exc
         if payload.get("action") not in ACTIONS:
             raise BrokerRefused(f"unknown action {payload.get('action')!r} (want one of {', '.join(ACTIONS)})")
-        ledger = payload.get("ledger") or os.environ.get("BORG_APPROVAL_LEDGER")
+        # The ledger path comes only from the broker's own environment
+        # (root-owned configuration under sudo): a caller-supplied path
+        # would let the unprivileged requester redirect root appends.
+        ledger = os.environ.get("BORG_APPROVAL_LEDGER")
         if not ledger:
-            raise BrokerRefused("no ledger path (payload.ledger or BORG_APPROVAL_LEDGER)")
+            raise BrokerRefused("no ledger path (BORG_APPROVAL_LEDGER is not set for the broker)")
         key_path = os.environ.get("BORG_APPROVAL_KEY")
         if not key_path:
             raise BrokerRefused("BORG_APPROVAL_KEY is not set")
         key = load_key(key_path)
-        user = os.environ.get("BORG_APPROVER_USER") or os.environ.get("SUDO_USER") or "root"
+        user = os.environ.get("SUDO_USER") or os.environ.get("BORG_APPROVER_USER") or "root"
         nonce = os.environ.get("BORG_APPROVAL_FIXED_NONCE") if test_stdin else None
         ticket = make_ticket(payload, key, nonce=nonce)
         code = ticket["nonce"][:6]
