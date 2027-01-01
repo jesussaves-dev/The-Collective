@@ -103,9 +103,11 @@ before you answer, and never claim to have run what you did not run. Answer dire
 
 # -- one conversation -----------------------------------------------------------
 
-def _agent_turn(repo: Path, session: str, prompt: str) -> int:
-    """The baseline's turn, inside the checkout it belongs to."""
-    sys.path[:0] = [str(repo), str(repo / "brain")]
+def agent_answer(repo: Path, session: str, prompt: str, provider=None, label: str = "") -> str:
+    """One turn of the baseline, inside the checkout it belongs to: one agent with a
+    drone's file and shell tools and the memory tools, in the current directory,
+    on UNIMATRIX_ROOT. `provider`: a stand-in for the dry run (else the configured one)."""
+    sys.path[:0] = [p for p in (str(repo), str(repo / "brain")) if p not in sys.path]
     from harness.agent import run_agent
     from harness.cli import _brain_context_fn, _brain_recall_fn, _conversation_id
     from harness.drone import DroneContext, DroneRegistry, register_drone_tools
@@ -116,16 +118,22 @@ def _agent_turn(repo: Path, session: str, prompt: str) -> int:
     from harness.sessions import SessionStore
     root = Path(os.environ["UNIMATRIX_ROOT"])
     hub, store = MissionHub(root), SessionStore(root)
-    provider, label = resolve()
+    if provider is None:
+        provider, label = resolve()
     provider.session_header = _conversation_id(root, session)
     ctx = DroneContext(hub.brain, Path.cwd(), "builder", hub.store, None, protected_roots=[hub.vault, hub.db.parent])
     registry = DroneRegistry(ctx)
     register_drone_tools(registry, ctx)
     memory = SharedMemoryClient(root=root)
     register_collective_tools(registry, memory)
-    print(run_agent(store, session, prompt, RecordingProvider(provider, hub.brain, hub.store, label), registry,
-                    max_steps=int(os.environ.get("BENCH_STEPS") or STEPS), log=lambda _m: None, recall_fn=_brain_recall_fn(root),
-                    context_fn=_brain_context_fn(root), verify_context_fn=memory.verify_paths, system_prompt=ALONE))
+    return run_agent(store, session, prompt, RecordingProvider(provider, hub.brain, hub.store, label), registry,
+                     max_steps=int(os.environ.get("BENCH_STEPS") or STEPS), log=lambda _m: None,
+                     recall_fn=_brain_recall_fn(root), context_fn=_brain_context_fn(root),
+                     verify_context_fn=memory.verify_paths, system_prompt=ALONE)
+
+
+def _agent_turn(repo: Path, session: str, prompt: str) -> int:
+    print(agent_answer(repo, session, prompt))
     return 0
 
 
