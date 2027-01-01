@@ -31,8 +31,15 @@ Upstream components this project *interoperates with or was inspired by* —
 - **Python** standard library (PSF License) and **SQLite** (public domain):
   runtime dependencies of `brain/brain.py`; no copies are included.
 - **OMP / Oh My Pi** and model providers: host runtime only, not included.
-- Research-stage projects credited in `docs/RESEARCH.md` (all MIT; ideas
-  only, no code adopted wholesale).
+- Research-stage projects credited in `docs/RESEARCH.md`: ideas only, no code
+  taken from any of them. Most are MIT-licensed upstream;
+  `CoMfUcIoS/second-brain-mcp` carried no licence file when checked.
+- **OpenFactory** (AgentlyLabs/OpenFactory, MIT, `Copyright (c) 2026 Agently`):
+  ideas for development mode, no code; see `docs/DEVMODE.md`.
+- Optional or test-only tools, not included: `graphifyy` (only for
+  `--validate`), `git`, bubblewrap or util-linux for the drone sandbox,
+  `pytest`, Node.js, `jsdom` and Playwright.
+- The README loads its badges from shields.io when it is viewed.
 - Obsidian is an optional external viewer/editor for the Markdown vault;
   it is not required and not included.
 

@@ -4,7 +4,7 @@ Local host facts (inspected): no Obsidian app/vault installed; `~/collective` em
 OMP skills = `~/.omp/agent/skills/<name>/SKILL.md`; Python 3.14 + SQLite 3.55 (FTS5 OK),
 ripgrep 15/16, 15 GiB RAM, Ollama present but **no embedding model** (qwen3:4b only).
 
-## Existing implementations (all MIT, all immature — 0–6 stars, checked via GitHub API)
+## Existing implementations (MIT unless noted in NOTICE.md; all immature — 0–6 stars, checked via GitHub API)
 
 | Project | Idea | Why not adopt wholesale |
 |---|---|---|
@@ -67,7 +67,7 @@ reordering tools leaves 0 to 9%; editing an old result 0 to 57%. Hence append-on
 
 ## Licensing
 
-All borrowed *ideas* are MIT; code here is new, stdlib-only (Python PSF, SQLite
+Only *ideas* were borrowed (see NOTICE.md); code here is new, stdlib-only (Python PSF, SQLite
 public domain). No paid APIs, no network at runtime.
 
 ## Decision
