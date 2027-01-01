@@ -15,6 +15,7 @@ any other work of a mission.
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
 import queue
@@ -133,7 +134,7 @@ def _private_dirs() -> list:
 
 def _deny(closed: Iterable[Path], workspace: Path) -> list:
     ws = workspace.resolve()
-    rules = [f"**/{n}" for n in _SECRET_NAMES] + [f"**/{d}/**" for d in _CLOSED_DIRS]
+    rules = [f"**/{n}" for n in _SECRET_NAMES] + [f"**/{d}/**" for d in (*_CLOSED_DIRS, *_UNWALKED)]
     seen: set = set()
     for c in [*closed, *_private_dirs()]:
         p = Path(c).resolve()
@@ -145,12 +146,52 @@ def _deny(closed: Iterable[Path], workspace: Path) -> list:
     return [f"{tool}({r})" for tool in ("Read", "Edit") for r in rules]
 
 
-def workspace_refusal(workspace: Path) -> Optional[str]:
+# Outside the workspace, links may lead to public system files (a virtual
+# environment's bin/python3 -> /usr/bin/python3), never into these.
+_SYSTEM_CLOSED = ("/proc", "/sys", "/dev", "/run", "/var/run", "/root", "/boot")
+_LINK_OK = ("/dev/null",)
+# Not walked (a package tree can hold hundreds of thousands of entries, each
+# a link a drone could plant): closed to the program by a deny rule instead.
+_UNWALKED = ("node_modules",)
+
+
+def _closed_roots(closed: Iterable[Path]) -> list:
+    """Where no link out of the workspace may lead: HOME, the directories
+    closed by the deny rules, this install, the shared temp dirs (the
+    sandbox hides them from drones too) and the system's private trees."""
+    roots = [Path.home(), *closed, *_private_dirs(), sandbox.INSTALL_ROOT, *sandbox.HIDE_ALWAYS,
+             tempfile.gettempdir(), *_SYSTEM_CLOSED]
+    out: list = []
+    for r in roots:
+        p = Path(os.path.realpath(r))
+        if p not in out:
+            out.append(p)
+    return out
+
+
+def _link_refusal(real: Path, roots: list) -> Optional[str]:
+    if str(real) in _LINK_OK:
+        return None
+    for part in real.parts[1:]:
+        if part.lower() in _CLOSED_DIRS or any(fnmatch.fnmatch(part.lower(), n) for n in _SECRET_NAMES):
+            return "a file the program may not read"
+    for r in roots:
+        if real == r or r in real.parents:
+            return f"{r}, which is closed to the program"
+        if real in r.parents:
+            return f"{real}, which holds {r}"
+    return None
+
+
+def workspace_refusal(workspace: Path, closed: Iterable[Path] = ()) -> Optional[str]:
     """Why the program may not be started in this workspace: it reads a
     project configuration of its own (.claude/) that a drone could have
     written, and it follows links, which its deny rules name by their own
-    path, to what lies outside."""
+    path, to what lies outside. A link out is refused when it leads into
+    HOME, a closed directory, temp or a private system tree, or holds one
+    of them; links to other system paths (/usr) are ordinary."""
     ws = Path(workspace).resolve()
+    roots = _closed_roots(closed)
     seen, stack = 0, [ws]
     while stack:
         here = stack.pop()
@@ -169,12 +210,25 @@ def workspace_refusal(workspace: Path) -> Optional[str]:
                 if entry.is_symlink():
                     real = Path(os.path.realpath(entry.path))
                     if real != ws and ws not in real.parents:
-                        return f"{rel} in the workspace is a link to a place outside it"
-                elif entry.is_dir(follow_symlinks=False) and entry.name != ".git":
+                        why = _link_refusal(real, roots)
+                        if why:
+                            return f"{rel} in the workspace is a link to a place outside it: {why}"
+                elif entry.is_dir(follow_symlinks=False) and entry.name != ".git" and entry.name not in _UNWALKED:
                     stack.append(Path(entry.path))
             except OSError:
                 continue
     return None
+
+
+def other_drones_here(brain: Any, store: Optional[Path], workspace: Path, own: tuple = (None, None)) -> list:
+    """Live drones of any mission in this workspace but `own` (mission, task).
+    Claude runs outside the sandbox and follows links: a drone at work beside
+    it could plant one after the workspace was checked."""
+    if store is None:
+        return []
+    swarms, _ = brain.queen_list(store, cwd=str(workspace))
+    return [f"{sw.get('id')}/{t.get('id')}" for sw in swarms for _w, t in brain._all_tasks(sw)
+            if brain._is_live_owner(t) and (sw.get("id"), t.get("id")) != tuple(own)]
 
 
 def _count(usage: Any) -> tuple:
@@ -203,7 +257,8 @@ def run(prompt: str, workspace: Path, *, record: Callable[[dict], None], schema:
     from .provider import offline
     if offline():  # before `claude auth status` too
         raise ClaudeUnavailable("this is a rehearsal: nothing may leave this machine, and Claude runs at Anthropic")
-    why = workspace_refusal(workspace)
+    closed = list(closed)
+    why = workspace_refusal(workspace, closed)
     if why:
         raise ClaudeUnavailable(why)
     account = sign_in(workspace)
@@ -297,6 +352,10 @@ def run(prompt: str, workspace: Path, *, record: Callable[[dict], None], schema:
                             "estimate": cost if type(cost) in (int, float) else None})
     if why:
         raise ClaudeUnavailable(why)
+    changed = workspace_refusal(workspace, closed)  # a link planted while it ran: found, not prevented
+    if changed:
+        raise ClaudeUnavailable(f"the workspace changed while the program ran ({changed}); what it read through that "
+                                "is unknown, so its answer is not used")
     text = result.get("result") if isinstance(result.get("result"), str) else ""
     if not result:
         raise ClaudeUnavailable(f"the program ended without a result{': ' + stray if stray else ''}")
@@ -341,6 +400,10 @@ def work(brain: Any, ctx: Any, prompt: str, *, seconds: Optional[float], label: 
         why = sandbox.install_refusal(ctx.cwd)
         if why:
             raise ClaudeUnavailable(why)
+        others = other_drones_here(brain, ctx.store, ctx.cwd, (ctx.swarm, ctx.task))
+        if others:
+            raise ClaudeUnavailable(f"other drones are at work in this workspace ({', '.join(others[:4])}), and "
+                                    "Claude, which runs outside the sandbox, could follow a link one of them plants")
         before = sandbox.git_snapshot(ctx.cwd)
         try:
             done = run(_WORK + prompt, ctx.cwd, write=True, closed=[*closed, *ctx.hidden_paths()], cancel=ctx.cancel,
@@ -477,6 +540,10 @@ def register_claude_tools(registry: Any, hub: Any, session_id: Optional[str], ca
         # A workspace a person stopped gets nothing started in it, a read-only Claude run included.
         why = brain.queen_hold(hub.store, str(hub.workspace), reading=True)[0] \
             or sandbox.store_refusal(hub.workspace, hub.store) or sandbox.install_refusal(hub.workspace)
+        others = not why and other_drones_here(brain, hub.store, hub.workspace)
+        if others:
+            why = (f"drones are at work in this workspace ({', '.join(others[:4])}), and Claude, which runs outside "
+                   "the sandbox, could follow a link one of them plants; ask again when they have ended")
         if why:
             raise ClaudeUnavailable(why)
         if brain.find_secrets(prompt):

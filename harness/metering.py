@@ -150,9 +150,10 @@ class MeteredProvider(_PromptEstimate):
         size = len(json.dumps([messages, tools or []]).encode("utf-8"))
         prompt = self._estimate(size)
         grant = self._reserve(prompt) if self.brain is not None else None
-        # The reservation (tokens and, from them, the worst cost) assumed this
-        # many output tokens: the provider is told so whatever limit applies.
-        kwargs = {"max_tokens": grant["completionTokens"]} if grant else {}
+        # Where a token or spending limit was checked against this call, it
+        # assumed this many output tokens: the provider is told so. With no
+        # limit at all the answer is not shortened.
+        kwargs = {"max_tokens": grant["completionTokens"]} if grant and (grant["limited"] or grant.get("priced")) else {}
         left = self.seconds_left()
         if left is not None and left <= 0:  # used up while waiting for the reservation
             if grant:
