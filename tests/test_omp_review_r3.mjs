@@ -4,8 +4,8 @@
 // subagent-ownership check. Host tests: OMP is stubbed; a SIMULATION.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { join, relative } from 'node:path';
 import { setupEnv } from './fixtures/borg_env.mjs';
 
 const diskFile = t => join(t.swarmDir, readdirSync(t.swarmDir).find(n => n.endsWith('.json')));
@@ -88,6 +88,35 @@ test('R3-2: /drones status and /drones approve show the blocked command the appr
     writeDisk(t, again);
     await t.commands.drones.handler('status', ctx);
     assert.match(t.notices.at(-1).msg, /first 500 characters[^\n]*\[\.\.\.cut\]/);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test('R3-3b: the main agent cannot write or edit the mission store, however the path is spelled', async () => {
+  const t = setupEnv();
+  try {
+    const ctx = t.makeCtx();
+    await t.emit('session_start', {}, ctx);
+    await t.commands.drones.handler('deploy "store probe"', ctx);
+    await t.commands.drones.handler('stop', ctx);
+    const f = diskFile(t);
+    const name = f.split('/').at(-1);
+    mkdirSync(join(t.cwd, 'links'));
+    symlinkSync(t.swarmDir, join(t.cwd, 'links', 'store'));
+    let n = 0;
+    const call = (toolName, input) => t.emit('tool_call', { toolCallId: `k${++n}`, toolName, input }, ctx);
+    const spellings = [f, relative(t.cwd, f), join(t.cwd, 'links', 'store', name), `${t.swarmDir}/./x/../${name}`,
+      join(t.swarmDir, 'new-mission.json'), `file://${f}`];
+    for (const p of spellings) {
+      assert.equal((await call('write', { path: p, content: '{}' }))?.block, true, `write ${p}`);
+      assert.equal((await call('edit', { path: p, old_string: '"stopRequested": true', new_string: '"stopRequested": false' }))?.block, true, `edit ${p}`);
+    }
+    assert.equal((await call('write', { path: join(t.swarmDir, '..', 'budget-grants.jsonl'), content: '{}' }))?.block, true);
+    assert.equal(disk(t).stopRequested, true);
+    // Ordinary work in the workspace is untouched.
+    assert.equal(await call('write', { path: join(t.cwd, 'notes.txt'), content: 'x' }), undefined);
+    assert.equal(await call('edit', { path: 'src/a.ts', old_string: 'a', new_string: 'b' }), undefined);
   } finally {
     t.cleanup();
   }

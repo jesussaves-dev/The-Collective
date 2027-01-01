@@ -2358,6 +2358,21 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     return [index, ...own, ...vaults, homedir()].map(realOrSelf);
   }
 
+  /** Does a path a main-session tool writes lead into the mission store (index/swarms) or onto its budget or settings file, however it is spelled (relative, ~, `..`, through a link)? Lexical only for a shell: `sed -i` on the store from bash is not seen here. */
+  function inMissionStore(raw: string, ctx: unknown): boolean {
+    let p = raw.replace(/^(?:@@:open|\*\*\* [A-Za-z ]+:|\[)\s*/, "").replace(/\]\s*$/, "").trim();
+    if (/^file:\/\//i.test(p)) {
+      try { p = fileURLToPath(`file://${p.slice(7)}`); } catch { return false; }
+    }
+    if (!p) return false;
+    if (p === "~" || p.startsWith("~/")) p = homedir() + p.slice(1);
+    if (!p.startsWith("/")) p = join(cwdOf(ctx), p);
+    const store = resolvePath(swarmDirOf());
+    const roots = [...new Set([store, realOrSelf(store)])];
+    const files = roots.flatMap(r => ["budget-grants.jsonl", "borg-settings.json"].map(f => join(dirname(r), f)));
+    return [p, join(p), realOrSelf(p)].some(t => roots.some(r => t === r || t.startsWith(`${r}/`)) || files.includes(t));
+  }
+
   /** The rule of harness/sandbox.py `store_refusal`, for a resolved workspace. */
   function storeExposed(ws: string): boolean {
     const store = resolvePath(swarmDirOf());
@@ -2545,9 +2560,11 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     const sw = currentSwarm(ctx);
     // Whatever the state of a mission: an agent never grants itself a budget.
     const opens = typeof input.input === "string" ? input.input.split("\n").filter(l => /^(@@:open|\*\*\* |\[)/.test(l)) : [];
-    if (classifyDroneTool(toolName.toLowerCase(), input) === "write" &&
-        [...dronePathArgs(input), ...opens].some(p => /budget-grants\.jsonl|borg-settings\.json/i.test(p))) {
-      return { block: true, reason: "Budgets and mission settings are a human act: `brain swarm extend`, `brain swarm set-limits` or an editor of your own." };
+    if (classifyDroneTool(toolName.toLowerCase(), input) === "write") {
+      const named = [...dronePathArgs(input), ...opens];
+      if (named.some(p => /budget-grants\.jsonl|borg-settings\.json/i.test(p)) || named.some(p => inMissionStore(p, ctx))) {
+        return { block: true, reason: "Budgets, mission settings and the mission store are a human act: `brain swarm extend`, `brain swarm set-limits`, /drones (stop, resume, approve...) or an editor of your own." };
+      }
     }
     if (!sw || !engaged(sw)) {
       // Mission control is a human act whatever the state of a mission. With
