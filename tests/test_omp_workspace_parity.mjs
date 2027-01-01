@@ -34,6 +34,11 @@ function setupHarness() {
     async exec() { return { stdout: '', stderr: '', code: 1 }; },
   };
   register(pi);
+  const emit = async (name, event, ctx) => {
+    let last;
+    for (const fn of events[name] ?? []) { const r = await fn(event, ctx); if (r !== undefined) last = r; }
+    return last;
+  };
   let session = 0;
   // A fresh session (no branch entries of its own) opened at `cwd`.
   const makeCtx = (cwd = ws) => {
@@ -50,7 +55,7 @@ function setupHarness() {
   const records = () => files().map(f => JSON.parse(readFileSync(join(swarmDir, f), 'utf8')));
   const record = (id) => JSON.parse(readFileSync(join(swarmDir, `${id}.json`), 'utf8'));
   const writeRecord = (sw) => writeFileSync(join(swarmDir, `${sw.id}.json`), JSON.stringify(sw, null, 2));
-  return { root, ws, link, swarmDir, commands, notices, entries, makeCtx, files, records, record, writeRecord,
+  return { root, ws, link, swarmDir, commands, notices, entries, emit, makeCtx, files, records, record, writeRecord,
     cleanup: () => { delete process.env.BORG_SWARM_DIR; rmSync(root, { recursive: true, force: true }); } };
 }
 
@@ -187,6 +192,28 @@ test('/drones deploy --new does not silently leave finished work unaudited; --su
     await t.commands.drones.handler('deploy --supersede third replacement', ctx);
     assert.match(t.notices.at(-1).msg, /DEPLOYED/);
     assert.equal(t.record(third.id).active, false);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("the main agent's shell cannot deploy over a mission the operator stopped, nor with none engaged", async () => {
+  const t = setupHarness();
+  try {
+    const ctx = t.makeCtx();
+    const bash = (id, command) => t.emit('tool_call', { toolCallId: id, toolName: 'bash', input: { command } }, ctx);
+    const takeover = 'python3 brain/brain.py swarm deploy --new take over';
+    assert.equal((await bash('mc-0', takeover))?.block, true); // no mission yet
+    await t.commands.drones.handler('deploy --concurrency 1 --budget 5 stopped by a person', ctx);
+    assert.equal((await bash('mc-1', takeover))?.block, true); // engaged: the approval gate (as before)
+    await t.commands.drones.handler('stop', ctx);
+    assert.equal(t.record(t.records()[0].id).routingReleased, true);
+    for (const cmd of [takeover, 'brain swarm resume x', 'brain "swarm" run x']) {
+      const r = await bash(`mc-${cmd}`, cmd);
+      assert.equal(r?.block, true, cmd);
+      assert.match(r.reason, /human act/, cmd);
+    }
+    for (const cmd of ['brain swarm list', 'git status', 'ls -la']) assert.equal(await bash(`ok-${cmd}`, cmd), undefined, cmd);
   } finally {
     t.cleanup();
   }

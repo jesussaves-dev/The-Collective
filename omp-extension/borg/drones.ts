@@ -2383,7 +2383,23 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
         [...dronePathArgs(input), ...opens].some(p => /budget-grants\.jsonl|borg-settings\.json/i.test(p))) {
       return { block: true, reason: "Budgets and mission settings are a human act: `brain swarm extend`, `brain swarm set-limits` or an editor of your own." };
     }
-    if (!sw || !engaged(sw)) return undefined;
+    if (!sw || !engaged(sw)) {
+      // Mission control is a human act whatever the state of a mission. With
+      // none engaged here (none yet, or the operator's /drones stop released
+      // the session) the approval gate below does not run, and
+      // `brain swarm deploy --new` from this shell would replace the stopped
+      // mission: brain.py takes a deploy without a terminal as a person's.
+      if (toolName === "bash" || toolName === "eval") {
+        const payload = toolName === "bash"
+          ? (typeof input.command === "string" ? input.command : "")
+          : (typeof input.code === "string" ? input.code : "");
+        const reasons = toolName === "bash" ? authorizeCommand(payload).reasons : authorizeEval(payload).reasons;
+        if (reasons.includes(SELF_GRANT_LABEL)) {
+          return { block: true, reason: "Mission control (deploy, run, stop, resume, approve...) is a human act: the operator types it (/drones, or `brain swarm` in a terminal of their own)." };
+        }
+      }
+      return undefined;
+    }
 
     if (toolName === "write") {
       const p = typeof input.path === "string" ? input.path : "";
