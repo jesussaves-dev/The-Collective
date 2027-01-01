@@ -29,6 +29,7 @@ test('B-4 a drone working on task A cannot spend the approval a human gave task 
     await t.commands.drones.handler('deploy --concurrency 4 "approval binding probe"', ctx);
     await t.commands.drones.handler('wave add task "Write docs" --files docs.md', ctx); // w1-t3, ungated
     await t.commands.drones.handler('wave add task "rm -rf build" --files build', ctx); // w1-t4, gated
+    await t.commands.drones.handler('status', ctx); // seen-required: approve only after status showed the task
     await t.commands.drones.handler('approve w1-t4', ctx);
     const a = await spawnFactory(t, ctx)('task', 'w1-t3', 'Write docs');
     assert.equal(a.r?.block, undefined);
@@ -52,6 +53,7 @@ test('B-4 the operator session cannot spend the approval of a task a drone works
     await t.emit('session_start', {}, ctx);
     await t.commands.drones.handler('deploy --concurrency 4 "operator binding probe"', ctx);
     await t.commands.drones.handler('wave add task "rm -rf build" --files build', ctx); // w1-t3 gated
+    await t.commands.drones.handler('status', ctx); // seen-required: approve only after status showed the task
     await t.commands.drones.handler('approve w1-t3', ctx);
     const a = await spawnFactory(t, ctx)('task', 'w1-t3', 'rm -rf build');
     assert.equal(a.r?.block, undefined);
@@ -72,6 +74,7 @@ test('B-4b a Queen-started drone process spends only its own task approval', { s
     await t.commands.drones.handler('deploy --concurrency 4 "drone process binding probe"', ctx);
     await t.commands.drones.handler('wave add task "Write docs" --files docs.md', ctx); // w1-t3
     await t.commands.drones.handler('wave add task "rm -rf build" --files build', ctx); // w1-t4 gated
+    await t.commands.drones.handler('status', ctx); // seen-required: approve only after status showed the task
     await t.commands.drones.handler('approve w1-t4', ctx);
     Object.assign(process.env, { BORG_DRONE: '1', BORG_SWARM_ID: disk(t).id, BORG_TASK_ID: 'w1-t3' });
     const droneMain = t.makeCtx({ sessionManager: { getBranch: () => [], getSessionId: () => 'drone-sess', getEntries: () => [] } });
@@ -92,6 +95,7 @@ test('B-5 the spawn does not spend the approval: the approved drone runs its app
     await t.emit('session_start', {}, ctx);
     await t.commands.drones.handler('deploy --concurrency 4 "approval spend probe"', ctx);
     await t.commands.drones.handler('wave add task "rm -rf build" --files build', ctx); // w1-t3 gated
+    await t.commands.drones.handler('status', ctx); // seen-required: approve only after status showed the task
     await t.commands.drones.handler('approve w1-t3', ctx);
     const spawn = spawnFactory(t, ctx);
     const a = await spawn('task', 'w1-t3', 'rm -rf build');
@@ -121,7 +125,7 @@ test('A-5 an approval for a blocked command is spent only on that command (drone
     const task = sw.waves[0].tasks.find(x => x.id === 'w1-t3');
     // What the Python Queen records when the drone was blocked and a human approved it.
     Object.assign(task, { requiresApproval: true, approved: true, approvedAt: new Date().toISOString(),
-      approvalReasons: ['destructive file/disk removal'], blockedCommand: 'rm -rf build', status: 'running' });
+      approvalReasons: ['destructive file/disk removal'], approvalScope: 'shown-command', blockedCommand: 'rm -rf build', status: 'running' });
     writeDisk(t, sw);
     Object.assign(process.env, { BORG_DRONE: '1', BORG_SWARM_ID: sw.id, BORG_TASK_ID: 'w1-t3' });
     const droneMain = t.makeCtx({ sessionManager: { getBranch: () => [], getSessionId: () => 'drone-sess', getEntries: () => [] } });

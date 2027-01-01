@@ -26,6 +26,7 @@ test('R2-1: a subagent the host does not name as the drone cannot spend the lone
     await t.emit('session_start', {}, ctx);
     await t.commands.drones.handler('deploy --concurrency 4 "anon probe"', ctx);
     await t.commands.drones.handler('wave add task "rm -rf build" --files build', ctx); // w1-t3 gated
+    await t.commands.drones.handler('status', ctx); // seen-required: approve only after status showed the task
     await t.commands.drones.handler('approve w1-t3', ctx);
     assert.equal((await spawnDrone(t, ctx, 'tc-1', 'w1-t3', 'rm -rf build'))?.block, undefined);
     // Another spawning tool call and another name: not that drone.
@@ -53,6 +54,7 @@ test('R2-1: a drone named by its host job id spends its own approval', { skip: !
     await t.emit('session_start', {}, ctx);
     await t.commands.drones.handler('deploy --concurrency 4 "job id probe"', ctx);
     await t.commands.drones.handler('wave add task "rm -rf build" --files build', ctx); // w1-t3 gated
+    await t.commands.drones.handler('status', ctx); // seen-required: approve only after status showed the task
     await t.commands.drones.handler('approve w1-t3', ctx);
     assert.equal((await spawnDrone(t, ctx, 'tc-1', 'w1-t3', 'rm -rf build'))?.block, undefined);
     await t.emit('tool_execution_end', { toolCallId: 'tc-1', toolName: 'task', isError: false, result: { details: { async: { state: 'running', jobId: 'job-1' } } } }, ctx);
@@ -99,6 +101,7 @@ test('R2-3: an approval the bound drone never spent is void once it reports; the
     await t.emit('session_start', {}, ctx);
     await t.commands.drones.handler('deploy --concurrency 4 "leftover probe"', ctx);
     await t.commands.drones.handler('wave add task "rm -rf build" --files build', ctx); // w1-t3 gated, approved at plan time
+    await t.commands.drones.handler('status', ctx); // seen-required: approve only after status showed the task
     await t.commands.drones.handler('approve w1-t3', ctx);
     assert.equal((await spawnDrone(t, ctx, 'tc-1', 'w1-t3', 'rm -rf build'))?.block, undefined);
     const rm = id => ({ toolCallId: id, toolName: 'bash', input: { command: 'rm -rf /home/victim/data' } });
@@ -121,18 +124,19 @@ test('R2-3: the main session spends only approvals of tasks still to do', async 
     await t.emit('session_start', {}, ctx);
     await t.commands.drones.handler('deploy --concurrency 4 "ended task probe"', ctx);
     await t.commands.drones.handler('wave add task "rm -rf build" --files build', ctx); // w1-t3 gated
+    await t.commands.drones.handler('status', ctx); // seen-required: approve only after status showed the task
     await t.commands.drones.handler('approve w1-t3', ctx);
     // An ended task whose approval no one spent (a record written before this fix, or by another writer).
     for (const status of ['done', 'failed', 'blocked']) {
       const sw = disk(t);
-      Object.assign(sw.waves[0].tasks.find(x => x.id === 'w1-t3'), { status, approved: true, approvedConsumed: false });
+      Object.assign(sw.waves[0].tasks.find(x => x.id === 'w1-t3'), { status, approved: true, approvedConsumed: false, approvalScope: 'pre-run' });
       writeDisk(t, sw);
       const r = await t.emit('tool_call', { toolCallId: `m-${status}`, toolName: 'bash', input: { command: 'rm -rf build' } }, ctx);
       assert.equal(r?.block, true, `a ${status} task's approval is not the main session's`);
     }
     // A pending one, with no drone on it, still is (the design: the operator approved it for whoever does it).
     const sw = disk(t);
-    Object.assign(sw.waves[0].tasks.find(x => x.id === 'w1-t3'), { status: 'pending', approved: true, approvedConsumed: false });
+    Object.assign(sw.waves[0].tasks.find(x => x.id === 'w1-t3'), { status: 'pending', approved: true, approvedConsumed: false, approvalScope: 'pre-run' });
     writeDisk(t, sw);
     assert.equal(await t.emit('tool_call', { toolCallId: 'm-pending', toolName: 'bash', input: { command: 'rm -rf build' } }, ctx), undefined);
     assert.equal(task(t, 'w1-t3').approvedConsumed, true);
@@ -148,10 +152,12 @@ test('a human approval given again after the first was spent holds (re-approval 
     await t.emit('session_start', {}, ctx);
     await t.commands.drones.handler('deploy --concurrency 4 "re-approval probe"', ctx);
     await t.commands.drones.handler('wave add task "rm -rf build" --files build', ctx); // w1-t3 gated
+    await t.commands.drones.handler('status', ctx); // seen-required: approve only after status showed the task
     await t.commands.drones.handler('approve w1-t3', ctx);
     const rm = id => ({ toolCallId: id, toolName: 'bash', input: { command: 'rm -rf build' } });
     assert.equal(await t.emit('tool_call', rm('m1'), ctx), undefined);
     assert.equal((await t.emit('tool_call', rm('m2'), ctx))?.block, true, 'single use');
+    await t.commands.drones.handler('status', ctx); // seen-required again before re-approving
     await t.commands.drones.handler('approve w1-t3', ctx);
     assert.notEqual(task(t, 'w1-t3').approvedConsumed, true, 'the new approval is not the spent one');
     assert.equal(await t.emit('tool_call', rm('m3'), ctx), undefined);

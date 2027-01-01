@@ -117,6 +117,7 @@ test('round 4: /drones approve binds the store\'s blocked command, and refuses o
         rmSync(lock, { force: true });
       }
     };
+    await busy('status'); // seen-required: status (still under the busy lock) shows the store's command
     await busy(`approve ${first.id}`);
     assert.match(t.notices.at(-1).msg, new RegExp(`Approved ${first.id}`));
     assert.ok(t.notices.at(-1).msg.includes('rm -rf ./build/cache'), t.notices.at(-1).msg);
@@ -141,6 +142,7 @@ test('round 4: /drones approve binds the store\'s blocked command, and refuses o
     assert.ok(refused.msg.includes('rm -rf ~'), refused.msg);
     assert.notEqual(disk(t).waves[sw.currentWave - 1].tasks.find(x => x.id === second.id).approved, true);
     // Now shown, a second approve binds it.
+    await t.commands.drones.handler('status', ctx); // seen-required: operator re-reads status before approving the changed command
     await t.commands.drones.handler(`approve ${second.id}`, ctx);
     assert.match(t.notices.at(-1).msg, new RegExp(`Approved ${second.id}`));
   } finally {

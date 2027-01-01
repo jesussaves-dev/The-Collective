@@ -1,0 +1,131 @@
+# A-3: a real human authorization boundary for privileged gates
+
+Status: implemented in this candidate, simulated-tested only. A live
+privileged install (below) is still required before this can be called
+qualified on real hardware.
+
+## The problem (A-3)
+
+`brain swarm approve`, `resume`, `recover --run`, and turning Claude mode
+on were gated by `isatty()` plus a typed confirmation. That binds
+nothing against the actual threat: the OMP main agent holds an
+unsandboxed shell as the operator's user. It can satisfy `isatty()` with
+a pty (`script -qc ...`), echo the confirmation, or edit the swarm store
+JSON directly. A same-user TTY check is a speed bump for the operator's
+own scripts, not an authorization boundary.
+
+## The broker (`harness/approval_broker.py`)
+
+A small separate process, meant to run **privileged** (root, via a
+sudoers-scoped entry point, e.g.
+`operator ALL=(root) NOPASSWD: /usr/local/lib/collective/harness/approval_broker.py`):
+
+- holds an HMAC key (`BORG_APPROVAL_KEY`, mode 0600, owned by the broker
+  user; the broker refuses a group/world-readable key);
+- holds an append-only ticket ledger the operator's uid cannot write;
+- shows the exact action (approve/resume/recover-run/claude-on, swarm,
+  task, bound digest) on `/dev/tty`;
+- requires the approver to type back a one-time code printed on the tty
+  **and** their passphrase, verified against `/etc/shadow` (root only);
+- issues a single-use ticket: HMAC-signed canonical payload
+  (action/swarm/task/digest, nonce, 120 s expiry), appended to the
+  ledger (nonce + sha256 of the whole ticket, fsynced) before printing.
+
+`brain.py` verifies a presented ticket against the broker ledger,
+the binding, expiry, and a spent-nonce ledger (`verify_approval_ticket`).
+Gates wired behind the `requireApprovalBroker` setting (default off =
+legacy TTY behavior; `BORG_REQUIRE_APPROVAL_BROKER=1` also enables):
+
+- `queen_approve` (CLI `brain swarm approve`; ticket action `approve`,
+  bound to the blocked-command digest or, for label-only, the reasons);
+- `queen_resume` (action `resume`);
+- CLI `recover --run` (action `recover-run`, spent per mission);
+- `claude_set(on)` (action `claude-on`; turning off never needs one),
+  including the `unimatrix claude on` CLI path.
+
+The CLI obtains tickets from `BORG_APPROVAL_TICKET` (JSON) or by running
+`BORG_APPROVAL_BROKER_CMD` (production: the sudoers-scoped broker) with
+the payload on stdin; the broker prompts on `/dev/tty` and prints the
+ticket on stdout.
+
+Residuals, honestly: the spent-nonce ledger is operator-writable, so a
+same-uid attacker who truncates it could replay a ticket inside its
+120 s life. Forgery is closed (ledger + key are outside operator
+reach); replay is bounded by expiry. Fully closing replay needs the
+broker (root daemon) to also own consumption.
+
+## Approval scope tightening (same change set)
+
+- `sentinel_approval_covers` / TS `approvalCovers`: a label-only approval
+  (no blocked command recorded) covers **only** when the approval was
+  explicitly recorded as `approvalScope: "pre-run"` by a caller that
+  showed the human the reasons (`queen_approve(pre_run=True)`, the web
+  UI approve path, OMP `/drones approve`). Approvals with a shown
+  command record `approvalScope: "shown-command"` and cover exactly
+  that command's digest. Legacy approvals with neither no longer cover
+  anything (fail-closed; the human re-approves).
+- OMP `/drones approve` refuses when `/drones status` has not shown the
+  task in this session (`seen === undefined`), and refuses when the
+  blocked command changed since it was shown.
+
+## Digest whitespace (same change set)
+
+`sentinel_normalize_command` / `normalizeApprovedCommand` collapsed
+whitespace runs **inside quotes**, so `rm -rf "build dir"` and
+`rm -rf "build  dir"` had the same digest: an approval could be spent
+on a different command than the one shown. Normalization is now
+quote-aware (single quotes verbatim; double quotes verbatim with
+backslash escaping; runs collapse only outside quotes), identical in
+Python and TS, with parity tests. **Migration:** digests recorded
+before this change will not match; approvals fail closed and the human
+approves again after seeing the command.
+
+## Reversed test expectations (from PATCH-MANIFEST, confirmed)
+
+These existing expectations changed on purpose in the transferred
+series; each is a fail-closed or correctness improvement, not a
+regression. Confirm at review:
+
+1. `test_borg_commands.mjs` "name-only sibling": an unidentified sibling
+   drone is refused while a cancelled drone finishes (B-10 fail-closed:
+   if the host cannot name the drone, its tool calls are not trusted).
+2. `test_shared_store.mjs` "/new does not leave the guard on": after
+   `/new`, the stopped-mission guard now stays on drones at work until
+   the job reports or the drone timeout ends it (B-7: `/new` cancels a
+   job in some hosts, but nothing proves it did; a subagent may be that
+   drone, so the guard drains instead of dropping).
+3. `test_borg_commands.mjs` budget-cap deploy now says `--supersede`:
+   the mission it would replace has a builder whose work no auditor
+   reviewed (A-1: unaudited work must not be silently displaced).
+4. Approval corpus: `find . -name x -exec rm {} \;` and `ssh host` are
+   now gated (destructive/remote execution the classifier previously
+   missed); `bash -c 'echo $HOME'` is open again (reading an env var in
+   a subshell, previously over-gated); `brain --root=$R search x` is a
+   self-grant (unquoted expansion can point the store anywhere);
+   `python3 -c "import os; os.unlink('a')"` is unclassifiable (inline
+   interpreter code the gate cannot read statically).
+5. `test_claude_mode.py`: two e2e tests use HTTPS on 127.0.0.2 because
+   a loopback base URL now marks a rehearsal, in which Claude mode is
+   refused (a rehearsal must never spend the operator's Claude plan).
+
+## Qualification status and live-install requirements
+
+Tested here (simulated): broker subprocess issue/refusal paths,
+forged/expired/wrong-binding/spent ticket rejection, `queen_approve`
+and `claude_set` ticket enforcement, digest parity Python↔TS.
+`tests/test_approval_broker.py` is labelled simulated: it uses a temp
+key, `BORG_APPROVAL_PASSPHRASE_HASH`, and stdin prompts.
+
+Before claiming live qualification, an operator must install and prove:
+
+1. root-owned broker key (0600) and append-only ledger, sudoers-scoped
+   entry for the broker only, approver passphrase in `/etc/shadow`;
+2. `requireApprovalBroker: true` in `borg-settings.json` (or the env
+   override) with `BORG_APPROVAL_BROKER_CMD` pointing at the scoped
+   entry, on a real terminal (Artix/OpenRC host);
+3. one live approve/resume/claude-on flow through the broker, plus a
+   forged-ticket refusal, on that host.
+
+Until then: same-uid forgery is closed by construction and by
+simulated tests; the TTY-only path remains available by default and is
+documented as the weaker mode it is.

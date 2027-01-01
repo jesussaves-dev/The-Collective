@@ -364,8 +364,10 @@ test('/drones orchestrates waves, routes OpenCode Go-first, enforces human appro
 
     // Helper simulating OMP's real tool_call -> before_subagent_spawn correlation via parentToolCallId + itemIndex
     let callSeq = 0;
+    let lastSpawnToolCallId = '';
     async function spawnTask(agent, taskText, patterns) {
       const toolCallId = `tc-${++callSeq}`;
+      lastSpawnToolCallId = toolCallId;
       await t.emit(
         'tool_call',
         { toolCallId, toolName: 'task', input: { tasks: [{ agent, task: taskText }] } },
@@ -405,6 +407,7 @@ test('/drones orchestrates waves, routes OpenCode Go-first, enforces human appro
     assert.equal(blockedSpawn?.block, true);
 
     // Approving a non-destructive task (w1-t3) MUST be refused (cannot be used to bypass approval gates)
+    await t.commands.drones.handler('status', ctx); // operator sees what approvals would cover before deciding
     await t.commands.drones.handler('approve w1-t3', ctx);
     assert.equal(t.notices.at(-1)?.level, 'warning');
     // Approve the destructive task w1-t4 (single-use, reason-scoped) -> mismatched reason still blocked, matching reason allowed once
@@ -447,13 +450,24 @@ test('/drones orchestrates waves, routes OpenCode Go-first, enforces human appro
     await t.commands.drones.handler('deploy --supersede --budget 1 "Budget cap test"', ctx);
     const d1 = await spawnTask('scout', 'First dispatch', ['antigravity-cli/gemini-4-hydrogen:low']);
     assert.equal(d1?.block, undefined);
+    const d1Tc = lastSpawnToolCallId; // the one drone the budget swarm has at work
     const d2 = await spawnTask('scout', 'Over budget', ['antigravity-cli/gemini-4-hydrogen:low']);
     assert.equal(d2?.block, true);
     const d3 = await spawnTask('scout', 'Still halted after budget trip', ['antigravity-cli/gemini-4-hydrogen:low']);
     assert.equal(d3?.block, true);
 
-    // Operator `/drones halt` explicitly clears halted state and restores default OMP routing
+    // Operator `/drones halt` is a stop: it does not clear the halted state, and
+    // while d1 is still at work default routing is not restored yet (fail-closed drain).
     await t.commands.drones.handler('halt', ctx);
+    const drainingSpawn = await t.emit(
+      'before_subagent_spawn',
+      { agent: 'scout', patterns: ['antigravity-cli/gemini-4-hydrogen:low'] },
+      ctx,
+    );
+    assert.equal(drainingSpawn?.block, true, 'a halted mission with a drone at work still blocks spawns');
+    // Once that drone reports, the stop releases the session and default routing returns.
+    await t.emit('tool_execution_end', { toolCallId: d1Tc, toolName: 'task', isError: false,
+      result: { details: { results: [{ index: 0, status: 'completed', output: 'OUTCOME: ANSWERED done' }] } } }, ctx);
     const afterHalt = await t.emit(
       'before_subagent_spawn',
       { agent: 'scout', patterns: ['antigravity-cli/gemini-4-hydrogen:low'] },
@@ -839,6 +853,7 @@ test('nested drone bash may spend a matching single-use approval exactly once', 
     const blocked1 = await t.emit('tool_call', { toolCallId: 'nest-1', toolName: 'bash', input: { command: contained } }, subCtx);
     assert.equal(blocked1?.block, true);
     // Approve the gated task (first wave-add id) -> nested command spends it once.
+    await t.commands.drones.handler('status', ctx); // seen-required: status shows what the approval covers
     await t.commands.drones.handler('approve w1-t3', ctx);
     assert.equal(t.notices.at(-1)?.level, 'info');
     // Only the drone bound to w1-t3 may spend its approval (audit B-4): a
