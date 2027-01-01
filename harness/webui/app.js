@@ -208,7 +208,7 @@ async function api(path, options) {
   let data = null;
   try { data = text ? JSON.parse(text) : null; } catch { data = { text }; }
   if (res.status === 401) setLink("err", "TOKEN REJECTED");
-  if (res.status === 428 && data && data.needsCode && opts.method === "POST" && !opts.codeGiven) {
+  if (res.status === 428 && data && data.needsCode && !data.changed && opts.method === "POST" && !opts.codeGiven) {
     // Enforced authorization: the daemon decides, with the one-time code from
     // the operator's authenticator. The text is the daemon's description; this
     // page is drawn by code running as the operator, so the daemon's own
@@ -220,8 +220,18 @@ async function api(path, options) {
     const code = window.prompt("AUTHORIZATION " + visible(req.id) + "\n" + visible(req.description || data.error)
                                + "\n\nOne-time code from your authenticator:", "");
     if (!code) throw new Error("not approved: no one-time code given");
-    return api(path, Object.assign({}, opts, { body: Object.assign({}, opts.body || {}, { code: code.trim() }),
-                                              codeGiven: true }));
+    // The code decides only the request shown here (its id goes with it): if
+    // what it would approve changed meanwhile, the server shows the new one.
+    const again = await api(path, Object.assign({}, opts, {
+      body: Object.assign({}, opts.body || {}, { code: code.trim(), request: String(req.id || "") }),
+      codeGiven: (opts.codeGiven || 0) + 1 }));
+    if (again && again.authorized) toast("Approved by the authorization service: " + visible(again.authorized), "ok");
+    return again;
+  }
+  if (res.status === 428 && data && data.changed && opts.codeGiven && opts.codeGiven < 3) {
+    // What the code would decide changed after it was shown: show the new request.
+    return api(path, Object.assign({}, opts, { codeGiven: 0, body: Object.assign({}, opts.body || {},
+                                                                              { code: undefined, request: undefined }) }));
   }
   if (!res.ok) throw new Error((data && data.error) || ("HTTP " + res.status));
   return data;

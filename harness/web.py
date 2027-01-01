@@ -532,34 +532,51 @@ class WebApp:
         """Level 0: None, the act goes ahead as before (this UI's token is the
         human check). Enforced: the daemon decides `fields` with the one-time
         code in body["code"]; without one, 428 with the daemon's own
-        description of what would be approved, so the page can ask for it."""
+        description of what would be approved, so the page can ask for it.
+        The code decides only the request the page showed (body["request"],
+        its id): if filing `fields` again now gives another request (the
+        store changed in between), nothing is decided and the new one comes
+        back with 428 to be read. A code without the id shown is refused."""
         brain = self.mission_hub().brain
         if not brain.authority_enforced():
             return None
         code = body.get("code") if isinstance(body, dict) else None
-        rc, out = brain.authority_human_act(fields, code=str(code) if code else None)
+        shown = body.get("request") if isinstance(body, dict) else None
+        if code and not (isinstance(shown, str) and shown):
+            code = None   # a code without the request it was typed for decides nothing: show the request
+        rc, out = brain.authority_human_act(fields, code=str(code) if code else None, shown=shown if code else None)
         for req in (out.get("request"),):   # what the page shows: escaped, whatever the daemon sent
             if isinstance(req, dict) and isinstance(req.get("description"), str):
                 req["description"] = brain.terminal_safe(req["description"])[0]
         if isinstance(out.get("reason"), str):
             out["reason"] = brain.terminal_safe(out["reason"])[0]
         if rc == 4:
-            raise ApiError(428, out["reason"], {"needsCode": True, "request": out["request"]})
+            raise ApiError(428, out["reason"], {"needsCode": True, "request": out["request"],
+                                                "changed": bool(out.get("changed"))})
         if rc:
             raise ApiError(403, out.get("reason") or "refused", {"request": out.get("request")})
         return out
+
+    @staticmethod
+    def _approved(result: Any, auth: Optional[dict]) -> Any:
+        """The answer to an act a person approved carries what the daemon
+        says was approved (its words), for the page to show."""
+        if auth and isinstance(result, dict):
+            result = {**result, "authorized": auth.get("approved")}
+        return result
 
     def mission_deploy(self, body: dict) -> dict:
         goal = str(body.get("goal") or "").strip()
         if not goal:
             raise ApiError(400, "mission goal required")
         hub = self.mission_hub()
+        auth = None
         if hub.brain.authority_enforced():
             ws = hub.brain._workspace(str(hub.workspace))
             stopped = hub.brain._stopped_missions(hub.store, ws)
             if stopped or hub.brain.authority_held(ws):
-                self._authorize({"kind": "deploy-over-stop", "workspace": ws,
-                                 "summary": f"deploy {goal[:200]!r} over {', '.join(stopped) or 'a stop'}"}, body)
+                auth = self._authorize({"kind": "deploy-over-stop", "workspace": ws,
+                                        "summary": f"deploy {goal[:200]!r} over {', '.join(stopped) or 'a stop'}"}, body)
                 ok, why = hub.brain.authority_consume("deploy-over-stop", workspace=ws)
                 if not ok:
                     raise ApiError(403, why or "refused")
@@ -583,7 +600,7 @@ class WebApp:
             start = start.strip().lower() not in ("", "0", "false", "no", "off")
         if start is True or (not isinstance(start, bool) and bool(start)):
             self.mission_hub().start(out["id"])
-        return out
+        return self._approved(out, auth)
 
     def _mission_action(self, code_out) -> dict:
         code, out = code_out
@@ -603,11 +620,14 @@ class WebApp:
     def mission_resume(self, sid: str, body: dict) -> dict:
         hub = self.mission_hub()
         sw = hub.brain._load_swarm(hub.store, sid)
+        auth = None
         if sw is not None:
-            self._authorize({"kind": "resume", "mission": sid, "workspace": hub.brain._workspace(sw.get("cwd") or "/"),
-                             "summary": "resume" + (" and clear the circuit breaker" if body.get("reset_failures") else "")},
-                            body)
-        return self._mission_action(hub.resume(sid, bool(body.get("reset_failures"))))
+            auth = self._authorize({"kind": "resume", "mission": sid,
+                                    "workspace": hub.brain._workspace(sw.get("cwd") or "/"),
+                                    "summary": "resume" + (" and reset the failure count (circuit breaker), so failed "
+                                                           "tasks run again" if body.get("reset_failures") else "")},
+                                   body)
+        return self._approved(self._mission_action(hub.resume(sid, bool(body.get("reset_failures")))), auth)
 
     def mission_approve(self, sid: str, task_id: str, body: Optional[dict] = None) -> dict:
         # Human act: reachable only through this token-protected loopback UI;
@@ -615,9 +635,10 @@ class WebApp:
         hub = self.mission_hub()
         sw = hub.brain._load_swarm(hub.store, sid)
         fields = hub.brain.authority_task_fields(sw, task_id) if sw else None
+        auth = None
         if fields:
-            self._authorize(fields, body or {})
-        return self._mission_action(hub.approve(sid, task_id, actor="web-ui"))
+            auth = self._authorize(fields, body or {})
+        return self._approved(self._mission_action(hub.approve(sid, task_id, actor="web-ui")), auth)
 
     def mission_reject(self, sid: str, task_id: str, body: dict) -> dict:
         return self._mission_action(self.mission_hub().reject(
@@ -691,11 +712,12 @@ class WebApp:
         hub = self.mission_hub()
         body = dict(body) if isinstance(body, dict) else body
         code = body.pop("code", None) if isinstance(body, dict) else None
+        shown = body.pop("request", None) if isinstance(body, dict) else None
         if isinstance(body, dict) and hub.brain.authority_enforced():
             known = {k: v for k, v in body.items() if k in hub.brain.budget_limits(hub.store)}
             lower, raise_ = hub.brain._authority_limit_changes(hub.store, known)
             if raise_:
-                self._authorize({"kind": "limits-raise", "params": {"limits": raise_}}, {"code": code})
+                self._authorize({"kind": "limits-raise", "params": {"limits": raise_}}, {"code": code, "request": shown})
             if lower:
                 try:
                     r = hub.brain.authority_call("limits-lower", limits=lower)

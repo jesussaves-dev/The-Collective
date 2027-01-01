@@ -1,23 +1,28 @@
 #!/bin/sh
 # Install The Collective's authorization daemon (docs/security/AUTHORITY.md).
-# Run as root by the owner, on the owner's machine, after reading it. It is
-# idempotent: running it again updates the installed daemon and keeps state.
+# It is idempotent: running it again updates the installed daemon and keeps
+# state.
 #
-#   sudo sh scripts/authority/setup.sh --operator USER --expect-sha256 HEX [--expect-openrc-sha256 HEX]
-#   sudo sh scripts/authority/setup.sh ... --level2        # also a separate agent user
-#   sh scripts/authority/setup.sh ... --dry-run            # print what would be done; change nothing
-#   sudo sh scripts/authority/setup.sh --uninstall [--purge]
-#   sh scripts/authority/setup.sh --print-hashes           # sha256 of the files in THIS checkout
+# Never run this file from your checkout as root: the checkout is writable
+# by you, so an agent running as you could have changed it (or anything it
+# would read). The documented install (docs/security/AUTHORITY.md, "Install")
+# is a bootstrap you type yourself: as root, it clones your checkout into a
+# root-only directory (git checks every object's hash against the reviewed
+# commit id you took from the pull request page; your repository's own code,
+# hooks and configuration never run as root), takes THIS file from that
+# commit, and runs it with
 #
-# Why the hashes: this checkout is writable by you, so an agent running as
-# you could have changed authority.py. The script copies the files into a
-# root-only staging directory first, checks each copy against the sha256
-# you give (take it from the reviewed commit through a channel no agent
-# controls: the pull request page, or `git show COMMIT:authority/authority.py
-# | sha256sum` in a clone the agent cannot write), refuses on any mismatch,
-# and installs only the checked copies. Nothing installed runs as root: the
-# one check of the installed daemon runs as collective-auth, `python3 -I`,
-# from /.
+#   --repo DIR --commit ID --operator USER [--level2] [--dry-run]
+#       DIR: the root-owned clone the bootstrap made; ID: the full commit id.
+#       Every file installed is read from that commit (git show ID:path),
+#       never from a working tree, and staged in a root-only directory.
+#   [--expect-sha256 HEX] [--expect-openrc-sha256 HEX]
+#       optional: also compare the staged copies with these sha256.
+#   --print-hashes --repo DIR --commit ID    sha256 of the files in that commit
+#   --uninstall [--purge]                    (sudo; reads nothing from a checkout)
+#
+# Nothing installed runs as root: the one check of the installed daemon
+# runs as collective-auth, `python3 -I`, from /.
 #
 # Then enroll the one-time-code seed, from a terminal no agent can reach (a
 # separate login or virtual console, with OMP, the web UI and agents stopped):
@@ -32,6 +37,7 @@
 #   /etc/collective/authority.json                     root:root 0644 (its presence turns enforcement on)
 #   /etc/collective/setup-created                      users/groups this script made (uninstall removes them)
 #   /etc/init.d/collective-authority                   when OpenRC is present
+#   /var/lib/collective-stops                          root:root 1777 (stop queue: each uid writes only its own file)
 # --level2 also: user collective-agent (own home), group collective-work, and the uids in the config.
 set -eu
 
@@ -45,8 +51,8 @@ CONF_DIR=/etc/collective
 CONF=$CONF_DIR/authority.json
 CREATED=$CONF_DIR/setup-created
 TMPFILES=/etc/tmpfiles.d/collective-authority.conf
+QUEUE=/var/lib/collective-stops
 PY=/usr/bin/python3
-HERE=$(cd "$(dirname "$0")/../.." && pwd)
 
 operator=""
 level2=0
@@ -56,8 +62,12 @@ dry=0
 print_hashes=0
 want_auth=""
 want_rc=""
+repo=""
+commit=""
 while [ $# -gt 0 ]; do
 	case "$1" in
+		--repo) repo=$2; shift 2 ;;
+		--commit) commit=$2; shift 2 ;;
 		--operator) operator=$2; shift 2 ;;
 		--level2) level2=1; shift ;;
 		--uninstall) uninstall=1; shift ;;
@@ -66,7 +76,7 @@ while [ $# -gt 0 ]; do
 		--expect-sha256) want_auth=$2; shift 2 ;;
 		--expect-openrc-sha256) want_rc=$2; shift 2 ;;
 		--print-hashes) print_hashes=1; shift ;;
-		-h|--help) sed -n '2,38p' "$0"; exit 0 ;;
+		-h|--help) sed -n '2,45p' "$0"; exit 0 ;;
 		*) echo "unknown option: $1" >&2; exit 2 ;;
 	esac
 done
@@ -81,17 +91,44 @@ run() {
 	fi
 }
 sha() { sha256sum "$1" | cut -d' ' -f1; }
+# git on the root-owned clone only, with no system or global configuration.
+g() { GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -C "$repo" "$@"; }
 
-if [ "$print_hashes" -eq 1 ]; then
-	echo "sha256 of the files in $HERE (trust them only as far as you trust this checkout):"
-	echo "  authority/authority.py              $(sha "$HERE/authority/authority.py")"
-	echo "  contrib/openrc/collective-authority $(sha "$HERE/contrib/openrc/collective-authority")"
-	exit 0
-fi
-
-if [ "$(id -u)" -ne 0 ] && [ "$dry" -eq 0 ]; then
+if [ "$(id -u)" -ne 0 ] && [ "$dry" -eq 0 ] && [ "$print_hashes" -eq 0 ]; then
 	echo "setup.sh: run as root (sudo), or with --dry-run. Nothing was changed." >&2
 	exit 1
+fi
+
+# The files come from one commit of a clone nobody but root can write.
+check_source() {
+	case "$commit" in
+		*[!0-9a-f]*|"") echo "setup.sh: --commit ID (the reviewed commit's full id, 40 or 64 hex digits) is required; this script never installs from a checkout (docs/security/AUTHORITY.md)" >&2; exit 2 ;;
+	esac
+	if [ "${#commit}" -ne 40 ] && [ "${#commit}" -ne 64 ]; then
+		echo "setup.sh: --commit must be the full commit id (40 or 64 hex digits), not a name or a prefix" >&2; exit 2
+	fi
+	if [ -z "$repo" ] || [ ! -d "$repo" ] || [ -L "$repo" ]; then
+		echo "setup.sh: --repo DIR (the root-owned clone the documented bootstrap makes) is required" >&2; exit 2
+	fi
+	if [ "$(id -u)" -eq 0 ]; then
+		for p in "$repo" "$repo/objects" "$repo/config"; do
+			if [ -L "$p" ] || [ "$(stat -c %u "$p")" != 0 ] || [ -n "$(find "$p" -maxdepth 0 -perm /022)" ]; then
+				echo "setup.sh: $p is not owned by root or is writable by others: use the documented bootstrap; nothing was changed" >&2
+				exit 3
+			fi
+		done
+	fi
+	if ! g cat-file -e "$commit^{commit}" 2>/dev/null; then
+		echo "setup.sh: commit $commit is not in $repo; nothing was changed" >&2; exit 3
+	fi
+}
+
+if [ "$print_hashes" -eq 1 ]; then
+	check_source
+	echo "sha256 of the files in commit $commit:"
+	echo "  authority/authority.py              $(g show "$commit:authority/authority.py" | sha256sum | cut -d' ' -f1)"
+	echo "  contrib/openrc/collective-authority $(g show "$commit:contrib/openrc/collective-authority" | sha256sum | cut -d' ' -f1)"
+	exit 0
 fi
 
 # Run a command as the daemon user, from /, never as root.
@@ -111,7 +148,7 @@ if [ "$uninstall" -eq 1 ]; then
 	fi
 	# Removing the configuration returns every client to level 0 (not enforced).
 	run rm -f "$CONF" "$TMPFILES"
-	run rm -rf "$LIB" "$RUN"
+	run rm -rf "$LIB" "$RUN" "$QUEUE"
 	if [ "$purge" -eq 1 ]; then
 		run rm -rf "$STATE"
 	elif [ -d "$STATE" ]; then
@@ -139,38 +176,41 @@ if [ -z "$operator" ]; then
 	echo "setup.sh: --operator USER names the person who decides (their uid goes in the config at level 2)" >&2
 	exit 2
 fi
-case "$want_auth" in
-	*[!0-9a-f]*|"") echo "setup.sh: --expect-sha256 HEX (64 lower-case hex digits: the sha256 of the reviewed authority/authority.py) is required" >&2; exit 2 ;;
-esac
-[ "${#want_auth}" -eq 64 ] || { echo "setup.sh: --expect-sha256 must be 64 hex digits" >&2; exit 2; }
+for h in "$want_auth" "$want_rc"; do
+	case "$h" in
+		"") ;;
+		*[!0-9a-f]*) echo "setup.sh: a sha256 is 64 lower-case hex digits" >&2; exit 2 ;;
+		*) [ "${#h}" -eq 64 ] || { echo "setup.sh: a sha256 is 64 lower-case hex digits" >&2; exit 2; } ;;
+	esac
+done
+check_source
 operator_uid=$(id -u "$operator")
 openrc=0
 have rc-update && openrc=1
 
-# 1. Copy into a staging directory only root can open, then check the copies.
-stage=$(mktemp -d "${TMPDIR_STAGE:-/var/tmp}/collective-authority-stage.XXXXXXXX")
+# 1. Read the files from the commit into a fresh staging directory only this
+# user can open (a fixed place; no environment variable moves it).
+stage=$(mktemp -d /var/tmp/collective-authority-stage.XXXXXXXX)
 trap 'rm -rf "$stage"' EXIT INT TERM
+if [ ! -d "$stage" ] || [ -L "$stage" ] || [ "$(stat -c %u "$stage")" != "$(id -u)" ]; then
+	echo "setup.sh: the staging directory $stage is not this user's own directory; nothing was installed" >&2
+	exit 3
+fi
 chmod 0700 "$stage"
-cp "$HERE/authority/authority.py" "$stage/authority.py"
-cp "$HERE/contrib/openrc/collective-authority" "$stage/collective-authority"
+g show "$commit:authority/authority.py" >"$stage/authority.py"
+g show "$commit:contrib/openrc/collective-authority" >"$stage/collective-authority"
 chmod 0644 "$stage/authority.py" "$stage/collective-authority"
 got=$(sha "$stage/authority.py")
-if [ "$got" != "$want_auth" ]; then
+if [ -n "$want_auth" ] && [ "$got" != "$want_auth" ]; then
 	echo "setup.sh: authority.py does not match the sha256 you gave (got $got); nothing was installed" >&2
 	exit 3
 fi
-if [ "$openrc" -eq 1 ]; then
-	if [ -z "$want_rc" ]; then
-		echo "setup.sh: OpenRC is present: --expect-openrc-sha256 HEX (of contrib/openrc/collective-authority) is required" >&2
-		exit 2
-	fi
-	got=$(sha "$stage/collective-authority")
-	if [ "$got" != "$want_rc" ]; then
-		echo "setup.sh: the OpenRC script does not match the sha256 you gave (got $got); nothing was installed" >&2
-		exit 3
-	fi
+got_rc=$(sha "$stage/collective-authority")
+if [ -n "$want_rc" ] && [ "$got_rc" != "$want_rc" ]; then
+	echo "setup.sh: the OpenRC script does not match the sha256 you gave (got $got_rc); nothing was installed" >&2
+	exit 3
 fi
-echo "verified: authority.py sha256 $want_auth"
+echo "verified: the files come from commit $commit (authority.py sha256 $got, OpenRC script sha256 $got_rc)"
 
 # 2. Users and directories.
 record() { if [ "$dry" -eq 1 ]; then echo "would record: $*"; else echo "$*" >>"$CREATED"; fi; }
@@ -184,6 +224,10 @@ run install -d -o root -g root -m 0755 "$LIB"
 run install -o root -g root -m 0755 "$stage/authority.py" "$LIB/authority.py"
 run install -d -o "$AUTH_USER" -g "$AUTH_USER" -m 0700 "$STATE"
 run install -d -o "$AUTH_USER" -g "$AUTH_USER" -m 0755 "$RUN"
+# The stop queue: a stop a person gives while the daemon cannot record it
+# goes into that person's own file here; the daemon records it when it can.
+# Sticky, so only a file's owner can change or remove it.
+run install -d -o root -g root -m 1777 "$QUEUE"
 # /run is a tmpfs: without OpenRC's start_pre, tmpfiles remakes the socket
 # directory at boot (systemd-tmpfiles or opentmpfiles). Without either,
 # remake it by hand before starting the daemon (docs/security/AUTHORITY.md).
@@ -221,7 +265,7 @@ fi
 # 3. The installed copy runs (as collective-auth, isolated, from /), then the
 # configuration turns enforcement on.
 as_auth "$PY -I $LIB/authority.py --help >/dev/null"
-conf_text="{\"socket\": \"$RUN/authority.sock\", \"daemonUser\": \"$AUTH_USER\", \"stateDir\": \"$STATE\", \"humanUids\": $humans, \"agentUids\": $agents}"
+conf_text="{\"socket\": \"$RUN/authority.sock\", \"daemonUser\": \"$AUTH_USER\", \"stateDir\": \"$STATE\", \"stopQueue\": \"$QUEUE\", \"humanUids\": $humans, \"agentUids\": $agents}"
 if [ "$dry" -eq 1 ]; then
 	echo "would write $CONF (root:root 0644): $conf_text"
 else

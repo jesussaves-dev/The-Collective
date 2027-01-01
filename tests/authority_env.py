@@ -60,7 +60,7 @@ def as_user(name):
 class Env:
     """One daemon with its configuration under a fresh root-owned directory."""
 
-    def __init__(self, level=1, agent=None, human=None):
+    def __init__(self, level=1, agent=None, human=None, queue=False):
         self.daemon = ensure_user(DAEMON_USER)
         self.agent = ensure_user(agent or AGENT_USER)
         self.human = ensure_user(human or HUMAN_USER)
@@ -77,6 +77,13 @@ class Env:
         self.socket = str(self.run_dir / "authority.sock")
         self.config = str(self.root / "authority.json")
         cfg = {"socket": self.socket, "daemonUser": DAEMON_USER, "stateDir": str(self.state)}
+        self.queue = None
+        if queue:
+            # The stop queue (as setup.sh makes it): root-owned, sticky, anyone may add a file of their own.
+            self.queue = self.root / "stops"
+            self.queue.mkdir()
+            os.chmod(self.queue, 0o1777)
+            cfg["stopQueue"] = str(self.queue)
         if level == 2:
             cfg.update(humanUids=[self.human.pw_uid, 0], agentUids=[self.agent.pw_uid])
         self.write_config(cfg)
@@ -171,7 +178,7 @@ def _cli(argv):
     import signal
     if argv[0] == "up":
         level = int(argv[argv.index("--level") + 1]) if "--level" in argv else 1
-        e = Env(level=level).enroll()
+        e = Env(level=level, queue="--queue" in argv).enroll()
         if "--no-daemon" not in argv:
             e.start(detached=True)
         print(json.dumps({"root": str(e.root), "config": e.config, "socket": e.socket, "secret": e.secret,
