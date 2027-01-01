@@ -2980,7 +2980,11 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
           return;
         }
         target.approved = true;
-        target.approvedConsumed = false;
+        // A new approval carries its own time (as brain.py swarm approve), or
+        // the store's copy of the one spent before would be merged back in
+        // and the operator could never approve the task again.
+        delete target.approvedConsumed;
+        Object.assign(target, { approvedAt: new Date().toISOString(), approvedBy: "operator" });
         if (target.status === "blocked-approval") target.status = "pending";
         const cpNote = await checkpointSwarm(ctx, sw, `Human approved task ${taskId} (${(target.approvalReasons ?? []).join(", ")})`);
         if (sw.active && sw.autonomy) maybeAutoAdvanceWave(ctx, sw);

@@ -140,3 +140,23 @@ test('R2-3: the main session spends only approvals of tasks still to do', async 
     t.cleanup();
   }
 });
+
+test('a human approval given again after the first was spent holds (re-approval not merged away)', async () => {
+  const t = setupEnv();
+  try {
+    const ctx = t.makeCtx();
+    await t.emit('session_start', {}, ctx);
+    await t.commands.drones.handler('deploy --concurrency 4 "re-approval probe"', ctx);
+    await t.commands.drones.handler('wave add task "rm -rf build" --files build', ctx); // w1-t3 gated
+    await t.commands.drones.handler('approve w1-t3', ctx);
+    const rm = id => ({ toolCallId: id, toolName: 'bash', input: { command: 'rm -rf build' } });
+    assert.equal(await t.emit('tool_call', rm('m1'), ctx), undefined);
+    assert.equal((await t.emit('tool_call', rm('m2'), ctx))?.block, true, 'single use');
+    await t.commands.drones.handler('approve w1-t3', ctx);
+    assert.notEqual(task(t, 'w1-t3').approvedConsumed, true, 'the new approval is not the spent one');
+    assert.equal(await t.emit('tool_call', rm('m3'), ctx), undefined);
+    assert.equal((await t.emit('tool_call', rm('m4'), ctx))?.block, true, 'and single use again');
+  } finally {
+    t.cleanup();
+  }
+});
