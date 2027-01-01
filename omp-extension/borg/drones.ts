@@ -186,6 +186,7 @@ export type SwarmState = {
     estimatedCostUsd?: number; subscriptionTokens?: number; unknownCostTokens?: number; unreported?: number;
   };
   origin?: string;
+  replaces?: string;
   droneExecutor?: string;
   droneTimeoutSeconds?: number;
   createdAt?: string;
@@ -659,7 +660,7 @@ function sharedExtensionFields(d: Record<string, unknown>): Partial<SwarmState> 
     const [least, most] = BORG_RANGES.droneTimeoutSeconds;
     out.droneTimeoutSeconds = Math.min(most, Math.max(least, Math.floor(d.droneTimeoutSeconds as number)));
   }
-  for (const k of ["origin", "droneExecutor", "createdAt"] as const) {
+  for (const k of ["origin", "replaces", "droneExecutor", "createdAt"] as const) {
     if (typeof d[k] === "string") (out as Record<string, unknown>)[k] = String(d[k]).slice(0, 120);
   }
   // Recovery state written by the Python Queen: who drives the mission and

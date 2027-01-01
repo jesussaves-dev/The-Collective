@@ -7946,8 +7946,11 @@ def _queen_execute(store, sid, task_id, prompt_text, timeout_s=None, run_stop=No
             if t0 is not None and t0.get("status") == "running" and outcome in ("done", "blocked") and "summary" in result:
                 t0["reportChecked"] = True
             _queen_settle(sw2, task_id, outcome, reason, result, borg_settings(store))
-            if rc == 76 and result.get("haltKind") and sw2.get("active"):
-                _queen_halt(sw2, result["haltKind"], reason)
+            if rc == 76 and result.get("haltKind"):
+                if sw2.get("active"):
+                    _queen_halt(sw2, result["haltKind"], reason)
+                else:
+                    sw2.pop("stoppedBy", None)  # a limit was reached too, which is not hers to clear
             if rc == 75:
                 _w2, t2 = _find_task(sw2, task_id)
                 if t2 is not None and t2.get("status") == "pending":
@@ -8142,9 +8145,9 @@ def _queen_may_replace(sw):
     to the human stays his to clear. Once only, as a new mission starts with
     fresh limits."""
     own = sw.get("stoppedBy") == "queen" and sw.get("origin") in ("queen", "queen-drone")
-    return own and not sw.get("replaces") and not sw.get("failures") and not any(
+    return own and not sw.get("replaces") and not sw.get("failures") and not ungranted(sw) and not any(
         t.get("status") in ("failed", "blocked") or t.get("requiresApproval") or t.get("held")
-        or t.get("rejected") or t.get("cancelRequested") for _w, t in _all_tasks(sw))
+        or t.get("rejected") or t.get("cancelRequested") or t.get("blocked") for _w, t in _all_tasks(sw))
 
 
 # ---- Python API (shared by the brain CLI, the standalone harness and its web UI)
@@ -8274,10 +8277,14 @@ def queen_deploy(store, goal, cwd=None, plan=None, new=False, budget=None, concu
                     if not _queen_may_replace(old):
                         return 2, {"ok": False, "reason": f"mission {old.get('id')} in this workspace is stopped or halted; "
                                                           "an operator must resume or clear it before a new one"}
-                    if _live_running_count(old):
-                        return 2, {"ok": False, "reason": f"the drones of mission {old.get('id')} are still ending; "
+                    # Not only live ones: what a lost drone ran into is unknown.
+                    if any(t.get("status") == "running" for _w, t in _all_tasks(old)):
+                        return 2, {"ok": False, "reason": f"the drones of mission {old.get('id')} have not ended yet; "
                                                           "deploy again in a few seconds"}
                     if old.get("origin") != "queen-drone":
+                        if single:
+                            return 2, {"ok": False, "reason": f"you stopped mission {old.get('id')}; deploy the one that "
+                                                              "replaces it first"}
                         replaces = old.get("id")
         if not new:
             store.mkdir(parents=True, exist_ok=True)
@@ -8334,8 +8341,11 @@ def queen_deploy(store, goal, cwd=None, plan=None, new=False, budget=None, concu
             except (OSError, ValueError):
                 continue
             if isinstance(old, dict) and old.get("id") and old["id"] != sw["id"] and old.get("cwd") == cwd and (old.get("active") or old.get("halted")):
+                if origin == "queen" and old.get("active") and old.get("replaces"):
+                    sw.setdefault("replaces", old["replaces"])  # still the same one correction
                 old["active"] = False
                 old["halted"] = False
+                old.pop("stoppedBy", None)
                 old["lastCheckpoint"] = f"Superseded by {sw['id']}"
                 _save_swarm(store, old)
         _save_swarm(store, sw)

@@ -70,7 +70,7 @@ test('an offline session starts no OMP drones', async () => {
 
 test('hydrateSwarm keeps standalone-Queen fields so OMP writes never drop them', async () => {
   const { hydrateSwarm } = await import('../omp-extension/borg/drones.ts');
-  const raw = { ...base, stopRequested: true, rehearsal: true, maxCostUsd: 2, maxTokens: 9000, taskRetries: 1, origin: 'unimatrix-web',
+  const raw = { ...base, stopRequested: true, rehearsal: true, maxCostUsd: 2, maxTokens: 9000, taskRetries: 1, origin: 'unimatrix-web', replaces: 'swarm-a',
     usage: { promptTokens: 10, completionTokens: 5, costUsd: 0.01, reported: 1 }, bogus: 'dropped',
     waves: [{ index: 1, name: 'W1', tasks: [{ id: 't', role: 'builder', title: 'x', status: 'pending', held: true, result: 'r' }] }] };
   const sw = hydrateSwarm(JSON.parse(JSON.stringify(raw)), '/x');
@@ -78,6 +78,7 @@ test('hydrateSwarm keeps standalone-Queen fields so OMP writes never drop them',
   assert.equal(sw.maxCostUsd, 2);
   assert.equal(sw.maxTokens, 9000);
   assert.equal(sw.origin, 'unimatrix-web');
+  assert.equal(sw.replaces, 'swarm-a');
   assert.equal(sw.usage.costUsd, 0.01);
   assert.equal(sw.waves[0].tasks[0].held, true);
   assert.equal(sw.bogus, undefined);

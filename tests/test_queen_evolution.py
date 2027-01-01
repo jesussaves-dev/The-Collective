@@ -267,11 +267,47 @@ def test_the_queen_sees_the_added_auditor_and_may_correct_her_own_plan_once(hub)
     _call(reg, "mission_stop", mission_id=first["mission"])
     second = _call(reg, "mission_deploy", goal="fix better", waves=plan, start=False)
     assert hub.get(second["mission"])["state"] == "ACTIVE"
+    second = _call(reg, "mission_deploy", goal="fix yet better", waves=plan, start=False)  # no new count either
     _call(reg, "mission_stop", mission_id=second["mission"])  # not again and again: limits start afresh each time
     assert "operator must resume" in _call(reg, "mission_deploy", goal="third", waves=plan, start=False)["error"]
 
 
-@pytest.mark.parametrize("case", ["human first", "human after", "human's mission", "failure", "approval", "held", "limit"])
+def test_her_own_stop_lets_no_reading_job_or_second_plan_pass_before_it_has_settled(hub):
+    reg = ToolRegistry()
+    register_mission_tools(reg, hub)
+    plan = [{"tasks": [{"id": "b1", "role": "builder", "title": "fix it"}]}]
+    sid = _call(reg, "mission_deploy", goal="fix", waves=plan, start=False)["mission"]
+    _call(reg, "mission_stop", mission_id=sid)
+    assert "replaces it first" in _call(reg, "drone_run", task="look")["error"]
+    waves = json.loads((hub.store / f"{sid}.json").read_text())["waves"]
+    waves[0]["tasks"][0]["status"] = "running"  # its owner is gone, and so is what it ran into
+    _edit_mission(hub, sid, waves=waves)
+    assert "not ended yet" in _call(reg, "mission_deploy", goal="fix", waves=plan, start=False)["error"]
+
+
+def test_a_limit_reached_while_her_stop_settles_is_not_hers_to_clear(hub, monkeypatch, tmp_path):
+    script = tmp_path / "limit.py"
+    script.write_text("import json, os, signal, sys, time\n"
+                      "signal.signal(signal.SIGTERM, lambda *_: None)\n"
+                      "open(os.environ['STARTED'], 'w').close(); time.sleep(2)\n"
+                      "json.dump({'haltKind': 'tokens', 'summary': 'token limit'}, open(sys.argv[1], 'w'))\n"
+                      "sys.exit(76)\n")
+    monkeypatch.setenv("STARTED", str(tmp_path / "started"))
+    monkeypatch.setenv("BORG_DRONE_CMD", f"{sys.executable} {script} {{result}}")
+    reg = ToolRegistry()
+    register_mission_tools(reg, hub)
+    plan = [{"tasks": [{"id": "b1", "role": "builder", "title": "fix it"}]}]
+    sid = _call(reg, "mission_deploy", goal="fix", waves=plan)["mission"]
+    for _ in range(200):
+        if (tmp_path / "started").exists():
+            break
+        time.sleep(0.05)
+    _call(reg, "mission_stop", mission_id=sid)
+    assert "operator must resume" in _call(reg, "mission_deploy", goal="again", waves=plan)["error"]
+
+
+@pytest.mark.parametrize("case", ["human first", "human after", "human's mission", "failure", "approval", "held", "limit",
+                                  "grant", "refused command"])
 def test_the_queen_cannot_clear_a_halt_that_is_not_her_own(hub, case):
     reg = ToolRegistry()
     register_mission_tools(reg, hub)
@@ -286,8 +322,10 @@ def test_the_queen_cannot_clear_a_halt_that_is_not_her_own(hub, case):
         _edit_mission(hub, sid, failures=1)
     elif case == "limit":
         _edit_mission(hub, sid, active=False, halted=True, haltKind="tokens")
-    elif case in ("approval", "held"):
-        waves[0]["tasks"][0]["requiresApproval" if case == "approval" else "held"] = True
+    elif case == "grant":
+        _edit_mission(hub, sid, repositories=[{"path": "/srv/other"}])
+    elif case in ("approval", "held", "refused command"):
+        waves[0]["tasks"][0][{"approval": "requiresApproval", "held": "held"}.get(case, "blocked")] = True
         _edit_mission(hub, sid, waves=waves)
     _call(reg, "mission_stop", mission_id=sid)
     if case == "human after":
