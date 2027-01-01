@@ -5408,6 +5408,414 @@
    "expect": [
     "approval self-grant (human only)"
    ]
+  },
+  {
+   "kind": "command",
+   "text": "sqlite3 db '.shell rm -rf x'",
+   "expect": [
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "sqlite3 db '.system id'",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "sqlite3 -cmd '.system id' db",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "sqlite3 db <<< '.shell id'",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "sqlite3 -init evil.sql db",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "gdb -batch -ex 'shell rm -rf x'",
+   "expect": [
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "gdb -batch -ex '!id'",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "gdb -batch -ex 'python import os'",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "gdb -x cmds.gdb ./a.out",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "lldb -o 'platform shell id' ./a.out",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "Rscript -e 'system(\"rm -rf x\")'",
+   "expect": [
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "R -e 'pipe(\"id\")'",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "pwsh -c 'rm -r x'",
+   "expect": [
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "powershell -Command Get-Process",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "pwsh -EncodedCommand AAAA",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "tclsh <<<'exec rm -rf x'",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "emacs --batch --eval '(shell-command \"rm -rf x\")'",
+   "expect": [
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "emacs -l evil.el",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "emacsclient -e '(shell-command \"id\")'",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "ed f <<<'!rm -rf x'",
+   "expect": [
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "ed -s f <<'E'\nw !sh\nE",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "printf '!id\\n' | ed f",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "zip -TT 'rm -rf x' a.zip f",
+   "expect": [
+    "destructive file/disk removal",
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "zip --unzip-command='sh -c id' a.zip f",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "make --eval='x:; rm -rf y' x",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "make -E 'x:;id' x",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "LESSOPEN='|rm -rf x' less f",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git clone --config core.sshCommand='id' u d",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git clone --config=core.sshCommand=id u d",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git clone -ccore.sshCommand=id u d",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git clone --template=/tmp/t u d",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "git init --template /tmp/t",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "python3 -c 'import subprocess as s; s.run([\"id\"])'",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "python3 -c 'from importlib.metadata import entry_points; entry_points()'",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "nvim +'set nu | !id' f",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "vim -c 'call system(\"id\")' f",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "vim +'norm :!id' f",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "vim -S s.vim f",
+   "expect": [
+    "opaque code execution (unclassifiable command)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "sqlite3 db 'select 1'",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "sqlite3 db .tables",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "gdb -batch ./a.out",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "gdb -batch -ex run -ex bt ./a.out",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "lldb -o run ./a.out",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "Rscript -e 'print(1)'",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "Rscript analysis.R",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "pwsh -File a.ps1",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "tclsh script.tcl",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "emacs -nw f",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "emacs -fs f",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "ed f <<<'w'",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "zip -r a.zip d",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "make test",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "make -C sub all",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "less f",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git clone -c user.name=x u d",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git clone u d",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "git init",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "python3 -c 'import sys; print(sys.exec_prefix)'",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "python3 -c 'import importlib.metadata as m; print(m.version(\"x\"))'",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "python3 -c 'import subprocess; print(subprocess.__file__)'",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "nvim +'set nu' f",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "vim +42 f",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "vim +/foo f",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "vim -c 'set ts=4 sw=4' f",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "vim --cmd 'syntax on' f",
+   "expect": []
   }
  ]
 }

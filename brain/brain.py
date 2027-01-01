@@ -5683,6 +5683,8 @@ _S_MAKE_VALUE_OPTS = frozenset({"-C", "-f", "-I", "-j", "-l", "-o", "-W", "--dir
                                 "--new-file", "--assume-new"})
 _S_MAX_TAILS = 16
 _S_VIM_EXES = frozenset({"vi", "vim", "nvim", "ex", "view", "gvim", "rvim", "evim", "vimdiff", "nvi", "vis"})
+_S_VIM_INERT_CMD = _lazy_re(r"^[: \t]*(?:(?:se|set|setl|setlocal|setg|setglobal|sy|syn|syntax|filet|filetype|colo|colorscheme"
+                            r"|noh|nohlsearch)(?:[ \t]+[A-Za-z0-9_.,:=+^-]*)*|[0-9]+|[/?][^|!`]*)[ \t]*\Z")
 _S_MAKE_STDIN = _lazy_re(r"^(?:-|/dev/stdin|/dev/fd/\d+|<\(.*)\Z", re.A | re.S)
 _S_MAKE_STDIN_ATTACHED = _lazy_re(r"^(?:-f|--file=|--makefile=)(?:-|/dev/stdin|/dev/fd/\d+|<\(.*)\Z", re.A | re.S)
 _S_CMD_STRING_RUNNERS = frozenset({"parallel", "tmux", "byobu", "screen"})
@@ -6077,6 +6079,12 @@ def _s_classify_tokens(tokens, depth, tail=False):
                 for seg in sentinel_split_segments(cmd):
                     for r in _s_classify_tokens(["xargs"] + _s_normalize_segment(_s_tokenize(seg.strip())), depth + 1):
                         push(r)
+        # clone's own -c/--config, and the hooks of a --template directory (clone, init).
+        if sub == "clone" and any(_S_GIT_EXEC_CONFIG.search(v) for v in _s_option_values(sub_args, ("-c", "--config"),
+                                                                                          ("-c",))):
+            push(SENTINEL_LABEL_UNCLASSIFIABLE)
+        if sub in ("clone", "init") and any(a == "--template" or a.startswith("--template=") for a in sub_args):
+            push(SENTINEL_LABEL_UNCLASSIFIABLE)
         if sub == "config" and not any(re.match(r"^(?:--get|--get-all|--get-regexp|--list|-l|--show-origin)$", a)
                                        for a in sub_args) and any(_S_GIT_EXEC_CONFIG.search(a) for a in sub_args):
             push(SENTINEL_LABEL_UNCLASSIFIABLE)
@@ -6339,7 +6347,9 @@ def _s_classify_tokens(tokens, depth, tail=False):
                 cmd = args[j] if j < len(args) else ""
             elif a.startswith("+") and not re.match(r"^\+\d*\Z", a, re.A):
                 cmd = a[1:]
-            if cmd is not None:
+            # Only option, syntax, search and line commands with nothing after
+            # them (no |, !, backquote or expression) are known to run nothing.
+            if cmd is not None and not (a != "-S" and _S_VIM_INERT_CMD.match(cmd)):
                 push(SENTINEL_LABEL_UNCLASSIFIABLE)
                 bang = cmd.find("!")
                 if bang >= 0:
@@ -6477,11 +6487,12 @@ _S_CODE_FLAG_LETTERS = {"python": "c", "node": "ep", "bun": "ep", "perl": "eE", 
 # CODE_RUNS_PROGRAM); string concatenation is joined first. Code obfuscated
 # further (escapes, encodings, arithmetic on names) is not visible to it.
 _S_CODE_RUNS_PROGRAM = _lazy_re(
-    r"(?<![A-Za-z0-9])(?:exec(?!ut)|spawn|[pP]open|subprocess|child_process|ctypes|dlopen|rmtree|remove_tree|unlink"
+    r"(?<![A-Za-z0-9])(?:exec(?!ut|_prefix)|spawn|[pP]open|(?<!import[ \t])subprocess(?!\.__file__\b)"
+    r"|(?<=import[ \t])subprocess(?![ \t]*(?:;|\n|$)|\.__file__\b)|child_process|ctypes|dlopen|rmtree|remove_tree|unlink"
     r"|rm[A-Za-z]*Sync|rm_rf?(?![A-Za-z0-9])|remove_dir|remove_entry|removedirs|rimraf|passthru|proc_open|[oO]pen3)"
     r"|(?<![A-Za-z0-9])(?<!platform\.)system(?![A-Za-z0-9])|(?<![A-Za-z0-9_])eval(?![A-Za-z0-9])|\bos\.execute\b"
     r"|\bFunction[ \t]*\(|\bDeno\.(?:run|Command|remove)\b|\bBun\.\$|\bdo[ \t]+shell[ \t]+script\b"
-    r"|\brunIn(?:New|This)?Context\b|\bgetattr\b|__import__|\bimportlib\b|__builtins__|__dict__|\bglobals[ \t]*\("
+    r"|\brunIn(?:New|This)?Context\b|\bgetattr\b|__import__|\bimportlib\b(?!\.metadata\b)|\bentry_points\b|\bEntryPoint\b|__builtins__|__dict__|\bglobals[ \t]*\("
     r"|\bvars[ \t]*\(|\brequire[ \t]*\([ \t]*[^\"'` \t)]|\bglobalThis\b|\bReflect\.|\bconstructor\b"
     r"|\b(?:public_)?send[ \t]*\(|\bconst_get\b|\bcall_user_func", re.A)
 # Perl/Ruby/PHP shell-outs: backticks, qx/%x, a piped open.
@@ -6587,6 +6598,144 @@ def _s_judge_inline_code(code, exe, reasons, depth):
         _s_push(reasons, SENTINEL_LABEL_UNCLASSIFIABLE)
 
 
+def _s_option_values(args, names, attach=()):
+    """Port of router.ts optionValues."""
+    out = []
+    j = 0
+    while j < len(args):
+        a = args[j]
+        if a == "--":
+            break
+        for n in names:
+            if a == n:
+                out.append(args[j + 1] if j + 1 < len(args) else "")
+                j += 1
+                break
+            if a.startswith(n + "="):
+                out.append(a[len(n) + 1:])
+                break
+            if n in attach and len(a) > len(n) and a.startswith(n):
+                out.append(a[len(n):])
+                break
+        j += 1
+    return out
+
+
+_S_SQLITE_SHELL = _lazy_re(r"^[ \t]*\.(?:shell|system)(?![A-Za-z0-9_])[ \t]*(.*)\Z", re.S)
+_S_GDB_SHELL = _lazy_re(r"^[ \t]*(?:(?:shell|pipe)(?![A-Za-z0-9_-])|!|\|)[ \t]*(.*)\Z", re.S)
+_S_GDB_CODE = _lazy_re(r"^[ \t]*(?:python|py|pi|python-interactive|guile|gu|source|define|eval|compile|jit-reader-load)"
+                       r"(?![A-Za-z0-9_-])")
+_S_LLDB_SHELL = _lazy_re(r"^[ \t]*(?:platform[ \t]+shell|shell|script|command[ \t]+script|command[ \t]+source)"
+                         r"(?![A-Za-z0-9_-])")
+_S_R_RUNS = _lazy_re(r"\b(?:system2?|shell(?:\.exec)?|pipe|processx|callr|eval|parse|source|do\.call|match\.fun|get"
+                     r"|dyn\.load|\.Call|\.External|Sys\.setenv)[ \t]*\(", re.A)
+_S_QUOTED = _lazy_re(r"""(["'])((?:(?!\1)[^\\]|\\.)*)\1""", re.S)
+_S_PWSH_CMD_OPT = _lazy_re(r"^[-/](?:c|co|com|comm|comma|comman|command|e|ec|en|enc|enco|encod|encode|encoded|encodedc\w*)\Z",
+                           re.I | re.A)
+_S_ED_BANG = _lazy_re(r"^(?:[0-9,.$;'a-z+-]*[ \t]*(?:w|r|e|W|E)?[ \t]*)!(.*)\Z", re.S)
+_S_LESS_ENV = _lazy_re(r"^(?:LESSOPEN|LESSCLOSE)=")
+
+
+def _s_shelling_program_reasons(exe, args, tokens, reasons, depth, piped, body_of):
+    """Programs whose own command language runs a shell command (sqlite3
+    .shell, gdb shell, R system(), PowerShell -Command, Tcl here-strings,
+    emacs --eval, ed !cmd, zip -TT, make --eval, LESSOPEN). Mirrors router.ts
+    shellingProgramReasons."""
+    def push(r):
+        _s_push(reasons, r)
+
+    def judge(cmd):
+        push(SENTINEL_LABEL_UNCLASSIFIABLE)
+        for r in sentinel_authorize_command(cmd, depth + 1):
+            push(r)
+
+    if any(_S_LESS_ENV.match(t) for t in tokens):
+        push(SENTINEL_LABEL_UNCLASSIFIABLE)
+
+    def here():
+        out = []
+        for j, a in enumerate(args):
+            if a == "<<<":
+                out.append(args[j + 1] if j + 1 < len(args) else "")
+            elif a.startswith("<<<"):
+                out.append(a[3:])
+        hd = _s_heredoc_delimiter(args)
+        body = body_of(hd[0], hd[1]) if hd and body_of else None
+        if body is not None:
+            out.append(body)
+        return out
+
+    def lines(texts):
+        return [ln for t in texts for ln in t.split("\n")]
+
+    if exe in ("sqlite3", "sqlite"):
+        if any(a in ("-init", "--init") for a in args):
+            push(SENTINEL_LABEL_UNCLASSIFIABLE)
+        for ln in lines(list(args) + here()):
+            m = _S_SQLITE_SHELL.match(ln)
+            if m:
+                judge(m.group(1))
+    elif exe in ("gdb", "gdb-multiarch", "cgdb", "gdbtui"):
+        if _s_option_values(args, ("-x", "--x", "-command", "--command", "-ix", "--ix", "-init-command",
+                                   "--init-command")):
+            push(SENTINEL_LABEL_UNCLASSIFIABLE)
+        cmds = _s_option_values(args, ("-ex", "--ex", "-iex", "--iex", "-eval-command", "--eval-command",
+                                       "-init-eval-command", "--init-eval-command")) + lines(here())
+        for c in cmds:
+            m = _S_GDB_SHELL.match(c)
+            if m:
+                judge(m.group(1))
+            elif _S_GDB_CODE.match(c):
+                push(SENTINEL_LABEL_UNCLASSIFIABLE)
+    elif exe == "lldb":
+        if _s_option_values(args, ("-s", "--source", "-S", "--source-before-file", "-x")):
+            push(SENTINEL_LABEL_UNCLASSIFIABLE)
+        for c in _s_option_values(args, ("-o", "--one-line", "-O", "--one-line-before-file", "-k",
+                                         "--one-line-on-crash")) + lines(here()):
+            if _S_LLDB_SHELL.match(c):
+                push(SENTINEL_LABEL_UNCLASSIFIABLE)
+    elif exe in ("rscript", "r"):
+        for code in _s_option_values(args, ("-e", "--expr"), ("-e",)) + here():
+            if _S_R_RUNS.search(code):
+                push(SENTINEL_LABEL_UNCLASSIFIABLE)
+            for m in _S_QUOTED.finditer(code):
+                for r in sentinel_authorize_command(m.group(2), depth + 1):
+                    push(r)
+    elif re.match(r"^(?:pwsh|powershell)(?:\.exe)?\Z", exe):
+        k = next((j for j, a in enumerate(args) if _S_PWSH_CMD_OPT.match(a) or a == "-"), -1)
+        if k >= 0 or here() or piped:
+            push(SENTINEL_LABEL_UNCLASSIFIABLE)
+            if k >= 0 and re.match(r"^[-/][cC]", args[k]):
+                for r in sentinel_authorize_command(" ".join(args[k + 1:]), depth + 1):
+                    push(r)
+    elif exe in ("tclsh", "wish", "jimsh", "expect"):
+        if here():
+            push(SENTINEL_LABEL_UNCLASSIFIABLE)
+    elif exe in ("emacs", "xemacs", "emacsclient", "emacs-nox"):
+        names = ("--eval", "-eval", "--execute", "-execute") + (("-e",) if exe == "emacsclient" else ())
+        evals = _s_option_values(args, names)
+        if evals or _s_option_values(args, ("-l", "--load", "-load", "-f", "--funcall", "-funcall", "--script",
+                                            "-script", "-x")) or any(a in ("-x", "--script") for a in args):
+            push(SENTINEL_LABEL_UNCLASSIFIABLE)
+        for code in evals:
+            for m in re.finditer(r'"((?:[^"\\]|\\.)*)"', code, re.S):
+                for r in sentinel_authorize_command(m.group(1), depth + 1):
+                    push(r)
+    elif exe in ("ed", "red"):
+        if piped:
+            push(SENTINEL_LABEL_UNCLASSIFIABLE)
+        for ln in lines(here()):
+            m = _S_ED_BANG.match(ln)
+            if m:
+                judge(m.group(1))
+    elif exe in ("zip", "zipcloak", "zipnote"):
+        for c in _s_option_values(args, ("-TT", "--unzip-command"), ("-TT",)):
+            judge(c)
+    elif exe in ("make", "gmake", "remake"):
+        if _s_option_values(args, ("--eval", "-E"), ("-E",)):
+            push(SENTINEL_LABEL_UNCLASSIFIABLE)
+
+
 def _s_segment_opacity(tokens, reasons, depth, piped=False, body_of=None):
     opaque = False
     i = 0
@@ -6651,6 +6800,7 @@ def _s_segment_opacity(tokens, reasons, depth, piped=False, body_of=None):
     if exe == "eval":
         for r in sentinel_authorize_command(" ".join(args), depth + 1):
             _s_push(reasons, r)
+    _s_shelling_program_reasons(exe, args, tokens, reasons, depth, piped, body_of)
     if exe == "find":
         if "-delete" in args:
             _s_push(reasons, SENTINEL_LABEL_REMOVAL)
