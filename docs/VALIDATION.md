@@ -36,7 +36,7 @@ release still needs independent confirmation. No warnings in an unannotated
 corpus does **not** establish consistency.
 
 `python3 tests/holdout.py` uses separately authored questions frozen before
-running them, excluding Peelosophy. Questions are new, not necessarily their
+running them, excluding Peachapp. Questions are new, not necessarily their
 source notes or topics. A preflight source check caught a changed overview;
 the historical explanation was retained, not the questions or thresholds
 changed. A hit requires at least three expected tokens together in the
@@ -81,13 +81,13 @@ backup if used. This is not a crash-consistent snapshot or media failure test.
 Scope: local checkout and local Git refs, not a network refresh or a release
 certification. Private Markdown is untracked: the commit alone cannot
 recreate these results. Comparisons used the same audit-start snapshot on
-both sides. No Peelosophy project files were changed.
+both sides. No Peachapp project files were changed.
 
 ## Retrieval and fresh readers
 
 The original `tests/bench_real.py` reproduced 20/20 at baseline (~747
 estimated tokens/query). A path hit does not prove the answer was packed.
-`tests/audit_recall.py` uses a separate non-Peelosophy set, checks groups
+`tests/audit_recall.py` uses a separate non-Peachapp set, checks groups
 of answer strings within the expected source and measures complete CLI
 stdout. It includes scoped/unscoped pairs and an explicit stale lookup.
 Run the same script with each CLI and identical private input, not the
@@ -134,7 +134,7 @@ The vault and index are not Git backups. The local Obsidian filesystem
 override grants the vault rather than home. Retrieval can enter remote
 model prompts. Query hashes and feedback paths are metadata; pattern
 filtering is not proof of secrecy. No penetration testing or vulnerability
-discovery. A separate YAML parser found invalid frontmatter in Peelosophy;
+discovery. A separate YAML parser found invalid frontmatter in Peachapp;
 it was left untouched (11 files; six outside that project corrected).
 The runtime supports flat properties, not full YAML.
 
@@ -173,7 +173,7 @@ recall@5 1.00 (brain and ripgrep tie — lexical ceiling), ~3–5 ms/query,
 ~249 tokens/query vs ~78,924 tokens dumping the whole corpus (99.7% saving).
 
 ## Real questions (`python3 tests/bench_real.py`)
-20 questions authored from harvested BananaOS/Peelosophy notes (best-case
+20 questions authored from harvested BananaOS/Peachapp notes (best-case
 lexical queries — a ceiling test, not a semantic benchmark):
 brain recall@5 20/20, ripgrep (`--no-ignore`, term-count ranking) 20/20;
 brain mean 532 tokens/query at budget 1500, ~3.6 ms mean / 7.1 ms p95;

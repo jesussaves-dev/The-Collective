@@ -55,7 +55,7 @@ All Unimatrix commands enforce strict single-project isolation (never leaking sh
 - `/drones approve <task-id>` — grant explicit human approval for a flagged destructive/remote/merge task
 - `/drones checkpoint [summary]` — persist swarm progress to both session branch entries and Collective checkpoint
 - `/drones recover [swarm-id]` — restore swarm state from branch entries or the shared disk store (`<collective>/index/swarms/<id>.json`, also read by `brain swarm list|show`) after crash, compaction, model switch, or session loss; an unknown id fails closed and creates nothing
-- `/drones stop` (alias `halt`) — cleanly halt swarm routing, flush checkpoint, and restore default OMP routing
+- `/drones stop` (alias `halt`) — stop the mission, flush checkpoint, and restore default OMP routing. The mission stays halted in the store, so the Queen starts nothing in that workspace until `/drones recover` or `brain swarm resume`, or until the operator deploys another mission himself. Drones still at work stay under the mission's rules, and default routing returns when the last one has reported
 
 ## 3. OpenCode Go-First Model Routing & Quotas
 

@@ -120,19 +120,21 @@ button:focus-visible, .btn:focus-visible, .nav-item:focus-visible, .mode-btn:foc
 .brand-title {
   font-family: var(--font-mono); font-weight: 700; font-size: 13px; letter-spacing: 0.16em;
   color: var(--emerald-core); text-shadow: 0 0 10px rgba(0, 255, 136, 0.45); white-space: nowrap;
+  min-width: 0; overflow: hidden; text-overflow: ellipsis;
 }
 .brand-sep { color: var(--cyan-accent); }
 .link-pill, .vault-pill {
   font-family: var(--font-mono); font-size: 10px; letter-spacing: 0.08em; padding: 2px 8px;
   border-radius: 2px; white-space: nowrap; border: 1px solid rgba(34, 211, 238, 0.4);
   background: rgba(34, 211, 238, 0.08); color: var(--cyan-accent);
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; flex-shrink: 1;
 }
 .link-pill.ok { border-color: var(--emerald-border); background: var(--emerald-faint); color: var(--emerald-core); }
 .link-pill.err { border-color: rgba(239, 68, 68, 0.45); background: var(--crimson-dim); color: var(--crimson-alert); }
 .vault-pill.prod { border-color: rgba(245, 158, 11, 0.45); background: var(--amber-dim); color: var(--amber-warn); }
 
 .mode-switcher {
-  display: flex; align-items: center; gap: 2px; padding: 3px;
+  display: flex; align-items: center; gap: 2px; padding: 3px; flex-shrink: 0;
   background: var(--bg-void); border: 1px solid var(--emerald-border); clip-path: var(--chamfer-sm);
 }
 .mode-btn {
@@ -143,9 +145,9 @@ button:focus-visible, .btn:focus-visible, .nav-item:focus-visible, .mode-btn:foc
 .mode-btn:hover { color: var(--text-primary); }
 .mode-btn.active { background: rgba(0, 255, 136, 0.16); color: var(--emerald-core); box-shadow: inset 0 0 10px rgba(0, 255, 136, 0.15); }
 
-.telemetry-strip { display: flex; align-items: center; gap: 14px; font-family: var(--font-mono); font-size: 11px; min-width: 0; }
-.telem-item { display: flex; align-items: center; gap: 6px; color: var(--text-secondary); white-space: nowrap; }
-.telem-val { color: var(--emerald-core); font-weight: 600; }
+.telemetry-strip { display: flex; align-items: center; gap: 14px; font-family: var(--font-mono); font-size: 11px; min-width: 0; flex: 0 1 auto; overflow: hidden; }
+.telem-item { display: flex; align-items: center; gap: 6px; color: var(--text-secondary); white-space: nowrap; min-width: 0; }
+.telem-val { color: var(--emerald-core); font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .telem-val.cyan { color: var(--cyan-accent); }
 .telem-val.amber { color: var(--amber-warn); }
 .telem-val.muted-val { color: var(--text-muted); font-weight: 400; }
@@ -153,7 +155,7 @@ button:focus-visible, .btn:focus-visible, .nav-item:focus-visible, .mode-btn:foc
 .pulse-dot.idle { background: var(--text-muted); box-shadow: none; animation: none; }
 .pulse-dot.err { background: var(--crimson-alert); box-shadow: 0 0 8px var(--crimson-alert); }
 
-.topbar-actions { display: flex; align-items: center; gap: 8px; }
+.topbar-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
 .icon-btn {
   font-family: var(--font-mono); font-size: 11px; padding: 5px 10px; cursor: pointer;
   background: var(--bg-panel); border: 1px solid var(--emerald-border); color: var(--text-secondary);
@@ -579,8 +581,16 @@ code { font-family: var(--font-mono); font-size: 12px; color: var(--cyan-accent)
 .toast.crimson { border-color: var(--crimson-alert); }
 
 /* ======================= responsive ======================= */
-@media (max-width: 1280px) {
-  .telem-wide { display: none; }
+@media (max-width: 1600px) {
+  /* Vault name is already in the sidebar footer; tokens/RSS are the widest telemetry items. */
+  .vault-pill, .telem-wide { display: none; }
+}
+@media (max-width: 1400px) {
+  .telemetry-strip { display: none; }
+}
+@media (max-width: 900px) {
+  /* Sidebar navigation is still visible at this width; the duplicate mode switcher is not. */
+  .mode-switcher { display: none; }
 }
 @media (max-width: 1100px) {
   .cmd-grid, .unimatrix-layout, .assimilation-grid, .sentinel-grid, .memory-layout, .objectives-layout, .settings-grid { grid-template-columns: minmax(0, 1fr); }
@@ -594,10 +604,12 @@ code { font-family: var(--font-mono); font-size: 12px; color: var(--cyan-accent)
   .app-shell { grid-template-columns: minmax(0, 1fr); grid-template-areas: "topbar" "main"; }
   .only-narrow { display: inline-flex; }
   .hide-narrow, .mode-switcher, .brand-sep, .link-pill, .vault-pill { display: none; }
-  .brand-title { font-size: 11px; letter-spacing: 0.1em; }
+  .brand-title { font-size: 10px; letter-spacing: 0.05em; }
+  .mini-cube-badge { display: none; }
   .telemetry-strip { gap: 8px; font-size: 10px; }
   .telemetry-strip .telem-item:nth-child(2) { display: none; }
   #motion-label { display: none; }
+  .topbar .icon-btn { min-width: 36px; min-height: 36px; justify-content: center; }
   .sidebar {
     position: fixed; top: var(--topbar-h); left: 0; bottom: 0; width: min(280px, 86vw); z-index: 50;
     transform: translateX(-102%); transition: transform 0.22s ease; box-shadow: 12px 0 32px rgba(0, 0, 0, 0.6);

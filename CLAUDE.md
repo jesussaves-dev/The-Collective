@@ -7,6 +7,46 @@ Keep changes minimal, evidence-backed, and testable on a clean clone.
 public once every check in "Acceptance criteria — publication gate" passes.
 Any new branch or history addition re-triggers the full scan/test gate.
 
+## Start here: current state and open work
+
+The current code is on two branches, both on top of `ascension/collective-unimatrix`.
+Where the sections below describe older branches or plans, this section counts.
+
+| Branch | What it is |
+|---|---|
+| `candidate/queen-evolution` | Release candidate: evolution stages 0 to 3 and the security fixes. Waits for a last review; the owner deploys it. |
+| `candidate/evolution-research` | The same plus benchmarks for learning and large tasks, and notes of an unregistered git repository going to their own project. Not for deployment. |
+
+Work on branches of your own, started from one of these. Do not push to `main` or to these two, force-push, merge or publish a release.
+
+**Decided by the owner, not open:**
+
+- Every software change passes an independent auditor.
+- The Queen never replaces a mission that waits for a human, and never gets around an approval.
+- Drones delete files only in their own scratch directories.
+- After `/drones stop` the Queen starts nothing in that workspace until a person resumes.
+- Permissions are enforced when a tool runs; prompts and tool lists stay stable. Limits are optional and off by default. Metering stays on.
+- A task graph with an append-only log (stage 4) and one engine with learned routing (stage 5) are not approved. Add no dependencies.
+
+**Open on `candidate/queen-evolution`:**
+
+1. Review the newest part without having written it: in `omp-extension/borg/drones.ts` `loadSwarmFromBranch`, `jobsCancelled`, `syncEnforced`, `settleSlot` and the stop command, and the session handlers in `omp-extension/second-brain.ts`. Questions: can a drone at work lose its guard (`/tree`, `/branch`, `/new`, resume)? Can the operator be locked out for good? It has Node tests and no independent review yet.
+2. Run the full suites, then bring the test counts and the reviews paragraph in `docs/ascension/QUALIFICATION.md` up to date.
+3. A bug fix needs a test that fails without it.
+
+**Open on `candidate/evolution-research`:**
+
+1. `scripts/bench_queen.py` cannot choose the large tasks in `scripts/bench_large_tasks.py` (`TASKS`) yet.
+2. Learning is not shown. In a pilot a recorded rule was found again and still not applied. Find out why from `harness/agent.py` and `harness/memory.py`, with synthetic tests. `scripts/bench_learning.py` measures it, but needs real models.
+
+**Limits for remote work:** no live model runs, no sign-in to Claude Code for Claude mode, and no credentials in the repository. Label every result by what produced it: reading, host test, simulation or real model. Say what was not run.
+
+```sh
+unset BRAIN_NO_METRICS    # it switches off what three tests check
+python3 -m pytest tests -q        # about 6 minutes; the sandbox tests need bubblewrap
+node --test tests/*.mjs
+```
+
 ## What this is
 
 The Collective is a local-first, Obsidian-compatible second brain shared by

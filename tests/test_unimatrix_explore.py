@@ -22,7 +22,7 @@ from test_gate import Case
 
 class ExploreCase(Case):
     B = 'projects/bananaos'
-    P = 'projects/peelosophy'
+    P = 'projects/peachapp'
     S = 'shared'
 
     def setUp(self):
@@ -471,7 +471,7 @@ class GapsTests(ExploreCase):
         self.put(other_handoff, 'Other project handoff.', type='handoff',
                  status='hypothesis', objective='[[shared-goal]]')
         self.graph_index('bananaos')
-        self.graph_index('peelosophy')
+        self.graph_index('peachapp')
 
         gaps = self.uni_json('gaps', '--project', 'bananaos', '--json')
         self.assertIn(b_goal, gaps['objectives_without_checkpoint'])
@@ -540,24 +540,24 @@ class IsolationTests(ExploreCase):
     def _fixture(self):
         a, b = f'{self.B}/a.md', f'{self.B}/b.md'
         s1 = f'{self.S}/shared-note.md'
-        p1 = f'{self.P}/peelo-note.md'
-        self.put(a, 'To [[b]], [[shared-note]] and [[projects/peelosophy/peelo-note]].',
+        p1 = f'{self.P}/peach-note.md'
+        self.put(a, 'To [[b]], [[shared-note]] and [[projects/peachapp/peach-note]].',
                  status='hypothesis', title='Banana A')
         self.put(b, 'Bee to [[a]].', status='hypothesis')
         self.put(s1, 'Shared to [[projects/bananaos/a]].', status='hypothesis',
                  title='SharedOnlyTitle')
-        self.put(p1, 'Peelo to [[projects/bananaos/a]].', status='hypothesis',
-                 title='PeeloOnlyTitle')
+        self.put(p1, 'Peach to [[projects/bananaos/a]].', status='hypothesis',
+                 title='PeachOnlyTitle')
         # Index every project: isolation must hold by scope, not by absence.
         self.graph_index('bananaos')
-        self.graph_index('peelosophy')
+        self.graph_index('peachapp')
         self.graph_index('shared')
         return a, b, s1, p1
 
     def test_no_other_project_or_shared_note_leaks_anywhere(self):
         a, b, s1, p1 = self._fixture()
-        forbidden = (s1, p1, 'SharedOnlyTitle', 'PeeloOnlyTitle', 'shared-note',
-                     'peelo-note')
+        forbidden = (s1, p1, 'SharedOnlyTitle', 'PeachOnlyTitle', 'shared-note',
+                     'peach-note')
         outs = []
 
         for cmd in ('neighbors', 'deps', 'impact'):

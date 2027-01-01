@@ -373,11 +373,16 @@ export default function (pi: ExtensionAPI) {
   registerCollectiveCommands(pi, { brainBin: BRAIN, stateFor, bindObjective, unbindObjective, checkpointViaCli });
   registerUnimatrix(pi, BRAIN);
   registerAssimilate(pi, { brainBin: BRAIN, bindObjective });
+  const root = process.env.UNIMATRIX_ROOT || process.env.COLLECTIVE_ROOT;
+  const db = process.env.UNIMATRIX_DB || process.env.COLLECTIVE_DB;
+  const vault = process.env.UNIMATRIX_VAULT || process.env.COLLECTIVE_VAULT;
+  const dataRoot = root || (vault ? dirname(vault) : join(dirname(BRAIN), ".."));
   const drones = registerDrones(pi, {
     stateFor,
     checkpointViaCli,
+    brainBin: BRAIN,
     // Shared with standalone `brain swarm`: <collective>/index/swarms (env-overridable for isolated dev/tests).
-    swarmDir: process.env.BORG_SWARM_DIR ?? join(dirname(BRAIN), "..", "index", "swarms"),
+    swarmDir: process.env.BORG_SWARM_DIR || join(db ? dirname(db) : join(dataRoot, "index"), "swarms"),
   });
 
   const restore = async (_event: unknown, ctx: unknown) => {
@@ -392,8 +397,24 @@ export default function (pi: ExtensionAPI) {
     const g = goalObjective(ctx);
     if (g && g !== state.objective) await bindObjective(ctx, g);
   };
-  pi.on("session_start", restore);
-  pi.on("session_switch", restore);
+  // Reports on the branch being left would not be seen again.
+  let leaving = "";
+  const leave = (_event: unknown, ctx: unknown) => {
+    if (!isMain(ctx)) return;
+    drones.reconcile(ctx);
+    leaving = sessionKey(ctx);
+  };
+  pi.on("session_before_switch", leave);
+  pi.on("session_before_branch", leave);
+  pi.on("session_before_tree", leave);
+  pi.on("session_start", async (event, ctx) => {
+    if (isMain(ctx)) drones.jobsCancelled(sessionKey(ctx));
+    await restore(event, ctx);
+  });
+  pi.on("session_switch", async (event, ctx) => {
+    if (isMain(ctx) && rec(event).reason === "new" && leaving && leaving !== sessionKey(ctx)) drones.jobsCancelled(leaving);
+    await restore(event, ctx);
+  });
   pi.on("session_branch", restore);
   pi.on("session_tree", restore);
 
@@ -537,6 +558,7 @@ export default function (pi: ExtensionAPI) {
           resolves: z.string().optional(),
           causes: z.string().optional(),
           relates: z.string().optional(),
+          evidence: z.string().optional(),
         });
       }
     } catch {
@@ -560,6 +582,7 @@ export default function (pi: ExtensionAPI) {
         resolves: { type: "string", description: "Optional comma-separated note path(s) this resolves" },
         causes: { type: "string", description: "Optional comma-separated note path(s) this causes" },
         relates: { type: "string", description: "Optional comma-separated related note path(s)" },
+        evidence: { type: "string", description: "Optional quotation that proves the note: path:line \"exact words of that line\"; refused when the words are not there" },
       },
       required: ["title", "body", "source"],
     };
@@ -597,7 +620,7 @@ export default function (pi: ExtensionAPI) {
     async execute(_id: string, params: unknown, signal: unknown, _onUpdate: unknown, ctx: unknown) {
       if (rec(signal).aborted) throw new Error("Capture cancelled");
       const args = ["capture", "--title", strField(params, "title"), "--body", strField(params, "body")];
-      for (const k of ["type", "objective", "source", "outcome", "claim", "value", "basis", "revision", "artifacts", "fixes", "resolves", "causes", "relates"]) {
+      for (const k of ["type", "objective", "source", "outcome", "claim", "value", "basis", "revision", "artifacts", "fixes", "resolves", "causes", "relates", "evidence"]) {
         const v = strField(params, k);
         if (v) args.push(`--${k}`, v);
       }

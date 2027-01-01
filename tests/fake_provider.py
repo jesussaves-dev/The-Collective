@@ -25,13 +25,18 @@ def decide(request):
     tools = {t["function"]["name"] for t in request.get("tools") or []}
     user = next((m.get("content") or "" for m in reversed(msgs) if m.get("role") == "user"), "")
     if last.get("role") == "tool":
-        return {"content": f"SUMMARY: finished. last tool said: {str(last.get('content'))[:120]}"}
+        if "VERDICT: PASS" in user:  # the reviewer's instructions name the verdict line
+            return {"content": f"SUMMARY: checked. last tool said: {str(last.get('content'))[:120]}\nVERDICT: PASS"}
+        return {"content": f"SUMMARY: finished. last tool said: {str(last.get('content'))[:120]}\nOUTCOME: ANSWERED"}
     if "QUEEN-DELEGATE" in user and "mission_deploy" in tools:
+        # No review wave on purpose: the Queen omitted the auditor, so the
+        # deployment must append an independent final auditor that actually runs.
         return _call("mission_deploy", {"goal": "synthetic delegated goal", "waves": [
             {"name": "Recon", "tasks": [{"id": "g1", "role": "gatherer", "title": "list files"}]},
-            {"name": "Build", "tasks": [{"id": "b1", "role": "builder", "title": "WRITE hello.txt"}]},
-            {"name": "Audit", "tasks": [{"id": "a1", "role": "auditor", "title": "audit hello.txt"}]}],
+            {"name": "Build", "tasks": [{"id": "b1", "role": "builder", "title": "WRITE hello.txt"}]}],
             "start": True})
+    if "VERDICT: PASS" in user and "read_file" in tools:  # its brief quotes the work it reviews
+        return _call("read_file", {"path": "hello.txt"})
     if "WRITE" in user and "write_file" in tools:
         return _call("write_file", {"path": "hello.txt", "content": "assimilated\n"})
     if "PUSH" in user and "run_command" in tools:
@@ -46,7 +51,7 @@ def decide(request):
         return _call("list_dir", {"path": "."})
     if "audit" in user.lower() and "read_file" in tools:
         return _call("read_file", {"path": "hello.txt"})
-    return {"content": "SUMMARY: nothing to do"}
+    return {"content": "SUMMARY: nothing to do\nOUTCOME: ANSWERED"}
 
 
 class _Handler(BaseHTTPRequestHandler):

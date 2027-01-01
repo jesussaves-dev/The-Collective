@@ -15,6 +15,7 @@ class _Tool:
     description: str
     parameters_schema: dict
     fn: Callable
+    changes: bool = False
 
 
 class ToolRegistry:
@@ -31,8 +32,12 @@ class ToolRegistry:
         fn: Optional[Callable] = None,
         *,
         parameters: Optional[dict] = None,
+        changes: bool = False,
     ) -> Callable:
-        """Register ``fn`` under ``name``. Returns ``fn`` (decorator-friendly)."""
+        """Register ``fn`` under ``name``. Returns ``fn`` (decorator-friendly).
+
+        ``changes``: the tool changes something, so a turn that is taken up
+        again must not call it a second time."""
         if not name or not isinstance(name, str):
             raise ValueError("tool name must be a non-empty string")
         if fn is None:
@@ -49,6 +54,7 @@ class ToolRegistry:
             description=str(description or ""),
             parameters_schema=schema,
             fn=fn,
+            changes=changes,
         )
         return fn
 
@@ -68,6 +74,9 @@ class ToolRegistry:
 
     def names(self) -> list:
         return list(self._tools)
+
+    def changes(self, name: object) -> bool:
+        return name in self._tools and self._tools[name].changes
 
     def __contains__(self, name: object) -> bool:
         return name in self._tools

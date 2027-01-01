@@ -51,7 +51,7 @@ Sanitization applied to the standalone snapshots (standalone repo untouched):
   `brain/brain.py` `_DEFAULT_PROJECT_DIRS` and `project-registry.json`
   (slugs `unimatrix`/`collective`/`bananaos` retained; personal project
   lists dropped). Fixture codenames replaced consistently in tests/docs
-  (`peelosophy` → `demo`, `BananaLinux` → `demo-linux`); credential-shaped
+  (personal project name → `demo`, `BananaLinux` → `demo-linux`); credential-shaped
   test literals assembled by concatenation as on `main`.
 - Checkpoint PNG screenshots excluded (markdown/text reports retained):
   binary screenshots may depict development-vault titles.
@@ -65,3 +65,14 @@ Sanitization applied to the standalone snapshots (standalone repo untouched):
 Not included, by design: `vault/` contents (except tracked
 `vault/_meta/schema.md`), `vault/.brain/history.git`, `index/`, `backups/`,
 `~/.omp` profile/config, installed skill/CLI links, session histories.
+
+## Snapshots of 2026-12-31
+
+| Ref | Local source |
+|---|---|
+| `candidate/queen-evolution` | `feat/queen-evolution` `14cfcbb` |
+| `candidate/evolution-research` | `feat/research` `ac9d692` |
+
+Each is one commit with the sanitized tree; the local commits in between are not published. Changed for publication:
+the name of a private project in tests and docs (now `peachapp`), a person's first name in a test, a device name in
+a report and a test, and the start section of `CLAUDE.md`. Code is otherwise the same as the source.

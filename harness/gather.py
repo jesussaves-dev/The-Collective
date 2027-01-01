@@ -22,7 +22,9 @@ import tempfile
 from pathlib import Path
 from typing import Optional
 
+from .agent import turn_state
 from .markdown_tui import render_message, render_transmitting_card
+from .preferences import chat_max_steps
 from .recall import last_recall
 from .sessions import SessionStore
 from .theme import (
@@ -103,7 +105,7 @@ LANE_OF_ROLE = {"gatherer": "gather", "analyst": "gather",
                 "auditor": "verify", "sentinel": "verify"}
 LANE_GLYPH = {"gather": "◎", "build": "⬣", "verify": "◉"}
 STATUS_GLYPH = {"pending": "○", "running": "▶", "done": "✓",
-                "failed": "✕", "blocked-approval": "⚠"}
+                "failed": "✕", "blocked": "⊘", "blocked-approval": "⚠"}
 
 ROLE_COLOR = {
     "queen": S_EMERALD,
@@ -127,6 +129,9 @@ _SLASH_COMMANDS = (
     ("/command", "Switch to Unimatrix Command Center (^G)"),
     ("/providers", "Manage providers, models & drone roles (^O)"),
     ("/sessions", "Browse, switch, or start sessions (^S)"),
+    ("/retry", "Go on with an interrupted turn, using the steps it has left"),
+    ("/resume", "Go on with an interrupted turn, with a fresh grant of steps"),
+    ("/restart", "Send the last interrupted request again as a new turn"),
     ("/new", "Mint a fresh interactive chat session"),
     ("/settings", "Inspect console settings & motion"),
     ("/motion", "Toggle activity animation"),
@@ -284,20 +289,22 @@ def build_view(root, session_id: Optional[str] = None,
         # Protected review capacity (reserveReview) replaces the retired
         # per-kind pools: shown as review dispatches used / slots reserved.
         reviews = sum(1 for t in tasks if t.get("role") in ("auditor", "sentinel")
-                      and t.get("status") in ("running", "done", "failed"))
+                      and t.get("status") in ("running", "done", "failed", "blocked"))
         view["pools"] = {"verification": reviews}
         view["allocation"] = {"verification": int(state.get("reserveReview") or 0)}
         view["decisions_tail"] = [
             {"seq": i, "type": t.get("status"), "task_id": t.get("id"), "role": t.get("role"),
              "wave": None, "agent": t.get("executor"), "model": t.get("model"), "pool": None,
              "reason": t.get("note")}
-            for i, t in enumerate(tasks) if t.get("status") in ("done", "failed", "running")][-100:]
+            for i, t in enumerate(tasks) if t.get("status") in ("done", "failed", "blocked", "running")][-100:]
         for task in tasks:
             entry = {"title": str(task.get("title") or task.get("id") or "?"),
                      "role": task.get("role") or "builder",
                      "name": task.get("id") or "—",
                      "status": task.get("status") or "pending"}
-            if task.get("requiresApproval") and not task.get("approved"):
+            if (task.get("requiresApproval") and not task.get("approved")
+                    and not task.get("rejected")
+                    and task.get("status") not in ("done", "failed", "blocked", "cancelled")):
                 entry["status"] = "blocked-approval"
             lane = LANE_OF_ROLE.get(entry["role"])
             if lane is None:
@@ -358,6 +365,12 @@ def build_view(root, session_id: Optional[str] = None,
                 view["recall"] = {"status": "injected", "budget": budget,
                                   "sha": sha12}
     view["graph"] = graph if graph is not None else _graph_lane(root, db_path)
+    try:
+        from .memory import load_brain_module
+        brain, missions = load_brain_module(), _mission_store(root, db_path)
+        view["budget"] = {**brain.budget_limits(missions), "usage": brain.global_usage(missions)}
+    except Exception:  # a monitor shows the rest when the budgets cannot be read
+        view["budget"] = None
     return view
 
 
@@ -401,6 +414,7 @@ def _status_tone(status: str) -> str:
         "done": S_SLATE,
         "running": S_EMERALD,
         "failed": S_ROSE,
+        "blocked": S_ROSE,
         "blocked-approval": S_AMBER_BOLD,
     }.get(status, S_CYAN)
 
@@ -797,7 +811,7 @@ def _panels(v: dict, width: int, focus: Optional[str], reduced: bool, chat,
                 ("^S", "Session switcher · resume or start new"),
                 ("^P/^N", "Scroll conversation history"),
                 ("^X", "Cancel active Queen transmission"),
-                ("/help", "Slash commands: /command /providers /sessions /new /motion /quit"),
+                ("/help", "Slash commands: /command /providers /sessions /new /retry /resume /restart /quit"),
             ]
             for key, desc in chat_keys:
                 ln = Line(bg=BG_PANEL)
@@ -836,6 +850,16 @@ def _panels(v: dict, width: int, focus: Optional[str], reduced: bool, chat,
             Line(bg=BG_PANEL).add("Theme         ", S_SLATE).add("Borg Obsidian-Emerald · 24-bit Truecolor", S_JADE),
             Line(bg=BG_PANEL).add("Env flags     ", S_SLATE).add("NO_COLOR · UNIMATRIX_REDUCED_MOTION=1", S_SLATE),
         ]
+        budget = v.get("budget")
+        if budget:
+            u = budget["usage"]
+            drones = u["promptTokens"] + u["completionTokens"] + u["reservedTokens"]
+            for label, used, words in (
+                    ("Queen today   ", u["queenTokens"], (("limit", "queenMaxTokensPerDay"), ("notice at", "queenWarnTokensPerDay"))),
+                    ("Drones today  ", drones, (("limit", "globalMaxTokensPerDay"),))):
+                inner.append(Line(bg=BG_PANEL).add(label, S_SLATE).add(f"{used:,} tok", S_TEXT).add("".join(
+                    f" · {w} {format(budget[k], ',') if budget[k] else 'off'}" for w, k in words), S_SLATE))
+            inner.append(Line(bg=BG_PANEL).add("Budgets       ", S_SLATE).add("brain swarm limits", S_CYAN))
         if chat:
             inner.append(Line(bg=BG_PANEL).add("─" * max(4, box_w - 6), S_BORDER))
             inner.append(Line(bg=BG_PANEL).add(" ^O ", S_KEYCAP_CYAN).add("  ", BG_PANEL)
@@ -844,7 +868,7 @@ def _panels(v: dict, width: int, focus: Optional[str], reduced: bool, chat,
                          .add("Switch or create session", S_MINT))
             inner.append(Line(bg=BG_PANEL).add("Recall budget ", S_SLATE)
                          .add(str(chat.budget if not chat.no_recall else "off"), S_TEXT))
-            inner.append(Line(bg=BG_PANEL).add("Step cap      ", S_SLATE).add(str(chat.max_steps), S_TEXT))
+            inner.append(Line(bg=BG_PANEL).add("Step cap      ", S_SLATE).add(str(chat.max_steps or chat_max_steps()), S_TEXT))
         boxed = panel_box(
             "▣  CONSOLE SETTINGS",
             inner,
@@ -1019,6 +1043,8 @@ def render_frame(view, width, height, *, color=False, focus=None, offset=0,
         if error:
             action = "^G r" if talking else "r"
             top.append(Line(bg=BG_ERR).add(f" !! {error}  ·  {action} reload", S_ERR_TEXT))
+    for text in ((v.get("budget") or {}).get("usage") or {}).get("queenWarnings", ()):
+        top.append(Line(bg=BG_PANEL).add(" ◈ ", S_CYAN_BOLD).add(text, S_AMBER))
     if notice:
         top.append(Line(bg=BG_ALERT if "stopped" in notice.lower() or "failed" in notice.lower() else BG_PANEL)
                    .add(" ◈ ", S_CYAN_BOLD).add(notice, S_AMBER_BOLD))
@@ -1148,6 +1174,7 @@ def _signature(root: Path, session_id, db_path):
         chosen = None
     if chosen:
         paths.append(root / "sessions" / f"{chosen}.jsonl")
+    paths += [store.parent / "borg-settings.json", store / "usage-ledger.jsonl"]
     sig = []
     for p in paths:
         try:
@@ -1230,6 +1257,10 @@ def run_gather(root, session_id=None, *, once=False, instream=None,
 
     def _switch_session(new_sid: str, label: str):
         nonlocal active_session, last_sig, reload, forced, offset, focus, notice
+        if turn:
+            notice = "Wait for the turn or cancel with ^X before switching"
+            forced = True
+            return
         active_session = new_sid
         if chat:
             chat.session = new_sid
@@ -1270,7 +1301,7 @@ def run_gather(root, session_id=None, *, once=False, instream=None,
                 reload = False
             if forced or size != last_size:
                 status = notice
-                if turn:
+                if turn and not notice:
                     status = ("◉" if reduced else "◐◓◑◒"[phase % 4]) + "  Transmitting  ·  ^X cancel"
                 if chat and draft and chat.sensitive(draft):
                     draft = ""
@@ -1293,8 +1324,11 @@ def run_gather(root, session_id=None, *, once=False, instream=None,
                 sources.append(watch.fd)
             if turn:
                 sources.append(turn.fd)
-            fallback = watch.fd < 0 or not watch.complete
-            delay = 0.16 if turn and not reduced else (1.0 if fallback else None)
+            # Always re-stat on a short cadence: the mission store is a
+            # subdirectory inotify does not watch, so a complete watch
+            # would otherwise leave autonomous dispatch/approval changes
+            # invisible until the next keypress.
+            delay = 0.16 if turn and not reduced else 1.0
             ready, _, _ = select.select(sources, [], [], delay)
             if watch.fd in ready:
                 watch.drain()
@@ -1302,7 +1336,7 @@ def run_gather(root, session_id=None, *, once=False, instream=None,
                 if not reduced:
                     phase = (phase + 1) % 24
             if not ready:
-                reload = fallback
+                reload = True
                 if turn and not reduced:
                     phase, forced = (phase + 1) % 24, True
             if turn and turn.fd in ready and not os.read(turn.fd, 4096):
@@ -1418,6 +1452,13 @@ def run_gather(root, session_id=None, *, once=False, instream=None,
                         notice = turn.finish(cancel=True)
                         turn = None
                         reload = forced = True
+                    elif ch == "\t":
+                        # Before the sessions/chat branches below: theirs
+                        # would swallow Tab, making the cycle unreachable
+                        # from either focus.
+                        idx = focus_cycle.index(focus) if focus in focus_cycle else -1
+                        focus = focus_cycle[(idx + 1) % len(focus_cycle)]
+                        offset, forced = 0, True
                     elif focus == "sessions":
                         catalog = (view or {}).get("session_catalog") or []
                         if ch in ("j", "J"):
@@ -1457,6 +1498,15 @@ def run_gather(root, session_id=None, *, once=False, instream=None,
                                     break
                                 elif cmd == "/sessions":
                                     focus, session_cursor, offset, notice, forced = "sessions", 0, 0, "", True
+                                elif cmd in ("/retry", "/resume", "/restart"):
+                                    try:
+                                        if turn_state(SessionStore(root).load(chat.session)) is None:
+                                            notice = f"Nothing to {cmd[1:]}: the last turn completed"
+                                        else:
+                                            turn, notice, offset = Turn(root, chat, "", cmd[1:]), "", 0
+                                    except (OSError, ValueError):
+                                        notice = "Could not start turn · check resources and retry"
+                                    forced = True
                                 elif cmd == "/new":
                                     fresh = SessionStore(root).new_id()
                                     _switch_session(fresh, f"Started fresh session {fresh}")
@@ -1516,10 +1566,6 @@ def run_gather(root, session_id=None, *, once=False, instream=None,
                         forced = True
                     elif ch == "m" and focus == "settings":
                         reduced, forced = not reduced, True
-                    elif ch == "\t":
-                        idx = focus_cycle.index(focus) if focus in focus_cycle else -1
-                        focus = focus_cycle[(idx + 1) % len(focus_cycle)]
-                        offset, forced = 0, True
                     elif ch in _FOCUS_KEYS:
                         focus = _FOCUS_KEYS[ch]
                         offset, forced = 0, True

@@ -44,7 +44,7 @@ class Checkpoint(Case):
 
     def test_checkpoint_scope_and_bound_priority(self):
         goal = self.objective()
-        foreign = 'projects/peelosophy/goal.md'
+        foreign = 'projects/peachapp/goal.md'
         self.note(foreign, title='Ship quiet fans', type='objective')
         for cwd in (self.mapped, self.unmapped):
             self.assertEqual(self.run_cli('checkpoint', foreign, '--summary', 'wrong scope', cwd=cwd).returncode, 2)
@@ -66,9 +66,9 @@ class Checkpoint(Case):
         self.note('projects/bananaos/other.md', 'other ' * 150, type='objective', updated='2099-01-01')
         out = self.ok('resume', '--budget', '275', '--objective', nested).stdout
         self.assertIn('Measure the nested rail', out)
-        self.note('projects/peelosophy/sub/x.md', type='objective')
+        self.note('projects/peachapp/sub/x.md', type='objective')
         self.note('projects/bananaos/.archive/x.md', type='objective')
-        for path in ('projects/bananaos/../peelosophy/sub/x.md', 'projects/peelosophy/sub/x.md',
+        for path in ('projects/bananaos/../peachapp/sub/x.md', 'projects/peachapp/sub/x.md',
                      'projects/bananaos/.archive/x.md'):
             self.assertEqual(self.run_cli('checkpoint', path, '--summary', 'wrong scope').returncode, 2)
             self.assertEqual(self.run_cli('remember', '--type', 'handoff', '--title', 'T', '--body', 'wrong scope',

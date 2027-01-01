@@ -63,6 +63,27 @@ def test_builder_writes_inside_workspace_and_reports_provider_usage(ws):
     assert all(r["messages"][0]["role"] == "system" for r in fake.requests)
 
 
+def test_retry_accounts_only_the_new_dispatch(ws):
+    with FakeProvider() as fake:
+        for _ in range(2):
+            code, result = run(ws, "WRITE the greeting", fake=fake, swarm="s", task="same")
+            assert code == D.EXIT_DONE
+            assert result["usage"]["promptTokens"] == 240
+            assert result["usage"]["costUsd"] == pytest.approx(0.001)
+
+
+def test_a_reading_job_nobody_reviews_gets_no_shell(ws):
+    wave = {"waves": [{"tasks": [{"id": "r1", "role": "gatherer", "title": "look"}]}]}
+    for origin, shell in (("queen-drone", False), ("unimatrix", True)):
+        code, made = B.queen_deploy(ws["store"], "look", cwd=str(ws["work"]), plan=wave, origin=origin)
+        assert code == 0, made
+        start_task(ws, made["id"], "r1")
+        with FakeProvider() as fake:
+            run(ws, "look", role="gatherer", fake=fake, store=ws["store"], swarm=made["id"], task="r1")
+            tools = {t["function"]["name"] for t in fake.requests[0]["tools"]}
+        assert ("run_command" in tools) is shell and "read_file" in tools
+
+
 def test_read_only_roles_get_no_write_tools(ws):
     with FakeProvider() as fake:
         code, res = run(ws, "WRITE the greeting", role="auditor", fake=fake)
@@ -86,6 +107,14 @@ def test_gated_command_blocks_with_exit_75_and_never_runs(ws):
     assert (ws["work"] / "build").is_dir()
 
 
+def start_task(ws, sid, tid):
+    """The state a dispatch leaves behind before it starts the drone."""
+    path = ws["store"] / f"{sid}.json"
+    sw = json.loads(path.read_text())
+    next(t for w in sw["waves"] for t in w["tasks"] if t["id"] == tid)["status"] = "running"
+    path.write_text(json.dumps(sw))
+
+
 def test_human_approval_is_spent_once_at_the_boundary(ws):
     (ws["work"] / "build").mkdir()
     # A plan's own approvalReasons are ignored; the staging gate infers them
@@ -97,6 +126,7 @@ def test_human_approval_is_spent_once_at_the_boundary(ws):
     staged = json.loads((ws["store"] / f"{sid}.json").read_text())["waves"][0]["tasks"][0]
     assert staged["approvalReasons"] == ["destructive file/disk removal"]
     assert B.queen_approve(ws["store"], sid, "rm", actor="test-human")[0] == 0
+    start_task(ws, sid, "rm")
     with FakeProvider() as fake:
         code, res = run(ws, "REMOVE the build dir", fake=fake, store=ws["store"], swarm=sid, task="rm")
     assert code == D.EXIT_DONE, res
@@ -160,7 +190,7 @@ def test_queen_drives_real_drone_subprocesses_end_to_end(ws, monkeypatch):
     assert (ws["work"] / "hello.txt").read_text() == "assimilated\n"
     assert tasks["a1"]["executor"] == "unimatrix" and "assimilated" in tasks["a1"]["result"]
     assert sw["usage"]["reported"] == 3 and sw["usage"]["costUsd"] == pytest.approx(0.003)
-    assert not sw["active"] and sw["lastCheckpoint"] == "All waves complete"
+    assert not sw["active"] and sw["lastCheckpoint"].startswith("All waves complete; verified")
 
 
 def test_blocked_command_is_recorded_for_the_human(ws):
@@ -168,6 +198,7 @@ def test_blocked_command_is_recorded_for_the_human(ws):
     plan = {"waves": [{"name": "W", "tasks": [{"id": "c", "role": "builder", "title": "tidy up"}]}]}
     rc, out = B.queen_deploy(ws["store"], "g", cwd=str(ws["work"]), plan=plan, new=True)
     sid = out["id"]
+    start_task(ws, sid, "c")
     with FakeProvider() as fake:
         code, res = run(ws, "REMOVE the build dir", fake=fake, store=ws["store"], swarm=sid, task="c")
     assert code == D.EXIT_BLOCKED

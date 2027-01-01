@@ -88,12 +88,12 @@ class MissionStore(unittest.TestCase):
         (self.store.parent / "borg-settings.json").write_text(json.dumps(
             {"maxDispatches": 7, "maxConcurrency": 99, "maxCostUsd": -5, "maxTokens": "lots", "taskRetries": 2}))
         st = B.borg_settings(self.store)
-        self.assertEqual((st["maxDispatches"], st["maxConcurrency"], st["taskRetries"]), (7, 4, 2))
+        self.assertEqual((st["maxDispatches"], st["maxConcurrency"], st["taskRetries"]), (7, 16, 2))
         self.assertIsNone(st["maxCostUsd"])
         self.assertIsNone(st["maxTokens"])
         rc, out = B.queen_deploy(self.store, "g", cwd=str(self.cwd), new=True)
         sw = self.load(out["id"])
-        self.assertEqual((sw["maxDispatches"], sw["maxConcurrency"], sw["maxFailures"], sw["reserveReview"]), (7, 4, 4, 1))
+        self.assertEqual((sw["maxDispatches"], sw["maxConcurrency"], sw["maxFailures"], sw["reserveReview"]), (7, 16, 4, 1))
 
     def test_plan_cannot_self_approve_and_staging_gate_marks_tasks(self):
         sid = self.deploy(self.plan(
@@ -249,7 +249,7 @@ class MissionStore(unittest.TestCase):
         sid = self.deploy(self.plan([{"id": "a", "role": "gatherer", "title": "one"}]), max_cost_usd=1.0)
         rc, out = B.queen_dispatch(self.store, sid)
         self.assertNotEqual(rc, 0)
-        self.assertIn("does not report usage", json.dumps(out))
+        self.assertIn("does not account for each provider call", json.dumps(out))
         (self.store.parent / "borg-settings.json").write_text(json.dumps({"allowUnmeteredDrones": True}))
         rc, out = B.queen_dispatch(self.store, sid)
         self.assertEqual(rc, 0, out)
@@ -285,7 +285,7 @@ class MissionStore(unittest.TestCase):
 
     def test_invalid_plans_fail_closed(self):
         for plan in ({"waves": []}, {"waves": [{"tasks": [{"id": "x"}, {"id": "x"}]}]},
-                     {"waves": [{"tasks": [{"id": str(i)} for i in range(5)]}]}, [1, 2]):
+                     {"waves": [{"tasks": [{"id": str(i)} for i in range(17)]}]}, [1, 2]):
             rc, out = B.queen_deploy(self.store, "g", cwd=str(self.cwd), plan=plan, new=True)
             self.assertEqual(rc, 2, (plan, out))
 

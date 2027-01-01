@@ -20,8 +20,8 @@ class BrainTest(unittest.TestCase):
     def test_remember_search_project_isolation(self):
         self.assertEqual(self.rem("RGDS idle drain", "Idle drain traced to nemu polling loop in rgds power.",
                                   project="bananaos", typ="discovery", status="verified"), 0)
-        self.rem("Peelosophy onboarding", "Onboarding flow uses rgds naming for a screen. unrelated token zxqw.",
-                 project="peelosophy", typ="fact", status="verified")
+        self.rem("Peachapp onboarding", "Onboarding flow uses rgds naming for a screen. unrelated token zxqw.",
+                 project="peachapp", typ="fact", status="verified")
         r = B.search("rgds idle drain", project="bananaos", budget=500)
         self.assertTrue(r["passages"] and "idle drain" in r["passages"][0]["text"].lower())
         r2 = B.search("zxqw", project="bananaos", budget=500)
@@ -101,11 +101,11 @@ class BrainTest(unittest.TestCase):
 
     def test_expand_does_not_leak_secret_or_other_project(self):
         self.rem("Fact Note", "zzqfactkeyword here.", project="bananaos", status="verified")
-        d = B.VAULT / "projects/peelosophy"; d.mkdir(parents=True, exist_ok=True)
-        (d / "secret.md").write_text("---\ntitle: Secret\nproject: peelosophy\ntype: fact\nstatus: verified\n"
+        d = B.VAULT / "projects/peachapp"; d.mkdir(parents=True, exist_ok=True)
+        (d / "secret.md").write_text("---\ntitle: Secret\nproject: peachapp\ntype: fact\nstatus: verified\n"
             "tags: []\ncreated: 2026-12-29\nupdated: 2026-12-29\n---\n\nleakedpasswordvalue [[Fact Note]] hunter2secretvalue\n")
         # note: secret scanner only flags assignment patterns; use one:
-        (d / "secret.md").write_text("---\ntitle: Secret\nproject: peelosophy\ntype: fact\nstatus: verified\n"
+        (d / "secret.md").write_text("---\ntitle: Secret\nproject: peachapp\ntype: fact\nstatus: verified\n"
             "tags: []\ncreated: 2026-12-29\nupdated: 2026-12-29\n---\n\npassword: hunter2secretvalue [[Fact Note]]\n")
         B.do_index()
         r = B.search("zzqfactkeyword", project="bananaos", expand=True)
@@ -158,8 +158,8 @@ class BrainTest(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             self.assertEqual(B.update_note("shared/cfg.json", status="stale"), 2)
         self.assertEqual(cfg.read_text(), "{}\n")
-        d = B.VAULT / "projects/peelosophy"; d.mkdir(parents=True, exist_ok=True)
-        n = d / "onlyname.md"; n.write_text("---\ntitle: Only\nproject: peelosophy\ntype: fact\nstatus: verified\n---\n\nbody text here.\n")
+        d = B.VAULT / "projects/peachapp"; d.mkdir(parents=True, exist_ok=True)
+        n = d / "onlyname.md"; n.write_text("---\ntitle: Only\nproject: peachapp\ntype: fact\nstatus: verified\n---\n\nbody text here.\n")
         with redirect_stdout(io.StringIO()):
             self.assertEqual(B.update_note("shared/onlyname.md", status="stale"), 2)  # dir part present: no basename fallback
 
@@ -436,14 +436,14 @@ class QueenTest(unittest.TestCase):
         self.assertEqual(rc, 3, r)
         self.assertIn("Concurrency cap", r["reason"])
 
-    def test_timeout_settles_cancelled_back_to_pending(self):
+    def test_timeout_is_a_failure(self):
         sid = self.deploy()
         rc, r = self.cli("dispatch", sid, "--agent", "scout", "--task", "SLEEPME", "--timeout", "1")
-        self.assertEqual(rc, 5, r)
-        self.assertEqual(r["outcome"], "cancelled")
+        self.assertEqual(rc, 4, r)
+        self.assertEqual(r["outcome"], "failed")
         t = self.task(self.load(sid), "w1-gather")
-        self.assertEqual(t["status"], "pending")
-        self.assertNotIn("ownerPid", t)
+        self.assertEqual(t["status"], "failed")
+        self.assertEqual(self.load(sid)["failures"], 1)
 
     def test_failed_drone_counts_failure_and_blocks_advance(self):
         sid = self.deploy()

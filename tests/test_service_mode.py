@@ -93,8 +93,11 @@ def test_openrc_script_builds_a_loopback_command_for_one_user(tmp_path):
                         capture_output=True, text=True, timeout=10)
     assert "/srv/my collective" in r2.stdout.splitlines(), r2.stdout
     assert user == "drone" and retry.startswith("TERM/")
-    r = subprocess.run(["sh", "-c", f'RC_SVCNAME=x; . {REPO}/contrib/openrc/unimatrix-web'],
+    r = subprocess.run(["sh", "-c", 'unset UNIMATRIX_USER; RC_SVCNAME=x; '
+                        'need() { :; }; after() { :; }; eerror() { echo "$*" >&2; }; '
+                        f'. {REPO}/contrib/openrc/unimatrix-web; depend && echo sourced && start_pre'],
                        capture_output=True, text=True, timeout=10)
+    assert r.stdout.strip() == "sourced"
     assert r.returncode != 0 and "UNIMATRIX_USER" in r.stderr
 
 

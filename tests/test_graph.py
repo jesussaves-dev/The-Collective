@@ -16,7 +16,7 @@ LINK_KEYS = {"source", "target", "relation", "confidence", "source_file",
 
 class GraphCase(Case):
     B = 'projects/bananaos'
-    P = 'projects/peelosophy'
+    P = 'projects/peachapp'
 
     def put(self, rel, body='Body text.', **meta):
         meta.setdefault('title', Path(rel).stem.replace('-', ' ').title())
@@ -274,13 +274,13 @@ Real [[c]].""")
         a, b, c, d = (f'{self.B}/{n}.md' for n in ('linker-a', 'linker-b', 'linker-c', 'linker-d'))
         over_b = f'{self.B}/overview.md'
         self.put(over_b, 'Banana overview.', status='hypothesis', title='Banana Overview')
-        self.put(f'{self.P}/overview.md', 'Peelo overview.', status='hypothesis', title='Peelo Overview')
+        self.put(f'{self.P}/overview.md', 'Peach overview.', status='hypothesis', title='Peach Overview')
         g1, g2 = f'{self.B}/deep-one/guide.md', f'{self.B}/deep-two/guide.md'
         self.put(g1, 'Guide one.', status='hypothesis', title='Guide One')
         self.put(g2, 'Guide two.', status='hypothesis', title='Guide Two')
         self.put(a, 'Bare [[overview]] link.', status='hypothesis')
         self.put(b, 'Path [[projects/bananaos/overview|Banana]] link.', status='hypothesis')
-        self.put(c, 'Cross [[projects/peelosophy/overview]] link.', status='hypothesis')
+        self.put(c, 'Cross [[projects/peachapp/overview]] link.', status='hypothesis')
         self.put(d, 'Bare [[guide]] and [[deep-one/guide]].', status='hypothesis')
         self.index()
 
@@ -332,12 +332,12 @@ class ScopeTrust(GraphCase):
     def test_strict_single_project_never_shared_or_other(self):
         a, b = f'{self.B}/a.md', f'{self.B}/b.md'
         shared, p = 'shared/shared-note.md', f'{self.P}/p.md'
-        self.put(a, 'In [[b]], plus [[shared-note]] and [[projects/peelosophy/p]].',
+        self.put(a, 'In [[b]], plus [[shared-note]] and [[projects/peachapp/p]].',
                  status='hypothesis')
         self.put(b, 'Bee.', status='hypothesis')
         self.put(shared, 'Shared backlink [[projects/bananaos/a]].', status='hypothesis')
         self.put('shared/foreign.md', 'Outside [[a]].', project='bananaos')
-        self.put(p, 'Peelo backlink [[projects/bananaos/a]].', status='hypothesis')
+        self.put(p, 'Peach backlink [[projects/bananaos/a]].', status='hypothesis')
 
         self.assertEqual(self.index()['changed'], 2)  # banana notes only
         data = self.graph(a)
@@ -345,7 +345,7 @@ class ScopeTrust(GraphCase):
         self.assertEqual(set(self.nodes(data)), {a, b})
         self.assertEqual(self.triples(data), [(a, b, 'references')])
         self.denied(shared)  # right note, wrong project scope
-        self.denied(a, project='peelosophy')
+        self.denied(a, project='peachapp')
         self.denied(f'{self.B}/missing.md')
 
     def test_stale_excluded_unless_asked_and_secrets_always(self):

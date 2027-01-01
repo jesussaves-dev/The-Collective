@@ -35,7 +35,9 @@ for tool in git bash; do
   if command -v "$tool" >/dev/null 2>&1; then ok "$tool"; else bad "$tool not found"; fi
 done
 
-probe=$(sh "$here/bin/borg-sandbox" --probe 2>/dev/null)
+# Probe the host, not the caller's opt-out: an ambient BORG_SANDBOX=off would
+# otherwise make the probe report "off -" and misreport a capable host.
+probe=$(BORG_SANDBOX= sh "$here/bin/borg-sandbox" --probe 2>/dev/null)
 case "$probe" in
   "sandbox bwrap") ok "drone sandbox: bubblewrap" ;;
   "sandbox unshare") ok "drone sandbox: unprivileged user namespaces (unshare)" ;;

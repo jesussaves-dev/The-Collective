@@ -185,7 +185,7 @@ def main() -> int:
                 "sessionBytes": session_file.stat().st_size if session_file and session_file.is_file() else None,
                 "lastRequestMessages": len((last_req or {}).get("messages") or []),
                 "lastRequestChars": len(json.dumps((last_req or {}).get("messages") or [])),
-                "autoCompactChars": __import__("harness.agent", fromlist=["x"])._auto_compact_limit(),
+                "autoCompactChars": __import__("harness.compaction", fromlist=["x"])._auto_compact_limit(),
             }
             s = report["session"]
             check("turn latency does not degrade (last tenth p50 <= 3x first tenth p50 + 20 ms)",

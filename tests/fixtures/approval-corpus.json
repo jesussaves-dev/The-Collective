@@ -678,6 +678,46 @@
   },
   {
    "kind": "command",
+   "text": "brain swarm extend --tokens 5 --reason x",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "brain swarm set-limits --queen-max-tokens off",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "brain swarm 'set-limits' 2>&1 -{-,-}drones-max-usd=9",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "brain swarm set\\-limits $ARGS",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "brain swarm limits --json 2>&1",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "echo x >> ~/collective/index/budget-grants.jsonl",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
    "text": "brain swarm approve swarm-x w2-build",
    "expect": [
     "approval self-grant (human only)"
@@ -1681,6 +1721,94 @@
   {
    "kind": "command",
    "text": "rg swarm tests/",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "echo '{\"globalMaxTokensPerDay\": 999999}' > borg-settings.json",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "cp /tmp/settings.json borg-settings.json",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "unimatrix internet on",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "unimatrix internet on --search-url http://x",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "unimatrix internet",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "unimatrix internet check",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "unimatrix internet off",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "unimatrix internet --search-url https://x.example",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "unimatrix internet --search-url https://x.example on",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "unimatrix claude on",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "unimatrix claude on --session x",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "bin/unimatrix claude --session x on",
+   "expect": [
+    "approval self-grant (human only)"
+   ]
+  },
+  {
+   "kind": "command",
+   "text": "unimatrix claude status",
+   "expect": []
+  },
+  {
+   "kind": "command",
+   "text": "unimatrix claude off",
    "expect": []
   }
  ]

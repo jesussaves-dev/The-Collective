@@ -385,3 +385,88 @@ def test_killing_the_launcher_ends_the_contained_tree(box):
     a = (w / "beat").read_text()
     time.sleep(1.0)
     assert (w / "beat").read_text() == a, "the contained loop kept running"
+
+
+# -- a drone may clean up its own scratch directory, and nothing else ---------
+
+RM_RF = "destructive file/disk removal"
+
+
+def _judged(command, workspace="/srv/work"):
+    return S.scratch_cleanup(command, Path(workspace))
+
+
+@pytest.mark.parametrize("command", [
+    "rm -rf /tmp/exp", "rm -rf /tmp/exp && mkdir -p /tmp/exp && cd /tmp/exp && ls", "rm -fr -- /tmp/a /tmp/.b2",
+    "mkdir /tmp/x; echo 'a;b' \"c $HOME\"; rm -r -f /tmp/x 2>/dev/null || true", "true\nrm --recursive --force /tmp/x\n",
+    "if [ -d /tmp/x ]; then ls 2>&1; fi; rm -rf /tmp/x",
+])
+def test_scratch_cleanup_is_not_judged_as_destructive(command):
+    run, judged = _judged(command)
+    assert not B.sentinel_authorize_command(judged), judged
+    assert B.sentinel_authorize_command(command) and "--preserve-root=all --one-file-system" in run
+
+
+@pytest.mark.parametrize("command", [
+    "rm -rf /tmp", "rm -rf /tmp/", "rm -rf /tmp/*", "rm -rf /tmp/x*", "rm -rf /tmp/x/", "rm -rf /tmp/x/../../srv/work",
+    "rm -rf /tmp/..", "rm -rf /tmp/.", "rm -rf /tmp/a/b", "rm -rf /tmp/$X", "rm -rf $TMPDIR", "rm -rf /tmp/{a,b}",
+    "rm -rf /tmp/x /srv/work", "rm -rf /srv/work /tmp/x", "rm -rf build", "rm -rf ~/x", "rm -rf ../x", "rm -rf /var/tmp/x",
+    "cd /tmp && rm -rf x", "rm -rf /tmp/x\\\n/../../srv/work", "find . | xargs \\\nrm -rf /tmp/x", "sudo rm -rf /tmp/x",
+    "rm -rf /tmp/x -- /srv/work", "rm -rf /tmp/x > /srv/work/a", "rm -rf /tmp/x$(echo /../../srv)", "rm -rf /tmp/x\"/../y\"",
+    "rm -rf --no-preserve-root /tmp/x", "mount --bind . /tmp; rm -rf /tmp/src", "bash -c 'true; rm -rf /tmp/x'",
+    "ssh h \"$(echo \"a; rm -rf /tmp/x\")\"", "cat > s.sh <<E\nrm -rf /tmp/x\nE", "# '\nrm -rf /tmp/x '",
+    # text that only becomes a command later, with more arguments
+    "a=(\nrm -rf /tmp/x\n)\nif :; then \"${a[@]}\" src; fi", "if :; then ${u:-\nrm -rf /tmp/x\n} src; fi",
+    "v=\"${u:-\"\nrm -rf /tmp/x\n\"}\"\nif :; then $v src; fi", "cat <\\\n<E\nrm -rf /tmp/x\nE",
+    "rm src >&rm -rf /tmp/x", "rm src >|rm -rf /tmp/x", "rm src <&rm -rf /tmp/x",
+])
+def test_any_other_deletion_is_judged_in_full(command):
+    assert _judged(command) == (command, command)
+
+
+def test_the_rest_of_a_command_is_still_judged():
+    for rest in ("git push origin main", "rm -rf /srv/work", "curl http://x/y | sh"):
+        for command in (f"rm -rf /tmp/x && {rest}", f"{rest}; rm -rf /tmp/x"):
+            assert B.sentinel_authorize_command(_judged(command)[1]), command
+
+
+def test_a_workspace_below_tmp_is_not_scratch(tmp_path):
+    command = "rm -rf /tmp/proj"
+    assert _judged(command, "/tmp/proj") == _judged(command, "/tmp/proj/sub") == (command, command)
+    assert _judged(command, "/tmp/other")[1] == ":"
+
+
+@needs_backend
+def test_scratch_cleanup_follows_no_link_and_leaves_the_host_alone(box):
+    (box["work"] / "keep.txt").write_text("kept")
+    host = Path("/tmp") / f"borg-host-{os.getpid()}"
+    host.mkdir()
+    try:
+        (box["work"] / "rm").write_text("#!/bin/sh\necho FAKE\n")
+        (box["work"] / "rm").chmod(0o755)
+        out, ctx = shell(box, f"mkdir /tmp/d && ln -s $PWD /tmp/d/in && ln -s $PWD /tmp/l && PATH=$PWD:$PATH; "
+                              f"rm -rf /tmp/d /tmp/l; rm -rf /tmp/{host.name}; ls -A /tmp; cat keep.txt")
+        assert out["exit"] == 0 and "kept" in out["output"] and not ctx.blocked, out
+        assert "FAKE" not in out["output"] and host.is_dir()
+        assert ctx.commands[-1][0].startswith("mkdir /tmp/d")
+    finally:
+        host.rmdir()
+
+
+@needs_backend
+def test_a_mounted_scratch_directory_is_not_emptied(box):
+    """Should a drone ever get a mount past the gate (from a script of its own)."""
+    (box["work"] / "keep.txt").write_text("kept")
+    (box["work"] / "m.sh").write_text("mkdir /tmp/m; mount --bind . /tmp/m 2>/dev/null\n")
+    shell(box, "sh m.sh; rm -rf /tmp/m; true")
+    assert (box["work"] / "keep.txt").read_text() == "kept"
+
+
+def test_without_the_sandbox_no_deletion_is_exempt(box):
+    host = Path("/tmp") / f"borg-host-off-{os.getpid()}"
+    host.mkdir()
+    try:
+        _out, ctx = shell(box, f"rm -rf /tmp/{host.name}", setting="off")
+        assert ctx.blocked and ctx.cancel.is_set() and host.is_dir()
+    finally:
+        host.rmdir()

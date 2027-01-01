@@ -166,7 +166,8 @@ def test_run_agent_cache_preserving_context_deltas(tmp_path):
     ctx_events = [e for e in events if e.get("type") == "context"]
     assert len(ctx_events) == 2
 
-    # Warm context deltas are capped at 3 and dropped if recall is suppressed
+    # Every warm delta stays (dropping the oldest would break the cached prefix);
+    # compaction bounds them, and a suppressed recall drops them.
     events_extra = list(events)
     for i in range(3, 6):
         events_extra.append({
@@ -176,7 +177,9 @@ def test_run_agent_cache_preserving_context_deltas(tmp_path):
         })
     built = build_messages(events_extra)
     ctx_built = [m for m in built if "<untrusted-collective-context>" in m["content"]]
-    assert len(ctx_built) == 3
+    assert len(ctx_built) == 5
+    events_extra.append({"type": "recall", "customType": "collective.recall", "content": None, "suppressed": True})
+    assert "<untrusted-collective-context>" not in json.dumps(build_messages(events_extra))
 
 
 def test_router_approval_gate_precision_and_safeguards(tmp_path):
@@ -219,13 +222,13 @@ def test_router_approval_gate_precision_and_safeguards(tmp_path):
     # The one mission store applies the staging gate to plan tasks: reading
     # release notes is not gated; an explicit publish/push task is.
     brain = _load_brain()
-    rc, out = brain.queen_deploy(tmp_path / "swarms", "g", cwd=str(tmp_path), new=True, plan={"waves": [
+    rc, out = brain.queen_deploy(tmp_path / "index" / "swarms", "g", cwd=str(tmp_path), new=True, plan={"waves": [
         {"tasks": [{"id": "t1", "title": "Inspect release notes", "role": "gatherer"},
                    {"id": "t2", "title": "npm publish the release artifact", "role": "gatherer"},
                    {"id": "t3", "title": "git push origin main", "role": "builder"}]}]})
     assert rc == 0, out
     import json as _json
-    tasks = {t["id"]: t for t in _json.loads((tmp_path / "swarms" / f"{out['id']}.json").read_text())["waves"][0]["tasks"]}
+    tasks = {t["id"]: t for t in _json.loads((tmp_path / "index" / "swarms" / f"{out['id']}.json").read_text())["waves"][0]["tasks"]}
     assert not tasks["t1"].get("requiresApproval")
     assert tasks["t2"]["requiresApproval"] is True
     assert tasks["t3"]["requiresApproval"] is True

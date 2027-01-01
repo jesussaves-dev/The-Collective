@@ -3,7 +3,7 @@
 ```
 ~/collective/                     (only code, docs, tests and schema versioned)
 ├── vault/                        CANONICAL — plain Markdown, Obsidian-openable, readable without any tool
-│   ├── 00-inbox/  shared/  journal/  projects/{bananaos,peelosophy,collective}/
+│   ├── 00-inbox/  shared/  journal/  projects/{bananaos,peachapp,collective}/
 │   └── .brain/write.lock
 ├── brain/brain.py                single stdlib-only CLI (the only moving part; no daemon)
 ├── index/brain.db                DERIVED SQLite FTS5 — delete & `brain index --full` rebuilds it

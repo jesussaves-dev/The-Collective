@@ -21,7 +21,7 @@ def gen(tmp):
         marker = f"marker{i:03d}z"
         body = (f"## {topic}\n\n{topic} notes {marker}. " +
                 " ".join(rng.choice(WORDS) for _ in range(140)) + f" end {marker}.")
-        proj = "bananaos" if i % 3 else "peelosophy"
+        proj = "bananaos" if i % 3 else "peachapp"
         rel = f"projects/{proj}/note-{i:03d}.md"
         p = tmp / rel; p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(f"---\ntitle: Note {i} {topic}\nproject: {proj}\ntype: fact\nstatus: verified\n"

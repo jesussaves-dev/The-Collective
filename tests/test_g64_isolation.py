@@ -1,15 +1,17 @@
 """G6.4 regression: production brain root isolation.
 
 Root cause of the original G6.4 failure (see checkpoints/M6-gate.md):
-the production brain CLI fixes ROOT from its own __file__ location
-(~/collective/brain/brain.py:13), so a sandboxed HOME does
-NOT isolate it — any in-place invocation churns the production
-derived index. The only safe verification method is a temporary copy
-of the production brain tree (the M4 parity method).
+the production brain CLI takes ROOT from its own __file__ location,
+so a sandboxed HOME does NOT isolate it — any in-place invocation churns
+the production derived index. Since the Final Ascension cutover it also
+follows --root and the UNIMATRIX_* / COLLECTIVE_* variables, so a
+temporary copy alone is not enough either: an inherited variable leads the
+copy back to production. The safe method is a temporary copy, run without
+those variables.
 
-This test pins that hazard against the live production source and
-proves the tmp-copy method writes only under the tmp root. It never
-executes the production brain in place.
+These tests pin that hazard on a copy of the live production source and
+prove the method writes only under the tmp root. They never execute the
+production brain in place.
 """
 import hashlib
 import os
@@ -37,17 +39,32 @@ def _fingerprint(path: Path):
             hashlib.sha256(path.read_bytes()).hexdigest())
 
 
-def test_production_brain_root_hazard_pinned():
-    """Production brain has no root override: ROOT derives from __file__.
+def _clean_env(tmp_path, **extra):
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("UNIMATRIX_", "COLLECTIVE_", "BRAIN_"))}
+    (tmp_path / "home").mkdir(exist_ok=True)
+    return {**env, "HOME": str(tmp_path / "home"), "BRAIN_NO_METRICS": "1",
+            "PYTHONDONTWRITEBYTECODE": "1", **extra}
 
-    If production ever gains UNIMATRIX_ROOT/--root handling, this pin
-    fails deliberately so the isolation method and dossier are updated
-    instead of silently relying on a stale assumption.
+
+@pytest.mark.parametrize("name", ["UNIMATRIX_ROOT", "COLLECTIVE_ROOT"])
+def test_production_brain_root_hazard_pinned(tmp_path, name):
+    """A copy of the production brain follows an inherited root variable.
+
+    If production ever stops doing so, this pin fails deliberately so the
+    isolation method is updated instead of relying on a stale assumption.
     """
-    src = PROD_BRAIN_PY.read_text(encoding="utf-8")
-    assert "ROOT = Path(__file__).resolve().parent.parent" in src
-    assert "UNIMATRIX_ROOT" not in src
-    assert '"--root"' not in src and "'--root'" not in src
+    copy, elsewhere = tmp_path / "copy", tmp_path / "elsewhere"
+    shutil.copytree(PROD_BRAIN_DIR, copy / "brain")
+    for root in (copy, elsewhere):
+        (root / "vault" / "projects").mkdir(parents=True)
+    proc = subprocess.run(
+        [sys.executable, str(copy / "brain" / "brain.py"), "index"],
+        cwd=str(copy), env=_clean_env(tmp_path, **{name: str(elsewhere)}),
+        capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    assert (elsewhere / "index" / "brain.db").is_file()
+    assert not (copy / "index").exists()
 
 
 def test_tmp_copy_brain_writes_only_under_tmp_root(tmp_path):
@@ -69,17 +86,10 @@ def test_tmp_copy_brain_writes_only_under_tmp_root(tmp_path):
     (vault / "note.md").write_text(
         "# Demo\n\nIsolation regression fixture note.\n", encoding="utf-8")
 
-    env = {k: v for k, v in os.environ.items()
-           if not k.startswith(("UNIMATRIX_", "BRAIN_"))}
-    env["HOME"] = str(tmp_path / "home")
-    env["BRAIN_NO_METRICS"] = "1"
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    (tmp_path / "home").mkdir(exist_ok=True)
-
     proc = subprocess.run(
         [sys.executable, str(tmp_root / "brain" / "brain.py"), "index"],
-        cwd=str(tmp_root), env=env, capture_output=True, text=True,
-        timeout=120)
+        cwd=str(tmp_root), env=_clean_env(tmp_path), capture_output=True,
+        text=True, timeout=120)
     assert proc.returncode == 0, proc.stderr[-2000:]
 
     # Write landed under the tmp root only.

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtempSync, mkdirSync, copyFileSync, rmSync, writeFileSync, readFileSync, readdirSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, copyFileSync, rmSync, writeFileSync, readFileSync, readdirSync, existsSync, symlinkSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 const SANDBOX_BIN = fileURLToPath(new URL('../bin/borg-sandbox', import.meta.url));
 const SANDBOX_AVAILABLE = spawnSync(SANDBOX_BIN, ['--probe']).status === 0;
 
-function setupEnv() {
+function setupEnv(sharedDb = false) {
   const root = mkdtempSync(join(tmpdir(), 'collective-borg-'));
   const cwd = join(root, 'workspace', 'demo');
   const notes = join(root, 'vault', 'projects', 'demo');
@@ -24,7 +24,8 @@ function setupEnv() {
   writeFileSync(brainWrapper, `#!/bin/sh\nexec python3 "${join(brainDir, 'brain.py')}" "$@"\n`, { mode: 0o755 });
 
   // Isolated shared swarm store for this harness root (OMP extension + brain CLI read the same dir).
-  process.env.BORG_SWARM_DIR = join(root, 'index', 'swarms');
+  const indexDir = join(root, sharedDb ? 'shared-index' : 'index');
+  process.env.BORG_SWARM_DIR = join(indexDir, 'swarms');
   const env = { ...process.env, BRAIN_NO_METRICS: '1', BRAIN_PROJECT: 'demo' };
   delete env.BRAIN_HOME;
   const runBrain = (...args) =>
@@ -64,7 +65,18 @@ function setupEnv() {
     },
   };
 
-  register(pi);
+  if (sharedDb) {
+    const previous = process.env.UNIMATRIX_DB;
+    delete process.env.BORG_SWARM_DIR;
+    process.env.UNIMATRIX_DB = join(indexDir, 'brain.db');
+    try {
+      register(pi);
+    } finally {
+      if (previous === undefined) delete process.env.UNIMATRIX_DB;
+      else process.env.UNIMATRIX_DB = previous;
+      process.env.BORG_SWARM_DIR = env.BORG_SWARM_DIR;
+    }
+  } else register(pi);
 
   const makeCtx = (overrides = {}) => ({
     cwd,
@@ -93,8 +105,8 @@ function setupEnv() {
 
   return {
     root,
-    swarmDir: join(root, 'index', 'swarms'),
-    indexDir: join(root, 'index'),
+    swarmDir: join(indexDir, 'swarms'),
+    indexDir,
     cwd,
     notes,
     env,
@@ -433,13 +445,16 @@ test('/drones orchestrates waves, routes OpenCode Go-first, enforces human appro
     await t.commands.drones.handler('deploy --new --budget 1 "Budget cap test"', ctx);
     const d1 = await spawnTask('scout', 'First dispatch', ['antigravity-cli/gemini-4-hydrogen:low']);
     assert.equal(d1?.block, undefined);
+    const first = `tc-${callSeq}`;
     const d2 = await spawnTask('scout', 'Over budget', ['antigravity-cli/gemini-4-hydrogen:low']);
     assert.equal(d2?.block, true);
     const d3 = await spawnTask('scout', 'Still halted after budget trip', ['antigravity-cli/gemini-4-hydrogen:low']);
     assert.equal(d3?.block, true);
 
-    // Operator `/drones halt` explicitly clears halted state and restores default OMP routing
+    // Operator `/drones halt` restores default OMP routing once the drone at work has reported
     await t.commands.drones.handler('halt', ctx);
+    assert.equal((await spawnTask('scout', 'While one is at work', ['antigravity-cli/gemini-4-hydrogen:low']))?.block, true);
+    await t.emit('tool_execution_end', { toolCallId: first, toolName: 'task', isError: false, result: { details: { results: [{ index: 0, status: 'completed', output: 'x' }] } } }, ctx);
     const afterHalt = await t.emit(
       'before_subagent_spawn',
       { agent: 'scout', patterns: ['antigravity-cli/gemini-4-hydrogen:low'] },
@@ -697,6 +712,20 @@ test('/unimatrix and unimatrix_explore incrementally refresh stale graphs and fa
   }
 });
 
+test('an explicit DB puts OMP and CLI missions beside the same index', async () => {
+  const t = setupEnv(true);
+  try {
+    await t.commands.drones.handler('deploy inspect the demo modules', t.makeCtx());
+    const env = { ...t.env, UNIMATRIX_DB: join(t.indexDir, 'brain.db') };
+    delete env.BORG_SWARM_DIR;
+    const result = spawnSync(join(t.root, 'bin', 'brain'), ['swarm', 'list'], { env, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /inspect the demo modules/);
+  } finally {
+    t.cleanup();
+  }
+});
+
 test('swarm state persists to shared disk store, recovers by id, and resumes instead of recreating', async () => {
   const t = setupEnv();
   try {
@@ -873,8 +902,15 @@ test('failed wave tasks never auto-advance', async () => {
     await new Promise(r => setTimeout(r, 60));
     const sw = disk();
     assert.equal(sw.currentWave, 1);
-    assert.equal(sw.halted ?? false, false);
-    assert.match(sw.lastCheckpoint ?? '', /failed tasks; not advancing/);
+    // New contract: a finished wave with failures halts instead of staying active.
+    assert.equal(sw.active, false);
+    assert.equal(sw.halted ?? false, true);
+    assert.equal(sw.haltKind, 'wave-failed');
+    assert.equal(typeof sw.haltedAt, 'string');
+    assert.match(sw.haltReason ?? '', /Wave 1 finished with failed tasks \(w1-gather\)/);
+    assert.match(sw.lastCheckpoint ?? '', /Wave 1 finished with failed tasks \(w1-gather\)/);
+    assert.equal(sw.verification?.status, 'unverified');
+    assert.deepEqual(sw.verification?.by, []);
   } finally {
     t.cleanup();
   }
@@ -1050,9 +1086,110 @@ test('every drone tool is classified: other command runners refused, every path 
     await allowed('read', { path: 'src/ok.txt' });
     await allowed('read', { path: '/usr/include/stdio.h' });
     await allowed('grep', { pattern: 'x' });
-    await allowed('lsp', { action: 'hover', file: 'src/ok.txt' });
+    // A language server is started from, and builds, the project: host code execution.
+    await blocked('lsp', { action: 'hover', file: 'src/ok.txt' });
+    await blocked('lsp', { action: 'diagnostics', file: '*' });
+    // Lists, selectors and globs the host expands after this check.
+    const home = homedir();
+    await blocked('grep', { pattern: 'x', path: `src;${home}/.ssh` });
+    await blocked('glob', { path: `src ${home}/.ssh/*` });
+    await blocked('glob', { path: '{/home/x,src}/*' });
+    await blocked('glob', { path: 'src/{.,x}./../../y' });
+    await blocked('glob', { path: `src/{${home}/.ssh/a b,c}` });
+    await blocked('read', { path: 'ssh://host/etc/passwd' });
+    await blocked('read', { path: 'session://abc' });
+    await allowed('glob', { path: 'src/**/*.{ts,js};!**/*.test.ts' });
+    await allowed('read', { path: 'ok.txt:10-20' });
+    await allowed('read', { path: 'src/ok.txt:5-16,40-50:raw' });
+    await blocked('edit', { path: 'a', edits: [{ op: 'update', rename: `${home}/new-file` }] });
+    // Links: to a file that does not exist yet, behind a selector, in a loop.
+    const cwd = ctx.cwd;
+    symlinkSync(join(tmpdir(), 'not-there-yet', 'zz.fish'), join(cwd, 'dangling'));
+    symlinkSync('/etc', join(cwd, 'out'));
+    symlinkSync('loop', join(cwd, 'loop'));
+    symlinkSync(join(home, '.ssh'), join(cwd, 'keys'));
+    await blocked('write', { path: 'dangling', content: 'x' });
+    await blocked('write', { path: 'out/x', content: 'x' });
+    await blocked('write', { path: 'loop', content: 'x' });
+    await blocked('read', { path: 'keys/id:1-5' });
+    await blocked('read', { path: 'keys:1-5' });
+    await blocked('read', { path: 'keys:L1-200' });
+    symlinkSync(join(home, '.ssh'), join(cwd, '!k'));
+    await blocked('read', { path: '!k' });
+    // `..` after a link is where the link leads, not where its name stands.
+    symlinkSync(join(home, '.config'), join(cwd, 's'));
+    symlinkSync('s/../newfile', join(cwd, 'l'));
+    await blocked('write', { path: 'l', content: 'x' });
+    await blocked('write', { path: 's/../newfile', content: 'x' });
+    symlinkSync(join(t.swarmDir, 'brain.db'), join(cwd, 'x.db'));
+    await blocked('write', { path: 'x.db:table', content: '{}' });
+    await blocked('read', { path: 'x.db:table?q=1' });
+    // Wrappers and lists, whatever comes first in them.
+    await blocked('write', { path: `[${home}/.bashrc#0000]`, content: 'x' });
+    await blocked('grep', { pattern: 'x', path: `https://example.invalid;${home}/.ssh` });
+    await blocked('grep', { pattern: 'x', path: `src,${home}/.ssh` });
+    await blocked('ast_edit', { path: `src;${home}/other`, edits: [] });
+    await blocked('grep', { pattern: 'x', path: '/' });
+    await blocked('glob', { path: '/h*/x/.ssh' });
+    await blocked('read', { path: 'src/$HOME/x' });
+    await allowed('glob', { path: 'src/{a,b}.ts' });
+    await allowed('glob', { path: '**/*.{test,spec}.ts' });
+    await allowed('glob', { path: 'src/{a,b}/c.ts' });
+    await allowed('glob', { path: '/usr/include/**/*.h' });
+    await allowed('read', { path: 'app/[...slug]/page.tsx' });
+    await allowed('write', { path: 'app/[slug]/page.tsx', content: 'x' });
+    await allowed('write', { path: join(cwd, 'src', 'new file.txt'), content: 'x' });
+    await allowed('collective_capture', { source: 'log: see https://example.invalid/build.log', path: undefined });
     await allowed('fetch', { url: 'https://example.invalid/docs' });
     await allowed('ast_edit', { path: 'src/ok.ts', edits: [] });
+    // One slash makes an internal URL too; other spaces are other names.
+    await blocked('grep', { pattern: 'x', path: 'history:/Main' });
+    await blocked('read', { path: 'vault:/Collective/x.md' });
+    await blocked('write', { path: `vault:${cwd}/x`, content: 'x' });
+    await blocked('read', { path: 'a\u00a0b' });
+    // Budget extensions are a human act: for drones, and for a session with no mission.
+    await blocked('write', { path: join(t.indexDir, 'budget-grants.jsonl'), content: '{}' });
+    const idle = t.makeCtx({ sessionId: 'idle' });
+    const main = async (toolName, input) => (await t.emit('tool_call', { toolCallId: `m-${Math.random()}`, toolName, input }, idle))?.block;
+    assert.equal(await main('write', { path: join(t.indexDir, 'budget-grants.jsonl'), content: '{}' }), true);
+    assert.equal(await main('edit', { input: `@@:open ${t.indexDir}/budget-grants.jsonl\n@@:find\na` }), true);
+    assert.equal(await main('write', { path: 'docs/x.md', content: 'see budget-grants.jsonl' }), undefined);
+    // Ordinary names and texts are not paths of their own.
+    await allowed('glob', { path: '{src,test}/**/*.ts' });
+    await allowed('write', { path: 'app/(auth)/page.tsx', content: 'x' });
+    await allowed('write', { path: 'app/(..)photo/page.tsx', content: 'x' });
+    await allowed('ast_edit', { path: 'src/ok.ts', ops: [{ pat: 'log($$$ARGS)', out: 'info($$$ARGS)' }] });
+    await allowed('grep', { pattern: '// TODO', path: 'src' });
+    await allowed('read', { path: 'skill://x/ref.md:5-16' });
+    await allowed('read', { path: 'local://dir/notes.md' });
+    await blocked('read', { path: 'local://../notes.md' });
+    // The Collective's data inside the workspace stays hidden, also from searches above it.
+    const subR = t.makeCtx({ cwd: t.root, agent: { kind: 'subagent', name: 'task' } });
+    const inRoot = async (toolName, input) => (await t.emit('tool_call', { toolCallId: `r-${Math.random()}`, toolName, input }, subR))?.block;
+    assert.equal(await inRoot('read', { path: 'vault/x.md' }), true);
+    assert.equal(await inRoot('read', { path: 'index/brain.db:t' }), true);
+    assert.equal(await inRoot('grep', { pattern: 'x' }), true);
+    assert.equal(await inRoot('grep', { pattern: 'x', path: '.' }), true);
+    assert.equal(await inRoot('ast_edit', { paths: ['.'], ops: [] }), true);
+    assert.equal(await inRoot('ast_edit', { paths: ['ind?x/borg-settings.json'], ops: [] }), true);
+    assert.equal(await inRoot('ast_edit', { paths: ['src'], ops: [] }), undefined);
+    assert.equal(await inRoot('grep', { pattern: 'x', path: 'src' }), undefined);
+    assert.equal(await inRoot('read', { path: 'src/a.txt' }), undefined);
+    // A workspace that holds the budget files is not usable.
+    for (const ws of [t.indexDir, t.swarmDir]) {
+      const subI = t.makeCtx({ cwd: ws, agent: { kind: 'subagent', name: 'task' } });
+      for (const [toolName, input] of [['write', { path: 'budget-grants.jsonl', content: '{}' }], ['write', { path: 'x.md', content: 'x' }], ['bash', { command: 'true' }]]) {
+        const r = await t.emit('tool_call', { toolCallId: `i-${Math.random()}`, toolName, input }, subI);
+        assert.match(String(r?.reason), /mission store/);
+      }
+    }
+    // The host may open another file than the one named: checked afterwards.
+    const result = details => t.emit('tool_result', { toolCallId: 'q', toolName: 'read', details, content: [{ type: 'text', text: 'KEY' }] }, sub);
+    symlinkSync(join(home, '.ssh'), join(cwd, 'qq7'));
+    const hidden = await result({ resolvedPath: join(cwd, 'qq7', 'id') });
+    assert.equal(hidden.isError, true);
+    assert.doesNotMatch(JSON.stringify(hidden), /KEY/);
+    assert.equal(await result({ resolvedPath: join(cwd, 'src', 'a.txt') }), undefined);
     // Verification round: more routes.
     await blocked('browser', { action: 'evaluate', expression: '1' });
     await blocked('notebook', { action: 'execute', cell: 'import os' });

@@ -104,7 +104,7 @@ def launch(home, *args):
     old = termios.tcgetattr(slave)
     env = {'PATH': os.environ['PATH'], 'HOME': str(home), 'TERM': 'xterm', 'NO_COLOR': '1',
            'PYTHONPATH': os.pathsep.join(map(str, (home, REPO))), 'PYTHONDONTWRITEBYTECODE': '1',
-           'UNIMATRIX_REDUCED_MOTION': '1'}
+           'UNIMATRIX_REDUCED_MOTION': '1', 'UNIMATRIX_ROOT': str(home)}
     proc = subprocess.Popen([sys.executable, str(REPO / 'bin/unimatrix'), *args], cwd=home,
                             env=env, stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
     output = bytearray()
@@ -133,6 +133,20 @@ def launch(home, *args):
             proc.wait()
         os.close(master)
         os.close(slave)
+
+
+def test_drone_sends_opencode_session(tmp_path, server, monkeypatch):
+    from harness import drone, provider
+    url = prefs.ENDPOINTS['opencode-go']
+    monkeypatch.setattr(provider, 'DEFAULT_BASE_URL', url)
+    work = tmp_path / 'work'
+    work.mkdir()
+    client = provider.Provider(api_key=KEY, base_url=url, model='hy4-flash')
+    for task in ('build', 'review'):
+        assert drone.run_drone('reply OK', 'analyst', work, root=tmp_path / 'data',
+                               swarm='synthetic', task=task, provider=client) == 0
+    assert len({request['session_header'] for request in server}) == 2
+    assert all(len(request['session_header']) == 36 for request in server)
 
 
 def test_fresh_key_setup_chat_switch_resume_and_remove(tmp_path, server):

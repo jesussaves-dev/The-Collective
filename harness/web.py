@@ -50,7 +50,9 @@ ALIASES = {
     "/graph [path|project]": "open Unimatrix relationship circuit explorer",
     "/unimatrix": "open Unimatrix relationship circuit explorer",
     "/approvals": "open Approval gate queue",
-    "/resume": "inspect OP02 shared-consciousness resume brief",
+    "/retry": "go on with an interrupted turn, using the steps it has left",
+    "/resume": "continue an interrupted turn with new steps; without one, open the memory resume brief",
+    "/restart": "send the last interrupted request again as a new turn",
     "/settings": "open Settings (models, roles & allocation)",
     "/providers": "open Settings (models, roles & allocation)",
     "/models": "open Settings (models, roles & allocation)",
@@ -63,6 +65,7 @@ _CONTENT_TYPES = {".html": "text/html; charset=utf-8",
                   ".css": "text/css; charset=utf-8",
                   ".js": "text/javascript; charset=utf-8",
                   ".svg": "image/svg+xml"}
+HEARTBEAT_SECONDS = 10.0   # a sign of life while a provider is silent
 _ALLOWED_HOSTS = frozenset({"127.0.0.1", "localhost", "[::1]"})
 _SAFE_DOCTOR_KEYS = (
     "health", "notes", "chunks", "relationships", "conflicts",
@@ -87,37 +90,12 @@ class ApiError(Exception):
         self.message = message
 
 
-def _dangling_turn_text(events) -> Optional[str]:
-    """Text of the last user turn if it never completed, else None.
-
-    A turn is dangling when its ``user`` event has no following final
-    ``assistant`` event (provider failure/cancel/step-budget before
-    completion), or when the tail is an ``assistant`` tool-call block
-    whose turn never finished.  ``error``/``checkpoint`` events are
-    ignored.  Gates manual retry and step-budget continuation so a
-    completed turn is never re-sent (no duplicate billable call)
-    and a resume never appends a second copy of the user message.
-    """
-    events = list(events or [])
-    last_user_idx = -1
-    last_user_text = None
-    for i, ev in enumerate(events):
-        if isinstance(ev, dict) and ev.get("type") == "user":
-            last_user_idx = i
-            last_user_text = str(ev.get("content") or "")
-    if last_user_idx < 0:
-        return None
-    for ev in events[last_user_idx + 1:]:
-        if not isinstance(ev, dict):
-            continue
-        if ev.get("type") == "assistant" and not ev.get("tool_calls"):
-            return None  # final assistant text: the turn completed
-    return last_user_text
-
-
-def _is_dangling_turn(events, text: str) -> bool:
-    """True if the stored tail is an interrupted turn for exactly ``text``."""
-    return _dangling_turn_text(events) == text
+def _turn_view(events) -> Optional[dict]:
+    """What the browser needs to offer Retry, Resume and Restart."""
+    from .agent import turn_actions, turn_state
+    state = turn_state(events)
+    return state and {**{k: state[k] for k in ("steps_used", "max_steps", "remaining", "usage", "reason",
+                                               "completed_calls", "unknown")}, "actions": turn_actions(state)}
 
 
 def _project_event(event: dict) -> dict:
@@ -257,8 +235,10 @@ class WebApp:
             valid_id = store.validate_id(session_id)
         except ValueError as exc:
             raise ApiError(400, f"invalid session id: {exc}") from None
-        events = [_project_event(e) for e in store.load(valid_id)]
-        return {"id": valid_id, "events": events}
+        stored = store.load(valid_id)
+        busy = valid_id in self._cancel
+        return {"id": valid_id, "turn": None if busy else _turn_view(stored),
+                "events": [_project_event(e) for e in stored if e.get("type") not in ("step", "not_executed")]}
 
     # -- chat --------------------------------------------------------------
     def _provider_for(self, binding: Optional[str]):
@@ -286,78 +266,60 @@ class WebApp:
             self._cancel[session_id] = cancel
         return cancel
 
-    @staticmethod
-    def _record_turn_error(store, session_id: str, kind: str,
-                           message: str, provider) -> None:
-        """Persist a sanitized error event (no role: never enters prompts)."""
-        try:
-            if provider is not None and provider.contains_key(message):
-                message = "turn failed"
-            store.append(session_id, {"type": "error", "kind": kind,
-                                      "message": message})
-        except Exception:
-            pass
-
-    def _step_budget(self) -> int:
-        """Configured Queen turn step budget (default 24).
-
-        Falls back to the default when preferences are unreadable so a
-        broken providers.json never blocks chat outright (the settings
-        view still surfaces the error)."""
-        try:
-            from .preferences import CHAT_MAX_STEPS_DEFAULT, load as _load_prefs
-            value = _load_prefs().get("chat_max_steps", CHAT_MAX_STEPS_DEFAULT)
-            return value if type(value) is int else CHAT_MAX_STEPS_DEFAULT
-        except Exception:
-            return 24
-
     def chat_turn(self, session_id: str, text: str,
                   binding: Optional[str],
                   *,
                   resolved: Optional[tuple[Any, str]] = None,
                   cancel: Optional[threading.Event] = None,
-                  retry: bool = False,
-                  continue_turn: bool = False,
+                  again: Optional[str] = None,
                   max_steps: Optional[int] = None) -> Iterator[dict]:
-        """Yield NDJSON-able lifecycle events for one Queen turn."""
-        from .agent import AgentError, StepBudgetExhausted, run_agent
+        """Yield NDJSON-able lifecycle events for one Queen turn.
+
+        ``again`` takes up the session's open turn: ``retry`` (the steps it
+        has left), ``resume`` (a fresh grant) or ``restart`` (the same
+        request as a new turn)."""
+        from .agent import (AgentError, StepBudgetExhausted, prompt_texts, record_turn_error, run_agent,
+                            turn_state)
+        from .preferences import chat_max_steps
         from .provider import ProviderError
         from .tools import ToolRegistry
         from .memory import register_collective_tools
         from .cli import _brain_context_fn, _brain_recall_fn, _conversation_id
 
         store = self.session_store()
+
+        def refused(message: str, **extra) -> dict:
+            if cancel is not None:
+                with self._cancel_lock:
+                    if self._cancel.get(session_id) is cancel:
+                        self._cancel.pop(session_id, None)
+            return {"type": "error", "message": message, **extra}
+
         try:
             session_id = store.validate_id(session_id)
         except ValueError as exc:
-            if cancel is not None:
-                with self._cancel_lock:
-                    if self._cancel.get(session_id) is cancel:
-                        self._cancel.pop(session_id, None)
-            yield {"type": "error", "message": f"invalid session id: {exc}"}
+            yield refused(f"invalid session id: {exc}")
             return
-        if not text.strip() and not continue_turn:
-            if cancel is not None:
-                with self._cancel_lock:
-                    if self._cancel.get(session_id) is cancel:
-                        self._cancel.pop(session_id, None)
-            yield {"type": "error", "message": "empty message"}
+        if again:
+            try:
+                state = turn_state(store.load(session_id))
+            except Exception:
+                state = None
+            if state is None or (again == "retry" and text.strip() and text != state["text"]):
+                yield refused(f"nothing to {again}: the last turn completed or the message differs",
+                              kind="no_retry" if again == "retry" else "nothing_to_continue", retryable_manual=False)
+                return
+            text = state["text"]
+        if not text.strip():
+            yield refused("empty message")
             return
         try:
             provider, selected = resolved if resolved is not None else self._provider_for(binding)
         except ApiError as exc:
-            if cancel is not None:
-                with self._cancel_lock:
-                    if self._cancel.get(session_id) is cancel:
-                        self._cancel.pop(session_id, None)
-            yield {"type": "error", "message": exc.message}
+            yield refused(exc.message)
             return
         if provider.contains_key(text):
-            if cancel is not None:
-                with self._cancel_lock:
-                    if self._cancel.get(session_id) is cancel:
-                        self._cancel.pop(session_id, None)
-            yield {"type": "error", "message": "remove the provider credential from the message"}
+            yield refused("remove the provider credential from the message")
             return
         if cancel is None:
             try:
@@ -365,58 +327,38 @@ class WebApp:
             except ApiError as exc:
                 yield {"type": "error", "message": exc.message}
                 return
-
-        if retry:
-            try:
-                dangling = _is_dangling_turn(store.load(session_id), text)
-            except Exception:
-                dangling = False
-            if not dangling:
-                if cancel is not None:
-                    with self._cancel_lock:
-                        if self._cancel.get(session_id) is cancel:
-                            self._cancel.pop(session_id, None)
-                yield {"type": "error", "kind": "no_retry",
-                       "retryable_manual": False,
-                       "message": "nothing to retry: the last turn "
-                                  "completed or the message differs"}
-                return
-        if continue_turn:
-            try:
-                dangling_text = _dangling_turn_text(store.load(session_id))
-            except Exception:
-                dangling_text = None
-            if dangling_text is None:
-                if cancel is not None:
-                    with self._cancel_lock:
-                        if self._cancel.get(session_id) is cancel:
-                            self._cancel.pop(session_id, None)
-                yield {"type": "error", "kind": "nothing_to_continue",
-                       "retryable_manual": False,
-                       "message": "nothing to continue: the last turn "
-                                  "completed"}
-                return
-            text = dangling_text
-        effective_steps = max_steps if max_steps is not None else self._step_budget()
+        provider.cancel_event = cancel
+        provider.received = 0
+        effective_steps = max_steps if max_steps is not None else chat_max_steps()
 
         provider.session_header = _conversation_id(self.root, session_id)
         registry = ToolRegistry()
-        register_collective_tools(registry, self.memory_client())
+        live = lambda: prompt_texts(store.load(session_id))  # noqa: E731
+        register_collective_tools(registry, self.memory_client(), live=live)
+        from .compaction import register_history_tool
         from .missions import QUEEN_DIRECTIVE, register_mission_tools
-        register_mission_tools(registry, self.mission_hub())
+        from .internet import register_internet_tools
+        from .metering import RecordingProvider
+        hub = self.mission_hub()
+        register_mission_tools(registry, hub, live=live, session_id=session_id, cancel=cancel)
+        register_history_tool(registry, lambda: store.load(session_id))
+        register_internet_tools(registry, hub.brain, hub.store, lambda: store.load(session_id))
         recall_fn = _brain_recall_fn(self.root, None, vault=self.vault, db=self.db)
         context_fn = _brain_context_fn(self.root, None, vault=self.vault, db=self.db)
         lines: "queue.Queue[Optional[str]]" = queue.Queue()
+        recorded = RecordingProvider(provider, hub.brain, hub.store, selected,
+                                     notify=lambda text: lines.put(json.dumps({"type": "notice-marker", "text": text})))
 
         def worker() -> None:
             try:
                 final = run_agent(
-                    store, session_id, text, provider, registry,
+                    store, session_id, text, recorded, registry,
                     log=lambda line: lines.put(str(line)),
                     recall_fn=recall_fn, context_fn=context_fn,
                     verify_context_fn=self.memory_client().verify_paths,
                     cancel_event=cancel,
-                    append_user=not (retry or continue_turn),
+                    append_user=again not in ("retry", "resume"),
+                    keep_steps=again == "retry",
                     max_steps=effective_steps,
                     on_progress=lambda p: lines.put(json.dumps(
                         {"type": "progress-marker", **p})),
@@ -425,7 +367,7 @@ class WebApp:
                 lines.put(json.dumps({"type": "done-marker", "final": final}))
             except ProviderError as exc:
                 kind = getattr(exc, "kind", "transport") or "transport"
-                self._record_turn_error(store, session_id, kind, str(exc), provider)
+                record_turn_error(store, session_id, kind, str(exc), provider)
                 lines.put(json.dumps({"type": "error-marker",
                                       "message": str(exc), "kind": kind}))
             except StepBudgetExhausted as exc:
@@ -437,7 +379,7 @@ class WebApp:
                                       "message": str(exc)}))
             except AgentError as exc:
                 kind = "cancelled" if "cancel" in str(exc).lower() else "agent"
-                self._record_turn_error(store, session_id, kind, str(exc), provider)
+                record_turn_error(store, session_id, kind, str(exc), provider)
                 lines.put(json.dumps({"type": "error-marker",
                                       "message": str(exc), "kind": kind}))
             except ValueError as exc:
@@ -473,7 +415,14 @@ class WebApp:
                     out.append({"type": "event", "event": event})
             return out
 
-        last_step = 0
+        def _turn() -> dict:
+            try:
+                return {"turn": _turn_view(store.load(session_id))}
+            except Exception:
+                return {"turn": None}
+
+        last_step, step_max = 0, effective_steps
+        quiet = beat = time.monotonic()
         try:
             yield {"type": "started", "session_id": session_id, "model": selected}
             while True:
@@ -484,7 +433,13 @@ class WebApp:
                         break
                     for ev in _drain_stored_events():
                         yield ev
+                    now = time.monotonic()
+                    if now - beat >= HEARTBEAT_SECONDS:
+                        beat = now
+                        got = getattr(provider, "received", 0)
+                        yield {"type": "waiting", "seconds": int(now - quiet), "received": got}
                     continue
+                quiet = beat = time.monotonic()
                 if item is None:
                     break
                 try:
@@ -499,10 +454,12 @@ class WebApp:
                            "max_steps": step_max,
                            "phase": parsed.get("phase"),
                            "remaining": max(0, step_max - last_step)}
+                elif parsed.get("type") == "notice-marker":
+                    yield {"type": "notice", "text": parsed["text"]}
                 elif parsed.get("type") == "budget-marker":
                     for ev in _drain_stored_events():
                         yield ev
-                    yield {"type": "budget",
+                    yield {"type": "budget", **_turn(),
                            "steps_used": int(parsed.get("steps_used") or 0),
                            "max_steps": int(parsed.get("max_steps")
                                             or effective_steps),
@@ -515,14 +472,14 @@ class WebApp:
                     yield {"type": "done", "session_id": session_id,
                            "final": parsed.get("final") or "",
                            "steps_used": last_step,
-                           "max_steps": effective_steps,
+                           "max_steps": step_max,
                            "usage": store.latest_usage(session_id),
                            "telemetry": store.latest_telemetry(session_id)}
                 elif parsed.get("type") == "error-marker":
                     for ev in _drain_stored_events():
                         yield ev
                     err_kind = parsed.get("kind") or "transport"
-                    yield {"type": "error",
+                    yield {"type": "error", **_turn(),
                            "message": parsed.get("message") or "turn failed",
                            "kind": err_kind,
                            "timeout_seconds": (
@@ -647,13 +604,21 @@ class WebApp:
         missions = self.mission_hub().list()
         # "reported" counts drone results whose provider reported usage; a
         # zero total with reported == 0 means "unknown", never "free".
-        totals = {"promptTokens": 0, "completionTokens": 0, "costUsd": 0.0, "costKnown": True, "reported": 0}
+        totals = {"promptTokens": 0, "completionTokens": 0, "costUsd": 0.0, "estimatedCostUsd": 0.0,
+                  "subscriptionTokens": 0, "unknownCostTokens": 0, "unreported": 0,
+                  "costKnown": True, "reported": 0}
         for m in missions:
             u = m.get("usage") or {}
             totals["promptTokens"] += int(u.get("promptTokens") or 0)
             totals["completionTokens"] += int(u.get("completionTokens") or 0)
             totals["costUsd"] += float(u.get("costUsd") or 0.0)
-            totals["costKnown"] = totals["costKnown"] and u.get("costKnown", True)
+            totals["estimatedCostUsd"] += float(u.get("estimatedCostUsd") or 0.0)
+            totals["subscriptionTokens"] += int(u.get("subscriptionTokens") or 0)
+            totals["unknownCostTokens"] += int(u.get("unknownCostTokens") or 0)
+            totals["unreported"] += int(u.get("unreported") or 0)
+            totals["costKnown"] = (totals["costKnown"] and u.get("costKnown", True)
+                                  and not int(u.get("unknownCostTokens") or 0)
+                                  and not int(u.get("unreported") or 0))
             totals["reported"] += int(u.get("reported") or 0)
         return {"process": {"rss_mb": round(rss_kb / 1024, 1) if rss_kb else None,
                             "max_rss_mb": round(usage.ru_maxrss / 1024, 1),
@@ -664,8 +629,20 @@ class WebApp:
                 "missions": len(missions), "mission_usage": totals,
                 # Every interface's settled drones, today (UTC), from the shared ledger.
                 "global_usage": self.mission_hub().global_usage(),
-                "global_limits": {k: self.mission_hub().settings().get(k)
-                                  for k in ("globalMaxCostUsdPerDay", "globalMaxTokensPerDay", "allowUnmeteredDrones")}}
+                "global_limits": {**self.budget_limits(),
+                                  "allowUnmeteredDrones": self.mission_hub().settings().get("allowUnmeteredDrones")}}
+
+    def budget_limits(self) -> dict:
+        hub = self.mission_hub()
+        return hub.brain.budget_limits(hub.store)
+
+    def set_budget_limits(self, body: dict) -> dict:
+        """The operator's daily budgets, in the file OMP and the terminal read too."""
+        hub = self.mission_hub()
+        rc, out = hub.brain.budget_limits_set(hub.store, body)
+        if rc:
+            raise ApiError(400, out["reason"])
+        return out["limits"]
 
     # -- missions (objectives) ---------------------------------------------
     def _run_cli_json(self, argv: list) -> Any:
@@ -878,7 +855,12 @@ class WebApp:
         from . import preferences
         from .provider import ProviderConfigError, resolve_timeout
         try:
-            timeout_seconds = resolve_timeout(None)
+            limits = preferences.timeouts()
+        except ProviderConfigError:
+            limits = None
+        try:
+            timeout_seconds = (limits["default"] if limits and os.environ.get("UNIMATRIX_PROVIDER_TIMEOUT") is None
+                               else resolve_timeout(None))
         except ProviderConfigError:
             timeout_seconds = None
         try:
@@ -895,7 +877,7 @@ class WebApp:
                 "auth": ({"kind": "keyring", "ref": auth} if type(auth) is int
                          else {"kind": "saved", "set": isinstance(auth, str)}),
             }
-        env_present = any(__import__("os").getenv(k) for k in
+        env_present = any(os.getenv(k) for k in
                           ("UNIMATRIX_MODEL", "UNIMATRIX_BASE_URL",
                            "UNIMATRIX_API_KEY", "OPENCODE_API_KEY"))
         model = None
@@ -908,9 +890,19 @@ class WebApp:
         return {"active": data.get("active"), "profiles": profiles,
                 "roles": data.get("roles") or {}, "error": error,
                 "env_configured": env_present, "env_model": model,
-                "provider_timeout_seconds": timeout_seconds,
+                "provider_timeout_seconds": timeout_seconds, "timeouts": limits, "internet": self._internet(),
+                "claude": self._claude(),
+                "timeouts_env": os.environ.get("UNIMATRIX_PROVIDER_TIMEOUT") is not None,
                 "chat_max_steps": data.get(
                     "chat_max_steps", preferences.CHAT_MAX_STEPS_DEFAULT)}
+
+    def _internet(self) -> dict:
+        st = self.mission_hub().settings()
+        return {k: st[k] for k in ("internetAccess", "searxngUrl")}
+
+    def _claude(self) -> dict:
+        st = self.mission_hub().settings()
+        return {k: st[k] for k in ("claudeMode", "claudeSession")}
 
     def save_settings(self, body: dict) -> dict:
         from . import preferences
@@ -953,8 +945,28 @@ class WebApp:
         data = {"active": body.get("active"), "profiles": profiles,
                 "roles": {str(k): str(v) for k, v in body["roles"].items()},
                 "chat_max_steps": steps_value}
+        if "timeouts" in previous:
+            data["timeouts"] = previous["timeouts"]
+        if not all(isinstance(body.get(k, {}), dict) for k in ("timeouts", "internet", "claude")):
+            raise ApiError(400, "timeouts, internet and claude must be objects")
         try:
+            data = preferences.with_timeouts(data, body.get("timeouts", {}))
             preferences.save(data, previous)
+            if body.get("internet") or body.get("claude"):  # the other file: all change, or nothing
+                hub = self.mission_hub()
+                before = self._internet()
+                try:
+                    code, out = hub.brain.internet_set(hub.store, body["internet"]) if body.get("internet") else (0, {})
+                    if not code and body.get("claude"):
+                        code, out = hub.brain.claude_set(hub.store, body["claude"].get("claudeMode"),
+                                                         body["claude"].get("claudeSession"))
+                        if code and body.get("internet"):
+                            hub.brain.internet_set(hub.store, before)
+                    if code:
+                        raise ApiError(400, out["reason"])
+                except Exception:
+                    preferences.save(previous, data)
+                    raise
         except ProviderConfigError as exc:
             raise ApiError(400, str(exc)) from None
         return self.settings()
@@ -1112,6 +1124,8 @@ def _make_handler(app: WebApp, token: str):
                     "discover": one("discover") in ("1", "true")}))
             if route == "/api/settings":
                 return self._json(200, app.settings())
+            if route == "/api/limits":
+                return self._json(200, app.budget_limits())
             if route == "/api/aliases":
                 return self._json(200, {"aliases": ALIASES})
             return self._json(404, {"error": "not found"})
@@ -1160,6 +1174,8 @@ def _make_handler(app: WebApp, token: str):
                     return self._json(201, app.memory_capture(body))
                 if route == "/api/settings":
                     return self._json(200, app.save_settings(body))
+                if route == "/api/limits":
+                    return self._json(200, app.set_budget_limits(body))
                 return self._json(404, {"error": "not found"})
             except ApiError as exc:
                 return self._json(exc.status, {"error": exc.message})
@@ -1169,6 +1185,7 @@ def _make_handler(app: WebApp, token: str):
                 return self._json(500, {"error": f"internal: {type(exc).__name__}"})
 
         def _chat(self) -> None:
+            from .agent import turn_state
             body = self._body()
             session_id = str(body.get("session_id") or "")
             text = str(body.get("text") or "")
@@ -1179,20 +1196,18 @@ def _make_handler(app: WebApp, token: str):
                 session_id = app.session_store().validate_id(session_id)
             except ValueError as exc:
                 raise ApiError(400, f"invalid session id: {exc}") from None
-            retry = body.get("retry") is True
-            continue_turn = body.get("continue") is True
-            if retry and continue_turn:
-                raise ApiError(400, "retry and continue are mutually exclusive")
-            if continue_turn:
+            modes = [m for m in ("retry", "continue", "restart") if body.get(m) is True]
+            if len(modes) > 1:
+                raise ApiError(400, "retry, continue and restart are mutually exclusive")
+            again = {"continue": "resume"}.get(modes[0], modes[0]) if modes else None
+            if again:
                 try:
-                    stored_text = _dangling_turn_text(
-                        app.session_store().load(session_id))
+                    state = turn_state(app.session_store().load(session_id))
                 except Exception:
-                    stored_text = None
-                if stored_text is None:
-                    raise ApiError(400, "nothing to continue: the last "
-                                        "turn completed")
-                text = stored_text
+                    state = None
+                if state is None or (again == "retry" and text.strip() and text != state["text"]):
+                    raise ApiError(400, f"nothing to {modes[0]}: the last turn completed or the message differs")
+                text = state["text"]
             elif not text.strip():
                 raise ApiError(400, "empty message")
             max_steps_override = body.get("max_steps")
@@ -1207,15 +1222,6 @@ def _make_handler(app: WebApp, token: str):
             resolved = app._provider_for(str(binding) if binding else None)
             if resolved[0].contains_key(text):
                 raise ApiError(400, "remove the provider credential from the message")
-            if retry:
-                try:
-                    dangling = _is_dangling_turn(
-                        app.session_store().load(session_id), text)
-                except Exception:
-                    dangling = False
-                if not dangling:
-                    raise ApiError(400, "nothing to retry: the last turn "
-                                        "completed or the message differs")
             cancel = app._reserve_chat_slot(session_id)
             handed_off = False
             try:
@@ -1227,8 +1233,7 @@ def _make_handler(app: WebApp, token: str):
                 self.end_headers()
                 gen = app.chat_turn(session_id, text,
                                     str(binding) if binding else None,
-                                    resolved=resolved, cancel=cancel, retry=retry,
-                                    continue_turn=continue_turn,
+                                    resolved=resolved, cancel=cancel, again=again,
                                     max_steps=max_steps_override)
                 handed_off = True
                 try:

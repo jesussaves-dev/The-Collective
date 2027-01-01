@@ -13,8 +13,11 @@ from urllib.parse import urlsplit
 
 from . import router
 from .discovery import valid_model
-from .provider import DEFAULT_BASE_URL, Provider, ProviderConfigError, _validate_base_url
+from .provider import (_TIMEOUT_ENV, DEFAULT_BASE_URL, DEFAULT_CONNECT_TIMEOUT, DEFAULT_DEADLINE, DEFAULT_TIMEOUT,
+                       MAX_TIMEOUT, MIN_TIMEOUT, Provider, ProviderConfigError, _validate_base_url, is_loopback,
+                       offline)
 
+_ENV_PROVIDER = ('UNIMATRIX_MODEL', 'UNIMATRIX_BASE_URL', 'UNIMATRIX_API_KEY', 'OPENCODE_API_KEY')
 ENDPOINTS = {'opencode-go': DEFAULT_BASE_URL, 'openai': 'https://api.openai.com/v1',
              'openrouter': 'https://openrouter.ai/api/v1', 'deepseek': 'https://api.deepseek.com/v1',
              'groq': 'https://api.groq.com/openai/v1', 'mistral': 'https://api.mistral.ai/v1'}
@@ -23,6 +26,9 @@ ERROR = 'Invalid provider preferences. Repair or move unimatrix/providers.json i
 CHAT_MAX_STEPS_DEFAULT = 24
 CHAT_MAX_STEPS_MIN = 8
 CHAT_MAX_STEPS_MAX = 200
+# Seconds: (default, lowest, highest). What each one limits: provider.py.
+TIMEOUTS = {'default': (DEFAULT_TIMEOUT, MIN_TIMEOUT, MAX_TIMEOUT), 'connect': (DEFAULT_CONNECT_TIMEOUT, 1, 60),
+            'deadline': (DEFAULT_DEADLINE, 60, 3600)}
 
 
 def path():
@@ -43,19 +49,98 @@ def endpoint(url):
     return url.rstrip('/')
 
 
+def chat_max_steps():
+    """Steps of one Queen turn. An unreadable settings file never blocks chat."""
+    try:
+        return load().get('chat_max_steps', CHAT_MAX_STEPS_DEFAULT)
+    except ProviderConfigError:
+        return CHAT_MAX_STEPS_DEFAULT
+
+
 def valid_name(name):
     return bool(re.fullmatch('[a-z][a-z0-9-]{0,39}', name))
+
+
+def _check_timeouts(value):
+    """Raises ValueError with a sentence that names the wrong value."""
+    if not isinstance(value, dict) or set(value) - {*TIMEOUTS, 'models'}:
+        raise ValueError('timeouts: use default, connect, deadline and models')
+    models = value.get('models', {})
+    if not isinstance(models, dict):
+        raise ValueError('timeouts.models must map profile/model to seconds')
+    rows = [(k, v, TIMEOUTS[k]) for k, v in value.items() if k != 'models']
+    for label, seconds in models.items():
+        name, _, mid = str(label).partition('/')
+        if not valid_name(name) or not valid_model(mid):
+            raise ValueError('a per-model timeout is set for profile/model (env/model for a model from the environment)')
+        rows.append((label, seconds, TIMEOUTS['default']))
+    for label, seconds, (_, low, high) in rows:
+        if type(seconds) not in (int, float) or not low <= seconds <= high:
+            raise ValueError(f'timeout {label} must be between {low:g} and {high:g} seconds')
+    longest = max([value.get('default', DEFAULT_TIMEOUT), *models.values()])
+    if value.get('deadline', DEFAULT_DEADLINE) < longest:
+        raise ValueError(f'the deadline must not be shorter than the longest timeout ({longest:g} seconds)')
+
+
+def timeouts():
+    """The effective settings: {default, connect, deadline, models}."""
+    saved = (_read() or {}).get('timeouts', {})
+    return {**{k: saved.get(k, v[0]) for k, v in TIMEOUTS.items()}, 'models': dict(saved.get('models', {}))}
+
+
+def with_timeouts(data, changes):
+    """``data`` with some of them changed; None returns one to its default."""
+    merged = dict(data.get('timeouts', {}))
+    if not isinstance(changes.get('models', {}), dict):
+        raise ProviderConfigError('timeouts.models must map profile/model to seconds')
+    models = {**merged.get('models', {}), **changes.get('models', {})}
+    merged.update({k: v for k, v in changes.items() if k != 'models'})
+    merged['models'] = {k: v for k, v in models.items() if v is not None}
+    merged = {k: v for k, v in merged.items() if v is not None and v != {}}
+    try:
+        _check_timeouts(merged)
+    except ValueError as exc:
+        raise ProviderConfigError(str(exc)) from None
+    data = {k: v for k, v in data.items() if k != 'timeouts'}
+    return {**data, 'timeouts': merged} if merged else data
+
+
+def set_timeouts(changes):
+    previous = load()
+    save(with_timeouts(previous, changes), previous)
+    return timeouts()
+
+
+def _limits(label):
+    """Provider arguments for one model. UNIMATRIX_PROVIDER_TIMEOUT wins over
+    the saved silence limit. A settings file that cannot be read does not stop
+    a provider that needs nothing from it."""
+    try:
+        saved = timeouts()
+    except ProviderConfigError:
+        return {}
+    out = {'connect_timeout': saved['connect'], 'deadline': saved['deadline']}
+    if os.environ.get(_TIMEOUT_ENV) is None:
+        out['timeout'] = saved['models'].get(label, saved['default'])
+    return out
+
+
+def _from_env(transport):
+    provider = Provider(transport=transport)
+    limits = _limits(f'env/{provider.model}')
+    return Provider(transport=transport, **limits) if limits else provider
 
 
 def _validate(data):
     if not isinstance(data, dict):
         raise ValueError
-    if not {'active', 'profiles', 'roles'} <= set(data) <= {'active', 'profiles', 'roles', 'chat_max_steps'}:
+    if not {'active', 'profiles', 'roles'} <= set(data) <= {'active', 'profiles', 'roles', 'chat_max_steps', 'timeouts'}:
         raise ValueError
     if 'chat_max_steps' in data:
         steps = data['chat_max_steps']
         if type(steps) is not int or not CHAT_MAX_STEPS_MIN <= steps <= CHAT_MAX_STEPS_MAX:
             raise ValueError
+    _check_timeouts(data.get('timeouts', {}))
     profiles = data['profiles']
     if not isinstance(profiles, dict) or not isinstance(data['roles'], dict):
         raise ValueError
@@ -83,13 +168,16 @@ def _validate(data):
 
 
 def load() -> dict:
+    return _read() or {'active': None, 'profiles': {}, 'roles': {}, 'chat_max_steps': CHAT_MAX_STEPS_DEFAULT}
+
+
+def _read():
     try:
         data = json.loads(path().read_text(encoding='utf-8'))
         _validate(data)
         return data
     except FileNotFoundError:
-        return {'active': None, 'profiles': {}, 'roles': {},
-                'chat_max_steps': CHAT_MAX_STEPS_DEFAULT}
+        return None
     except (OSError, ValueError, TypeError, RecursionError, ProviderConfigError):
         raise ProviderConfigError(ERROR) from None
 
@@ -117,6 +205,20 @@ def save(data, previous):
 
 def role_models():
     return load()['roles']
+
+
+def first_available(bindings):
+    """The first of these that the active saved provider offers. None if the
+    environment names the provider, or it offers none of them."""
+    if offline() or any(os.getenv(k) for k in _ENV_PROVIDER):
+        return None
+    try:
+        data = load()
+    except ProviderConfigError:
+        return None
+    name = data['active']
+    models = (data['profiles'].get(name) or {}).get('models') or []
+    return next((b for b in bindings if b.partition('/')[0] == name and b.partition('/')[2] in models), None)
 
 
 @contextmanager
@@ -171,6 +273,8 @@ def forget(item):
 
 
 def credential(name, item):
+    if offline():
+        raise ProviderConfigError('Offline: saved provider keys are not used.')
     ident = item['auth']
     if isinstance(ident, str):
         return _keyring('lookup', item['url'], ident)
@@ -189,15 +293,21 @@ def credential(name, item):
 
 
 def resolve(transport=None, binding=None):
+    # A rehearsal: saved providers (all live) and role bindings do not apply,
+    # and their keys are not read.
+    if offline():
+        provider = _from_env(transport)
+        if transport is None and not is_loopback(provider.base_url):
+            raise ProviderConfigError('Offline: set UNIMATRIX_BASE_URL to a provider on this machine.')
+        return provider, 'env'
     # Environment and saved configurations are separate units. Never combine
     # a saved credential with a shell-supplied destination (or vice versa).
-    if binding == 'env' or (binding is None and any(os.getenv(k) for k in
-            ('UNIMATRIX_MODEL', 'UNIMATRIX_BASE_URL', 'UNIMATRIX_API_KEY', 'OPENCODE_API_KEY'))):
-        return Provider(transport=transport), 'env'
+    if binding == 'env' or (binding is None and any(os.getenv(k) for k in _ENV_PROVIDER)):
+        return _from_env(transport), 'env'
     data = load()
     name = data['active']
     if not name and binding is None:
-        return Provider(transport=transport), 'env'
+        return _from_env(transport), 'env'
     if binding:
         name, _, mid = binding.partition('/')
     item = data['profiles'].get(name)
@@ -205,4 +315,4 @@ def resolve(transport=None, binding=None):
         raise ProviderConfigError('Selected provider changed. Reopen providers to select a model.')
     model = mid if binding else item['model']
     return Provider(api_key=credential(name, item), base_url=item['url'], model=model,
-                    transport=transport, environ={}), f'{name}/{model}'
+                    transport=transport, environ={}, **_limits(f'{name}/{model}')), f'{name}/{model}'

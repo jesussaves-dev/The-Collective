@@ -82,17 +82,35 @@ function fmtUsd(v) {
   const n = Number(v) || 0;
   return "$" + (n > 0 && n < 1 ? n.toFixed(4) : n.toFixed(2));
 }
-/** Mission/aggregate usage {promptTokens, completionTokens, costUsd, costKnown, reported}. */
+/** Mission/aggregate usage {promptTokens, completionTokens, costUsd, estimatedCostUsd,
+ * subscriptionTokens, unknownCostTokens, unreported, costKnown, reported}. */
 function costText(u) {
   if (!u) return { text: "—", tone: "dim" };
   const tokens = (Number(u.promptTokens) || 0) + (Number(u.completionTokens) || 0);
-  if (!Number(u.reported) && !tokens && !Number(u.costUsd)) return { text: "no usage reported", tone: "dim" };
-  if (u.costKnown === false) {
-    return Number(u.costUsd) > 0
-      ? { text: "≥ " + fmtUsd(u.costUsd) + " (partial)", tone: "amber" }
-      : { text: "cost n/a", tone: "dim" };
+  const cost = Number(u.costUsd) || 0;
+  const estimated = Number(u.estimatedCostUsd) || 0;
+  const subscriptionTokens = Number(u.subscriptionTokens) || 0;
+  const unknownCostTokens = Number(u.unknownCostTokens) || 0;
+  const unreported = Number(u.unreported) || 0;
+  if (!Number(u.reported) && !tokens && !cost && !estimated && !subscriptionTokens && !unknownCostTokens && !unreported) {
+    return { text: "no usage reported", tone: "dim" };
   }
-  return { text: fmtUsd(u.costUsd), tone: "" };
+  const parts = [];
+  if (cost > 0) parts.push(fmtUsd(cost));
+  if (estimated > 0) parts.push("~" + fmtUsd(estimated) + " est.");
+  if (subscriptionTokens > 0) parts.push("subscription");
+  if (unknownCostTokens > 0) parts.push("cost unknown for " + fmtNum(unknownCostTokens) + " tok");
+  if (!parts.length) {
+    if (u.costKnown === false) return { text: "cost n/a", tone: "dim" };
+    parts.push(fmtUsd(cost));
+  }
+  const incomplete = u.costKnown === false || unknownCostTokens > 0 || unreported > 0;
+  let text = parts.join(" · ");
+  if (incomplete && (cost > 0 || estimated > 0)) {
+    text = "≥ " + text;
+    if (cost > 0 && !estimated && !subscriptionTokens && !unknownCostTokens && !unreported) text += " (partial)";
+  }
+  return { text, tone: incomplete ? "amber" : "" };
 }
 function tokenText(u) {
   if (!u) return "—";
@@ -101,14 +119,33 @@ function tokenText(u) {
   if (!p && !c) return "none reported";
   return fmtNum(p) + " in / " + fmtNum(c) + " out";
 }
-/** Per-task usage {promptTokens, completionTokens, steps, toolCalls, costUsd?}. */
+/** Per-task usage {promptTokens, completionTokens, steps, toolCalls, costUsd?,
+ * costBasis?: "actual"|"subscription"|"estimated"|"unknown", estimatedCostUsd?}. */
 function taskUsageText(u) {
   if (!u || typeof u !== "object" || !Object.keys(u).length) return "no usage reported";
   const parts = [];
   if (u.promptTokens || u.completionTokens) parts.push(fmtNum(u.promptTokens) + "/" + fmtNum(u.completionTokens) + " tok");
   if (u.steps) parts.push(u.steps + " steps");
   if (u.toolCalls) parts.push(u.toolCalls + " tools");
-  parts.push(typeof u.costUsd === "number" ? fmtUsd(u.costUsd) : "cost not reported by provider");
+  const tokens = (Number(u.promptTokens) || 0) + (Number(u.completionTokens) || 0);
+  let costPart;
+  if (u.costBasis === "subscription") {
+    costPart = "subscription";
+  } else if (u.costBasis === "estimated") {
+    const est = typeof u.estimatedCostUsd === "number" ? u.estimatedCostUsd
+      : (typeof u.costUsd === "number" ? u.costUsd : null);
+    costPart = est === null ? (tokens ? "cost unknown for " + fmtNum(tokens) + " tok" : "cost unknown")
+      : "~" + fmtUsd(est) + " est.";
+  } else if (u.costBasis === "unknown") {
+    costPart = tokens ? "cost unknown for " + fmtNum(tokens) + " tok" : "cost unknown";
+  } else if (typeof u.costUsd === "number") {
+    costPart = fmtUsd(u.costUsd);
+  } else if (typeof u.estimatedCostUsd === "number") {
+    costPart = "~" + fmtUsd(u.estimatedCostUsd) + " est.";
+  } else {
+    costPart = "cost not reported by provider";
+  }
+  parts.push(costPart);
   return parts.join(" · ");
 }
 function fmtTime(iso) {
@@ -544,19 +581,24 @@ async function refreshTelemetry() {
     STATE.telemetry = null;
   }
   renderTopbar();
+  if (STATE.fleet && STATE.fleet.settings) renderLimits();
 }
 
 function fleetUsage() {
   const missions = (STATE.fleet && STATE.fleet.missions) || null;
   if (!missions) return STATE.telemetry ? Object.assign({ reported: null }, STATE.telemetry.mission_usage) : null;
-  const tot = { promptTokens: 0, completionTokens: 0, costUsd: 0, costKnown: true, reported: 0 };
+  const tot = { promptTokens: 0, completionTokens: 0, costUsd: 0, estimatedCostUsd: 0, subscriptionTokens: 0, unknownCostTokens: 0, unreported: 0, costKnown: true, reported: 0 };
   for (const m of missions) {
     const u = m.usage || {};
     tot.promptTokens += Number(u.promptTokens) || 0;
     tot.completionTokens += Number(u.completionTokens) || 0;
     tot.costUsd += Number(u.costUsd) || 0;
+    tot.estimatedCostUsd += Number(u.estimatedCostUsd) || 0;
+    tot.subscriptionTokens += Number(u.subscriptionTokens) || 0;
+    tot.unknownCostTokens += Number(u.unknownCostTokens) || 0;
+    tot.unreported += Number(u.unreported) || 0;
     tot.reported += Number(u.reported) || 0;
-    if (u.costKnown === false) tot.costKnown = false;
+    if (u.costKnown === false || Number(u.unknownCostTokens) > 0 || Number(u.unreported) > 0) tot.costKnown = false;
   }
   return tot;
 }
@@ -578,6 +620,17 @@ function renderTopbar() {
   costEl.textContent = c.text;
   costEl.className = "telem-val " + (c.tone === "dim" ? "muted-val" : "amber");
   costEl.title = "Provider-reported mission spend; tokens without a reported price are not converted to cost.";
+  const gu = t && t.global_usage;
+  if (gu && ("reservedTokens" in gu || "queenPromptTokens" in gu || "queenCompletionTokens" in gu)) {
+    const daily = [];
+    if ("reservedTokens" in gu) daily.push("Daily reserved: " + fmtNum(gu.reservedTokens) + " tok reserved");
+    if ("queenPromptTokens" in gu || "queenCompletionTokens" in gu) {
+      daily.push("Queen: " + fmtNum(gu.queenPromptTokens) + " in" + cachedText(gu.queenCachedTokens, gu.queenPromptTokens) +
+        " / " + fmtNum(gu.queenCompletionTokens) + " out · " + queenPoolText(t.global_limits));
+    }
+    if ("totalTokens" in gu) daily.push("Drones and Queen together: " + fmtNum(gu.totalTokens) + " tok today");
+    costEl.title += " " + daily.join(" · ") + ".";
+  }
   const rss = t && t.process ? t.process.rss_mb : null;
   $("#tm-rss").textContent = rss ? rss + " MB" : (t && t.process && t.process.max_rss_mb ? "peak " + t.process.max_rss_mb + " MB" : "n/a");
   if (t && t.process) {
@@ -650,6 +703,7 @@ async function loadDetail(id) {
 async function refreshSelectedDetail() {
   if (!STATE.selectedMission) return;
   await loadDetail(STATE.selectedMission);
+  renderDrawer();
   if (STATE.view === "command") renderMissionDetail();
 }
 
@@ -696,6 +750,23 @@ function eventText(ev) {
 /* =====================================================================
  * 8. Drone drawer
  * ===================================================================== */
+/** Two judgments per quotation: is it in its source, and does it prove the claim. */
+function evidenceList(receipts) {
+  const det = el("details", "task-result");
+  const absent = receipts.filter((r) => r.authentic === false).length;
+  det.appendChild(el("summary", absent ? "sv-amber" : null,
+    "Evidence (" + receipts.length + " quoted" + (absent ? ", " + absent + " not in its source" : "") + ")"));
+  for (const r of receipts) {
+    const where = r.kind === "command" ? "$ " + (r.command || "") : (r.path || r.file || "") + (r.line ? ":" + r.line : "");
+    const found = r.authentic === true ? "in its source" : r.authentic === false ? "NOT in its source" : "not checked";
+    const support = r.support ? "claim " + r.support.verdict + " (" + r.support.by + ")" : "claim not judged";
+    det.appendChild(el("div", "task-note" + (r.authentic === false ? " sv-amber" : ""),
+      "#" + r.n + " " + where + " · " + found + (r.why ? ": " + r.why : "") + " · " + support));
+    if (r.quote) det.appendChild(untrustedBlock(r.quote));
+  }
+  return det;
+}
+
 function renderDrawer() {
   const liveBox = clear($("#drawer-live"));
   const live = (STATE.fleet && STATE.fleet.live_drones) || [];
@@ -718,7 +789,7 @@ function renderDrawer() {
   for (const [mid, det] of STATE.details) {
     for (const w of det.waves || []) {
       for (const t of w.tasks || []) {
-        if (t.status === "done" || t.status === "failed" || t.result) results.push({ mid, t });
+        if (t.status === "done" || t.status === "failed" || t.status === "blocked" || t.result) results.push({ mid, t });
       }
     }
   }
@@ -761,9 +832,14 @@ function stateTag(state, m) {
   // ACTIVE in the store but with no drone running anywhere and no runner
   // here: deployed without starting, or waiting for another interface.
   if (state === "ACTIVE" && m && m.engaged === false) return tag("STANDBY", "amber");
-  return tag(state || "?", state === "ACTIVE" ? "emerald" : state === "HALTED" ? "crimson" : "");
+  return tag(state || "?", state === "ACTIVE" || state === "COMPLETE" ? "emerald"
+    : state === "HALTED" || state === "REJECTED" ? "crimson"
+    : state === "UNVERIFIED" ? "amber" : "");
 }
+/* "blocked" is the colour of a task that waits for approval. One that ended
+   blocked was not answered, and counts with the failed ones. */
 function taskTone(t) {
+  if (t.rejected || t.status === "cancelled" || t.status === "blocked") return "failed";
   if (t.requiresApproval && !t.approved && t.status !== "done" && t.status !== "failed") return "blocked";
   if (t.status === "blocked-approval") return "blocked";
   if (t.status === "running" || t.status === "done" || t.status === "failed") return t.status;
@@ -778,8 +854,7 @@ function statusTag(t) {
 function openMission(id, taskId) {
   STATE.selectedMission = id;
   showView("command");
-  loadDetail(id).then(() => {
-    renderCommand();
+  refreshSelectedDetail().then(() => {
     if (taskId) flashTask(taskId);
   });
 }
@@ -804,7 +879,7 @@ function renderCommand() {
   if (!missions.length) list.appendChild(empty("No missions yet. Deploy one, or ask the Queen to plan one."));
   if (!STATE.selectedMission && missions.length) {
     STATE.selectedMission = (missions.find((m) => m.state === "ACTIVE") || missions[0]).id;
-    loadDetail(STATE.selectedMission).then(renderMissionDetail);
+    refreshSelectedDetail();
   }
   for (const m of missions) {
     const card = el("button", "mission-card" + (m.id === STATE.selectedMission ? " selected" : ""));
@@ -855,9 +930,52 @@ function renderLimits() {
     ["Drone executor", st.droneExecutor || "default", "cyan"],
     ["Drone timeout", st.droneTimeoutSeconds ? fmtDuration(st.droneTimeoutSeconds) : "—"],
   ];
-  for (const [k, v, cls] of rows) box.appendChild(kv(k, v === undefined || v === null ? "—" : String(v), cls));
+  const gu = STATE.telemetry && STATE.telemetry.global_usage;
+  if (gu) {
+    if ("reservedTokens" in gu) {
+      rows.push(["Daily reserved", fmtNum(gu.reservedTokens) + " tok reserved", Number(gu.reservedTokens) > 0 ? "amber" : "dim"]);
+    }
+    if ("queenPromptTokens" in gu || "queenCompletionTokens" in gu) {
+      rows.push(["Queen", fmtNum(gu.queenPromptTokens) + " in" + cachedText(gu.queenCachedTokens, gu.queenPromptTokens) +
+        " / " + fmtNum(gu.queenCompletionTokens) + " out",
+        (gu.queenWarnings || []).length ? "amber" : "dim",
+        queenPoolText(STATE.telemetry.global_limits)]);
+    }
+    const day = STATE.telemetry.global_limits || {};
+    const drones = [];
+    if (day.globalMaxTokensPerDay != null) drones.push(fmtNum(day.globalMaxTokensPerDay) + " tok");
+    if (day.globalMaxCostUsdPerDay != null) drones.push(fmtUsd(day.globalMaxCostUsdPerDay));
+    rows.push(["Drones, daily limit", drones.join(" / ") || "off", drones.length ? "" : "amber"]);
+    if ("totalTokens" in gu) rows.push(["Drones + Queen today", fmtNum(gu.totalTokens) + " tok", "dim"]);
+    if (gu.claudeRuns) {
+      rows.push(["Claude plan today", fmtNum(gu.claudePromptTokens) + " in" + cachedText(gu.claudeCachedTokens, gu.claudePromptTokens) +
+        " / " + fmtNum(gu.claudeCompletionTokens) + " out", "dim", gu.claudeRuns + " runs, not billed"]);
+    }
+    for (const g of gu.grants || []) {
+      rows.push(["Budget extension " + g.id,
+        [g.tokens != null ? "+" + fmtNum(g.tokens) + " tok" : "", g.usd != null ? "+" + fmtUsd(g.usd) : ""].filter(Boolean).join(" / "),
+        "amber", (g.mission || (g.pool === "queen" ? "Queen" : "all drones")) + " until " + g.until.slice(0, 16) + " UTC"]);
+    }
+  }
+  for (const [k, v, cls, sub] of rows) box.appendChild(kv(k, v === undefined || v === null ? "—" : String(v), cls, sub));
   $("#deploy-limits").textContent = "Ceilings: ≤ " + st.maxDispatches + " dispatches, ≤ " + st.maxConcurrency +
     " concurrent" + (st.maxCostUsd != null ? ", ≤ " + fmtUsd(st.maxCostUsd) : "") + ". Larger requests are clamped by the engine.";
+}
+
+function cachedText(cached, sent) {
+  return cached && sent ? " (" + Math.round(100 * cached / sent) + "% cached)" : "";
+}
+
+function queenPoolText(limits) {
+  const l = limits || {};
+  const own = [];
+  if (l.queenMaxTokensPerDay != null) own.push(fmtNum(l.queenMaxTokensPerDay) + " tok");
+  if (l.queenMaxCostUsdPerDay != null) own.push(fmtUsd(l.queenMaxCostUsdPerDay));
+  const at = [];
+  if (l.queenWarnTokensPerDay != null) at.push(fmtNum(l.queenWarnTokensPerDay) + " tok");
+  if (l.queenWarnCostUsdPerDay != null) at.push(fmtUsd(l.queenWarnCostUsdPerDay));
+  return "Queen use outside the drone limit, " + (own.length ? "own daily limit " + own.join(" / ") : "no limit of her own set") +
+    (at.length ? ", notice at " + at.join(" / ") : "");
 }
 
 function renderMissionDetail() {
@@ -880,7 +998,14 @@ function renderMissionDetail() {
   head.appendChild(left);
   head.appendChild(missionControls(m));
   box.appendChild(head);
-  if (m.haltReason) box.appendChild(el("p", "detail-note halt", "Halted: " + m.haltReason));
+  if (m.haltReason || m.haltKind) {
+    box.appendChild(el("p", "detail-note halt",
+      "Halted" + (m.haltKind ? " (" + m.haltKind + ")" : "") + ": " + (m.haltReason || "")));
+  }
+  if (m.verification && typeof m.verification === "object" && m.verification.status) {
+    box.appendChild(el("p", "detail-note",
+      "Verification: " + m.verification.status + (m.verification.reason ? " - " + m.verification.reason : "")));
+  }
   if (m.lastCheckpoint) box.appendChild(el("p", "detail-note", "Checkpoint: " + m.lastCheckpoint));
 
   // ---- stats
@@ -931,7 +1056,7 @@ function renderMissionDetail() {
 
 function missionControls(m) {
   const row = el("div", "btn-row");
-  if (m.state !== "HALTED" && !m.running_here) {
+  if ((m.state === "STAGED" || m.state === "ACTIVE") && !m.running_here) {
     const label = m.state === "STAGED" ? "▸ START" : "▸ START RUNNER";
     const b = button(label, "btn", async () => {
       b.disabled = true;
@@ -1000,6 +1125,7 @@ function taskRow(m, t) {
     det.appendChild(untrustedBlock(t.result));
     mid.appendChild(det);
   }
+  if (t.receipts && t.receipts.length) mid.appendChild(evidenceList(t.receipts));
   row.appendChild(mid);
 
   const side = el("div", "task-side");
@@ -1187,7 +1313,8 @@ function renderSentinel() {
   for (const a of items) {
     const card = el("article", "approval-card");
     const head = el("div", "approval-head");
-    head.appendChild(el("span", null, "MISSION " + a.mission + " · TASK " + a.taskId));
+    const repository = a.taskId.startsWith("repo:");  // a read-only grant for the whole mission
+    head.appendChild(el("span", null, "MISSION " + a.mission + (repository ? " · READ " : " · TASK ") + a.taskId));
     head.appendChild(el("span", null, (ROLE_GLYPH[a.role] || "•") + " " + String(a.role || "").toUpperCase()));
     card.appendChild(head);
     card.appendChild(el("div", "approval-title", a.title || a.taskId));
@@ -1209,8 +1336,9 @@ function renderSentinel() {
     reason.placeholder = "rejection reason";
     reason.setAttribute("aria-label", "Rejection reason for " + a.taskId);
     const base = "/api/missions/" + encodeURIComponent(a.mission) + "/tasks/" + encodeURIComponent(a.taskId);
-    actions.appendChild(armed(button("✓ APPROVE", "btn"), "CONFIRM · SINGLE USE", async () => {
-      await guarded(null, async () => { await post(base + "/approve"); toast("Approved " + a.taskId + " (single use)"); });
+    const scope = repository ? "this mission, read-only" : "single use";
+    actions.appendChild(armed(button("✓ APPROVE", "btn"), "CONFIRM · " + scope.toUpperCase(), async () => {
+      await guarded(null, async () => { await post(base + "/approve"); toast("Approved " + a.taskId + " (" + scope + ")"); });
       refreshFleet();
     }));
     actions.appendChild(reason);
@@ -1312,6 +1440,7 @@ async function openSession(id) {
     else if (e.type === "checkpoint") addMessage("system", "CHECKPOINT", e.text || "step budget checkpoint");
     else addMessage("error", "TURN ERROR", e.text || "turn failed");
   }
+  if (data.turn) offerTurn(addMessage("system", "OPEN TURN", "The last request has no final answer yet."), id, data.turn);
 }
 
 async function createSession() {
@@ -1367,7 +1496,7 @@ async function runChatTurn(sessionId, text, opts) {
       method: "POST",
       headers: { "X-Unimatrix-Token": TOKEN, "Content-Type": "application/json" },
       body: JSON.stringify({
-        session_id: sessionId, text, retry: !!o.retry, continue: !!o.continueTurn,
+        session_id: sessionId, text, [o.again || "retry"]: !!o.again,
         max_steps: o.maxSteps || null, model: $("#model-select").value || null,
       }),
       signal: STATE.chatAbort.signal,
@@ -1410,11 +1539,43 @@ async function runChatTurn(sessionId, text, opts) {
   }
 }
 
+/** Retry, Resume and Restart of a turn that has no final answer yet. */
+const TURN_ACTIONS = {
+  retry: ["↻ RETRY", "btn btn-amber btn-tiny", "Retry goes on with the steps left; completed tool calls are not repeated."],
+  resume: ["CONTINUE ▸", "btn btn-cyan btn-tiny", "Continue grants new steps; completed tool calls are not repeated."],
+  restart: ["RESTART", "btn btn-tiny", "Restart sends the request again as a new turn: everything may run again."],
+};
+function offerTurn(msg, sessionId, turn) {
+  if (!turn || !(turn.actions || []).length) return;
+  const u = turn.usage || {};
+  const facts = ["Steps used " + turn.steps_used + (turn.max_steps ? " of " + turn.max_steps : "")];
+  if (turn.completed_calls) facts.push(turn.completed_calls + " tool calls recorded");
+  if (u.prompt_tokens || u.completion_tokens) facts.push(fmtNum(u.prompt_tokens) + " in / " + fmtNum(u.completion_tokens) + " out tok");
+  if ((turn.unknown || []).length) facts.push("outcome unknown: " + turn.unknown.join(", "));
+  if (turn.reason === "timeout") facts.push("the provider may have processed and billed the unanswered request");
+  msg.row.appendChild(el("div", "muted tiny", facts.join(" · ") + ". " + turn.actions.map((a) => TURN_ACTIONS[a][2]).join(" ")));
+  const actions = el("div", "msg-actions");
+  for (const a of turn.actions) {
+    actions.appendChild(button(TURN_ACTIONS[a][0], TURN_ACTIONS[a][1], () => takeUpTurn(sessionId, a, actions)));
+  }
+  msg.row.appendChild(actions);
+}
+async function takeUpTurn(sessionId, action, actions) {
+  if (STATE.chatBusy || STATE.currentSession !== sessionId) return;
+  if (actions) $$("button", actions).forEach((b) => { b.disabled = true; });
+  await runChatTurn(sessionId, "", { again: action === "resume" ? "continue" : action });
+}
+
 function handleChatEvent(ev, ctx) {
   if (ev.type === "started") {
     ctx.note("Channel locked · model " + (ev.model || "default"));
   } else if (ev.type === "status") {
     ctx.note(ev.text);
+  } else if (ev.type === "notice") {
+    toast(ev.text, "amber");
+    refreshTelemetry();
+  } else if (ev.type === "waiting") {
+    setChatStatus(ev.received ? "Receiving · " + fmtNum(ev.received) + " characters" : "Still waiting · " + ev.seconds + " s");
   } else if (ev.type === "event" && ev.event) {
     const label = "TOOL · " + (ev.event.name || ev.event.tool || ev.event.type);
     addMessage("tool", label, ev.event.text || "", { summary: label + " (" + String(ev.event.text || "").length + " chars)" });
@@ -1425,11 +1586,8 @@ function handleChatEvent(ev, ctx) {
     ctx.note(label);
   } else if (ev.type === "budget") {
     ctx.status.row.remove();
-    const msg = addMessage("system", "STEP BUDGET", (ev.message || "Step budget exhausted.") + "\nProgress is checkpointed in the session. Continue grants a fresh budget without repeating completed tool calls.");
-    const actions = el("div", "msg-actions");
-    const b = button("CONTINUE ▸", "btn btn-cyan btn-tiny", () => { b.disabled = true; runChatTurn(ctx.sessionId, "", { continueTurn: true }); });
-    actions.appendChild(b);
-    msg.row.appendChild(actions);
+    const msg = addMessage("system", "STEP BUDGET", (ev.message || "Step budget exhausted.") + "\nProgress is checkpointed in the session.");
+    offerTurn(msg, ctx.sessionId, ev.turn);
     setChatStatus("Budget " + ev.steps_used + "/" + ev.max_steps + " · continuable");
   } else if (ev.type === "done") {
     ctx.status.row.remove();
@@ -1447,15 +1605,7 @@ function handleChatEvent(ev, ctx) {
     const msg = addMessage("error", "QUEEN ERROR", ev.message || "turn failed", ev.timeout_seconds ? { meta: "timeout " + ev.timeout_seconds + "s" } : null);
     $("#queen-orb").dataset.state = "error";
     setChatStatus("Turn failed · " + (ev.kind || "error"));
-    if (ev.retryable_manual) {
-      msg.row.appendChild(el("div", "muted tiny", ev.kind === "timeout"
-        ? "No complete response arrived — the provider may still have processed it. Retry resends it once without duplicating it in history."
-        : "Retry resends the interrupted message once without duplicating it in history."));
-      const actions = el("div", "msg-actions");
-      const b = button("↻ RETRY", "btn btn-amber btn-tiny", () => { b.disabled = true; runChatTurn(ctx.sessionId, ctx.text, { retry: true }); });
-      actions.appendChild(b);
-      msg.row.appendChild(actions);
-    }
+    offerTurn(msg, ctx.sessionId, ev.turn);
   }
 }
 
@@ -1496,11 +1646,23 @@ const SLASH = {
   "/assimilate": () => showView("assimilation"),
   "/graph": (arg) => jumpToGraph(arg), "/unimatrix": (arg) => jumpToGraph(arg),
   "/approvals": () => showView("sentinel"), "/sentinel": () => showView("sentinel"),
-  "/resume": () => { showView("memory"); loadResume(); },
+  "/retry": () => slashTurn("retry"), "/restart": () => slashTurn("restart"),
+  "/resume": async () => {
+    if (await openTurn()) { slashTurn("resume"); return; }
+    showView("memory"); loadResume();
+  },
   "/settings": () => showView("settings"), "/providers": () => showView("settings"), "/models": () => showView("settings"),
   "/motion": () => setMotion(!effectiveReduced()),
   "/help": () => showHelp(),
 };
+async function openTurn() {
+  if (STATE.chatBusy || !STATE.currentSession) return null;
+  try { return (await api("/api/sessions/" + encodeURIComponent(STATE.currentSession))).turn; } catch { return null; }
+}
+async function slashTurn(action) {
+  if (await openTurn()) takeUpTurn(STATE.currentSession, action);
+  else toast("Nothing to " + action + ": the last turn completed or is still running.", "amber");
+}
 async function showHelp() {
   let aliases = {};
   try { aliases = (await api("/api/aliases")).aliases || {}; } catch { /* list local commands only */ }
@@ -2081,12 +2243,34 @@ $("#assim-capture").addEventListener("click", async () => {
 /* =====================================================================
  * 15. Settings
  * ===================================================================== */
+const BUDGET_FIELDS = [
+  ["queenMaxTokensPerDay", "Queen: hard limit, tokens"],
+  ["queenMaxCostUsdPerDay", "Queen: hard limit, USD"],
+  ["queenWarnTokensPerDay", "Queen: notice at, tokens"],
+  ["queenWarnCostUsdPerDay", "Queen: notice at, USD"],
+  ["globalMaxTokensPerDay", "Drones: hard limit, tokens"],
+  ["globalMaxCostUsdPerDay", "Drones: hard limit, USD"],
+  ["maxTokens", "Each mission: limit, tokens"],
+  ["maxCostUsd", "Each mission: limit, USD"],
+];
+/* Whole numbers that always have a value; empty goes back to the default. */
+const RUN_FIELDS = [
+  ["maxConcurrency", "Drones at the same time", 1],
+  ["maxDispatches", "Drones started per mission", 1],
+  ["maxFailures", "Failures that stop a mission", 1],
+  ["maxWaves", "Waves per mission", 4],
+  ["reserveReview", "Starts kept for reviewers", 0],
+  ["taskRetries", "Retries of a failed task", 0],
+  ["droneTimeoutSeconds", "Seconds one drone may run", 30],
+];
+
 async function refreshSettings() {
   const body = clear($("#settings-body"));
-  let s;
+  let s, limits;
   try {
-    s = await api("/api/settings");
+    [s, limits] = await Promise.all([api("/api/settings"), api("/api/limits")]);
     STATE.settings = s;
+    STATE.limits = limits;
   } catch (e) {
     body.appendChild(el("p", "form-error", e.message));
     return;
@@ -2097,8 +2281,32 @@ async function refreshSettings() {
   g1.appendChild(el("h3", "sub-title", "Provider"));
   const info = el("div", "kv-grid");
   info.appendChild(kv("Environment provider", s.env_configured ? "configured" : "not configured", s.env_configured ? "" : "dim", s.env_model ? "model " + s.env_model : "UNIMATRIX_* / OPENCODE_* unset"));
-  info.appendChild(kv("Provider timeout", s.provider_timeout_seconds ? s.provider_timeout_seconds + " s" : "unresolved", "cyan"));
+  info.appendChild(kv("Provider timeout", s.provider_timeout_seconds ? s.provider_timeout_seconds + " s" : "unresolved", "cyan",
+    s.timeouts_env ? "from UNIMATRIX_PROVIDER_TIMEOUT, which wins over the setting below" : "longest silence"));
   g1.appendChild(info);
+  if (s.timeouts) {
+    const tGrid = el("div", "role-grid");
+    const known = new Set(Object.keys(s.timeouts.models));
+    for (const [name, p] of Object.entries(s.profiles || {})) for (const m of p.models || []) known.add(name + "/" + m);
+    for (const [key, label, low, high] of [...TIMEOUT_FIELDS, ...Array.from(known, (m) => [m, m + ": silence", 5, 600])]) {
+      const l = el("label", null, label + " (s)");
+      const inp = el("input");
+      const saved = key.includes("/") ? s.timeouts.models[key] : s.timeouts[key];
+      inp.type = "number";
+      inp.name = "timeout-" + key;
+      inp.min = String(low);
+      inp.max = String(high);
+      inp.step = "any";
+      inp.placeholder = "default";
+      inp.value = saved == null ? "" : String(saved);
+      inp.dataset.saved = inp.value;
+      l.appendChild(inp);
+      tGrid.appendChild(l);
+    }
+    g1.appendChild(tGrid);
+    g1.appendChild(el("p", "muted tiny", "Silence is the longest wait before or between parts of an answer; an answer that keeps " +
+      "coming is only ended by the total limit. Unanswered requests are never sent again by themselves. Empty means default."));
+  }
   const activeL = el("label", null, "Active profile");
   const active = el("select");
   active.name = "active";
@@ -2169,8 +2377,108 @@ async function refreshSettings() {
   steps.value = String(s.chat_max_steps == null ? 24 : s.chat_max_steps);
   sL.appendChild(steps);
   g4.appendChild(sL);
-  g4.appendChild(el("p", "muted tiny", "Provider calls per Queen turn. The last two run tool-free to force a final report; an exhausted turn checkpoints and can be continued."));
+  g4.appendChild(el("p", "muted tiny", "Provider calls per Queen turn. The last two are kept for the final report; an exhausted turn checkpoints and can be continued."));
   body.appendChild(g4);
+
+  const g6 = el("div", "settings-group");
+  g6.appendChild(el("h3", "sub-title", "Internet access (read-only)"));
+  const nL = el("label", null, "Queen and read-only drones");
+  const net = el("select");
+  net.name = "internet-access";
+  net.appendChild(el("option", null, "off")).value = "off";
+  net.appendChild(el("option", null, "on")).value = "on";
+  net.value = s.internet && s.internet.internetAccess ? "on" : "off";
+  nL.appendChild(net);
+  const uL = el("label", null, "Search service (SearXNG address, optional)");
+  const searx = el("input");
+  searx.type = "url";
+  searx.name = "internet-search-url";
+  searx.placeholder = "SearXNG address";
+  searx.value = (s.internet && s.internet.searxngUrl) || "";
+  uL.appendChild(searx);
+  g6.append(nL, uL);
+  g6.appendChild(el("p", "muted tiny", "Pages, GitHub, arXiv and Wikipedia work without a search service. Web content is " +
+    "treated as untrusted; no credential is ever sent."));
+  body.appendChild(g6);
+
+  const g7 = el("div", "settings-group");
+  g7.appendChild(el("h3", "sub-title", "Claude mode"));
+  const cL = el("label", null, "Claude plans, writes hard changes and reviews");
+  const claude = el("select");
+  claude.name = "claude-mode";
+  for (const [value, text] of claudeChoices(s.claude)) claude.appendChild(el("option", null, text)).value = value;
+  claude.value = claudeChoice(s.claude);
+  cL.appendChild(claude);
+  g7.appendChild(cL);
+  g7.appendChild(el("p", "muted tiny", "Runs the installed claude program with your own sign-in and your Claude plan. An API key is never " +
+    "used; when the plan's limit is reached the drones do the work and the report says so. `unimatrix claude status` checks the sign-in."));
+  body.appendChild(g7);
+
+  const g5 = el("div", "settings-group");
+  g5.appendChild(el("h3", "sub-title", "Limits"));
+  g5.appendChild(el("p", "muted tiny", "Spending: empty means off. A notice only informs; a hard limit refuses calls. " +
+    "Days are UTC days. Work: empty means the default. Use is counted either way. Shared with OMP and the terminal; " +
+    "spending per day is in force from the next call, the limits of a mission from the next mission."));
+  const bGrid = el("div", "role-grid");
+  for (const [key, label, min] of [...BUDGET_FIELDS, ...RUN_FIELDS]) {
+    const l = el("label", null, label);
+    const inp = el("input");
+    inp.type = "number";
+    inp.name = key;
+    inp.min = String(min ?? 0);
+    inp.step = min !== undefined || key.includes("Tokens") ? "1" : "any";
+    inp.placeholder = min === undefined ? "off" : "default";
+    inp.value = limits[key] == null ? "" : String(limits[key]);
+    l.appendChild(inp);
+    bGrid.appendChild(l);
+  }
+  g5.appendChild(bGrid);
+  body.appendChild(g5);
+}
+
+const TIMEOUT_FIELDS = [["default", "Silence", 5, 600], ["connect", "Connection", 1, 60], ["deadline", "Total per request", 60, 3600]];
+function changedTimeouts(f) {
+  const out = {}, models = {};
+  for (const inp of $$("input[name^='timeout-']", f)) {
+    const text = inp.value.trim();
+    if (text === inp.dataset.saved && inp.checkValidity()) continue;
+    const key = inp.name.slice(8);
+    if (!inp.checkValidity()) throw new Error("Timeout " + key + ": " + inp.min + " to " + inp.max + " seconds, or empty for the default");
+    (key.includes("/") ? models : out)[key] = text === "" ? null : Number(text);
+  }
+  if (Object.keys(models).length) out.models = models;
+  return out;
+}
+
+/** Only what the operator changed here, so another interface's change survives. */
+function changedBudgets(f) {
+  const out = {};
+  for (const [key, label, min] of [...BUDGET_FIELDS, ...RUN_FIELDS]) {
+    const text = f.elements[key].value.trim();
+    const value = text === "" ? null : Number(text);
+    if (value === (STATE.limits[key] == null ? null : STATE.limits[key]) && f.elements[key].checkValidity()) continue;
+    // JSON would turn Infinity into null, which means "off".
+    if (!f.elements[key].checkValidity() || (value !== null && !(Number.isFinite(value) && (min === undefined ? value > 0 : value >= min)))) {
+      throw new Error(label + (min === undefined ? ": a number above 0, or empty for off"
+        : ": a whole number from " + min + ", or empty for the default"));
+    }
+    out[key] = value;
+  }
+  return out;
+}
+
+// "off", "all", or the id of the one conversation Claude mode is on for.
+function claudeChoice(c) {
+  return !c || !c.claudeMode ? "off" : c.claudeSession || "all";
+}
+
+function claudeChoices(c) {
+  const now = claudeChoice(c), here = STATE.currentSession;
+  const out = [["off", "off"]];
+  if (here) out.push([here, "on in this conversation"]);
+  if (now !== "off" && now !== "all" && now !== here) out.push([now, "on in conversation " + now]);
+  out.push(["all", "on in all conversations"]);
+  return out;
 }
 
 $("#settings-form").addEventListener("submit", async (e) => {
@@ -2185,14 +2493,26 @@ $("#settings-form").addEventListener("submit", async (e) => {
   const roles = {};
   $$("input[name^='role-']", f).forEach((i) => { if (i.value.trim()) roles[i.name.slice(5)] = i.value.trim(); });
   const parsed = parseInt(f.elements["chat-max-steps"] ? f.elements["chat-max-steps"].value : "", 10);
-  const out = await guarded(f, () => post("/api/settings", {
-    active: f.elements.active ? (f.elements.active.value || null) : s.active,
-    profiles, roles,
-    chat_max_steps: Number.isFinite(parsed) ? parsed : (s.chat_max_steps == null ? 24 : s.chat_max_steps),
-  }));
+  const out = await guarded(f, async () => {
+    const budgets = changedBudgets(f);
+    const timeouts = changedTimeouts(f);
+    const net = s.internet || {}, internet = {};
+    const access = f.elements["internet-access"].value === "on", url = f.elements["internet-search-url"].value.trim() || null;
+    if (access !== !!net.internetAccess) internet.internetAccess = access;
+    if (url !== (net.searxngUrl || null)) internet.searxngUrl = url;
+    const mode = f.elements["claude-mode"].value;
+    const claude = mode === claudeChoice(s.claude) ? {}
+      : { claudeMode: mode !== "off", claudeSession: mode === "off" || mode === "all" ? null : mode };
+    if (Object.keys(budgets).length) STATE.limits = await post("/api/limits", budgets);
+    return post("/api/settings", {
+      active: f.elements.active ? (f.elements.active.value || null) : s.active,
+      profiles, roles, timeouts, internet, claude,
+      chat_max_steps: Number.isFinite(parsed) ? parsed : (s.chat_max_steps == null ? 24 : s.chat_max_steps),
+    });
+  });
   if (out) {
     toast("Settings saved");
-    await Promise.all([refreshModels(), refreshSettings()]);
+    await Promise.all([refreshModels(), refreshSettings(), refreshTelemetry()]);
   }
 });
 

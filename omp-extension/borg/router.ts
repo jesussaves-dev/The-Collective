@@ -83,7 +83,12 @@ export const WRITER_ROLES: Record<DroneRole, boolean> = {
 export const CONSERVE_AT = 0.80;
 export const FULL_AT = 0.98;
 export const DEFAULT_MAX_CONCURRENCY = 3;
-export const HOST_MAX_CONCURRENCY = 4;
+/** What each whole-number limit may be; same table as _BORG_RANGES in brain/brain.py. */
+export const BORG_RANGES = {
+  maxConcurrency: [1, 16], maxDispatches: [1, 500], maxFailures: [1, 100], maxWaves: [4, 50],
+  reserveReview: [0, 20], taskRetries: [0, 10], droneTimeoutSeconds: [30, 86_400],
+} as const;
+export const HOST_MAX_CONCURRENCY = BORG_RANGES.maxConcurrency[1];
 export const DEFAULT_MAX_DISPATCHES = 12;
 export const DEFAULT_MAX_FAILURES = 4;
 export const DEFAULT_MAX_WAVES = 6;
@@ -874,7 +879,11 @@ export type WaveTask = {
   approvalReasons?: string[];
   approved?: boolean;
   approvedConsumed?: boolean;
-  status: "pending" | "running" | "done" | "failed" | "blocked-approval";
+  /** "blocked": the drone ended and said it could not answer. */
+  status: "pending" | "running" | "done" | "failed" | "blocked" | "blocked-approval";
+  outcome?: "answered" | "blocked" | "failed" | "cancelled" | "unstated";
+  /** Evidence quoted in the report, as `brain evidence check` found it. */
+  receipts?: unknown[];
   note?: string;
   agentName?: string;
   model?: string;
@@ -896,8 +905,49 @@ export type WaveTask = {
   cancelRequested?: boolean;
   attempts?: number;
   result?: string;
+  reportChecked?: boolean;
   usage?: Record<string, number>;
 };
+
+// ---------- Stated outcome of a report ----------
+// The same rule as report_outcome and _task_outcome in brain/brain.py; both
+// are held to tests/fixtures/outcomes.json.
+const REPORT_MAX = 64 * 1024;
+const FENCE = /^[ \t]*(`{3,}(?!`)|~{3,}(?!~))[^\n]*\n([\s\S]*?)^[ \t]*\1[`~]*[ \t]*$/gm;
+const OUTCOME_LINE = /^[\s*_#`-]*OUTCOME\s*:[\s*_`]*(ANSWERED|BLOCKED)\b(.*)/i;
+const VERDICT_LINE = /^[\s*_#`-]*VERDICT\s*:[\s*_`]*(PASS|FAIL|INCONCLUSIVE)\b/i;
+const BLOCKED_SIGN = /(?:^|[:\u2013\u2014-]\s*)BLOCKED\b(?=\s*(?:$|[:;,.(\u2013\u2014-]))/;
+const BLOCKED_WORD = /^(?:result|status|outcome|task)\b[\w ]{0,20}[:\u2013\u2014-]\s*blocked\b(?=\s*(?:$|[:;,.(\u2013\u2014-]))/i;
+
+export function reportOutcome(report: unknown, role?: string): { outcome: "answered" | "blocked" | "unstated"; why: string } {
+  const text = typeof report === "string" ? report : "";
+  const lines = text.slice(0, REPORT_MAX).replace(FENCE, "\n").split(/\r?\n/).map(l => l.trim())
+    .filter(l => l && l[0] !== ">" && l[0] !== "|");
+  let at = -1;
+  let last: RegExpMatchArray | null = null;
+  lines.forEach((l, i) => {
+    const m = l.match(OUTCOME_LINE);
+    // "ANSWERED or BLOCKED": the instruction repeated, not an outcome.
+    if (m && (m[1].toUpperCase() === "BLOCKED" || !/\b(?:ANSWERED|BLOCKED)\b/.test(m[2]))) [at, last] = [i, m];
+  });
+  const m = last as RegExpMatchArray | null;
+  if (m && m[1].toUpperCase() === "BLOCKED") {
+    const why = m[2].replace(/^[ *_`:.\u2013\u2014-]+|[ *_`:.\u2013\u2014-]+$/g, "") || lines[at + 1] || "it does not say why";
+    return { outcome: "blocked", why: why.slice(0, 300) };
+  }
+  if (m && at >= lines.length - 3) return { outcome: "answered", why: "" };
+  for (const [i, line] of lines.slice(0, 5).entries()) {
+    const bare = line.replace(/[*_#`]+/g, "").trim();
+    const title = line[0] === "#" || (line.startsWith("**") && line.replace(/\.+$/, "").endsWith("**"));
+    if ((title && BLOCKED_SIGN.test(bare)) || (i === 0 && BLOCKED_SIGN.exec(bare)?.index === 0) || BLOCKED_WORD.test(bare)) {
+      return { outcome: "blocked", why: bare.slice(0, 300) };
+    }
+  }
+  if ((role === "auditor" || role === "sentinel") && VERDICT_LINE.test(text.trim().split("\n").at(-1) ?? "")) {
+    return { outcome: "answered", why: "" };
+  }
+  return { outcome: "unstated", why: "" };
+}
 
 // ---------- Execution-boundary command classification ----------
 // Authoritative authorization for bash/eval tool calls: parse the actual
@@ -1284,7 +1334,7 @@ export const SELF_GRANT_LABEL = "approval self-grant (human only)";
 // Approving is a human act; mission control (deploy/run/dispatch/stop/
 // resume/reject/cancel) from inside a session shell would let a drone steer
 // its own mission or start a competing Queen, so it is human-only too.
-const SELF_GRANT_RE = /\bswarm\s+(?:approve|reject|resume|recover|deploy|run|dispatch|stop|cancel)\b|\bdrones?\s+approve\b|\/drones\s+(?:approve|reject|resume|stop|cancel|retry)\b|\bswarm\s+\$|\bbrain\b[^|;&\n]*\bswarm\s+[^\s|;&]*[`$*?[{]|\bxargs\b[^|;&\n]*\bswarm\b/i;
+const SELF_GRANT_RE = /\bswarm\s+(?:approve|reject|resume|recover|deploy|run|dispatch|stop|cancel|extend|set-limits)\b|\bbudget-grants\b|\bborg-settings\b|\bunimatrix\b[^|;&\n]*\b(?:internet|claude)\b[^|;&\n]*(?:\bon\b|--s)|\bdrones?\s+approve\b|\/drones\s+(?:approve|reject|resume|stop|cancel|retry)\b|\bswarm\s+\$|\bbrain\b[^|;&\n]*\bswarm\s+[^\s|;&]*[`$*?[{]|\bxargs\b[^|;&\n]*\bswarm\b/i;
 /** Mission control in a command, also when quoting hides the verb. Mirrors brain.py _s_self_grant. */
 function selfGrant(text: string): boolean {
   return SELF_GRANT_RE.test(text) || SELF_GRANT_RE.test(text.replace(/["'\\]/g, ""));
@@ -1534,12 +1584,11 @@ const EXEC_NAME = /(^|[_-])(exec|execute|shell|bash|python|ssh|eval|repl|termina
 const WRITE_NAME = /(write|edit|patch|rename|move|delete|remove|mkdir|create|save|replace|apply|upload|download|copy)|(^|[_-])(mv|rm|cp)([_-]|$)/;
 const WRITE_FLAG = /^(rewrite|replace|replacement|apply|write|fix|in_?place)$/i;
 const ACTION_RUN = /^(eval|evaluate|execute|exec|run|script|javascript|js)/i;
-const LSP_WRITE_ACTION = /rename|code_?action|format|fix|apply|edit|organize/i;
-const PATH_KEY = /^(path|paths|file|files|file_?path|filepath|filename|notebook_?path|target|target_?path|destination|dest|dir|directory|cwd|workdir|working_?dir(ectory)?|uri|old_?path|new_?path|source|src|output|output_?path|out_?file|out)$/i;
+const PATH_KEY = /^(path|paths|file|files|file_?path|filepath|filename|notebook_?path|target|target_?path|destination|dest|dir|directory|cwd|workdir|working_?dir(ectory)?|uri|old_?path|new_?path|rename|source|src|output|output_?path|out_?file|out)$/i;
 const CODE_KEY = /^(command|commands|cmd|code|script|source_?code|cell|cells|program|argv|args|exec|shell)$/i;
 const URL_KEY = /^(url|uri|href|link)$/i;
 /** Keys that name where a tool puts its output: always checked as writes. */
-const WRITE_KEY = /^(output|output_?path|out_?file|out|destination|dest|to|target|target_?path|target_?file|new_?path)$/i;
+const WRITE_KEY = /^(output|output_?path|out_?file|out|destination|dest|to|target|target_?path|target_?file|new_?path|rename)$/i;
 const GLOB_KEY = /^(glob|globs|include|exclude|pattern)$/i;
 const NOTEBOOK_RUN = /exec|run|kernel|evaluate/i;
 
@@ -1548,10 +1597,9 @@ export function classifyDroneTool(toolName: string, input: Record<string, unknow
   if (n === "bash") return "bash";
   if (n === "eval") return "eval";
   if (DRONE_EXEC_TOOLS.has(n) || EXEC_NAME.test(n)) return "exec";
-  if (n === "lsp") {
-    const action = [input.action, input.op, input.operation, input.method].find(v => typeof v === "string") as string | undefined;
-    return action && LSP_WRITE_ACTION.test(action) ? "write" : "other";
-  }
+  // Language servers and their diagnostics run the project's own code (build
+  // scripts, node_modules/.bin) on the host, outside the sandbox.
+  if (n === "lsp") return "exec";
   const action = [input.action, input.op, input.operation, input.mode, input.method].find(v => typeof v === "string") as string | undefined;
   if (action && ACTION_RUN.test(action)) return "exec";
   if (n.startsWith("notebook") || n === "jupyter") {
@@ -1585,8 +1633,8 @@ export function dronePathArgs(input: unknown, depth = 0): string[] {
       else if (Array.isArray(v)) for (const x of v) if (typeof x === "string") out.push(x);
     } else if (URL_KEY.test(k) && typeof v === "string" && /^file:/i.test(v)) {
       out.push(v); // a file: URL in a fetch-like tool is a local path
-    } else if (GLOB_KEY.test(k) && typeof v === "string" && /^[\/~]/.test(v)) {
-      out.push(v.split(/[*?[{]/)[0] || "/"); // an absolute glob reads from its fixed prefix
+    } else if (GLOB_KEY.test(k) && typeof v === "string" && /^[\/~]|^(\.\.\/)/.test(v)) {
+      out.push(v.split(/[*?[{]/)[0] || "/"); // such a glob reads from its fixed prefix
     } else if (WRITE_KEY.test(k) && typeof v === "string") {
       out.push(v);
     }
@@ -1612,11 +1660,55 @@ export function droneWritePathArgs(input: unknown, depth = 0): string[] {
   return out;
 }
 
+const PATH_BREAK = /[;,\s:?!#@|=<>()[\]{}"'`]/;
+
+/** Every fragment of a path argument the host could take for a path of its
+ * own: tools split lists, unwrap `[path#TAG]`, strip selectors (`a.db:table`,
+ * `x:10-20`), expand braces. Rather than follow each syntax, whatever lies
+ * between two such characters is a candidate. Null: too many to check. */
+export function dronePathCandidates(path: string): string[] | null {
+  let forms = [path];
+  for (let i = 0; forms.some(f => /\{[^{}]*\}/.test(f)); i++) {
+    if (i > 8) return null;
+    forms = forms.flatMap(f => {
+      const m = /\{([^{}]*)\}/.exec(f);
+      return m ? m[1].split(",").map(x => f.slice(0, m.index) + x + f.slice(m.index + m[0].length)) : [f];
+    });
+    if (forms.length > 64) return null;
+  }
+  const out = new Set<string>([path]);
+  // The unexpanded form too: a host may split on the comma without expanding.
+  for (const f of new Set([path, ...forms])) {
+    const cuts = [-1];
+    for (let i = 0; i < f.length; i++) if (PATH_BREAK.test(f[i])) cuts.push(i);
+    cuts.push(f.length);
+    if (cuts.length > 40) return null;
+    for (let i = 0; i < cuts.length; i++) for (let j = i + 1; j < cuts.length; j++) {
+      const piece = f.slice(cuts[i] + 1, cuts[j]);
+      // What follows a closing bracket continues that name: `[slug]/page.tsx`,
+      // `(auth)/page.tsx`, `{a,b}/x.ts` (its expansions are checked whole).
+      if (!piece || (piece.startsWith("/") && /[\])}]/.test(f[cuts[i]] ?? ""))) continue;
+      if (piece === ".." && f[cuts[i]] === "(" && f[cuts[j]] === ")") continue; // `(..)photo`, a route name
+      out.add(piece);
+    }
+  }
+  return [...out];
+}
+
+/** The directory a glob starts from; the path itself when it is none. */
+export function droneGlobBase(path: string): string {
+  const at = path.search(/[*?[{]/);
+  return at < 0 ? path : path.slice(0, path.lastIndexOf("/", at) + 1) || ".";
+}
+
 /** A path the host may expand in ways the boundary cannot see. */
 export function droneOpaquePath(p: string): string | null {
   if (p.startsWith("~")) return "use a plain path, not ~";
-  if (p.startsWith("@")) return "use a plain path, not @";
-  if (/^[a-z][a-z0-9+.-]*:/i.test(p)) return "use a plain path, not a URL";
+  // One slash is enough: hosts take `vault:/x` for `vault://x`.
+  if (/[a-z][a-z0-9+.-]*:\//i.test(p) || /^file:/i.test(p)) return "use a plain path, not a URL";
+  // Hosts may read these as a plain space, which is another name.
+  if (/[\u0085\u00a0\u1680\u2000-\u200b\u2028\u2029\u202f\u205f\u3000\ufeff]/.test(p)) return "use plain spaces in paths";
+  if (/\\|\$\{|\$[A-Z_]{2,}/.test(p)) return "use a plain path without escapes or variables";
   if (p.includes("\0")) return "path must not contain NUL";
   return null;
 }
@@ -1624,8 +1716,9 @@ export function droneOpaquePath(p: string): string | null {
 /** Why a drone may not read `path` (null when it may): the operator's home
  * outside the workspace, process environments, and the Collective's own
  * store, index and vault are as invisible to the file tools as they are to
- * the sandboxed shell. */
-export function droneReadRefusal(path: string, cwd: string, hiddenRoots: readonly string[]): string | null {
+ * the sandboxed shell, inside the workspace too. `search`: the tool walks
+ * down from `path`. */
+export function droneReadRefusal(path: string, cwd: string, hiddenRoots: readonly string[], search = false): string | null {
   const norm = (p: string) => {
     const parts: string[] = [];
     for (const seg of p.split("/")) {
@@ -1637,7 +1730,14 @@ export function droneReadRefusal(path: string, cwd: string, hiddenRoots: readonl
   };
   const root = norm(cwd);
   const abs = norm(path.startsWith("/") ? path : `${root}/${path}`);
-  if (abs === root || abs.startsWith(`${root}/`)) return null;
+  if (abs === root || abs.startsWith(root === "/" ? "/" : `${root}/`)) {
+    for (const h of hiddenRoots.map(norm)) {
+      if (h === root || !h.startsWith(root === "/" ? "/" : `${root}/`)) continue; // only those below the workspace
+      if (abs === h || abs.startsWith(`${h}/`)) return `drones cannot read ${h}`;
+      if (search && h.startsWith(abs === "/" ? "/" : `${abs}/`)) return `a search from ${abs} would enter ${h}: name the directories to search`;
+    }
+    return null;
+  }
   const under = (p: string) => abs === p || abs.startsWith(`${p}/`);
   if (under("/proc") || under("/sys") || under("/dev")) return "process and device information is not readable by drones";
   // What the sandboxed shell cannot see either: shared temp and runtime
@@ -1645,6 +1745,10 @@ export function droneReadRefusal(path: string, cwd: string, hiddenRoots: readonl
   // user's home directory.
   for (const p of ["/var/tmp", "/dev/shm", "/run/user", "/home", "/root", "/Users"]) {
     if (under(p)) return `drones cannot read ${p} outside the workspace`;
+  }
+  // A search from a directory above those would walk into them.
+  if (["/", "/var", "/run", "/tmp"].includes(abs) || hiddenRoots.some(h => norm(h).startsWith(`${abs}/`))) {
+    return `drones cannot search all of ${abs}`;
   }
   if (under("/tmp") && /^\/tmp\/(borg|collective|unimatrix)/i.test(abs)) return "other drones' files in /tmp are not readable";
   for (const h of hiddenRoots) {

@@ -28,7 +28,7 @@ and keeps no history of edits. Fix that before making assimilation more automati
 | 7 | Relationships are sparse and untyped: three links from two agent notes. `--expand` follows backlinks only, so it does not go from a new version to the one it supersedes. | Index query; `search()` |
 | 8 | Different word forms miss. `sleeping`, `refactor` and `restarting` returned nothing for BananaOS although related notes exist. | Probe |
 | 9 | Retrieval has two depths, passages or a whole note. There is no cheap list to choose from. | `search`, `show` |
-| 10 | Objectives have no record of their own. `resume` shows only the newest handoff, so parallel work can hide a goal. Peelosophy has seven active handoffs. | `resume()`; index query |
+| 10 | Objectives have no record of their own. `resume` shows only the newest handoff, so parallel work can hide a goal. Peachapp has seven active handoffs. | `resume()`; index query |
 | 11 | OMP receives up to 900 estimated tokens before every main prompt, not once per session as the comment in `config.yml` says. | `second-brain.ts` |
 | 12 | Startup recall is automatic only in OMP. The global Codex, Claude Code and OpenCode instruction files checked do not mention `brain`. | Text search of those files |
 

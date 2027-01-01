@@ -8,11 +8,13 @@
 //   qualified `omp-hybrid` and `omp-go` routers remain untouched during ordinary sessions.
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import {
+  BORG_RANGES,
   DEFAULT_MAX_CONCURRENCY,
   DEFAULT_MAX_DISPATCHES,
   DEFAULT_MAX_FAILURES,
   DEFAULT_MAX_WAVES,
   bare,
+  reportOutcome,
   checkApprovalGate,
   clampConcurrency,
   SELF_GRANT_LABEL,
@@ -21,6 +23,8 @@ import {
   containedInner,
   droneWriteRefusal,
   classifyDroneTool,
+  droneGlobBase,
+  dronePathCandidates,
   dronePathArgs,
   droneOpaquePath,
   droneReadRefusal,
@@ -55,8 +59,8 @@ import {
 import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
-import { realpathSync } from "node:fs";
+import { dirname, join, resolve as resolvePath } from "node:path";
+import { lstatSync, readlinkSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 const USAGE_MAX_AGE_MS = 2 * 60_000;
@@ -88,6 +92,8 @@ type InFlightDrone = {
   waveTaskId: string | null;
   model: string;
   startedAt: number;
+  /** The operator settled its task by hand: it no longer counts toward the cap, but it is still at work. */
+  detached?: boolean;
 };
 
 export type SwarmWave = {
@@ -96,6 +102,53 @@ export type SwarmWave = {
   tasks: WaveTask[];
 };
 
+export type HaltKind = "tokens" | "cost" | "dispatches" | "breaker" | "wave-failed" | "blocked" | "unmetered" | "stopped";
+
+export type Verification = {
+  status: "verified" | "rejected" | "unverified";
+  reason: string;
+  by: string[];
+};
+
+const HALT_KINDS: Record<string, true> = {
+  tokens: true, cost: true, dispatches: true, breaker: true, "wave-failed": true, blocked: true, unmetered: true, stopped: true,
+};
+
+/** Persist a halt with the shared-store contract fields (kind, timestamp, unverified verification). */
+export function markHalted(sw: SwarmState, kind: HaltKind, reason: string): void {
+  sw.active = false;
+  sw.halted = true;
+  sw.haltKind = kind;
+  sw.haltedAt = new Date().toISOString();
+  sw.haltReason = reason;
+  sw.verification = { status: "unverified", reason, by: [] };
+}
+
+/** Map a sharedStoreRefusal message to its halt kind; null means block-only. Only exhausted token/cost limits halt: the unmetered refusal is a settings fix (nothing spent) and stop is an operator request, so neither halts here. */
+export function haltKindForRefusal(reason: string): HaltKind | null {
+  if (/do not report usage/i.test(reason)) return null;
+  if (/token limit/i.test(reason)) return "tokens";
+  if (/spending limit/i.test(reason)) return "cost";
+  return null;
+}
+
+/** Does the mission govern this session's subagents? One the operator ended with `/drones stop` stays halted in the store, which holds the Queen, but releases the session. */
+function engaged(sw: SwarmState): boolean {
+  return sw.active || (sw.halted === true && !(sw.routingReleased && sw.stopRequested));
+}
+
+/** Contract status label: ACTIVE / HALTED, else COMPLETE unless review is required and unverified. */
+export function swarmStatusLabel(sw: SwarmState): string {
+  if (sw.active) return "ACTIVE";
+  if (sw.halted) return "HALTED";
+  const complete = sw.waves.length > 0 && sw.waves.every(w => w.tasks.length > 0 && w.tasks.every(t => t.status === "done"));
+  if (!complete) return "STAGED";
+  if (sw.reviewRequired && sw.verification?.status !== "verified") {
+    return sw.verification?.status === "rejected" ? "REJECTED" : "UNVERIFIED";
+  }
+  return "COMPLETE";
+}
+
 export type SwarmState = {
   id: string;
   goal: string;
@@ -103,6 +156,16 @@ export type SwarmState = {
   active: boolean;
   halted?: boolean;
   haltReason?: string | null;
+  haltKind?: HaltKind | string | null;
+  haltedAt?: string | null;
+  checkpoint?: Record<string, unknown> | null;
+  reviewRequired?: boolean;
+  verification?: Verification;
+  sources?: string[];
+  /** Other repositories the mission asked to read; written only by brain.py. */
+  repositories?: Record<string, unknown>[];
+  /** Deployed to use only a provider on this machine: never run by OMP. */
+  rehearsal?: boolean;
   policy: SwarmPolicy;
   maxConcurrency: number;
   maxDispatches: number;
@@ -122,11 +185,19 @@ export type SwarmState = {
   // (brain swarm / unimatrix). Preserved on every OMP write so neither
   // interface loses the other's updates; see docs/ascension/ARCHITECTURE.md.
   stopRequested?: boolean;
+  /** Stopped with `/drones stop`: this session's subagents run without the mission. */
+  routingReleased?: boolean;
+  /** The Queen's own stop, which she may correct; gone once the operator stops or resumes it. */
+  stoppedBy?: "queen";
   maxCostUsd?: number | null;
   maxTokens?: number | null;
   taskRetries?: number;
-  usage?: { promptTokens: number; completionTokens: number; costUsd: number; costKnown?: boolean; reported?: number };
+  usage?: {
+    promptTokens: number; completionTokens: number; costUsd: number; costKnown?: boolean; reported?: number;
+    estimatedCostUsd?: number; subscriptionTokens?: number; unknownCostTokens?: number; unreported?: number;
+  };
   origin?: string;
+  replaces?: string;
   droneExecutor?: string;
   droneTimeoutSeconds?: number;
   createdAt?: string;
@@ -142,26 +213,135 @@ export type GlobalLimits = {
 };
 
 /** Sum the shared usage ledger since UTC midnight (same file the brain Queen writes). */
-export function ledgerToday(text: string, now = new Date()): { costUsd: number; promptTokens: number; completionTokens: number } {
-  const since = `${now.toISOString().slice(0, 10)}T00:00:00`;
+export function ledgerToday(
+  text: string, now = new Date(), own?: { since: string; mission: string }, apart: BudgetGrant[] = [],
+): { costUsd: number; promptTokens: number; completionTokens: number } {
+  const since = own?.since ?? `${now.toISOString().slice(0, 10)}T00:00:00`;
   const out = { costUsd: 0, promptTokens: 0, completionTokens: 0 };
+  const count = (v: unknown): number => {
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  };
+  // Outstanding reservations (written before a provider call, settled by a
+  // later call/release row for the same id) count as spent tokens today.
+  const outstanding = new Map<string, number>();
+  const granted = new Set<string>(); // reserved under a grant in `apart`
   for (const line of text.split("\n")) {
     if (!line.trim()) continue;
     try {
       const e = JSON.parse(line);
-      if (!e || typeof e !== "object" || String(e.at ?? "") < since) continue;
-      out.promptTokens += Number(e.promptTokens) || 0;
-      out.completionTokens += Number(e.completionTokens) || 0;
-      out.costUsd += Number.isFinite(e.costUsd) ? e.costUsd : 0;
+      if (!e || typeof e !== "object") continue;
+      if (String(e.kind ?? "").startsWith("queen")) continue; // The Queen has her own limits.
+      if (own && e.swarm !== own.mission) continue;
+      const id = typeof e.id === "string" && e.id ? e.id : null;
+      const at = String(e.at ?? "");
+      // A call belongs where it was reserved, whenever it ends.
+      const known = id !== null && outstanding.has(id);
+      if (e.kind === "call" || e.kind === "release") {
+        if (id) outstanding.delete(id);
+      }
+      if (at < since || (id !== null && granted.has(id))) continue;
+      if (!known && apart.some(g => g.mission === e.swarm && g.from <= at && at < g.until)) {
+        if (e.kind === "reserve" && id) granted.add(id);
+        continue;
+      }
+      if (e.kind === "reserve") {
+        if (id) outstanding.set(id, (outstanding.get(id) ?? 0) + count(e.reservedTokens));
+        continue;
+      }
+      out.promptTokens += count(e.promptTokens);
+      out.completionTokens += count(e.completionTokens);
+      out.costUsd += count(e.costUsd) + count(e.estimatedCostUsd);
     } catch {
       // A torn last line from a concurrent append: skip it.
     }
   }
+  for (const tokens of outstanding.values()) out.promptTokens += tokens;
   return out;
+}
+
+export type BudgetGrant = {
+  id: string; mission: string | null; from: string; until: string; tokens: number; usd: number; usedTokens: number; usedUsd: number;
+};
+
+/** Budget extensions for drones a human recorded (brain.py _budget_grants; this
+ * side only reads them). A row that does not parse grants nothing. */
+export function budgetGrants(text: string): BudgetGrant[] {
+  const out = new Map<string, BudgetGrant>();
+  // Python's isoformat keeps microseconds: compare in its form, UTC only.
+  const time = (v: unknown): string | null =>
+    typeof v === "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{6})?\+00:00$/.test(v) ? v : null;
+  const amount = (v: unknown, max: number): number | null =>
+    v === undefined || v === null ? 0 : typeof v === "number" && v > 0 && v <= max ? v : null;
+  for (const line of text.split("\n")) {
+    let e: Record<string, unknown>;
+    try {
+      e = rec(JSON.parse(line));
+    } catch {
+      continue;
+    }
+    if (typeof e.id !== "string") continue;
+    const from = time(e.at);
+    const known = out.get(e.id);
+    if (e.kind === "revoke" && known) {
+      if ((from ?? known.from) < known.until) known.until = from ?? known.from;
+      continue;
+    }
+    const until = time(e.until);
+    const tokens = amount(e.tokens, 20_000_000);
+    const usd = amount(e.usd, 10_000);
+    const mission = e.mission ?? null;
+    if (e.kind !== "grant" || known || e.pool !== "global" || !from || !until || tokens === null || usd === null) continue;
+    if (!Number.isInteger(tokens) || (mission !== null && (typeof mission !== "string" || !mission))) continue;
+    const nextDay = `${new Date(Date.parse(`${from.slice(0, 10)}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10)}T00:00:00+00:00`;
+    out.set(e.id, { id: e.id, mission: mission as string | null, from, until: mission === null && nextDay < until ? nextDay : until,
+      tokens, usd, usedTokens: Number(e.usedTokens) || 0, usedUsd: Number(e.usedUsd) || 0 });
+  }
+  return [...out.values()];
+}
+
+/** Daily limits as they apply now to one mission, and the usage they are
+ * checked against. Mirrors brain.py _day_limits. */
+export function withGrants(limits: GlobalLimits, grants: BudgetGrant[], ledger: string, mission: string, now = new Date()): GlobalLimits {
+  const at = now.toISOString().replace(/\.(\d{3})Z$/, ".$1999+00:00");
+  const active = grants.filter(g => g.from <= at && at < g.until);
+  const out = { ...limits };
+  const mine = active.filter(g => g.mission === mission);
+  if (mine.length > 0) {
+    if (out.globalMaxTokensPerDay !== undefined) out.globalMaxTokensPerDay = mine.reduce((n, g) => n + g.tokens, 0);
+    if (out.globalMaxCostUsdPerDay !== undefined) out.globalMaxCostUsdPerDay = mine.reduce((n, g) => n + g.usd, 0);
+    out.today = ledgerToday(ledger, now, { since: mine[0].from, mission });
+    return out;
+  }
+  for (const g of active) {
+    if (g.mission !== null) continue;
+    if (out.globalMaxTokensPerDay !== undefined && g.tokens) {
+      out.globalMaxTokensPerDay = Math.max(out.globalMaxTokensPerDay, g.usedTokens) + g.tokens;
+    }
+    if (out.globalMaxCostUsdPerDay !== undefined && g.usd) {
+      out.globalMaxCostUsdPerDay = Math.max(out.globalMaxCostUsdPerDay, g.usedUsd) + g.usd;
+    }
+  }
+  out.today = ledgerToday(ledger, now, undefined, grants.filter(g => g.mission !== null));
+  return out;
+}
+
+/** Rehearsal (harness/provider.py `offline`): nothing may call a provider beyond this machine. */
+export function offline(env: Record<string, string | undefined> = process.env): boolean {
+  if ((env.UNIMATRIX_OFFLINE ?? "").trim()) return true;
+  try {
+    return ["localhost", "127.0.0.1", "[::1]"].includes(new URL((env.UNIMATRIX_BASE_URL ?? "").trim()).hostname);
+  } catch {
+    return false;
+  }
 }
 
 export function sharedStoreRefusal(sw: SwarmState, limits: GlobalLimits = {}): string | null {
   if (sw.stopRequested) return "Swarm stop requested by operator. Resume it from Unimatrix or start a new swarm.";
+  if (sw.repositories?.length) {
+    return "This mission reads other repositories, which only Unimatrix drones can do. Decide on each request with `brain swarm approve` or in the web UI, then run it with `brain swarm run`.";
+  }
+  if (sw.rehearsal || offline()) return "This is a rehearsal: OMP drones would call live providers. Run it with `brain swarm run`.";
   // OMP in-process drones report no provider usage, so a cost or token
   // limit cannot be enforced for them: refuse rather than overspend.
   const limited = typeof sw.maxCostUsd === "number" || typeof sw.maxTokens === "number" ||
@@ -191,6 +371,8 @@ export type DronesDeps = {
   checkpointViaCli: (ctx: unknown, objective: string, summary: string, source?: string) => Promise<{ ok: boolean; detail: string }>;
   /** Shared on-disk swarm store (OMP extension and standalone `brain swarm` read the same files). */
   swarmDir?: string;
+  /** The `brain` command, which compares quoted evidence with its source. */
+  brainBin?: string;
   /** The contained executor (bin/borg-sandbox); tests may point elsewhere. */
   sandboxBin?: string;
   /** Override the sandbox probe ("sandbox" | "disabled" | "off"); tests only. */
@@ -227,6 +409,7 @@ export type DronesController = {
   rebindSwarm: (ctx: unknown) => SwarmState | null;
   reconcile: (ctx: unknown) => void;
   compactionSummary: (ctx: unknown) => string | null;
+  jobsCancelled: (key: string) => void;
   clearSession: (key: string) => void;
 };
 
@@ -334,7 +517,16 @@ function flattenSteps(raw: unknown): string {
 export function mergeMonotonicFacts(ours: SwarmState, disk: SwarmState): void {
   const o = ours as unknown as Record<string, unknown>;
   const d = disk as unknown as Record<string, unknown>;
-  if (d.stopRequested === true) o.stopRequested = true;
+  if (d.stopRequested === true) {
+    o.stopRequested = true;
+    if (d.halted === true) { // stopped and settled: only a resume, never a stale copy, reopens it
+      o.active = false;
+      for (const k of ["halted", "haltReason", "haltKind", "haltedAt"]) o[k] = d[k];
+      if (d.routingReleased === true) o.routingReleased = true;
+    }
+  }
+  if (d.stoppedBy !== "queen") delete o.stoppedBy;
+  if (d.rehearsal === true) o.rehearsal = true;
   const maxUsage = (a: unknown, b: unknown): Record<string, number> | undefined => {
     const ra = (a && typeof a === "object" ? a : {}) as Record<string, unknown>;
     const rb = (b && typeof b === "object" ? b : {}) as Record<string, unknown>;
@@ -348,6 +540,21 @@ export function mergeMonotonicFacts(ours: SwarmState, disk: SwarmState): void {
   };
   const u = maxUsage(o.usage, d.usage);
   if (u) o.usage = u;
+  // Halt/review facts: fill missing details from disk only while we are
+  // halted ourselves, so an explicit recover (halted=false) can clear them.
+  if (o.halted === true) {
+    if (o.haltKind === undefined && d.haltKind !== undefined) o.haltKind = d.haltKind;
+    if (o.haltedAt === undefined && d.haltedAt !== undefined) o.haltedAt = d.haltedAt;
+    if (o.verification === undefined && d.verification !== undefined) o.verification = d.verification;
+    if (o.checkpoint === undefined && d.checkpoint !== undefined) o.checkpoint = d.checkpoint;
+  }
+  if (d.reviewRequired === true) o.reviewRequired = true;
+  if (d.repositories === undefined) delete o.repositories;
+  else o.repositories = d.repositories;
+  if (Array.isArray(d.sources) && d.sources.length > 0) {
+    const ours = Array.isArray(o.sources) ? (o.sources as string[]) : [];
+    o.sources = [...ours, ...(d.sources as string[]).filter(s => !ours.includes(s))];
+  }
   const diskTasks = new Map<string, Record<string, unknown>>();
   (disk.waves ?? []).forEach((w, wi) => (w.tasks ?? []).forEach(t => diskTasks.set(`${wi}:${t.id}`, t as unknown as Record<string, unknown>)));
   (ours.waves ?? []).forEach((w, wi) => (w.tasks ?? []).forEach(task => {
@@ -373,8 +580,24 @@ export function mergeMonotonicFacts(ours: SwarmState, disk: SwarmState): void {
       if (dt.approvedConsumed === true && dt.approvedAt === t.approvedAt) t.approvedConsumed = true;
     }
     if (dt.cancelRequested === true) t.cancelRequested = true;
+    // Written only by the Python metering of a running drone: a stale copy
+    // here would lose calls it already counted.
+    for (const k of ["meter", "tokenBudget"] as const) {
+      if (dt[k] === undefined) delete t[k];
+      else t[k] = dt[k];
+    }
     const tu = maxUsage(t.usage, dt.usage);
-    if (tu) t.usage = tu;
+    if (tu) {
+      // maxUsage keeps numerics only; restore the string cost basis (disk wins).
+      const du = rec(dt.usage);
+      const ou = rec(t.usage);
+      const basis = ["actual", "subscription", "estimated", "unknown"];
+      const picked = typeof du.costBasis === "string" && basis.includes(du.costBasis)
+        ? du.costBasis
+        : typeof ou.costBasis === "string" && basis.includes(ou.costBasis) ? ou.costBasis : undefined;
+      if (picked) (tu as Record<string, unknown>).costBasis = picked;
+      t.usage = tu;
+    }
   }));
 }
 
@@ -395,7 +618,7 @@ export function hydrateSwarm(raw: unknown, cwd: string): SwarmState | null {
     maxDispatches: typeof d.maxDispatches === "number" && d.maxDispatches > 0 ? Math.floor(d.maxDispatches) : DEFAULT_MAX_DISPATCHES,
     maxFailures: typeof d.maxFailures === "number" && d.maxFailures > 0 ? Math.floor(d.maxFailures) : DEFAULT_MAX_FAILURES,
     autonomy: d.autonomy !== false,
-    reserveReview: typeof d.reserveReview === "number" && d.reserveReview >= 0 ? Math.min(5, Math.floor(d.reserveReview)) : 1,
+    reserveReview: typeof d.reserveReview === "number" && d.reserveReview >= 0 ? Math.min(BORG_RANGES.reserveReview[1], Math.floor(d.reserveReview)) : 1,
     dispatchesUsed: typeof d.dispatchesUsed === "number" && d.dispatchesUsed >= 0 ? Math.floor(d.dispatchesUsed) : 0,
     failures: typeof d.failures === "number" && d.failures >= 0 ? Math.floor(d.failures) : 0,
     currentWave: typeof d.currentWave === "number" && d.currentWave >= 1 ? Math.floor(d.currentWave) : 1,
@@ -410,12 +633,56 @@ export function hydrateSwarm(raw: unknown, cwd: string): SwarmState | null {
 function sharedExtensionFields(d: Record<string, unknown>): Partial<SwarmState> {
   const out: Partial<SwarmState> = {};
   const num = (v: unknown) => typeof v === "number" && Number.isFinite(v) && v >= 0;
+  // Shared-store contract fields written by either Queen (see ARCHITECTURE.md):
+  // halt kind/timestamp, runner checkpoint object, review gate, verification, sources.
+  if (typeof d.haltKind === "string" && Object.hasOwn(HALT_KINDS, d.haltKind)) out.haltKind = d.haltKind as HaltKind;
+  else if (d.haltKind === null) out.haltKind = null;
+  if (typeof d.haltedAt === "string") out.haltedAt = String(d.haltedAt).slice(0, 40);
+  else if (d.haltedAt === null) out.haltedAt = null;
+  if (d.checkpoint && typeof d.checkpoint === "object" && !Array.isArray(d.checkpoint)) {
+    try {
+      const json = JSON.stringify(d.checkpoint);
+      if (json.length <= 16 * 1024) out.checkpoint = JSON.parse(json) as Record<string, unknown>;
+    } catch {
+      // Unserialisable checkpoint: drop it rather than failing hydration.
+    }
+  } else if (d.checkpoint === null) {
+    out.checkpoint = null;
+  }
+  if (typeof d.reviewRequired === "boolean") out.reviewRequired = d.reviewRequired;
+  if (d.verification && typeof d.verification === "object" && !Array.isArray(d.verification)) {
+    const v = rec(d.verification);
+    if (v.status === "verified" || v.status === "rejected" || v.status === "unverified") {
+      out.verification = {
+        status: v.status,
+        reason: typeof v.reason === "string" ? String(v.reason).slice(0, 500) : "",
+        by: Array.isArray(v.by)
+          ? v.by.filter((x): x is string => typeof x === "string").map(x => x.slice(0, 120)).slice(0, 20)
+          : [],
+      };
+    }
+  }
+  if (Array.isArray(d.sources)) {
+    out.sources = d.sources
+      .filter((x): x is string => typeof x === "string")
+      .map(x => x.slice(0, 200))
+      .slice(0, 50);
+  }
+  if (Array.isArray(d.repositories)) {
+    out.repositories = d.repositories.filter((x): x is Record<string, unknown> => typeof x === "object" && x !== null);
+  }
   if (d.stopRequested === true) out.stopRequested = true;
+  if (d.routingReleased === true) out.routingReleased = true;
+  if (d.stoppedBy === "queen") out.stoppedBy = "queen";
+  if (d.rehearsal === true) out.rehearsal = true;
   if (num(d.maxCostUsd)) out.maxCostUsd = d.maxCostUsd as number;
   if (num(d.maxTokens)) out.maxTokens = Math.floor(d.maxTokens as number);
-  if (num(d.taskRetries)) out.taskRetries = Math.min(3, Math.floor(d.taskRetries as number));
-  if (num(d.droneTimeoutSeconds)) out.droneTimeoutSeconds = Math.floor(d.droneTimeoutSeconds as number);
-  for (const k of ["origin", "droneExecutor", "createdAt"] as const) {
+  if (num(d.taskRetries)) out.taskRetries = Math.min(BORG_RANGES.taskRetries[1], Math.floor(d.taskRetries as number));
+  if (num(d.droneTimeoutSeconds)) {
+    const [least, most] = BORG_RANGES.droneTimeoutSeconds;
+    out.droneTimeoutSeconds = Math.min(most, Math.max(least, Math.floor(d.droneTimeoutSeconds as number)));
+  }
+  for (const k of ["origin", "replaces", "droneExecutor", "createdAt"] as const) {
     if (typeof d[k] === "string") (out as Record<string, unknown>)[k] = String(d[k]).slice(0, 120);
   }
   // Recovery state written by the Python Queen: who drives the mission and
@@ -439,13 +706,20 @@ function sharedExtensionFields(d: Record<string, unknown>): Partial<SwarmState> 
   }
   if (d.usage && typeof d.usage === "object") {
     const u = rec(d.usage);
+    const unknownCostTokens = num(u.unknownCostTokens) ? Math.floor(u.unknownCostTokens as number) : 0;
+    const unreported = num(u.unreported) ? Math.floor(u.unreported as number) : 0;
     out.usage = {
       promptTokens: num(u.promptTokens) ? Math.floor(u.promptTokens as number) : 0,
       completionTokens: num(u.completionTokens) ? Math.floor(u.completionTokens as number) : 0,
       costUsd: num(u.costUsd) ? (u.costUsd as number) : 0,
-      costKnown: u.costKnown !== false,
+      // Cost is unknown whenever tokens were unpriced or a drone never reported.
+      costKnown: u.costKnown !== false && unknownCostTokens === 0 && unreported === 0,
       reported: num(u.reported) ? Math.floor(u.reported as number) : 0,
     };
+    if (num(u.estimatedCostUsd)) out.usage.estimatedCostUsd = u.estimatedCostUsd as number;
+    if (num(u.subscriptionTokens)) out.usage.subscriptionTokens = Math.floor(u.subscriptionTokens as number);
+    if (num(u.unknownCostTokens)) out.usage.unknownCostTokens = unknownCostTokens;
+    if (num(u.unreported)) out.usage.unreported = unreported;
   }
   return out;
 }
@@ -458,6 +732,8 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
   const spawningKeys = new Set<string>();
   const pendingKills = new Map<string, string>();
   const inFlightBySession = new Map<string, Map<string, InFlightDrone>>();
+  /** Stopped with drones still at work: released when the last one has reported, so that it stays contained until then. */
+  const releasing = new Set<string>();
   const branchCursorBySession = new Map<string, number>();
   const failedAt = new Map<string, number>();
   const wrote = new Set<string>();
@@ -776,45 +1052,64 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
       const p = join(dirname(swarmDirOf()), "borg-settings.json");
       if (!existsSync(p)) return { ...DEFAULT_BORG_SETTINGS };
       const raw = rec(JSON.parse(readFileSync(p, "utf8")));
-      const num = (v: unknown, d: number, lo: number, hi: number) =>
-        typeof v === "number" && Number.isFinite(v) ? Math.min(hi, Math.max(lo, Math.floor(v))) : d;
+      const num = (key: "maxConcurrency" | "maxDispatches" | "maxFailures" | "maxWaves" | "reserveReview") => {
+        const v = raw[key];
+        const [lo, hi] = BORG_RANGES[key];
+        return typeof v === "number" && Number.isFinite(v) ? Math.min(hi, Math.max(lo, Math.floor(v))) : DEFAULT_BORG_SETTINGS[key];
+      };
       return {
         autonomy: raw.autonomy !== false,
-        maxConcurrency: clampConcurrency(num(raw.maxConcurrency, DEFAULT_MAX_CONCURRENCY, 1, 4)),
-        maxDispatches: num(raw.maxDispatches, DEFAULT_MAX_DISPATCHES, 1, 40),
-        maxFailures: num(raw.maxFailures, DEFAULT_MAX_FAILURES, 1, 40),
-        maxWaves: num(raw.maxWaves, DEFAULT_MAX_WAVES, 4, 12),
-        reserveReview: num(raw.reserveReview, 1, 0, 5),
+        maxConcurrency: num("maxConcurrency"),
+        maxDispatches: num("maxDispatches"),
+        maxFailures: num("maxFailures"),
+        maxWaves: num("maxWaves"),
+        reserveReview: num("reserveReview"),
       };
     } catch {
       return { ...DEFAULT_BORG_SETTINGS };
     }
   }
 
-  function globalLimits(): GlobalLimits {
+  function globalLimits(mission: string): GlobalLimits {
     const out: GlobalLimits = {};
     try {
-      const raw = rec(JSON.parse(readFileSync(join(dirname(swarmDirOf()), "borg-settings.json"), "utf8")));
-      const cost = raw.globalMaxCostUsdPerDay;
-      if (typeof cost === "number" && Number.isFinite(cost) && cost >= 0) out.globalMaxCostUsdPerDay = cost;
-      const tok = raw.globalMaxTokensPerDay;
-      if (typeof tok === "number" && Number.isInteger(tok) && tok > 0) out.globalMaxTokensPerDay = tok;
+      const parsed: unknown = JSON.parse(readFileSync(join(dirname(swarmDirOf()), "borg-settings.json"), "utf8"));
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new Error("not an object");
+      const raw = rec(parsed);
+      const cost = raw.globalMaxCostUsdPerDay ?? undefined;
+      const tok = raw.globalMaxTokensPerDay ?? undefined;
+      const costOk = cost === undefined || (typeof cost === "number" && Number.isFinite(cost) && cost >= 0);
+      const tokOk = tok === undefined || (typeof tok === "number" && Number.isInteger(tok) && tok > 0);
+      // A limit that is there but not a valid number stops the drones instead
+      // of lifting the limit (as brain.py borg_settings).
+      const perMission = [raw.maxCostUsd ?? 0, raw.maxTokens ?? 1];
+      const missionOk = perMission.every(v => typeof v === "number" && Number.isFinite(v)) &&
+        (perMission[0] as number) >= 0 && (perMission[1] as number) > 0 && Number.isInteger(perMission[1]);
+      if (!costOk || !tokOk || !missionOk) return { globalMaxCostUsdPerDay: 0, globalMaxTokensPerDay: 1 };
+      if (typeof cost === "number") out.globalMaxCostUsdPerDay = cost;
+      if (typeof tok === "number") out.globalMaxTokensPerDay = tok;
       out.allowUnmeteredDrones = raw.allowUnmeteredDrones === true;
-    } catch {
-      // No settings: no global limits.
+    } catch (e) {
+      // No settings: no global limits. Settings that cannot be read: no drones.
+      if ((e as NodeJS.ErrnoException).code !== "ENOENT") return { globalMaxCostUsdPerDay: 0, globalMaxTokensPerDay: 1 };
     }
     if (out.globalMaxCostUsdPerDay !== undefined || out.globalMaxTokensPerDay !== undefined) {
-      try {
-        out.today = ledgerToday(readFileSync(join(swarmDirOf(), "usage-ledger.jsonl"), "utf8"));
-      } catch {
-        out.today = { costUsd: 0, promptTokens: 0, completionTokens: 0 };
-      }
+      const text = (p: string): string => {
+        try {
+          return readFileSync(p, "utf8");
+        } catch {
+          return ""; // nothing used, nothing granted
+        }
+      };
+      return withGrants(out, budgetGrants(text(join(dirname(swarmDirOf()), "budget-grants.jsonl"))),
+        text(join(swarmDirOf(), "usage-ledger.jsonl")), mission);
     }
     return out;
   }
 
   function syncEnforced(key: string, swarm: SwarmState | null): void {
-    if (swarm && (swarm.active || swarm.halted)) enforcedSessions.add(key);
+    // A mission may end, or another session release it, while drones of it still run here.
+    if (swarm && (engaged(swarm) || inFlightFor(key).size > 0)) enforcedSessions.add(key);
     else enforcedSessions.delete(key);
   }
 
@@ -858,16 +1153,29 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
 
   function clearInFlight(key: string, branchLen = 0): void {
     inFlightBySession.delete(key);
+    releasing.delete(key);
     clearPendingForSession(key);
     branchCursorBySession.set(key, branchLen);
   }
 
   function releaseSlotsForWaveTask(key: string, waveTaskId: string): void {
-    const map = inFlightBySession.get(key);
-    if (!map) return;
-    for (const [slotId, slot] of [...map.entries()]) {
-      if (slot.waveTaskId === waveTaskId) map.delete(slotId);
+    for (const slot of inFlightFor(key).values()) {
+      if (slot.waveTaskId === waveTaskId) slot.detached = true;
     }
+  }
+
+  /** The drones that count toward the cap. */
+  function attachedSlots(key: string): InFlightDrone[] {
+    return [...inFlightFor(key).values()].filter(s => !s.detached);
+  }
+
+  /** Another mission in this session would take the guard off drones still at work for the present one. */
+  function refuseWhileAtWork(ctx: unknown, what: string): boolean {
+    reconcileInFlight(ctx);
+    const atWork = inFlightFor(sessionKey(ctx)).size;
+    if (!atWork) return false;
+    notify(ctx, `${what} refused: ${atWork} drone(s) of this session are still at work and stay under their mission's rules. Wait until they have reported, or cancel their jobs (/drones stop starts no more). Nothing was changed.`, "warning");
+    return true;
   }
 
   function findWaveTask(sw: SwarmState, taskId: string | null): WaveTask | null {
@@ -931,6 +1239,11 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
       return target;
     }
     target.status = "running";
+    // A report of an earlier attempt must not pass for this one's.
+    delete target.result;
+    delete target.reportChecked;
+    delete target.outcome;
+    delete target.receipts;
     target.agentName = agent;
     target.model = model;
     target.startedAt = nowIso;
@@ -945,17 +1258,36 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     slotId: string,
     outcome: "done" | "failed" | "cancelled",
     reason?: string,
+    report?: unknown,
   ): boolean {
     const map = inFlightBySession.get(key);
     const slot = map?.get(slotId);
     if (!slot || !map) return false;
     map.delete(slotId);
+    if (slot.detached) {
+      // Its task is settled already; only a stop may still be waiting for it.
+      outcome = "cancelled";
+      slot.waveTaskId = null;
+    }
     const cached = swarms.get(key);
     if (!cached) return true;
+    // Before the lock: it reads the files the report quotes.
+    let receipts: unknown[] = [];
+    if (outcome === "done" && deps.brainBin && typeof report === "string" && /\bEVIDENCE\b/i.test(report)) {
+      const r = spawnSync(deps.brainBin, ["evidence", "check", "--json", "--cwd", cached.cwd],
+        { input: report, encoding: "utf8", timeout: 5_000 });
+      try {
+        const got = JSON.parse(r.stdout).receipts;
+        if (Array.isArray(got)) receipts = got;
+      } catch {
+        // No answer from the checker: the evidence stays unchecked.
+      }
+    }
     withStoreLock(() => {
     const sw = reloadSwarmFromDisk(key, cached);
     const task = findWaveTask(sw, slot.waveTaskId);
     if (task && task.status === "running") {
+      if (receipts.length) task.receipts = receipts;
       if (outcome === "cancelled") {
         // Operator/host cancellation frees the slot without failing the task:
         // return it to pending so a retry dispatch can rebind and the wave can advance.
@@ -965,19 +1297,25 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
         task.jobId = undefined;
         if (reason) task.note = sanitizeSingleLine(reason, 160);
       } else {
-        task.status = outcome === "done" ? "done" : "failed";
+        const stated = outcome === "done" ? reportOutcome(report, task.role) : null;
+        task.status = stated?.outcome === "blocked" ? "blocked" : outcome;
+        task.outcome = stated ? stated.outcome : "failed";
         task.finishedAt = new Date().toISOString();
-        if (reason) task.note = sanitizeSingleLine(reason, 160);
+        // The reason is the drone's own text: this record only says where to look.
+        const note = task.status === "blocked" ? "the drone reports that it is blocked; see its report" : reason;
+        if (note) task.note = sanitizeSingleLine(note, 160);
+        // A drone in this process does not say what it used: unknown, not zero.
+        const u = sw.usage ?? { promptTokens: 0, completionTokens: 0, costUsd: 0, costKnown: false, reported: 0 };
+        sw.usage = { ...u, costKnown: false, unreported: (u.unreported ?? 0) + 1 };
       }
     }
     if (outcome === "failed" && sw.active) {
       sw.failures += 1;
       if (sw.failures >= sw.maxFailures) {
-        sw.active = false;
-        sw.halted = true;
-        sw.haltReason = `Swarm circuit breaker tripped after ${sw.failures}/${sw.maxFailures} failures. Run /drones recover or /drones stop.`;
+        markHalted(sw, "breaker", `Swarm circuit breaker tripped after ${sw.failures}/${sw.maxFailures} failures. Run /drones recover or /drones stop.`);
       }
     }
+    if (map.size === 0 && releasing.delete(key) && sw.stopRequested) sw.routingReleased = true;
     persistSwarm(ctx, sw);
     if (sw.halted && sw.haltReason) {
       // Graceful checkpointing on budget/circuit-breaker exhaustion, not a silent halt.
@@ -994,17 +1332,29 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
   function maybeAutoAdvanceWave(ctx: unknown, sw: SwarmState): void {
     const wave = sw.waves[sw.currentWave - 1];
     if (!wave || wave.tasks.length === 0) return;
-    if (!wave.tasks.every(t => t.status === "done" || t.status === "failed")) return;
-    if (wave.tasks.some(t => t.status === "failed")) {
-      // Never advance past failures or claim verification: stay on this wave so the
-      // Queen can retry within budget (the failure breaker still halts at maxFailures).
-      void checkpointSwarm(ctx, sw, `Wave ${wave.index} finished with failed tasks; not advancing`).catch(() => undefined);
+    if (!wave.tasks.every(t => t.status === "done" || t.status === "failed" || t.status === "blocked")) return;
+    const failedIds = wave.tasks.filter(t => t.status === "failed").map(t => t.id);
+    const blockedIds = wave.tasks.filter(t => t.status === "blocked").map(t => t.id);
+    if (failedIds.length === 0 && blockedIds.length > 0) {
+      const reason = `Blocked, not answered: ${blockedIds.join(", ")}. Remove the cause, then /drones recover or /drones stop.`;
+      markHalted(sw, "blocked", reason);
+      persistSwarm(ctx, sw);
+      void checkpointSwarm(ctx, sw, reason).catch(() => undefined);
+      return;
+    }
+    if (failedIds.length > 0) {
+      // A wave finished with failures halts the mission (never advance past
+      // failures or claim verification); recover reopens it for a retry.
+      const reason = `Wave ${wave.index} finished with failed tasks (${failedIds.join(", ")}); halting mission. Run /drones recover to retry or /drones stop.`;
+      markHalted(sw, "wave-failed", reason);
+      persistSwarm(ctx, sw);
+      void checkpointSwarm(ctx, sw, reason).catch(() => undefined);
       return;
     }
     if (sw.currentWave >= sw.waves.length) {
       sw.active = false;
       persistSwarm(ctx, sw);
-      void checkpointSwarm(ctx, sw, "All waves complete (verified + independently audited)").catch(() => undefined);
+      void checkpointSwarm(ctx, sw, "All waves complete; their results were not verified by this session").catch(() => undefined);
       return;
     }
     const nextWave = sw.waves[sw.currentWave];
@@ -1023,19 +1373,20 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     jobId: string,
     outcome: "done" | "failed" | "cancelled",
     reason?: string,
+    report?: unknown,
   ): boolean {
     if (!jobId) return false;
     const map = inFlightBySession.get(key);
     if (!map || map.size === 0) return false;
     for (const [slotId, slot] of map) {
       if (slot.jobId === jobId) {
-        return settleSlot(ctx, key, slotId, outcome, reason);
+        return settleSlot(ctx, key, slotId, outcome, reason, report);
       }
     }
     // Fallback only for unbound slots (jobId not yet received from task progress) with unique requestedName match.
     const unboundMatches = [...map.entries()].filter(([, s]) => !s.jobId && s.requestedName === jobId);
     if (unboundMatches.length === 1) {
-      return settleSlot(ctx, key, unboundMatches[0][0], outcome, reason);
+      return settleSlot(ctx, key, unboundMatches[0][0], outcome, reason, report);
     }
     return false;
   }
@@ -1128,9 +1479,9 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
       const slotKey = parentToolCallId ? `${parentToolCallId}:${idx}` : "";
       if (id && bindHostJobId(sw, map, slotKey, id)) mutated = true;
       if (slotKey && map?.has(slotKey)) {
-        settleSlot(ctx, key, slotKey, outcome, status || (exitCode ? `exit ${exitCode}` : undefined));
+        settleSlot(ctx, key, slotKey, outcome, status || (exitCode ? `exit ${exitCode}` : undefined), item.output);
       } else if (id) {
-        settleByJobId(ctx, key, id, outcome, status);
+        settleByJobId(ctx, key, id, outcome, status, item.output);
       }
     }
 
@@ -1219,6 +1570,12 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
   let usageInFlight: Promise<void> | undefined;
 
   async function readGoUsage(): Promise<void> {
+    if (offline()) {
+      usageReadAt = Date.now();
+      goUsed = undefined;
+      goResets = "";
+      return;
+    }
     const r = await pi.exec("omp", ["usage", "--json", "-p", "opencode-go"], { timeout: 6000 });
     usageReadAt = Date.now();
     goUsed = undefined;
@@ -1257,10 +1614,10 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     return new Set(failedAt.keys());
   }
 
-  function persistSwarm(ctx: unknown, swarm: SwarmState | null): void {
+  /** `resumed`: the operator reopened the mission, which ends an earlier stop. */
+  function persistSwarm(ctx: unknown, swarm: SwarmState | null, resumed = false): void {
     const key = sessionKey(ctx);
     swarms.set(key, swarm);
-    syncEnforced(key, swarm);
     if (swarm) swarm.updatedAt = new Date().toISOString();
     try {
       pi.appendEntry(SWARM_TYPE, swarm ? { ...swarm } : { cwd: cwdOf(ctx), cleared: true });
@@ -1270,10 +1627,12 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     if (swarm) {
       withStoreLock(() => {
         const disk = loadDiskSwarmById(swarm.id);
+        if (disk && resumed) delete disk.stopRequested;
         if (disk) mergeMonotonicFacts(swarm, disk);
         persistSwarmToDisk(swarm);
       });
     }
+    syncEnforced(key, swarm); // after the merge: another session may have ended it
   }
 
   function loadSwarmFromBranch(ctx: unknown, resetInFlight: boolean): SwarmState | null {
@@ -1281,6 +1640,12 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     const cwd = cwdOf(ctx);
     const branch = branchOf(ctx);
     const prev = swarms.get(key) ?? null;
+    if (prev && inFlightFor(key).size > 0) {
+      // The host does not end background drones when the user moves in the session tree: their mission stays this session's.
+      if (resetInFlight) branchCursorBySession.set(key, 0); // another branch: read all of it for reports
+      syncEnforced(key, prev);
+      return prev;
+    }
     let found: SwarmState | null = null;
     let sawReset = false;
     let sawCleared = false;
@@ -1434,9 +1799,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     if (sw?.active) {
       sw.failures += 1;
       if (sw.failures >= sw.maxFailures) {
-        sw.active = false;
-        sw.halted = true;
-        sw.haltReason = `Swarm circuit breaker tripped after ${sw.failures}/${sw.maxFailures} failures. Run /drones recover or /drones stop.`;
+        markHalted(sw, "breaker", `Swarm circuit breaker tripped after ${sw.failures}/${sw.maxFailures} failures. Run /drones recover or /drones stop.`);
       }
       persistSwarm(ctx, sw);
     }
@@ -1472,21 +1835,34 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
   }
 
   function realOrSelf(p: string): string {
-    // Resolve symlinks on the longest existing prefix, so a link a drone made
-    // inside the workspace cannot carry a write outside it.
-    let head = p;
-    const tail: string[] = [];
-    for (let i = 0; i < 64; i++) {
-      try {
-        return join(realpathSync(head), ...tail.reverse());
-      } catch {
-        const parent = dirname(head);
-        if (parent === head) return p;
-        tail.push(head.slice(parent.length + 1));
-        head = parent;
+    // The way the kernel resolves it, one component at a time: `..` applies to
+    // where a link led, and a link is followed even if its target does not
+    // exist yet, since a write would create it there.
+    const todo = p.split("/");
+    let at = "/";
+    for (let links = 0; todo.length > 0;) {
+      const seg = todo.shift() as string;
+      if (!seg || seg === ".") continue;
+      if (seg === "..") {
+        at = dirname(at);
+        continue;
       }
+      const next = join(at, seg);
+      let link: string | null = null;
+      try {
+        link = readlinkSync(next);
+      } catch {
+        // Not a link, or not there.
+      }
+      if (link === null) {
+        at = next;
+        continue;
+      }
+      if (++links > 40) return "/dev/null"; // a loop: refused for reads and writes
+      if (link.startsWith("/")) at = "/";
+      todo.unshift(...link.split("/"));
     }
-    return p;
+    return at;
   }
 
   // Cross-interface stop/cancel for drones running in this process. OMP gives
@@ -1576,16 +1952,47 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     return { inner };
   }
 
+  /** Web addresses, this session's own spilled output and skills. */
+  const DRONE_URL = /^(https?:\/\/[^\s;,]+|(local|skill):\/\/[\w-][\w.-]*(\/[\w-][\w.-]*)*(:[\w,+:-]*)?)$/i;
+
+  /** The Collective's own data and the operator's home. */
+  function droneHiddenRoots(): string[] {
+    const index = dirname(swarmDirOf());
+    const own = ["vault", ".unimatrix"].map(d => join(dirname(index), d));
+    const vaults = [process.env.UNIMATRIX_VAULT, process.env.COLLECTIVE_VAULT].filter((v): v is string => !!v);
+    return [index, ...own, ...vaults, homedir()].map(realOrSelf);
+  }
+
+  /** The rule of harness/sandbox.py `store_refusal`, for a resolved workspace. */
+  function storeExposed(ws: string): boolean {
+    const store = resolvePath(swarmDirOf());
+    const real = realOrSelf(store);
+    if ([real, dirname(real), realOrSelf(dirname(store))].includes(ws)) return true;
+    for (let p = store; p !== dirname(p); p = dirname(p)) {
+      const parent = realOrSelf(dirname(p));
+      if ((parent === ws || parent.startsWith(ws + "/")) && lstatSync(p, { throwIfNoEntry: false })?.isSymbolicLink()) return true;
+    }
+    return false;
+  }
+
   /** Every path a drone tool call names, checked: writes stay in the
    * workspace, reads stay out of home, /proc and the Collective's data. */
   function droneFileRefusal(toolName: string, cls: string, input: Record<string, unknown>, ctx: unknown): string | null {
+    if (/^(collective|unimatrix)_/.test(toolName)) return null; // our own tools: `source` there is a citation
+    const name = toolName.toLowerCase();
+    // Text to match or to write in, not paths.
+    if (name === "ast_edit") input = { ...input, ops: undefined };
+    if (name === "grep" || name === "ast_grep") input = { ...input, pattern: undefined };
+    const search = /grep|glob|search|find|^ast_/.test(name);
     const paths = dronePathArgs(input);
     const writes = new Set(droneWritePathArgs(input));
     if (cls === "write" && paths.length === 0) return `Drone ${toolName} refused: no target path to check`;
     const cwd = realOrSelf(cwdOf(ctx));
-    const store = swarmDirOf();
-    const collective = [store, dirname(store), join(dirname(dirname(store)), "vault")];
-    const all = [...collective, homedir()].map(realOrSelf);
+    if ((cls === "write" || name === "bash") && storeExposed(cwd)) {
+      return `Drone ${toolName} refused: the mission store ${swarmDirOf()} lies directly in the workspace or is reached through a link in it, so drones could write the budget files beside it`;
+    }
+    const all = droneHiddenRoots();
+    if (search && paths.length === 0) paths.push("."); // the host's default
     // Writes: roots that contain the workspace would refuse every write, so
     // they drop out (the write must be inside the workspace anyway). Reads:
     // every root applies; the workspace itself is always readable.
@@ -1595,18 +2002,48 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
       if (/^file:\/\//i.test(raw)) {
         raw = `file://${raw.slice(7)}`;
         try { raw = fileURLToPath(raw); } catch { return `Drone ${toolName} refused: unreadable file URL (${raw})`; }
-      } else if (cls !== "write" && /^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) {
-        continue; // a web address in a read tool is not a local path
+      } else if (cls !== "write" && DRONE_URL.test(raw)) {
+        continue; // a web address, this session's own spilled output or a skill is not a local path
       }
+      const isWrite = cls === "write" || writes.has(original);
       const opaque = droneOpaquePath(raw);
       if (opaque) return `Drone ${toolName} refused: ${opaque} (${raw})`;
-      const target = realOrSelf(raw.startsWith("/") ? raw : join(cwd, raw));
-      const isWrite = cls === "write" || writes.has(original);
-      const why = isWrite ? droneWriteRefusal(target, cwd, writeRoots) : droneReadRefusal(target, cwd, all);
-      if (why) return `Drone ${toolName} refused: ${why}`;
+      const inside = (p: string) => (p.startsWith(`${cwd}/`) ? p.slice(cwd.length + 1) : p);
+      const pieces = dronePathCandidates(inside(raw));
+      if (!pieces) return `Drone ${toolName} refused: use a simpler path (${raw.slice(0, 200)})`;
+      for (const piece of pieces) {
+        if (piece.startsWith("~")) return `Drone ${toolName} refused: use a plain path, not ~ (${raw})`;
+        const base = droneGlobBase(piece);
+        // Hosts differ in whether `..` is taken off before or after links.
+        for (const full of piece === base ? [piece] : [piece, base]) {
+          for (const p of full.startsWith("/") ? [full, join(full)] : [`${cwd}/${full}`, join(cwd, full)]) {
+            const target = realOrSelf(p);
+            const why = (isWrite ? droneWriteRefusal(target, cwd, writeRoots) : null)
+              ?? (!isWrite || search ? droneReadRefusal(target, cwd, all, search) : null); // ast_edit walks, too
+            if (why) return `Drone ${toolName} refused: ${why}`;
+          }
+        }
+      }
     }
     return null;
   }
+
+  // A path that does not exist may still open: the host looks for a unique
+  // file of that ending in the workspace, or for another spelling of the
+  // name. What it opened is known only now.
+  pi.on("tool_result", (event, ctx) => {
+    if (!isDroneContext(ctx) || (enforcedSessions.size === 0 && process.env.BORG_DRONE !== "1")) return undefined;
+    const ev = rec(event);
+    const details = rec(ev.details);
+    if (DRONE_URL.test(String(rec(ev.input).path ?? ""))) return undefined; // backed by a file of the host
+    const opened = [details.resolvedPath, rec(details.suffixResolution).to].filter((p): p is string => typeof p === "string" && p !== "");
+    const cwd = realOrSelf(cwdOf(ctx));
+    for (const p of opened) {
+      const why = droneReadRefusal(realOrSelf(p.startsWith("/") ? p : join(cwd, p)), cwd, droneHiddenRoots());
+      if (why) return { content: [{ type: "text", text: `Drone ${String(ev.toolName ?? "tool")} refused: ${why}` }], details: {}, isError: true };
+    }
+    return undefined;
+  });
 
   // Record real `task` tool payloads (matched in `before_subagent_spawn` via parentToolCallId + itemIndex),
   // block nested drone spawns, and gate destructive bash commands while a Borg swarm is enforced.
@@ -1700,7 +2137,13 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
 
     const toolName = rawToolName;
     const sw = currentSwarm(ctx);
-    if (!sw || (!sw.active && !sw.halted)) return undefined;
+    // Whatever the state of a mission: an agent never grants itself a budget.
+    const opens = typeof input.input === "string" ? input.input.split("\n").filter(l => /^(@@:open|\*\*\* |\[)/.test(l)) : [];
+    if (classifyDroneTool(toolName.toLowerCase(), input) === "write" &&
+        [...dronePathArgs(input), ...opens].some(p => /budget-grants\.jsonl|borg-settings\.json/i.test(p))) {
+      return { block: true, reason: "Budgets and mission settings are a human act: `brain swarm extend`, `brain swarm set-limits` or an editor of your own." };
+    }
+    if (!sw || !engaged(sw)) return undefined;
 
     if (toolName === "write") {
       const p = typeof input.path === "string" ? input.path : "";
@@ -1724,7 +2167,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
       const tasks = Array.isArray(input.tasks) ? input.tasks : null;
       const batchCount = tasks ? tasks.length : 1;
       if (sw.active && batchCount > 0) {
-        const activeCount = inFlightFor(key).size + pendingCountForSession(key);
+        const activeCount = attachedSlots(key).length + pendingCountForSession(key);
         if (activeCount + batchCount > sw.maxConcurrency) {
           const reason = `Concurrency cap exceeded: requested ${batchCount} drone(s) with ${activeCount}/${sw.maxConcurrency} already in-flight (maxConcurrency=${sw.maxConcurrency}). Wait for active drones to finish or reduce batch size.`;
           notify(ctx, `Drones BLOCKED task batch: ${reason}`, "warning");
@@ -1803,7 +2246,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     }
 
     const sw = currentSwarm(ctx);
-    if (!sw || (!sw.active && !sw.halted)) return undefined;
+    if (!sw || !engaged(sw)) return undefined;
 
     if (sw.halted) {
       const reason = sw.haltReason ?? "Swarm halted (budget/circuit-breaker). Run /drones recover or /drones stop.";
@@ -1839,7 +2282,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
       }
 
       let curSw = currentSwarm(ctx);
-      if (!curSw || (!curSw.active && !curSw.halted)) return undefined;
+      if (!curSw || !engaged(curSw)) return undefined;
       if (curSw.halted) {
         const reason = curSw.haltReason ?? "Swarm halted (budget/circuit-breaker). Run /drones recover or /drones stop.";
         notify(ctx, `Drones BLOCKED spawn (${agent}): ${reason}`, "warning");
@@ -1863,13 +2306,23 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
       // Reload AFTER reconcile: reconcile may reset this session's stale
       // slots on the cached copy; the disk copy is the cross-process truth.
       curSw = reloadSwarmFromDisk(sKey, curSw);
+      syncEnforced(sKey, curSw); // may have been released since this session's copy was made
+      if (!enforcedSessions.has(sKey) || !(engaged(curSw) || curSw.stopRequested)) return undefined;
       if (curSw.halted || !curSw.active) {
         const reason = curSw.haltReason ?? "Swarm halted (budget/circuit-breaker). Run /drones recover or /drones stop.";
         notify(ctx, `Drones BLOCKED spawn (${agent}): ${reason}`, "warning");
         return { block: true, reason };
       }
-      const shared = sharedStoreRefusal(curSw, globalLimits());
+      const shared = sharedStoreRefusal(curSw, globalLimits(curSw.id));
       if (shared) {
+        const kind = haltKindForRefusal(shared);
+        // Spending refusals halt the mission only when nothing is running;
+        // with drones in flight they merely block this spawn.
+        if (kind && liveMap.size === 0 && liveRunningCount(curSw) === 0) {
+          markHalted(curSw, kind, shared);
+          persistSwarm(ctx, curSw);
+          void checkpointSwarm(ctx, curSw, shared).catch(() => undefined);
+        }
         notify(ctx, `Drones BLOCKED spawn (${agent}): ${shared}`, "warning");
         return { block: true, reason: shared };
       }
@@ -1878,8 +2331,9 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
       // to pending; live-owned running tasks of ANY process count globally.
       resetStaleRunning(curSw);
       const liveRunning = liveRunningCount(curSw);
-      const unboundLocal = [...liveMap.values()].filter(s => !s.waveTaskId).length;
-      const inFlightCount = Math.max(liveMap.size, liveRunning + unboundLocal);
+      const attached = attachedSlots(sKey);
+      const unboundLocal = attached.filter(s => !s.waveTaskId).length;
+      const inFlightCount = Math.max(attached.length, liveRunning + unboundLocal);
       if (inFlightCount >= curSw.maxConcurrency) {
         const reason = `Concurrency cap reached (${inFlightCount}/${curSw.maxConcurrency} drones in-flight). Wait for running drones to finish.`;
         notify(ctx, `Drones BLOCKED spawn (${agent}): ${reason}`, "warning");
@@ -1916,9 +2370,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
           notify(ctx, `Drones BLOCKED spawn (${agent}): ${reason}`, "warning");
           return { block: true, reason };
         }
-        curSw.active = false;
-        curSw.halted = true;
-        curSw.haltReason = reason;
+        markHalted(curSw, /dispatch budget exhausted/i.test(reason) ? "dispatches" : "breaker", reason);
         persistSwarm(ctx, curSw);
         void checkpointSwarm(ctx, curSw, reason).catch(() => undefined);
         notify(ctx, reason, "warning");
@@ -1992,12 +2444,12 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
           "  /drones status",
           "  /drones roles [agent]      (inspect role -> model routing & Go quota)",
           "  /drones plan <goal>        (stage 3-wave plan + approval/overlap checks)",
-          "  /drones deploy [--policy go-first|strict-go|hybrid] [--concurrency 1-4] [--budget N] <goal>",
+          "  /drones deploy [--policy go-first|strict-go|hybrid] [--concurrency 1-16] [--budget N] <goal>",
           "  /drones wave [status | add <role> <title> [--files a,b] [--heavy] | next | done <id> [note] | fail <id> [reason]]",
           "  /drones approve <task-id>  (explicit human approval for gated task)",
           "  /drones checkpoint [note]  (persist swarm state to branch + disk store + Collective checkpoint)",
           "  /drones recover [swarm-id] (restore swarm by id from shared disk store, or current swarm after crash/compaction/model switch)",
-          "  /drones stop               (halt active swarm & flush checkpoint)",
+          "  /drones stop               (stop the swarm here; the Queen starts nothing until /drones recover or brain swarm resume)",
         ].join("\n"), "info");
         return;
       }
@@ -2006,7 +2458,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
         await refreshGoUsage();
         reconcileInFlight(ctx);
         const sKey = sessionKey(ctx);
-        const liveSlots = [...inFlightFor(sKey).values()];
+        const liveSlots = attachedSlots(sKey);
         const sw = currentSwarm(ctx);
         const preset = presetOf(ctx) ?? "default";
         const mode = quotaMode(goUsed);
@@ -2020,9 +2472,12 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
           lines.push("swarm: idle (default OMP / omp-hybrid / omp-go routing undisturbed)");
         } else {
           const wave = sw.waves[sw.currentWave - 1];
+          const status = swarmStatusLabel(sw);
           lines.push(
-            `swarm: ${sw.id} [${sw.active ? "ACTIVE" : sw.halted ? "HALTED (blocking)" : "STAGED"}] policy=${effectivePolicy(sw.policy, presetOf(ctx))}`,
+            `swarm: ${sw.id} [${status}] policy=${effectivePolicy(sw.policy, presetOf(ctx))}`,
             ...(sw.halted && sw.haltReason ? [`halt reason: ${sw.haltReason}`] : []),
+            ...(sw.haltKind ? [`haltKind: ${sw.haltKind}`] : []),
+            ...(sw.verification ? [`verification: ${sw.verification.status}${sw.verification.reason ? ` — ${sw.verification.reason}` : ""}${sw.verification.by.length ? ` (by ${sw.verification.by.join(", ")})` : ""}`] : []),
             `goal: ${sw.goal}`,
             `limits: in-flight=${liveSlots.length}/${sw.maxConcurrency}${liveSlots.length ? ` (${liveSlots.map(s => s.jobId || s.requestedName || s.agent).join(", ")})` : ""} | dispatches=${sw.dispatchesUsed}/${sw.maxDispatches} | failures=${sw.failures}/${sw.maxFailures} | autonomy=${sw.autonomy ? "on" : "off"} | review-reserve=${sw.reserveReview}`,
             `wave ${sw.currentWave}/${sw.waves.length}: ${wave?.name ?? "?"}`,
@@ -2082,11 +2537,11 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
           } else if (tok === "--concurrency" && i + 1 < rest.length) {
             maxConcurrency = clampConcurrency(Number(rest[++i]));
           } else if ((tok === "--budget" || tok === "--max-dispatches") && i + 1 < rest.length) {
-            maxDispatches = boundedNum(rest[++i], 1, 40) ?? maxDispatches;
+            maxDispatches = boundedNum(rest[++i], ...BORG_RANGES.maxDispatches) ?? maxDispatches;
           } else if ((tok === "--failures" || tok === "--max-failures") && i + 1 < rest.length) {
-            maxFailures = boundedNum(rest[++i], 1, 40) ?? maxFailures;
+            maxFailures = boundedNum(rest[++i], ...BORG_RANGES.maxFailures) ?? maxFailures;
           } else if (tok === "--reserve" && i + 1 < rest.length) {
-            reserveReview = boundedNum(rest[++i], 0, 5) ?? reserveReview;
+            reserveReview = boundedNum(rest[++i], ...BORG_RANGES.reserveReview) ?? reserveReview;
           } else if (tok === "--autonomy" && i + 1 < rest.length) {
             const v = rest[++i];
             if (v === "on" || v === "true") autonomy = true;
@@ -2099,14 +2554,14 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
         }
         const goal = goalParts.join(" ").trim();
         if (!goal) {
-          notify(ctx, `Usage: /drones ${sub} [--policy go-first|strict-go|hybrid] [--concurrency 1-4] [--budget N] [--failures N] [--reserve N] [--autonomy on|off] [--new] <goal>`, "warning");
+          notify(ctx, `Usage: /drones ${sub} [--policy go-first|strict-go|hybrid] [--concurrency 1-16] [--budget N] [--failures N] [--reserve N] [--autonomy on|off] [--new] <goal>`, "warning");
           return;
         }
         // Reliable recovery over silent recreation: an existing active/halted
         // swarm for this cwd is resumed, never replaced implicitly.
         if (sub === "deploy" && !forceNew) {
           const existing = currentSwarm(ctx) ?? loadDiskSwarmForCwd(cwdOf(ctx), true);
-          if (existing && (existing.active || existing.halted)) {
+          if (existing && engaged(existing)) {
             persistSwarm(ctx, existing);
             notify(
               ctx,
@@ -2116,6 +2571,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
             return;
           }
         }
+        if (refuseWhileAtWork(ctx, `/drones ${sub}`)) return;
         const waves = defaultWaves(goal, maxConcurrency);
         if (waves.length > settings.maxWaves) {
           notify(ctx, `Swarm plan exceeds max waves (${settings.maxWaves})`, "warning");
@@ -2258,7 +2714,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
             approved: false,
             status: gate.requiresApproval ? "blocked-approval" : "pending",
           };
-          const check = validateWave([...wave.tasks.filter(t => t.status !== "done" && t.status !== "failed"), candidate], sw.maxConcurrency);
+          const check = validateWave([...wave.tasks.filter(t => t.status !== "done" && t.status !== "failed" && t.status !== "blocked"), candidate], sw.maxConcurrency);
           if (!check.ok) {
             notify(ctx, `Wave ${wave.index} task rejected: ${check.errors.join("; ")}`, "warning");
             return;
@@ -2278,6 +2734,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
             return;
           }
           t.status = "done";
+          t.outcome = "answered"; // the operator says so
           t.note = rest.slice(2).join(" ").trim() || undefined;
           releaseSlotsForWaveTask(sessionKey(ctx), t.id);
           const cp = await checkpointSwarm(ctx, sw, `Completed ${t.id}${t.note ? `: ${t.note}` : ""}`);
@@ -2295,9 +2752,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
           releaseSlotsForWaveTask(sessionKey(ctx), t.id);
           sw.failures += 1;
           if (sw.failures >= sw.maxFailures) {
-            sw.active = false;
-            sw.halted = true;
-            sw.haltReason = `Swarm circuit breaker tripped after ${sw.failures}/${sw.maxFailures} failures. Run /drones recover or /drones stop.`;
+            markHalted(sw, "breaker", `Swarm circuit breaker tripped after ${sw.failures}/${sw.maxFailures} failures. Run /drones recover or /drones stop.`);
           }
           const cp = await checkpointSwarm(ctx, sw, `Failed ${t.id}: ${t.note}`);
           notify(ctx, `Marked ${t.id} failed (${sw.failures}/${sw.maxFailures}). ${cp}`, "warning");
@@ -2311,7 +2766,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
           }
           if (sw.currentWave >= sw.waves.length) {
             sw.active = false;
-            const cp = await checkpointSwarm(ctx, sw, "All waves complete (verified + independently audited)");
+            const cp = await checkpointSwarm(ctx, sw, "All waves complete; their results were not verified by this session");
             notify(ctx, `Swarm ${sw.id} complete. ${cp}`, "info");
             return;
           }
@@ -2357,12 +2812,15 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
             return;
           }
           const replaced = currentSwarm(ctx);
-          if (replaced && replaced.id !== sw.id && (replaced.active || replaced.halted)) {
+          if (replaced?.id !== sw.id && refuseWhileAtWork(ctx, "/drones recover")) return;
+          if (replaced && replaced.id !== sw.id && engaged(replaced)) {
             notify(ctx, `Recovering '${recoverId}' replaces active swarm '${replaced.id}' in this session.`, "warning");
           }
           persistSwarm(ctx, sw);
         } else {
-          sw = rebindSwarm(ctx);
+          // The branch says which mission; what became of it since is in the store.
+          const bound = rebindSwarm(ctx);
+          sw = bound && (loadDiskSwarmById(bound.id) ?? bound);
         }
         if (!sw) {
           notify(ctx, `No swarm state found on this branch or in the shared store (${swarmDirOf()}) to recover. Nothing was created.`, "info");
@@ -2370,31 +2828,39 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
         }
         reconcileInFlight(ctx);
         const liveTaskIds = new Set(
-          [...inFlightFor(sessionKey(ctx)).values()].map(s => s.waveTaskId).filter((id): id is string => Boolean(id)),
+          attachedSlots(sessionKey(ctx)).map(s => s.waveTaskId).filter((id): id is string => Boolean(id)),
         );
         if (sw.dispatchesUsed < sw.maxDispatches) {
           sw.failures = 0;
           sw.halted = false;
           sw.haltReason = null;
+          sw.haltKind = null;
+          sw.haltedAt = null;
+          sw.verification = undefined;
+          sw.checkpoint = null;
+          delete sw.stopRequested;
+          delete sw.routingReleased;
+          delete sw.stoppedBy;
+          releasing.delete(sessionKey(ctx));
           sw.active = true;
           // Reopen only genuinely orphaned "running" tasks: not live in this
           // session AND ownership not live in any process (fresh heartbeat
           // or alive owner pid). Genuinely active foreign tasks stay running.
           for (const w of sw.waves) {
             for (const t of w.tasks) {
-              if (t.status === "running" && !liveTaskIds.has(t.id) && !isLiveOwner(t)) {
+              if (t.status === "blocked" || (t.status === "running" && !liveTaskIds.has(t.id) && !isLiveOwner(t))) {
                 t.status = "pending";
+                delete t.outcome;
                 clearOwnership(t);
                 t.startedAt = undefined;
                 t.jobId = undefined;
               }
             }
           }
-          persistSwarm(ctx, sw);
+          persistSwarm(ctx, sw, true);
         } else {
-          sw.active = false;
-          sw.halted = true;
-          sw.haltReason = `Swarm dispatch budget exhausted (${sw.dispatchesUsed}/${sw.maxDispatches}). Run /drones stop or start a new swarm.`;
+          markHalted(sw, "dispatches", `Swarm dispatch budget exhausted (${sw.dispatchesUsed}/${sw.maxDispatches}). Run /drones stop or start a new swarm.`);
+          delete sw.stoppedBy;
           persistSwarm(ctx, sw);
         }
         notify(ctx, `Recovered swarm ${sw.id} at wave ${sw.currentWave}/${sw.waves.length} [${sw.active ? "ACTIVE" : "HALTED"}] (dispatches ${sw.dispatchesUsed}/${sw.maxDispatches}).`, "info");
@@ -2402,17 +2868,36 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
       }
 
       if (sub === "stop" || sub === "halt") {
-        const sw = currentSwarm(ctx);
+        const cached = currentSwarm(ctx);
+        const mine = cached ? loadDiskSwarmById(cached.id) ?? cached : null;
+        const here = readDiskSwarms().filter(s => s.cwd === cwdOf(ctx) && (s.active || s.halted));
+        const key = sessionKey(ctx);
+        const atWork = inFlightFor(key).size;
+        // The one whose drones run in this session; else one at work before one that has ended, and a mission before a reading job.
+        const all = mine && (mine.active || mine.halted || atWork > 0) ? [mine, ...here] : here;
+        const sw = (atWork > 0 && all[0] === mine ? mine : undefined) ?? all.find(s => s.active && s.origin !== "queen-drone") ?? all.find(s => s.active) ?? all[0];
         if (!sw) {
-          notify(ctx, "No active swarm to halt.", "info");
+          notify(ctx, "No active swarm to halt in this workspace, so nothing holds the Queen either.", "info");
           return;
         }
-        sw.active = false;
-        sw.halted = false;
-        sw.haltReason = null;
-        clearInFlight(sessionKey(ctx), branchOf(ctx).length);
+        if (!sw.stopRequested || !sw.halted) {
+          markHalted(sw, "stopped", `Stopped by operator (/drones stop)${sw.haltReason ? `; before that: ${sw.haltReason}` : ""}`);
+        }
+        sw.stopRequested = true;
+        delete sw.stoppedBy;
+        if (atWork > 0) {
+          releasing.add(key);
+        } else {
+          sw.routingReleased = true;
+          clearInFlight(key, branchOf(ctx).length);
+        }
         const cp = await checkpointSwarm(ctx, sw, "Swarm halted by operator");
-        notify(ctx, `Halted swarm ${sw.id}. Default OMP routing restored. ${cp}`, "info");
+        const others = here.filter(s => s.active && s.id !== sw.id).map(s => s.id);
+        notify(ctx, `Halted swarm ${sw.id}. ${atWork > 0
+          ? `${atWork} drone(s) still at work are refused every further tool; default OMP routing returns when they have reported.`
+          : "Default OMP routing restored."} The Queen starts no mission in this workspace until ` +
+          `/drones recover ${sw.id} or \`brain swarm resume ${sw.id}\`.` +
+          `${others.length ? ` Still running here: ${others.join(", ")}.` : ""} ${cp}`, "info");
         return;
       }
 
@@ -2434,6 +2919,33 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
       const wave = sw.waves[sw.currentWave - 1];
       const openTasks = (wave?.tasks ?? []).filter(t => t.status !== "done").map(t => `${t.id}:${t.status}`);
       return `swarm ${sw.id} (${sw.active ? "active" : "paused"}, wave ${sw.currentWave}/${sw.waves.length}: ${openTasks.join(",") || "done"})`;
+    },
+    /** /new or a new process: this session's jobs were cancelled, and no report of them will come. */
+    jobsCancelled(key: string): void {
+      const slots = [...inFlightFor(key).values()];
+      if (slots.length === 0) return;
+      const release = releasing.has(key);
+      clearInFlight(key);
+      const cached = swarms.get(key);
+      if (!cached) {
+        syncEnforced(key, null);
+        return;
+      }
+      withStoreLock(() => {
+        const sw = reloadSwarmFromDisk(key, cached);
+        for (const slot of slots) {
+          const task = slot.detached ? undefined : findWaveTask(sw, slot.waveTaskId);
+          if (task?.status !== "running") continue;
+          task.status = "pending";
+          clearOwnership(task);
+          task.startedAt = undefined;
+          task.jobId = undefined;
+        }
+        if (release && sw.stopRequested) sw.routingReleased = true;
+        sw.updatedAt = new Date().toISOString();
+        persistSwarmToDisk(sw);
+        syncEnforced(key, sw);
+      });
     },
     clearSession(key: string): void {
       swarms.delete(key);

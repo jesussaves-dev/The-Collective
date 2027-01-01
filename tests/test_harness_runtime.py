@@ -10,7 +10,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from harness.agent import AgentError, build_messages, run_agent
-from harness.cli import main
+from harness.cli import main, resolve_root
 from harness.provider import (
     DEFAULT_BASE_URL,
     Provider,
@@ -21,6 +21,22 @@ from harness.sessions import SessionStore
 from harness.tools import ToolRegistry
 
 SECRET = "sk-test-secret-never-leak"
+
+
+def test_workspace_does_not_select_private_state(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("UNIMATRIX_ROOT", raising=False)
+    monkeypatch.delenv("COLLECTIVE_ROOT", raising=False)
+    assert resolve_root() == Path(__file__).resolve().parents[1]
+    monkeypatch.setenv("COLLECTIVE_ROOT", str(tmp_path / "shared"))
+    assert resolve_root() == tmp_path / "shared"
+    monkeypatch.setenv("UNIMATRIX_ROOT", str(tmp_path / "isolated"))
+    assert resolve_root() == tmp_path / "isolated"
+    assert resolve_root("explicit") == tmp_path / "explicit"
+    from harness.memory import resolve_memory_paths
+    (tmp_path / "shared" / "vault").mkdir(parents=True)
+    assert resolve_memory_paths(tmp_path / "explicit")[0] == tmp_path / "explicit"
+    assert resolve_memory_paths()[0] == tmp_path / "isolated"
 
 
 # ---------------------------------------------------------------- fakes
@@ -250,8 +266,8 @@ def test_agent_tool_call_then_final(env_keys, tmp_path):
                     log=logs.append)
     assert out == "finished"
     assert [e["type"] for e in store.load("s1")] == [
-        "user", "assistant", "tool_result", "assistant"]  # assistant records tool_calls first
-    assert store.load("s1")[2]["content"] == "echo:hi"
+        "user", "step", "assistant", "tool_result", "step", "assistant"]  # assistant records tool_calls first
+    assert store.load("s1")[3]["content"] == "echo:hi"
     # Second provider call saw the tool result as a tool message.
     second_messages = transport.requests[1][0]["messages"]
     assert {"role": "tool", "content": "echo:hi", "tool_call_id": "call_1",
@@ -269,8 +285,8 @@ def test_agent_unknown_tool_path(env_keys, tmp_path):
                     log=lambda _line: None)
     assert out == "recovered"
     types = [e["type"] for e in store.load("s1")]
-    assert types == ["user", "assistant", "tool_result", "tool_error", "assistant"]
-    assert "unknown tool" in store.load("s1")[2]["content"]
+    assert types == ["user", "step", "assistant", "tool_result", "tool_error", "step", "assistant"]
+    assert "unknown tool" in store.load("s1")[3]["content"]
 
 
 def test_agent_bad_tool_arguments_become_tool_error(env_keys, tmp_path):
@@ -331,7 +347,7 @@ def test_cli_chat_with_injected_transport(env_keys, tmp_path, capsys):
     assert "cli answer" in out
     events = SessionStore(tmp_path).load("s1")
     # M2: turn-start recall resolution appends first; empty tmp vault → suppressed.
-    assert [e["type"] for e in events] == ["recall", "user", "assistant"]
+    assert [e["type"] for e in events] == ["recall", "user", "step", "assistant"]
     assert events[0]["suppressed"] is True
 
 

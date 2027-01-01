@@ -45,13 +45,16 @@ class Watch:
 class Turn:
     """Keep terminal ownership in the parent, run the same one-shot CLI in a child."""
 
-    def __init__(self, root, args, prompt):
+    def __init__(self, root, args, prompt, again=None):
         import subprocess
         import tempfile
         cmd = [sys.executable, str(Path(__file__).resolve().parents[1] / 'bin/unimatrix'),
                'chat', '--root', str(root), '--session', args.session,
-               '--budget', str(args.budget), '--max-steps', str(args.max_steps),
-               '--binding', args.binding]
+               '--budget', str(args.budget), '--binding', args.binding]
+        if args.max_steps:
+            cmd += ['--max-steps', str(args.max_steps)]
+        if again:
+            cmd.append(f'--{again}')
         if args.no_recall:
             cmd.append('--no-recall')
         for name in ('objective', 'designation', 'vault', 'db'):
@@ -73,9 +76,9 @@ class Turn:
         self.proc.stderr.close()
         result = self.proc.wait()
         if cancel:
-            return 'Turn stopped · check history before resending'
+            return 'Turn stopped · /retry goes on with the steps left, /restart sends it again'
         if result == 2:
             return 'Configuration error · ^O providers: select model or relink key'
         if result:
-            return 'Turn failed · ^O then t to test provider · check history before retry'
+            return 'Turn failed · see history · /retry or /resume goes on, /restart sends it again · ^O provider'
         return ''

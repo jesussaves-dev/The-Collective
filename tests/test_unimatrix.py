@@ -41,7 +41,7 @@ class _DataScript(HTMLParser):
 
 class UniCase(Case):
     B = 'projects/bananaos'
-    P = 'projects/peelosophy'
+    P = 'projects/peachapp'
     S = 'shared'
 
     def setUp(self):
@@ -179,13 +179,13 @@ class OptIn(UniCase):
         # Publishing another project does not publish this one via plain runs,
         # and does not rewrite this project's page.
         banana_before = self.page_path().read_bytes()
-        self.put(f'{self.P}/p.md', 'Peelo body.', status='hypothesis')
-        self.graph_index(project='peelosophy')
-        self.assertFalse(self.page_path('peelosophy').exists())
-        self.assertNotIn('peelosophy', self.directory()['projects'])
-        self.publish('peelosophy')
+        self.put(f'{self.P}/p.md', 'Peach body.', status='hypothesis')
+        self.graph_index(project='peachapp')
+        self.assertFalse(self.page_path('peachapp').exists())
+        self.assertNotIn('peachapp', self.directory()['projects'])
+        self.publish('peachapp')
         self.assertEqual(self.page_path().read_bytes(), banana_before)
-        self.assertEqual(self.directory(), {'projects': ['bananaos', 'peelosophy']})
+        self.assertEqual(self.directory(), {'projects': ['bananaos', 'peachapp']})
 
     def test_unimatrix_rejects_all_projects(self):
         self.put(f'{self.B}/a.md', 'Body.', status='hypothesis')
@@ -230,7 +230,7 @@ class ShapeScope(UniCase):
                  status='hypothesis', title='Shared-Only')
         hub_file = self.vault / hub
         hub_file.write_text(hub_file.read_text()
-                            + ' Plus [[projects/peelosophy/p]] and [[shared-note]].\n')
+                            + ' Plus [[projects/peachapp/p]] and [[shared-note]].\n')
 
         banana = {hub, v1, stale, goal, plain, old, new, d1, d2, x, y, z}
         self.assertEqual(self.publish('bananaos', '--full')['changed'], len(banana))
@@ -268,10 +268,10 @@ class ShapeScope(UniCase):
         self.assertEqual(nodes[d1]['status'], 'conflict')
 
         # The other project publishes its own page without touching this one.
-        self.publish('peelosophy')
-        _, peelo = self.page_data('peelosophy')
-        self.assertEqual(set(self.nodes(peelo)), {f'{self.P}/p.md'})
-        self.assertNotIn('Hub Page', self.page_html('peelosophy'))
+        self.publish('peachapp')
+        _, peach = self.page_data('peachapp')
+        self.assertEqual(set(self.nodes(peach)), {f'{self.P}/p.md'})
+        self.assertNotIn('Hub Page', self.page_html('peachapp'))
 
     def test_shared_publishes_separately_and_stays_scoped(self):
         s1, s2 = f'{self.S}/s1.md', f'{self.S}/s2.md'
@@ -398,12 +398,12 @@ class Privacy(UniCase):
     def test_pages_private_and_self_contained(self):
         self.put(f'{self.B}/a.md', 'To [[b]].', status='hypothesis')
         self.put(f'{self.B}/b.md', 'Bee body.', status='hypothesis')
-        self.put(f'{self.P}/p.md', 'Peelo body.', status='hypothesis')
+        self.put(f'{self.P}/p.md', 'Peach body.', status='hypothesis')
         self.publish()
-        self.publish('peelosophy')
+        self.publish('peachapp')
 
         self.assert_private(self.uni_dir)
-        for page in (self.page_path(), self.page_path('peelosophy'), self.landing_path):
+        for page in (self.page_path(), self.page_path('peachapp'), self.landing_path):
             self.assert_private(page)
             html = page.read_text(encoding='utf-8')
             self.assertIsNone(re.search(r'<script\b[^>]*\bsrc\s*=', html), page)
@@ -411,7 +411,7 @@ class Privacy(UniCase):
             self.assertIsNone(re.search(r'@import\b|url\(\s*["\']?\s*https?://', html), page)
 
         # The directory discloses only the selected slugs, not note metadata.
-        self.assertEqual(self.directory(), {'projects': ['bananaos', 'peelosophy']})
+        self.assertEqual(self.directory(), {'projects': ['bananaos', 'peachapp']})
 
 
 if __name__ == '__main__':

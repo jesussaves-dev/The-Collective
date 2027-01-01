@@ -76,19 +76,28 @@ def _under(path: Path, root: Path) -> bool:
     return path == root or root in path.parents
 
 
+def _pins(workspace: Path, hide: list[Path]) -> list[Path]:
+    """Directories between the workspace and a hidden path, outermost first.
+    Made mount points, they cannot be renamed away with the hidden path to
+    plant another one at its old name."""
+    pins = {p for h in hide if h.is_dir() and workspace in h.parents
+            for p in h.parents if workspace in p.parents}
+    return sorted(pins, key=lambda p: len(p.parts))
+
+
 def bwrap_argv(command: str, workspace: Path, hide: list[Path]) -> list[str]:
     ws = str(workspace)
     argv = ["bwrap", "--die-with-parent", "--unshare-pid", "--unshare-ipc", "--unshare-uts",
             "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
-    for h in [*map(Path, HIDE_ALWAYS), *hide]:
-        if h.is_dir() and not _under(workspace, h) and not _under(h, workspace):
-            argv += ["--tmpfs", str(h)]
-    # Ancestors of the workspace that must be hidden (e.g. $HOME): a tmpfs
-    # over them, then the workspace bound back on top.
-    for h in [*map(Path, HIDE_ALWAYS), *hide]:
-        if h.is_dir() and h != workspace and workspace in h.parents:
-            argv += ["--tmpfs", str(h)]
+    # Hide ancestors (including /tmp or HOME) before binding back just the
+    # workspace. Paths inside it must instead be masked after the bind.
+    outer = [h for h in [*map(Path, HIDE_ALWAYS), *hide]
+             if h.is_dir() and not _under(h, workspace)]
+    for h in sorted(outer, key=lambda p: len(p.parts)):
+        argv += ["--tmpfs", str(h)]
     argv += ["--bind", ws, ws]
+    for p in _pins(workspace, hide):
+        argv += ["--bind", str(p), str(p)]
     for h in hide:  # hidden paths inside the workspace (e.g. the Collective's index/)
         if h.is_dir() and workspace in h.parents:
             argv += ["--tmpfs", str(h)]
@@ -130,6 +139,7 @@ def unshare_argv(command: str, workspace: Path, hide: list[Path]) -> list[str]:
                if h.is_dir() and h != stage and not _under(h, workspace)]
     to_hide = [h for h in to_hide if not any(a != h and _under(h, a) for a in to_hide)]
     inside = [h for h in hide if h.is_dir() and h != workspace and workspace in h.parents]
+    inside = [h for h in inside if not any(a != h and _under(h, a) for a in inside)]
     lines = [
         "set -e",
         f"mount -t tmpfs -o mode=0700 borg-stage {st}",
@@ -146,6 +156,8 @@ def unshare_argv(command: str, workspace: Path, hide: list[Path]) -> list[str]:
         lines.append(f"mount -t tmpfs -o mode=0755 borg-hide {q(str(h))}")
     lines.append(f"mkdir -p {ws}")
     lines.append(f"mount --bind {st}/ws {ws}")
+    for p in _pins(workspace, inside):
+        lines.append(f"mount --bind {q(str(p))} {q(str(p))}")
     for h in inside:
         lines.append(f"mount -t tmpfs -o mode=0755 borg-hide {q(str(h))}")
     gd = q(str(workspace / ".git"))
@@ -186,6 +198,25 @@ def available_backend() -> Optional[str]:
             continue
         if r.returncode == 0:
             return name
+    return None
+
+
+def store_refusal(workspace: Path, store: Optional[Path]) -> Optional[str]:
+    """The mission settings and budget grants lie beside the store. A store
+    directly inside the workspace puts them in the workspace root, where a
+    drone's shell could write or create them; they cannot be hidden there."""
+    if not store:
+        return None
+    ws = os.path.realpath(workspace)
+    if os.path.realpath(store) == ws or os.path.dirname(os.path.realpath(store)) == ws \
+            or os.path.realpath(Path(store).parent) == ws:
+        return (f"the mission store {store} lies directly in the drone workspace {workspace}, so drones could write "
+                "the budget files beside it; use another BORG_SWARM_DIR or another workspace")
+    path = Path(os.path.abspath(store))
+    if any(p.is_symlink() and Path(ws) in Path(os.path.realpath(p.parent), p.name).parents
+           for p in (path, *path.parents)):
+        return (f"the path of the mission store {store} goes through a symbolic link inside the drone workspace "
+                f"{workspace}, which a drone could point elsewhere; use the real path")
     return None
 
 
@@ -244,6 +275,86 @@ def mode_for(setting: Optional[str]) -> tuple[str, Optional[str]]:
 
 # --- shared helpers ------------------------------------------------------
 import re as _re
+
+# One literal name directly under /tmp: no slash, variable, glob or "..".
+_SCRATCH_RM = _re.compile(
+    r"rm(?=((?:[ \t]+(?:-[rRfv]+|--recursive|--force))+(?:[ \t]+--)?)"
+    r"((?:[ \t]+/tmp/\.?[A-Za-z0-9_][A-Za-z0-9._-]*)+)"
+    r"(?:[ \t]+2>[ \t]?/dev/null)?[ \t]*(?:;|&&|\|\||\n|\Z))")
+# With a mount on /tmp the names there would be someone else's files.
+_REMOUNTS = _re.compile(r"\b(?:u?mount|unshare|nsenter|chroot|pivot_root|bwrap|fusermount\w*)\b")
+
+
+@lru_cache(maxsize=None)
+def _scratch_rm() -> Optional[str]:
+    """This host's rm, if it refuses an argument that is a mount point."""
+    rm = system_tool("rm")
+    opts = ["--preserve-root=all", "--one-file-system"]
+    try:
+        ok = rm and subprocess.run([rm, *opts, "--version"], env={"PATH": SAFE_PATH}, stdin=subprocess.DEVNULL,
+                                   capture_output=True, timeout=10).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        ok = False
+    return " ".join([shlex.quote(rm), *opts]) if ok else None
+
+
+def _command_starts(command: str) -> Iterable[int]:
+    """Where a command plainly begins: at the start, or after an unquoted
+    `;`, `&`, `|` or newline. Ends at the first thing it cannot read simply
+    (round and curly brackets, where such text can be data that is run
+    later, here-documents, comments, such expansions inside quotes)."""
+    i, start = 0, True
+    while i < len(command):
+        c = command[i]
+        if c in " \t":
+            i += 1
+            continue
+        if start:
+            yield i
+        start = False
+        if c == "\\":
+            i += 2
+        elif c == "'":
+            i = command.find("'", i + 1) + 1
+            if not i:
+                return
+        elif c == '"':
+            m = _re.compile(r'"(?:[^"\\`$]|\\.|\$(?![({\[]))*"', _re.S).match(command, i)
+            if not m:
+                return
+            i = m.end()
+        elif c in "`(){}" or command.startswith(("<<", "$'", "$["), i) or (c == "#" and (not i or command[i - 1] in " \t\n;&|()")):
+            return
+        else:
+            start = c in ";\n" or (c in "&|" and command[i - 1:i] not in ("<", ">"))  # `>&rm` names a file
+            i += 1
+
+
+def scratch_cleanup(command: str, workspace: Path) -> tuple[str, str]:
+    """(the command to run, the command to judge). In the sandbox /tmp is a
+    private tmpfs, new for every command, so `rm -rf /tmp/NAME` can delete
+    nothing but the drone's own scratch files. Exactly that form is taken out
+    of what the gate judges; everything else, the rest of the same command
+    included, is judged as before. Only for sandboxed commands."""
+    tmp = os.path.realpath("/tmp")
+    if "/tmp/" not in command or "\\\n" in command or tmp != "/tmp" or _REMOUNTS.search(command):
+        return command, command
+    ws = Path(os.path.realpath(workspace))
+    inside = f"/tmp/{ws.parts[2]}" if _under(ws, Path(tmp)) and len(ws.parts) > 2 else None
+    run, judged, last = [], [], 0
+    for at in _command_starts(command):
+        m = _SCRATCH_RM.match(command, at)
+        if not m or (inside and inside in m[2].split()):
+            continue
+        rm = _scratch_rm()
+        if rm is None:
+            return command, command
+        run += [command[last:at], rm]  # by its path: not a function or a planted `rm`
+        judged += [command[last:at], ":"]
+        run.append(m[1] + m[2])
+        last = m.end(2)
+    return "".join(run) + command[last:], "".join(judged) + command[last:]
+
 
 SECRET_ENV = _re.compile(r"(KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD$|_PAT$|PASS$|CREDENTIAL|AUTH|COOKIE|SESSION|WEBHOOK"
                          r"|DSN|DATABASE_URL|KUBECONFIG|ASKPASS|JWT|PRIVATE|CERT|SIGNING)", _re.I)
@@ -491,6 +602,14 @@ def collective_hidden_paths(root: Optional[Path] = None) -> list[Path]:
 def run_contained(command: str, workspace: Path, extra_hide: Iterable[Path] = (), setting: Optional[str] = None,
                   timeout: Optional[float] = None) -> int:
     """Run one command in the sandbox, inheriting stdio (the CLI path)."""
+    store = os.environ.get("BORG_SWARM_DIR")
+    why = store_refusal(workspace, Path(store) if store else None)
+    if why:
+        print(f"borg-sandbox: refused: {why}", file=sys.stderr)
+        return 126
+    # The budget files beside the store: outside the workspace they are read-only.
+    if store and Path(os.path.realpath(workspace)) in Path(os.path.realpath(store)).parent.parents:
+        extra_hide = [*extra_hide, Path(os.path.realpath(store)).parent]
     mode, backend = mode_for(setting)
     if mode == "disabled":
         print("borg-sandbox: no sandbox backend (bubblewrap or unprivileged user namespaces) on this host; "
