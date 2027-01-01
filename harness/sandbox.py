@@ -320,6 +320,84 @@ def mode_for(setting: Optional[str]) -> tuple[str, Optional[str]]:
 # --- shared helpers ------------------------------------------------------
 import re as _re
 
+_SCRATCH_RM = _re.compile(
+    r"rm(?=((?:[ \t]+(?:-[rRfv]+|--recursive|--force))+(?:[ \t]+--)?)"
+    r"((?:[ \t]+/tmp/\.?[A-Za-z0-9_][A-Za-z0-9._-]*)+)"
+    r"(?:[ \t]+2>[ \t]?/dev/null)?[ \t]*(?:;|&&|\|\||\n|\Z))")
+# With a mount on /tmp the names there would be someone else's files.
+_REMOUNTS = _re.compile(r"\b(?:u?mount|unshare|nsenter|chroot|pivot_root|bwrap|fusermount\w*)\b")
+
+
+@lru_cache(maxsize=None)
+def _scratch_rm() -> Optional[str]:
+    """This host's rm, if it refuses an argument that is a mount point."""
+    rm = system_tool("rm")
+    opts = ["--preserve-root=all", "--one-file-system"]
+    try:
+        ok = rm and subprocess.run([rm, *opts, "--version"], env={"PATH": SAFE_PATH}, stdin=subprocess.DEVNULL,
+                                   capture_output=True, timeout=10).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        ok = False
+    return " ".join([shlex.quote(rm), *opts]) if ok else None
+
+
+def _command_starts(command: str) -> Iterable[int]:
+    """Where a command plainly begins: at the start, or after an unquoted
+    `;`, `&`, `|` or newline. Ends at the first thing it cannot read simply
+    (round and curly brackets, where such text can be data that is run
+    later, here-documents, comments, such expansions inside quotes)."""
+    i, start = 0, True
+    while i < len(command):
+        c = command[i]
+        if c in " \t":
+            i += 1
+            continue
+        if start:
+            yield i
+        start = False
+        if c == "\\":
+            i += 2
+        elif c == "'":
+            i = command.find("'", i + 1) + 1
+            if not i:
+                return
+        elif c == '"':
+            m = _re.compile(r'"(?:[^"\\`$]|\\.|\$(?![({\[]))*"', _re.S).match(command, i)
+            if not m:
+                return
+            i = m.end()
+        elif c in "`(){}" or command.startswith(("<<", "$'", "$["), i) or (c == "#" and (not i or command[i - 1] in " \t\n;&|()")):
+            return
+        else:
+            start = c in ";\n" or (c in "&|" and command[i - 1:i] not in ("<", ">"))  # `>&rm` names a file
+            i += 1
+
+
+def scratch_cleanup(command: str, workspace: Path) -> tuple[str, str]:
+    """(the command to run, the command to judge). In the sandbox /tmp is a
+    private tmpfs, new for every command, so `rm -rf /tmp/NAME` can delete
+    nothing but the drone's own scratch files. Exactly that form is taken out
+    of what the gate judges; everything else, the rest of the same command
+    included, is judged as before. Only for sandboxed commands."""
+    tmp = os.path.realpath("/tmp")
+    if "/tmp/" not in command or "\\\n" in command or tmp != "/tmp" or _REMOUNTS.search(command):
+        return command, command
+    ws = Path(os.path.realpath(workspace))
+    inside = f"/tmp/{ws.parts[2]}" if _under(ws, Path(tmp)) and len(ws.parts) > 2 else None
+    run, judged, last = [], [], 0
+    for at in _command_starts(command):
+        m = _SCRATCH_RM.match(command, at)
+        if not m or (inside and inside in m[2].split()):
+            continue
+        rm = _scratch_rm()
+        if rm is None:
+            return command, command
+        run += [command[last:at], rm]  # by its path: not a function or a planted `rm`
+        judged += [command[last:at], ":"]
+        run.append(m[1] + m[2])
+        last = m.end(2)
+    return "".join(run) + command[last:], "".join(judged) + command[last:]
+
 SECRET_ENV = _re.compile(r"(KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD$|_PAT$|PASS$|CREDENTIAL|AUTH|COOKIE|SESSION|WEBHOOK"
                          r"|DSN|DATABASE_URL|KUBECONFIG|ASKPASS|JWT|PRIVATE|CERT|SIGNING)", _re.I)
 # Any userinfo in a URL: user:pass@, :pass@ and token@ alike.

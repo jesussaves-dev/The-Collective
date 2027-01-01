@@ -110,8 +110,9 @@ def system_prompt(role: str, cwd: str, extra: str = "") -> str:
         "refused, do not try to work around it; stop and report what you needed. A refusal ends your task "
         "unfinished, and the gate judges the whole text of a command, so keep commands plain: read files "
         "with read_file, not with shell loops over paths; no `python -c` code that starts other programs; "
-        "no deleting of directories. /tmp is empty at the start of every command, so scratch files need no "
-        "cleaning up and a script belongs in the command that runs it. Never print or copy "
+        "no deleting of directories, except your own scratch ones in exactly the form `rm -rf /tmp/NAME` (one "
+        "literal name directly under /tmp, no variable). /tmp is private and empty at the start of every command, so "
+        "scratch files need no cleaning up and a script belongs in the command that runs it. Never print or copy "
         "credentials. Finish with a short factual summary: what you changed or found, evidence (paths, "
         "test results; quote command output and file lines exactly as shown, never from memory) and "
         "anything left undone, with the last line your task asks for."
@@ -273,8 +274,9 @@ class DroneContext:
         return text
 
     # -- execution boundary -----------------------------------------------
-    def authorize(self, command: str) -> None:
-        reasons = self.brain.sentinel_authorize_command(command)
+    def authorize(self, command: str, judged: Optional[str] = None) -> None:
+        """`judged`: the command without the cleanup of its own scratch files."""
+        reasons = self.brain.sentinel_authorize_command(command if judged is None else judged)
         if not reasons:
             return
         spent = None
@@ -473,9 +475,11 @@ def register_drone_tools(registry: ToolRegistry, ctx: DroneContext, read_only: b
         left = ctx.meter.seconds_left() if ctx.meter else None
         if left is not None:  # leave time to report on the command
             timeout_seconds = max(1, min(timeout_seconds, int(left - ctx.meter.timeout_seconds * 0.2)))
+        judged = command
         if mode == "sandbox":
             try:
-                argv, env = sandbox.build(backend, command, ctx.cwd, ctx.hidden_paths(), _child_env())
+                run, judged = sandbox.scratch_cleanup(command, ctx.cwd)
+                argv, env = sandbox.build(backend, run, ctx.cwd, ctx.hidden_paths(), _child_env())
             except sandbox.SandboxRefused as exc:
                 return json.dumps({"exit": None, "error": f"the shell is unavailable: {exc}"})
         else:
@@ -484,7 +488,7 @@ def register_drone_tools(registry: ToolRegistry, ctx: DroneContext, read_only: b
         # Authorize last, immediately before execution: a single-use human
         # approval must not be spent on a command that never ran (sandbox
         # refusal, bad timeout, snapshot failure above).
-        ctx.authorize(command)
+        ctx.authorize(command, judged)
         rc, so, se = sandbox.run_argv(argv, str(ctx.cwd), env, timeout_seconds, capture=True,
                                       stdin=subprocess.DEVNULL)
         notes = sandbox.git_guard(ctx.cwd, before)
