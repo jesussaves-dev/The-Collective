@@ -212,9 +212,12 @@ async function api(path, options) {
     // Enforced authorization: the daemon decides, with the one-time code from
     // the operator's authenticator. The text is the daemon's description; this
     // page is drawn by code running as the operator, so the daemon's own
-    // client (authority.py status) is the reference view.
+    // client (authority.py pending, as collective-auth) is the reference view.
+    // Control, bidi and other invisible characters are shown as escapes.
+    const visible = (s) => String(s == null ? "" : s).replace(/[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}\p{Zl}\p{Zp}]/gu,
+      (c) => "\\u" + c.codePointAt(0).toString(16).padStart(4, "0"));
     const req = data.request || {};
-    const code = window.prompt("AUTHORIZATION " + (req.id || "") + "\n" + (req.description || data.error)
+    const code = window.prompt("AUTHORIZATION " + visible(req.id) + "\n" + visible(req.description || data.error)
                                + "\n\nOne-time code from your authenticator:", "");
     if (!code) throw new Error("not approved: no one-time code given");
     return api(path, Object.assign({}, opts, { body: Object.assign({}, opts.body || {}, { code: code.trim() }),
