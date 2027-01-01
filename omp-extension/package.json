@@ -1,0 +1,11 @@
+{
+  "name": "the-collective",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "omp": {
+    "extensions": [
+      "./second-brain.ts"
+    ]
+  }
+}

@@ -26,6 +26,11 @@ Everything below is new compared with the earlier `main` snapshot.
   Approvals recorded by older versions no longer count; approve again.
 - Interrupted missions wait for a person instead of restarting on their own.
 
+### Fixed
+
+- A vault, index or root that is reached through a symbolic link now leads the
+  OMP extension to the same mission store as `brain` and `unimatrix`.
+
 ### Known limits
 
 See "Security model and honest limits" in the [README](README.md) and

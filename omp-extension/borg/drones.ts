@@ -194,6 +194,22 @@ export function workspaceOf(cwd: string): string {
   return kernelPath(p) ?? resolvePath(p);
 }
 
+/**
+ * The mission store shared with `brain swarm` and standalone Unimatrix, derived
+ * as brain.py `configure` and `swarm_store_dir` do: each override is resolved
+ * before its parent is taken, so a linked vault or index names one store and
+ * an operator's stop reaches every interface.
+ */
+export function missionStoreDir(env: Record<string, string | undefined>, brainBin: string): string {
+  if (env.BORG_SWARM_DIR) return env.BORG_SWARM_DIR;
+  const db = env.UNIMATRIX_DB || env.COLLECTIVE_DB;
+  if (db) return join(dirname(workspaceOf(db)), "swarms");
+  const root = env.UNIMATRIX_ROOT || env.COLLECTIVE_ROOT;
+  const vault = env.UNIMATRIX_VAULT || env.COLLECTIVE_VAULT;
+  const data = root ? workspaceOf(root) : vault ? dirname(workspaceOf(vault)) : join(dirname(workspaceOf(brainBin)), "..");
+  return join(data, "index", "swarms");
+}
+
 /** Does a stored mission's cwd (older records: any spelling) name workspace `cwd`? */
 export function sameWorkspace(stored: unknown, cwd: string): boolean {
   return typeof stored === "string" && stored !== "" && !stored.includes("\0") &&

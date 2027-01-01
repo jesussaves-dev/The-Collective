@@ -11,7 +11,36 @@ import { spawnSync } from 'node:child_process';
 import { copyFileSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { missionStoreDir } from '../omp-extension/borg/drones.ts';
 import register from '../omp-extension/second-brain.ts';
+
+// Two stores would mean that a person's stop in one interface does not reach the other.
+test('a linked root, vault, index or brain command names the same mission store as brain.py', t => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'collective-store-')));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const d of ['notes/vault', 'notes/index', 'links']) mkdirSync(join(dir, d), { recursive: true });
+  writeFileSync(join(dir, 'notes/index/brain.db'), '');
+  symlinkSync(join(dir, 'notes'), join(dir, 'links/root'));
+  symlinkSync(join(dir, 'notes/vault'), join(dir, 'links/vault'));
+  symlinkSync(join(dir, 'notes/index/brain.db'), join(dir, 'links/brain.db'));
+  const brain = fileURLToPath(new URL('../bin/brain', import.meta.url));
+  symlinkSync(brain, join(dir, 'links/brain'));
+  const engine = fileURLToPath(new URL('../brain', import.meta.url));
+  const script = `import os, sys; sys.path.insert(0, ${JSON.stringify(engine)}); import brain
+e = lambda n: os.environ.get("UNIMATRIX_" + n)
+brain.configure(root=e("ROOT"), vault=e("VAULT"), db=e("DB")); print(brain.swarm_store_dir())`;
+  for (const over of [
+    {}, { UNIMATRIX_ROOT: join(dir, 'links/root') }, { UNIMATRIX_VAULT: join(dir, 'links/vault') },
+    { UNIMATRIX_DB: join(dir, 'links/brain.db') },
+    { UNIMATRIX_ROOT: join(dir, 'links/root'), UNIMATRIX_VAULT: join(dir, 'links') },
+    { UNIMATRIX_VAULT: join(dir, 'links/vault'), UNIMATRIX_DB: join(dir, 'later/brain.db') },
+  ]) {
+    const r = spawnSync('python3', ['-B', '-c', script], { encoding: 'utf8', env: { PATH: process.env.PATH, ...over } });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(missionStoreDir(over, join(dir, 'links/brain')), r.stdout.trim(), JSON.stringify(over));
+  }
+});
 
 // Mission ids are minted per millisecond: two deploys in one would share one.
 const tick = () => new Promise(r => setTimeout(r, 3));
