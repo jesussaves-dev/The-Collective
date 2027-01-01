@@ -4,7 +4,7 @@
 // tests/fixtures/classifier-boundary.json and to approval-corpus.json.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { readFileSync, readdirSync, writeFileSync, rmSync } from 'node:fs';
+import { readFileSync, readdirSync, writeFileSync, rmSync, linkSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import * as R from '../omp-extension/borg/router.ts';
@@ -168,6 +168,48 @@ test('round 4: without timestamps, an auditor of the same wave does not cover a 
     const refused = t.notices.at(-1);
     assert.equal(refused.level, 'warning', refused.msg);
     assert.match(refused.msg, new RegExp(`work no auditor has reviewed \\([^)]*${build.id}`));
+  } finally {
+    t.cleanup();
+  }
+});
+
+// ---- finding 6: the main agent's file tools cannot reach the mission store by another name ----
+test('round 4: store writes are refused through a hard link, patch text under any key, and file:/abs', async () => {
+  const { setupEnv } = await import('./fixtures/borg_env.mjs');
+  const t = setupEnv();
+  try {
+    const ctx = t.makeCtx();
+    await t.emit('session_start', {}, ctx);
+    await t.commands.drones.handler('deploy "store probe"', ctx);
+    await t.commands.drones.handler('stop', ctx);
+    const f = diskFile(t);
+    linkSync(f, join(t.cwd, 'hard.json'));
+    const patch = `*** Begin Patch\n*** Update File: ${f}\n@@\n-a\n+b\n*** End Patch`;
+    const udiff = `--- a${f}\n+++ b${f}\n@@ -1 +1 @@\n-a\n+b\n`;
+    const calls = [
+      ['edit', { path: 'hard.json', old_string: 'a', new_string: 'b' }],
+      ['write', { path: join(t.cwd, 'hard.json'), content: '{}' }],
+      ['apply_patch', { patch }],
+      ['apply_patch', { diff: udiff }],
+      ['patch', { patch_text: patch }],
+      ['apply_patch', { changes: [{ text: patch }] }],
+      ['write', { path: `file:${f}`, content: '{}' }],
+    ];
+    const open = [];
+    for (const [toolName, input] of calls) {
+      const r = await t.emit('tool_call', { toolCallId: 'k' + open.length + Math.random(), toolName, input }, ctx);
+      if (!r?.block) open.push([toolName, input]);
+    }
+    assert.deepEqual(open, []);
+    // Ordinary files, and a patch of the workspace, stay writable.
+    writeFileSync(join(t.cwd, 'a.txt'), 'x');
+    linkSync(join(t.cwd, 'a.txt'), join(t.cwd, 'b.txt'));
+    for (const [toolName, input] of [['write', { path: 'b.txt', content: 'y' }],
+      ['apply_patch', { patch: '*** Begin Patch\n*** Update File: a.txt\n@@\n-x\n+y\n*** End Patch' }],
+      ['write', { path: 'notes.md', content: '---\ntitle: x\n---\n--- old\n+++ new\n[link](a.md)\n' }]]) {
+      const r = await t.emit('tool_call', { toolCallId: 'o' + Math.random(), toolName, input }, ctx);
+      assert.ok(!r?.block, `${toolName} ${JSON.stringify(input)}: ${r?.reason}`);
+    }
   } finally {
     t.cleanup();
   }

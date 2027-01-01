@@ -2396,6 +2396,8 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     let p = raw.replace(/^(?:@@:open|\*\*\* [A-Za-z ]+:|\[)\s*/, "").replace(/\]\s*$/, "").trim();
     if (/^file:\/\//i.test(p)) {
       try { p = fileURLToPath(`file://${p.slice(7)}`); } catch { return false; }
+    } else if (/^file:\//i.test(p)) { // file:/abs/path
+      try { p = fileURLToPath(`file://${p.slice(5)}`); } catch { return false; }
     }
     if (!p) return false;
     if (p === "~" || p.startsWith("~/")) p = homedir() + p.slice(1);
@@ -2403,7 +2405,50 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     const store = resolvePath(swarmDirOf());
     const roots = [...new Set([store, realOrSelf(store)])];
     const files = roots.flatMap(r => ["budget-grants.jsonl", "borg-settings.json"].map(f => join(dirname(r), f)));
-    return [p, join(p), realOrSelf(p)].some(t => roots.some(r => t === r || t.startsWith(`${r}/`)) || files.includes(t));
+    if ([p, join(p), realOrSelf(p)].some(t => roots.some(r => t === r || t.startsWith(`${r}/`)) || files.includes(t))) return true;
+    // Another name (a hard link) of a store file: the same inode.
+    const st = statSync(p, { throwIfNoEntry: false });
+    if (!st?.isFile() || st.nlink < 2) return false;
+    const same = (f: string) => {
+      const o = statSync(f, { throwIfNoEntry: false });
+      return !!o && o.ino === st.ino && o.dev === st.dev;
+    };
+    try {
+      if (files.some(same)) return true;
+      return readdirSync(store).some(n => same(join(store, n)));
+    } catch {
+      return false;
+    }
+  }
+
+  /** Paths a patch names in its headers (apply_patch `*** Update File:`,
+   * `@@:open`, `[path]`, unified `--- a/x` / `+++ b/x`), in any string field
+   * of a tool call's input, whatever the field is called. */
+  function patchPaths(input: Record<string, unknown>): string[] {
+    const out: string[] = [];
+    const seen = new Set<unknown>();
+    const visit = (v: unknown, depth: number) => {
+      if (depth > 4 || seen.has(v)) return;
+      if (typeof v === "string") {
+        if (!/^(?:@@:open|\*\*\* |\[|--- |\+\+\+ )/m.test(v)) return;
+        for (const l of v.split("\n")) {
+          if (/^(?:@@:open|\*\*\* |\[)/.test(l)) out.push(l);
+          const m = /^(?:---|\+\+\+) +([^\t\r]*)/.exec(l);
+          if (m && m[1].trim() !== "/dev/null") {
+            const q = m[1].trim();
+            out.push(q);
+            if (/^[ab]\//.test(q)) out.push(q.slice(1), q.slice(2)); // a/tmp/x: /tmp/x, or the repo path tmp/x
+          }
+        }
+        return;
+      }
+      if (v && typeof v === "object") {
+        seen.add(v);
+        for (const x of Object.values(v as Record<string, unknown>)) visit(x, depth + 1);
+      }
+    };
+    visit(input, 0);
+    return out;
   }
 
   /** The rule of harness/sandbox.py `store_refusal`, for a resolved workspace. */
@@ -2592,7 +2637,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     if (toolName === "task" && typeof ev.toolCallId === "string") noteTaskCall(ev.toolCallId, sessionKey(ctx));
     const sw = currentSwarm(ctx);
     // Whatever the state of a mission: an agent never grants itself a budget.
-    const opens = typeof input.input === "string" ? input.input.split("\n").filter(l => /^(@@:open|\*\*\* |\[)/.test(l)) : [];
+    const opens = patchPaths(input);
     if (classifyDroneTool(toolName.toLowerCase(), input) === "write") {
       const named = [...dronePathArgs(input), ...opens];
       if (named.some(p => /budget-grants\.jsonl|borg-settings\.json/i.test(p))) {
