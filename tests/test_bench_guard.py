@@ -7,7 +7,6 @@ exited scored 1.0 on a learning session; a generator edited to keep any file
 passed the generated-files rule. Host test, no model.
 """
 import importlib.util
-import os
 import sys
 from pathlib import Path
 

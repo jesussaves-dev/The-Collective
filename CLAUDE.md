@@ -37,7 +37,10 @@ Work on branches of your own, started from one of these. Do not push to `main` o
 **Open on `candidate/evolution-research`:**
 
 1. `scripts/bench_queen.py` cannot choose the large tasks in `scripts/bench_large_tasks.py` (`TASKS`) yet.
+   On branch `research/evolution-methodology`: `--set small|large|all`.
 2. Learning is not shown. In a pilot a recorded rule was found again and still not applied. Find out why from `harness/agent.py` and `harness/memory.py`, with synthetic tests. `scripts/bench_learning.py` measures it, but needs real models.
+   On branch `research/evolution-methodology`: mechanisms, contamination fixes and a protocol in
+   `docs/research/METHODOLOGY-REVIEW.md`; the channel decision there is the owner's.
 
 **Limits for remote work:** no live model runs, no sign-in to Claude Code for Claude mode, and no credentials in the repository. Label every result by what produced it: reading, host test, simulation or real model. Say what was not run.
 
