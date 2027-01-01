@@ -524,7 +524,10 @@ extension refuses any other form, and authorizes the inner command).
   userinfo are dropped;
 * timeouts and aborts kill the whole contained tree;
 * with no working backend the shell is refused unless the operator sets
-  `droneSandbox: "off"` (or `BORG_SANDBOX=off` for `borg-sandbox`).
+  `droneSandbox: "off"` (or `BORG_SANDBOX=off` for `borg-sandbox`);
+* a worker keeps the containment it started with. `"off"` reaches drones
+  started afterwards and, for subagents of an OMP session, only a new session.
+  Switching back to `"auto"` holds at once for OMP workers the setting governs.
 
 Network stays available (dependency installs); credentials do not.
 

@@ -2415,15 +2415,23 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     }
   })();
   let sandboxProbe: "sandbox" | "disabled" | null = null;
+  function sandboxOptOut(): boolean {
+    if (process.env.BORG_SANDBOX === "off") return true;
+    if (process.env.BORG_SANDBOX === "required") return false; // the launcher decided for this worker
+    try {
+      return rec(JSON.parse(readFileSync(join(dirname(swarmDirOf()), "borg-settings.json"), "utf8"))).droneSandbox === "off";
+    } catch {
+      return false; // No settings file: contained by default.
+    }
+  }
+  // A worker never loses the containment it started with: the opt-out counts
+  // only if it stood when this session began, and ends for good once it is
+  // seen withdrawn. Checked at every spawn and every contained call.
+  let optedOut = sandboxOptOut();
   function droneSandboxMode(): "sandbox" | "disabled" | "off" {
     if (deps.sandboxMode) return deps.sandboxMode();
-    if (process.env.BORG_SANDBOX === "off") return "off";
-    try {
-      const raw = rec(JSON.parse(readFileSync(join(dirname(swarmDirOf()), "borg-settings.json"), "utf8")));
-      if (raw.droneSandbox === "off") return "off";
-    } catch {
-      // No settings file: contained by default.
-    }
+    optedOut = optedOut && sandboxOptOut();
+    if (optedOut) return "off";
     if (sandboxProbe === null) {
       try {
         const r = spawnSync(sandboxBin, ["--probe"], { encoding: "utf8", timeout: 15_000 });
@@ -2541,7 +2549,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     const mode = droneSandboxMode();
     if (mode === "off") return { inner: command };
     if (mode === "disabled") {
-      return { refuse: "Drone shell refused: no sandbox backend (bubblewrap or unprivileged user namespaces) on this host. The operator can opt out with droneSandbox \"off\" in borg-settings.json." };
+      return { refuse: "Drone shell refused: no sandbox backend (bubblewrap or unprivileged user namespaces) on this host. The operator can opt out with droneSandbox \"off\" in borg-settings.json and a new session." };
     }
     const inner = containedInner(command, sandboxBin);
     if (inner === null) {
@@ -2931,6 +2939,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
 
   // Only intercept subagent routing when a `/drones` swarm is explicitly active or halted on this branch.
   pi.on("before_subagent_spawn", async (event, ctx) => {
+    optedOut = optedOut && sandboxOptOut();
     const ev = rec(event);
     const agent = String(ev.agent ?? "task");
 

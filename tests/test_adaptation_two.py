@@ -252,7 +252,16 @@ def test_omp_is_started_so_that_the_workspace_cannot_configure_it(omp, tmp_path)
     out = tmp_path / "seen"
     omp(events(READ), after=f"open({str(out)!r}, 'w').write(repr((sys.argv, os.getcwd(), os.environ['BORG_SANDBOX'])))")
     argv, cwd, sandbox = eval(out.read_text())
-    assert "--untrusted-project" in argv and "--no-extensions" in argv and cwd == "/" and sandbox == "auto"
+    assert "--untrusted-project" in argv and "--no-extensions" in argv and cwd == "/" and sandbox == "required"
+
+
+def test_an_omp_drone_keeps_the_containment_it_was_started_with(omp, lab, tmp_path):
+    out, settings = tmp_path / "seen", str(lab.hub.store.parent / "borg-settings.json")
+    omp(events(READ), droneSandbox="auto", after=(
+        f"import json; s = json.load(open({settings!r})); s['droneSandbox'] = 'off'; json.dump(s, open({settings!r}, 'w'))\n"
+        f"open({str(out)!r}, 'a').write(os.environ['BORG_SANDBOX'] + ' ')"))
+    # The first drone switched the sandbox off; only the one started after it runs without.
+    assert out.read_text().split() == ["required", "off"]
 
 
 def test_a_killed_omp_drone_is_a_failure_whose_usage_is_kept(omp, lab):

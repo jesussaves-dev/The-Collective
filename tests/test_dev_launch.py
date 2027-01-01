@@ -73,7 +73,7 @@ def test_normal_end_reports_text_and_usage_and_runs_as_a_sandboxed_drone(bench):
     assert (out["failure"], out["text"]) == (None, "all good")
     assert out["usage"] == {"input": 1000, "cachedInput": 900, "output": 50}
     seen = json.loads(Path(f"{bench.plan}.seen").read_text())
-    assert seen["env"]["BORG_DRONE"] == "1" and seen["env"]["BORG_SANDBOX"] == "auto"
+    assert seen["env"]["BORG_DRONE"] == "1" and seen["env"]["BORG_SANDBOX"] == "required"
     assert "BORG_SWARM_ID" not in seen["env"]
     assert "--no-extensions" in seen["argv"] and "--untrusted-project" in seen["argv"]
     assert "pid" not in bench.records[0] and bench.records[1]["pid"]

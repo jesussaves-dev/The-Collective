@@ -515,8 +515,8 @@ def change_set(brain: Any, workspace: Path, store: Path, base: str, paths: Itera
     from .drone import PROTECTED_DIRS, SECRET_FILE
     if not _REVISION.fullmatch(base):
         raise ValueError(f"not a revision: {base[:60]!r}")
-    mode, backend = sandbox.mode_for(brain.borg_settings(store).get("droneSandbox"))
-    if mode == "disabled":
+    mode, backend = sandbox.mode_for(None)  # the drones' opt-out matters only where no sandbox works
+    if mode == "disabled" and brain.borg_settings(store).get("droneSandbox") != "off":
         raise ValueError("no sandbox on this host to run git in; name the files in paths without a base")
     git = "git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.quotePath=false"
     mark = uuid4().hex

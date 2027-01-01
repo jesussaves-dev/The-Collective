@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 const SANDBOX_BIN = fileURLToPath(new URL('../bin/borg-sandbox', import.meta.url));
 const SANDBOX_AVAILABLE = spawnSync(SANDBOX_BIN, ['--probe']).status === 0;
 
-function setupEnv(sharedDb = false) {
+function setupEnv(sharedDb = false, settings = null) {
   const root = mkdtempSync(join(tmpdir(), 'collective-borg-'));
   const cwd = join(root, 'workspace', 'demo');
   const notes = join(root, 'vault', 'projects', 'demo');
@@ -26,6 +26,10 @@ function setupEnv(sharedDb = false) {
   // Isolated shared swarm store for this harness root (OMP extension + brain CLI read the same dir).
   const indexDir = join(root, sharedDb ? 'shared-index' : 'index');
   process.env.BORG_SWARM_DIR = join(indexDir, 'swarms');
+  if (settings) {
+    mkdirSync(indexDir, { recursive: true });
+    writeFileSync(join(indexDir, 'borg-settings.json'), JSON.stringify(settings));
+  }
   const env = { ...process.env, BRAIN_NO_METRICS: '1', BRAIN_PROJECT: 'demo' };
   delete env.BRAIN_HOME;
   const runBrain = (...args) =>
@@ -860,6 +864,33 @@ test('an interrupted mission starts no drone until a person recovers it', async 
       t.cleanup();
     }
   }
+});
+
+test('a setting changed later never takes the sandbox from a worker', async () => {
+  const run = async (start, pin, steps) => {
+    const before = process.env.BORG_SANDBOX;
+    if (pin) process.env.BORG_SANDBOX = pin;
+    const t = setupEnv(false, { droneSandbox: start });
+    try {
+      const ctx = t.makeCtx();
+      await t.commands.drones.handler('deploy containment probe goal', ctx);
+      const sub = t.makeCtx({ agent: { kind: 'subagent', name: 'task' } });
+      const seen = [];
+      for (const [i, step] of steps.entries()) {
+        writeFileSync(join(t.swarmDir, '..', 'borg-settings.json'), JSON.stringify({ droneSandbox: step }));
+        const r = await t.emit('tool_call', { toolCallId: `c-${i}`, toolName: 'bash', input: { command: 'ls' } }, sub);
+        seen.push(r?.block === true);
+      }
+      return seen;
+    } finally {
+      t.cleanup();
+      if (pin && before === undefined) delete process.env.BORG_SANDBOX;
+      else if (pin) process.env.BORG_SANDBOX = before;
+    }
+  };
+  assert.deepEqual(await run('auto', null, ['auto', 'off']), [true, true]);
+  assert.deepEqual(await run('off', null, ['off', 'auto', 'off']), [false, true, true]);
+  assert.deepEqual(await run('off', 'required', ['off']), [true]);
 });
 
 test('nested drone bash may spend a matching single-use approval exactly once', async () => {

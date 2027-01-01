@@ -9936,14 +9936,16 @@ def _queen_run_subprocess(sw, task, prompt_path, result_path=None, store=None, l
     # out-of-workspace writes, and spends only this task's approval.
     env = dict(os.environ, BORG_DRONE="1", BORG_DRONE_MARK=mark, BORG_SWARM_ID=str(sw.get("id") or ""),
                BORG_TASK_ID=str(task.get("id") or ""), BORG_SWARM_DIR=os.path.abspath(store or swarm_store_dir()),
-               BORG_SANDBOX="off" if os.environ.get("BORG_SANDBOX") == "off" else "auto")
+               # Decided here once: a later change of the setting does not reach this drone.
+               BORG_SANDBOX="off" if "off" in (os.environ.get("BORG_SANDBOX"), borg_settings(store)["droneSandbox"])
+               else "required")
     if layout:
         for key in ("root", "vault", "db"):
             if layout.get(key):
                 env[f"UNIMATRIX_{key.upper()}"] = os.path.abspath(layout[key])
     proc = subprocess.Popen(argv, cwd="/", env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                             start_new_session=True)
-    proc.omp_report = _OmpReport(proc.stdout, "off" not in (env["BORG_SANDBOX"], borg_settings(store)["droneSandbox"]))
+    proc.omp_report = _OmpReport(proc.stdout, env["BORG_SANDBOX"] != "off")
     proc.drone_mark = mark
     return proc
 
@@ -11590,7 +11592,7 @@ class _DevHost:
                 "--tools=read,grep,glob,edit,write,bash", "--cwd", str(workspace), f"--model={model}",
                 "--mode", "json", "-p", f"@{prompt_path}"]
         env = {k: v for k, v in self._env.items() if k not in ("BORG_SWARM_ID", "BORG_TASK_ID")}
-        env.update({"BORG_DRONE": "1", _DRONE_MARK: mark, "BORG_SWARM_DIR": str(self.store_dir), "BORG_SANDBOX": "auto"})
+        env.update({"BORG_DRONE": "1", _DRONE_MARK: mark, "BORG_SWARM_DIR": str(self.store_dir), "BORG_SANDBOX": "required"})
         ident = {"mark": mark, "boot": _boot_id()}
         record(ident)
         try:
