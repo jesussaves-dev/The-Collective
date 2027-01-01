@@ -77,6 +77,8 @@ def _authority_feature(brain, feature: str, on: bool, session: Optional[str] = N
     if feature == "claude":
         fields["params"] = {"session": session}
     rc, out = brain.authority_human_act(fields, ask=brain._authority_ask)
+    if rc == 0:   # what was approved, in the daemon's own words
+        print(f"Approved by the authorization service: {out.get('approved')}", file=sys.stderr)
     return None if rc == 0 else (out.get("reason") or "not approved")
 
 

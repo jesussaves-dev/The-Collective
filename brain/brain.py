@@ -11615,6 +11615,7 @@ def _extend_authorized(a, store):
         return 3
     rc, out = queen_budget_extend(store, a.reason, a.tokens, a.usd, pool, a.mission, a.hours, by="authority",
                                   authority_id=d["extend"]["id"])
+    out["authority"] = d.get("approved")   # what the daemon says was approved
     print(json.dumps(out))
     return rc
 
@@ -11665,6 +11666,7 @@ def _limits_command(a, store):
             if rc:
                 print(json.dumps(d))
                 return 3
+            print(f"Approved by the authorization service: {d.get('approved')}", file=sys.stderr)
         rc, out = budget_limits_set(store, changes)
         print(json.dumps(out))
         return rc
