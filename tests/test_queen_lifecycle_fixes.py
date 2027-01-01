@@ -220,3 +220,48 @@ def test_an_older_record_in_another_spelling_holds_too(hub, tmp_path):
     sw["cwd"] = f"{hub.workspace}/"  # as a record written before cwd was normalised
     path.write_text(json.dumps(sw))
     assert hub.deploy("queen work", BUILD, origin="queen")[0] == 2
+
+
+# -- A-4: resuming is a human act, as approving is -----------------------------
+
+def _brain_cli(hub, args, tty=False):
+    env = {k: v for k, v in os.environ.items() if k != "BORG_DRONE"}
+    env["BORG_SWARM_DIR"] = str(hub.store)
+    argv = [sys.executable, str(REPO / "brain" / "brain.py"), "swarm", *args]
+    if not tty:
+        return subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env).returncode
+    import pty
+    master, slave = pty.openpty()
+    try:
+        return subprocess.run(argv, stdin=slave, stdout=slave, stderr=slave, env=env, timeout=60).returncode
+    finally:
+        os.close(slave)
+        os.close(master)
+
+
+@pytest.mark.parametrize("extra", [[], ["--reset-failures"]])
+def test_a_program_without_a_terminal_cannot_lift_a_human_stop(hub, extra):
+    code, out = hub.brain.queen_deploy(hub.store, "g", cwd=str(hub.workspace), new=True, plan={"waves": LOOK})
+    sid = out["id"]
+    hub.brain.queen_stop(hub.store, sid, "stopped by operator")
+    assert _brain_cli(hub, ["resume", sid, *extra]) == 3
+    sw = _load(hub, sid)
+    assert sw.get("stopRequested") is True and sw["active"] is False
+    assert "operator must resume" in hub.brain.queen_hold(hub.store, str(hub.workspace))[0]
+
+
+def test_a_program_without_a_terminal_cannot_run_recovered_missions(hub):
+    code, out = hub.brain.queen_deploy(hub.store, "g", cwd=str(hub.workspace), new=True, plan={"waves": LOOK})
+    sid = out["id"]
+    hub.brain.queen_park(hub.store, sid, "interface shut down")
+    assert _brain_cli(hub, ["recover", "--run"]) == 3
+    assert [t["status"] for t in _tasks(_load(hub, sid))] == ["pending"]  # no drone was started
+    assert _brain_cli(hub, ["recover"]) == 0  # listing them needs no terminal
+
+
+def test_a_person_at_a_terminal_still_resumes(hub):
+    code, out = hub.brain.queen_deploy(hub.store, "g", cwd=str(hub.workspace), new=True, plan={"waves": LOOK})
+    sid = out["id"]
+    hub.brain.queen_stop(hub.store, sid, "stopped by operator")
+    assert _brain_cli(hub, ["resume", sid], tty=True) == 0
+    assert _load(hub, sid)["active"] is True

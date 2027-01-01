@@ -9090,6 +9090,14 @@ def _queen_command(a, store):
         rc, out = queen_cancel(store, a.id, a.task_id)
     elif a.sw_cmd == "stop":
         rc, out = queen_stop(store, a.id, a.reason or "stopped by operator")
+    elif a.sw_cmd in ("resume", "recover") and (a.sw_cmd == "resume" or a.run) \
+            and not (sys.stdin.isatty() and sys.stdout.isatty()):
+        # No weaker than approve: a resume lifts a person's stop (and with
+        # --reset-failures a breaker), and recover --run starts drones.
+        print(json.dumps({"ok": False, "refused": True,
+                          "reason": f"`brain swarm {a.sw_cmd}{' --run' if a.sw_cmd == 'recover' else ''}` is a human act: "
+                                    "run it in an interactive terminal, or use the web UI / OMP /drones recover"}))
+        return 3
     elif a.sw_cmd == "resume":
         rc, out = queen_resume(store, a.id, a.reset_failures)
     elif a.sw_cmd == "recover":
