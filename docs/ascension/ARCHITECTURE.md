@@ -443,7 +443,7 @@ untouched.
 
 Two layers, one policy, implemented in TypeScript
 (`omp-extension/borg/router.ts`) and ported to Python (`brain.py`
-`sentinel_*`), kept identical by a 260-case corpus
+`sentinel_*`), kept identical by a 903-case corpus
 (`tests/fixtures/approval-corpus.json`, generated from the TS side by
 `scripts/gen_approval_corpus.mjs`, checked by `tests/test_sentinel_parity.py`
 and `tests/test_approval_corpus.mjs`).
@@ -468,6 +468,39 @@ Humans approve in the web UI (token-authenticated, armed confirm), the
 OMP `/drones approve` command, or `brain swarm approve` on an interactive
 terminal with the id typed back. A drone that is blocked exits 75; its task
 becomes an approval item and the mission continues with other work.
+
+**Where the boundary is enforced, and where it is not.** The Sentinel is
+enforcement for drones (the contained executor below, `BORG_DRONE=1`, the
+mission store and budget files hidden) and for the standalone harness
+Queen, which has structured tools and no shell. It is **not** enforcement
+for the OMP main agent: acting as the Queen, it runs an unsandboxed shell
+with the operator's privileges. brain.py's "interactive stdin and stdout"
+test is not proof of a person (a pty can be spawned: `script -qc`,
+`unbuffer`, `expect`, a few lines of Python), and the Sentinel screens the
+main agent's commands by text only (round 4 refuses brain/unimatrix behind
+wrappers, xargs/parallel/find, `python3 brain.py`, pty spawners and
+run-time subcommands, and store paths in file tools, including hard links
+and patch text under any key). A determined main agent can still defeat
+approvals, resumes and stops in OMP: a script file, obfuscated code or a
+program that edits the store are not visible to a text classifier. So
+"never gets around an approval" and "starts nothing after `/drones stop`"
+hold by enforcement for drones and the standalone Queen, and in OMP only
+for a main agent that follows its instructions. Options for a real
+boundary, not implemented and left to the owner: an operator-only approval
+channel the model cannot reach (the OMP slash command or the token-protected
+web UI), with `brain swarm approve`/`resume`/deploy-over-stop requiring it;
+sandboxing the main session's shell while a mission is engaged or halted in
+its workspace; or a store the operator's shell cannot write (another uid or
+a root-owned helper). See `docs/BORG_SYSTEM.md` §4, limitation 6.
+
+`/drones approve` binds the command the store holds at that moment. When
+`/drones status` showed the approval earlier and the store's blocked
+command changed since, it approves nothing and shows the new command; a
+second `/drones approve` binds that one. Approvals are shown through
+`terminal_safe`/`terminalSafe`, which escape controls, bidi and format
+characters, blanks other than a plain space, Hangul/Braille fillers,
+default-ignorable code points, overlay marks and combining marks with no
+base.
 
 ### The contained executor (`harness/sandbox.py`, `bin/borg-sandbox`)
 
