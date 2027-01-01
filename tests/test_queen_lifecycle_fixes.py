@@ -112,3 +112,111 @@ def test_the_drone_exit_status_is_reported_through_a_shell(hub, monkeypatch, tmp
     sw = _load(hub, sid)
     assert "stoppedBy" not in sw  # a limit was reached as well: not hers to clear
     assert "operator must resume" in json.loads(reg.dispatch("mission_deploy", {"goal": "again", "waves": plan}))["error"]
+
+
+# -- A-1: a Queen redeploy displaces no mission at work, unaudited or a person's --
+
+HELD = ("import json, os, sys, time\n"
+        "flag, cwd = sys.argv[2], sys.argv[3]\n"
+        "while os.path.exists(flag): time.sleep(0.05)\n"
+        "open(os.path.join(cwd, 'edits.log'), 'a').write('edit\\n')\n"
+        "json.dump({'summary': 'done\\nOUTCOME: ANSWERED'}, open(sys.argv[1], 'w'))\n")
+
+
+@pytest.fixture
+def held(hub, monkeypatch, tmp_path):
+    script, flag = tmp_path / "held.py", tmp_path / "hold"
+    script.write_text(HELD)
+    flag.write_text("1")
+    monkeypatch.setenv("BORG_DRONE_CMD", f"{sys.executable} {script} {{result}} {flag} {{cwd}}")
+    yield flag
+    if flag.exists():
+        flag.unlink()
+
+
+BUILD = [{"tasks": [{"id": "b1", "role": "builder", "title": "change foo.py"}]}]
+LOOK = [{"tasks": [{"id": "g1", "role": "gatherer", "title": "read README"}]}]
+
+
+def _running(hub, sid):
+    return lambda: any(t.get("status") == "running" for t in _tasks(_load(hub, sid)))
+
+
+def test_the_queen_does_not_displace_her_mission_while_its_drones_work(hub, held):
+    code, out = hub.deploy("M1", BUILD, origin="queen")
+    assert code == 0, out
+    m1 = out["id"]
+    hub.start(m1)
+    assert _wait_for(_running(hub, m1))
+    code, out2 = hub.deploy("M2", BUILD, origin="queen")
+    assert code == 2 and "still at work" in out2["reason"]
+    assert _load(hub, m1)["active"] is True
+    held.unlink()
+    hub.wait(m1, 30)
+
+
+def test_the_queen_does_not_displace_a_change_no_auditor_has_reviewed(hub):
+    code, out = hub.deploy("M1", BUILD, origin="queen")
+    m1 = out["id"]
+    hub.brain.queen_dispatch(hub.store, m1, agent="builder")  # wave 1 only: the builder is done
+    sw = _load(hub, m1)
+    assert [(t["role"], t["status"]) for t in _tasks(sw)] == [("builder", "done"), ("auditor", "pending")]
+    code, out2 = hub.deploy("M2", LOOK, origin="queen")
+    assert code == 2 and "b1" in out2["reason"] and "unreviewed" in out2["reason"]
+    assert _load(hub, m1)["active"] is True
+    # Nor after she stopped it herself, to "correct" it.
+    hub.stop(m1, "correcting the plan", by="queen")
+    code, out3 = hub.deploy("M3", LOOK, origin="queen")
+    assert code == 2 and "unreviewed" in out3["reason"]
+    # Once its auditor has run, the finished mission holds nothing.
+    hub.resume(m1, start=False)
+    hub.brain.queen_run(hub.store, m1)
+    assert _tasks(_load(hub, m1))[-1]["status"] == "done"
+    assert hub.deploy("M4", LOOK, origin="queen")[0] == 0
+
+
+def test_the_queen_does_not_displace_a_mission_a_person_deployed(hub, held):
+    code, out = hub.deploy("person's mission", BUILD, origin="unimatrix")
+    m1 = out["id"]
+    code, out2 = hub.deploy("queen's plan", LOOK, origin="queen")
+    assert code == 2 and "deployed by a person" in out2["reason"]
+    sw = _load(hub, m1)
+    assert sw["active"] is True and "Superseded" not in str(sw.get("lastCheckpoint"))
+
+
+def test_a_person_who_supersedes_a_mission_at_work_stops_its_drones(hub, held):
+    code, out = hub.deploy("first", BUILD, origin="unimatrix")
+    m1 = out["id"]
+    hub.start(m1)
+    assert _wait_for(_running(hub, m1))
+    code, out2 = hub.deploy("second", LOOK, origin="unimatrix")  # a person: new=True supersedes
+    assert code == 0
+    sw = _load(hub, m1)
+    assert sw["active"] is False and sw.get("stopRequested") is True
+    assert _wait_for(lambda: not _running(hub, m1)(), 15)
+    assert not (hub.workspace / "edits.log").exists()  # the superseded builder was ended, not left to edit
+
+
+# -- A-2: one workspace, whatever its spelling ---------------------------------
+
+@pytest.mark.parametrize("spelling", ["slash", "link", "dotdot"])
+def test_a_human_stop_holds_the_queen_under_any_spelling_of_the_workspace(hub, tmp_path, spelling):
+    ws = hub.workspace
+    os.symlink(ws, tmp_path / "link")
+    cwd = {"slash": f"{ws}/", "link": str(tmp_path / "link"), "dotdot": str(ws / ".." / ws.name)}[spelling]
+    code, out = hub.brain.queen_deploy(hub.store, "human mission", cwd=cwd, new=True, plan={"waves": LOOK})
+    assert code == 0, out
+    hub.brain.queen_stop(hub.store, out["id"], "stopped by operator")
+    assert "operator must resume" in (hub.brain.queen_hold(hub.store, str(ws))[0] or "")
+    code, out2 = hub.deploy("queen work", BUILD, origin="queen")
+    assert code == 2 and "operator must resume" in out2["reason"]
+
+
+def test_an_older_record_in_another_spelling_holds_too(hub, tmp_path):
+    code, out = hub.brain.queen_deploy(hub.store, "human mission", cwd=str(hub.workspace), new=True, plan={"waves": LOOK})
+    hub.brain.queen_stop(hub.store, out["id"], "stopped by operator")
+    path = hub.store / f"{out['id']}.json"
+    sw = json.loads(path.read_text())
+    sw["cwd"] = f"{hub.workspace}/"  # as a record written before cwd was normalised
+    path.write_text(json.dumps(sw))
+    assert hub.deploy("queen work", BUILD, origin="queen")[0] == 2

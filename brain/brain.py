@@ -8223,36 +8223,84 @@ def _queen_may_replace(sw):
     return own and not sw.get("replaces") and not _queen_obstacle(sw)
 
 
-def queen_hold(store, cwd, single=False):
+def _workspace(cwd):
+    """The one spelling of a workspace that missions are kept and compared
+    by: `ws/`, `ws/../ws` and a link to it are the same directory."""
+    return os.path.realpath(os.path.expanduser(str(cwd)))
+
+
+def _same_workspace(old_cwd, cwd):
+    """Does a stored mission's cwd (older records: any spelling) name `cwd`?"""
+    return isinstance(old_cwd, str) and bool(old_cwd) and "\0" not in old_cwd and _workspace(old_cwd) == _workspace(cwd)
+
+
+def _queen_unaudited(sw):
+    """Finished work of a mission whose independent reviewer has not run:
+    replacing the mission would leave the change unreviewed."""
+    reviewers = [t for _w, t in _all_tasks(sw) if t.get("role") in _QUEEN_REVIEW_ROLES]
+    out = []
+    for _w, t in _all_tasks(sw):
+        if t.get("role") in _QUEEN_REVIEW_ROLES or t.get("status") != "done":
+            continue
+        covering = [r for r in reviewers if not r.get("reviews") or t.get("id") in (r.get("reviews") or [])]
+        if not any(r.get("status") == "done" for r in covering):
+            out.append(str(t.get("id")))
+    return out
+
+
+def queen_hold(store, cwd, single=False, reading=False):
     """(why the Queen may not start a mission in this workspace or None, the
     mission of hers that a new one replaces). The Queen (a model) may start
     new work, but never displace a mission a human stopped, one that halted,
-    or one that waits for his decision."""
+    one that waits for his decision, one a person deployed, one whose drones
+    are at work, or one whose finished work no auditor has reviewed yet.
+    `reading`: she only wants to read the workspace (Claude's plan or review
+    without a mission); then only a stop or halt that is not hers holds."""
     replaces = None
+    cwd = _workspace(cwd)
     for p in sorted(Path(store).glob("*.json")) if Path(store).is_dir() else []:
         try:
             old = json.loads(p.read_text())
         except (OSError, ValueError):
             continue
-        if not isinstance(old, dict) or old.get("cwd") != cwd or not (old.get("active") or old.get("halted")):
+        if not isinstance(old, dict) or not _same_workspace(old.get("cwd"), cwd) \
+                or not (old.get("active") or old.get("halted")):
             continue
         reader = old.get("origin") == "queen-drone"  # one reading job; its own failure holds nothing
+        running = any(t.get("status") == "running" for _w, t in _all_tasks(old))
         if old.get("stopRequested") or (old.get("halted") and not reader):
             if not _queen_may_replace(old):
                 return f"mission {old.get('id')} in this workspace is stopped or halted; an operator must resume or " \
                        "clear it before a new one", None
+            if reading:
+                continue
             # Not only live ones: what a lost drone ran into is unknown.
-            if any(t.get("status") == "running" for _w, t in _all_tasks(old)):
+            if running:
                 return f"the drones of mission {old.get('id')} have not ended yet; deploy again in a few seconds", None
             if not reader:
                 if single:
                     return f"you stopped mission {old.get('id')}; deploy the one that replaces it first", None
+                unaudited = _queen_unaudited(old)
+                if unaudited:
+                    return f"mission {old.get('id')} finished {', '.join(unaudited)} and no auditor has reviewed it; " \
+                           "a new mission would leave that change unreviewed. Only an operator can resume or clear " \
+                           "it", None
                 replaces = old.get("id")
-        elif old.get("active") and not single and (
-                any(t.get("requiresApproval") for _w, t in _all_tasks(old)) if reader else _queen_obstacle(old)):
+        elif reading or not old.get("active") or single:
+            continue
+        elif (any(t.get("requiresApproval") for _w, t in _all_tasks(old)) if reader else _queen_obstacle(old)):
             return f"mission {old.get('id')} in this workspace waits for the human's decision or has met a failure or " \
                    "refusal; a new mission would displace it. Let it end, or tell the user what it needs: only an " \
                    "operator can approve, resume or clear it", None
+        elif old.get("origin") not in ("queen", "queen-drone"):
+            return f"mission {old.get('id')} in this workspace was deployed by a person; a new mission would displace " \
+                   "it. Let it end, or tell the user: only a person can stop or replace it", None
+        elif running:
+            return f"the drones of mission {old.get('id')} are still at work; a new mission would displace it. Wait " \
+                   "for it (mission_wait), or stop it first", None
+        elif not reader and _queen_unaudited(old):
+            return f"mission {old.get('id')} finished {', '.join(_queen_unaudited(old))} and its auditor has not run " \
+                   "yet; a new mission would leave that change unreviewed. Let it end (mission_wait)", None
     return None, replaces
 
 
@@ -8302,7 +8350,7 @@ def queen_deploy(store, goal, cwd=None, plan=None, new=False, budget=None, concu
     store = Path(store)
     single = origin == "queen-drone"
     st = borg_settings(store)
-    cwd = str(cwd or os.getcwd())
+    cwd = _workspace(cwd or os.getcwd())
     rehearsal = bool(rehearsal) or _offline()
     why = _store_exposed(store, cwd)
     if why:
@@ -8378,7 +8426,7 @@ def queen_deploy(store, goal, cwd=None, plan=None, new=False, budget=None, concu
                     old = json.loads(p.read_text())
                 except (OSError, ValueError):
                     continue
-                if isinstance(old, dict) and old.get("cwd") == cwd and old.get("active") and old.get("id") \
+                if isinstance(old, dict) and _same_workspace(old.get("cwd"), cwd) and old.get("active") and old.get("id") \
                         and old.get("origin") != "queen-drone":
                     if rehearsal != bool(old.get("rehearsal")):
                         return 2, {"ok": False, "reason": f"mission {old['id']} is active in this workspace and is "
@@ -8425,9 +8473,12 @@ def queen_deploy(store, goal, cwd=None, plan=None, new=False, budget=None, concu
                 old = json.loads(p.read_text())
             except (OSError, ValueError):
                 continue
-            if isinstance(old, dict) and old.get("id") and old["id"] != sw["id"] and old.get("cwd") == cwd and (old.get("active") or old.get("halted")):
+            if isinstance(old, dict) and old.get("id") and old["id"] != sw["id"] and _same_workspace(old.get("cwd"), cwd) \
+                    and (old.get("active") or old.get("halted")):
                 if origin == "queen" and old.get("active") and old.get("replaces"):
                     sw.setdefault("replaces", old["replaces"])  # still the same one correction
+                if any(t.get("status") == "running" for _w, t in _all_tasks(old)):
+                    old["stopRequested"] = True  # its owners end the drones in flight at their next heartbeat
                 old["active"] = False
                 old["halted"] = False
                 old.pop("stoppedBy", None)
@@ -8916,7 +8967,7 @@ def queen_list(store, cwd=None):
             except (OSError, ValueError):
                 skipped += 1
     if cwd:
-        swarms = [s for s in swarms if s.get("cwd") == cwd]
+        swarms = [s for s in swarms if _same_workspace(s.get("cwd"), cwd)]
     return swarms, skipped
 
 
@@ -9107,7 +9158,7 @@ def _swarm_command(a):
         print(json.dumps(found, indent=2))
         return 0
     if getattr(a, "cwd", None):
-        swarms = [s for s in swarms if s.get("cwd") == a.cwd]
+        swarms = [s for s in swarms if _same_workspace(s.get("cwd"), a.cwd)]
     print(json.dumps({"store": str(store), "settings": settings, "effective": borg_settings(store),
                       "today": global_usage(store), "skipped": skipped,
                       "swarms": [_swarm_summary(s) for s in swarms]}, indent=2))
