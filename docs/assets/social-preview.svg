@@ -21,11 +21,13 @@
     <circle cx="420" cy="130" r="6"/>
     <circle cx="640" cy="170" r="6"/>
   </g>
-  <g transform="translate(150 198)" fill="none" stroke="#00e68c" stroke-width="4">
-    <path d="M110 8 L202 62 V170 L110 224 L18 170 V62 Z"/>
-    <path d="M110 224 V116 M110 116 L202 62 M110 116 L18 62"/>
+  <g transform="translate(112 176) scale(12.5)" fill="none" stroke="#00e68c" stroke-width="1" stroke-linecap="round">
+    <circle cx="12" cy="5" r="2.6"/>
+    <circle cx="5" cy="18" r="2.6"/>
+    <circle cx="19" cy="18" r="2.6"/>
+    <path d="M10.4 7.1 7 15.4M13.6 7.1 17 15.4M7.6 18h8.8"/>
+    <circle cx="12" cy="13.4" r="1.4" fill="#5eead4" stroke="none"/>
   </g>
-  <circle cx="260" cy="314" r="8" fill="#00e68c"/>
   <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
     <text x="470" y="250" font-size="24" letter-spacing="8" fill="#7dffc4">LOCAL-FIRST &#183; NO DAEMON &#183; BETA</text>
     <text x="468" y="330" font-size="72" font-weight="700" letter-spacing="2" fill="#eafff3">THE COLLECTIVE</text>

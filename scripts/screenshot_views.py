@@ -67,7 +67,7 @@ def shoot(url: str, out: Path) -> int:
                 if w <= 760:  # phone: open the drawer, then pick the view
                     page.click("#nav-toggle")
                     page.wait_for_timeout(250)
-                page.click(f'.nav-item[data-view="{view}"]')
+                page.click(f'.rail-link[data-view="{view}"]')
                 page.wait_for_timeout(1200)
                 path = out / f"{view}-{label}.png"
                 page.screenshot(path=str(path))

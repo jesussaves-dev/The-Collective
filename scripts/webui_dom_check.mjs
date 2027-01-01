@@ -82,7 +82,7 @@ async function main() {
   const $ = s => win.document.querySelector(s);
   const text = s => ($(s)?.textContent ?? '').replace(/\s+/g, ' ').trim();
   const view = async name => {
-    $(`.nav-item[data-view="${name}"]`)?.dispatchEvent(new win.MouseEvent('click', { bubbles: true }));
+    $(`.rail-link[data-view="${name}"]`)?.dispatchEvent(new win.MouseEvent('click', { bubbles: true }));
     await sleep(400);
     return $(`#view-${name}`)?.classList.contains('active');
   };
@@ -208,11 +208,11 @@ async function main() {
   // Open turns: a budget/error event offers the turn's actions, unknown calls
   // are named, reopening a session shows its open turn (or none), and the
   // /retry, /resume, /restart slash commands act on the open turn.
-  const turnRow = label => [...win.document.querySelectorAll('#messages .msg-row')]
-    .filter(r => (r.querySelector('.msg-meta')?.textContent || '').includes(label)).at(-1);
-  const turnButtons = row => row ? [...row.querySelectorAll('.msg-actions button')].map(b => b.textContent.replace(/\s+/g, ' ').trim()) : [];
+  const turnRow = label => [...win.document.querySelectorAll('#messages .turn-row')]
+    .filter(r => (r.querySelector('.turn-meta')?.textContent || '').includes(label)).at(-1);
+  const turnButtons = row => row ? [...row.querySelectorAll('.turn-actions button')].map(b => b.textContent.replace(/\s+/g, ' ').trim()) : [];
   const sendChat = t => { $('#composer-text').value = t; $('#composer').dispatchEvent(new win.Event('submit', { cancelable: true, bubbles: true })); };
-  const pressTurnButton = (row, label) => [...(row?.querySelectorAll('.msg-actions button') || [])]
+  const pressTurnButton = (row, label) => [...(row?.querySelectorAll('.turn-actions button') || [])]
     .find(b => b.textContent.includes(label))?.dispatchEvent(new win.MouseEvent('click', { bubbles: true }));
   const idle = () => waitFor(() => !$('#chat-send').disabled);
   const turnView = unknowns => ({ steps_used: 3, max_steps: 5, remaining: 2, usage: { prompt_tokens: 120, completion_tokens: 30 },
@@ -264,7 +264,7 @@ async function main() {
   $('#session-select').dispatchEvent(new win.Event('change', { bubbles: true }));
   const closed = await waitFor(() => text('#messages').includes('open turn probe') && !turnRow('OPEN TURN'));
   check('opening a session whose turn is null shows no turn actions',
-    closed && !win.document.querySelector('#messages .msg-actions button'), text('#messages').slice(0, 160));
+    closed && !win.document.querySelector('#messages .turn-actions button'), text('#messages').slice(0, 160));
 
   scriptedSession = { id: sessionId, events: [{ type: 'user', text: 'open turn probe' }], turn: turnView([]) };
   for (const [cmd, flag] of [['/retry', 'retry'], ['/resume', 'continue'], ['/restart', 'restart']]) {
@@ -292,7 +292,7 @@ async function main() {
   p$('#nav-toggle')?.dispatchEvent(new phone.window.MouseEvent('click', { bubbles: true }));
   await sleep(100);
   check('phone width: the menu opens the sidebar as a drawer with a scrim', p$('#sidebar')?.classList.contains('open') && p$('#scrim') && !p$('#scrim').hidden);
-  p$('.nav-item[data-view="command"]')?.dispatchEvent(new phone.window.MouseEvent('click', { bubbles: true }));
+  p$('.rail-link[data-view="command"]')?.dispatchEvent(new phone.window.MouseEvent('click', { bubbles: true }));
   await sleep(200);
   check('phone width: choosing a view closes the drawer', !p$('#sidebar')?.classList.contains('open'));
 

@@ -33,13 +33,14 @@
   </g>
   <circle cx="960" cy="262" r="3" fill="#00e68c"/>
 
-  <!-- cube mark -->
-  <g transform="translate(118 92)" fill="none" stroke="#00e68c" stroke-width="3">
-    <path d="M90 6 L166 50 V138 L90 182 L14 138 V50 Z"/>
-    <path d="M90 182 V94 M90 94 L166 50 M90 94 L14 50" stroke-opacity="0.9"/>
-    <path d="M90 6 L90 94" stroke-opacity="0.35"/>
+  <!-- three-node mark, same as the web UI -->
+  <g transform="translate(88 76) scale(10)" fill="none" stroke="#00e68c" stroke-width="1" stroke-linecap="round">
+    <circle cx="12" cy="5" r="2.6"/>
+    <circle cx="5" cy="18" r="2.6"/>
+    <circle cx="19" cy="18" r="2.6"/>
+    <path d="M10.4 7.1 7 15.4M13.6 7.1 17 15.4M7.6 18h8.8"/>
+    <circle cx="12" cy="13.4" r="1.4" fill="#5eead4" stroke="none"/>
   </g>
-  <circle cx="208" cy="186" r="7" fill="#00e68c"/>
 
   <!-- text -->
   <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">

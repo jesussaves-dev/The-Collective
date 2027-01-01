@@ -29,7 +29,7 @@ function el(tag, cls, text) {
 }
 
 function button(label, cls, onClick, aria) {
-  const b = el("button", cls || "btn", label);
+  const b = el("button", cls || "action-btn", label);
   b.type = "button";
   if (aria) b.setAttribute("aria-label", aria);
   if (onClick) b.addEventListener("click", onClick);
@@ -46,11 +46,22 @@ function svgEl(tag, attrs, text) {
 }
 
 function clear(node) { node.textContent = ""; return node; }
-function empty(text) { return el("p", "empty-state", text); }
+function empty(text) { return el("p", "blank-note", text); }
+
+function toneClass(tone) {
+  if (typeof tone === "string" && tone.startsWith("tone-")) return tone;
+  if (tone === "emerald" || tone === "sv-emerald" || tone === "fresh") return "tone-fresh";
+  if (tone === "cyan" || tone === "sv-cyan" || tone === "sky") return "tone-sky";
+  if (tone === "amber" || tone === "sv-amber" || tone === "warm") return "tone-warm";
+  if (tone === "crimson" || tone === "sv-crimson" || tone === "alarm") return "tone-alarm";
+  if (tone === "dim" || tone === "muted-val") return "tone-dim";
+  return "";
+}
 
 function meter(pct, tone) {
   const track = el("div", "meter");
-  const fill = el("div", "meter-fill" + (tone ? " " + tone : ""));
+  const fillTone = toneClass(tone);
+  const fill = el("div", "meter-fill" + (fillTone ? " " + fillTone : ""));
   const v = Math.max(0, Math.min(100, Number(pct) || 0));
   fill.style.setProperty("--pct", v + "%"); // CSSOM custom property: CSP-safe geometry
   track.appendChild(fill);
@@ -62,14 +73,15 @@ function meter(pct, tone) {
 }
 
 function kv(k, v, cls, sub) {
-  const box = el("div", "kv");
-  box.appendChild(el("div", "kv-k", k));
-  box.appendChild(el("div", "kv-v" + (cls ? " " + cls : ""), v));
-  if (sub) box.appendChild(el("div", "kv-s", sub));
+  const tone = toneClass(cls);
+  const box = el("div", "fact-box");
+  box.appendChild(el("div", "fact-name", k));
+  box.appendChild(el("div", "fact-value" + (tone ? " " + tone : ""), v));
+  if (sub) box.appendChild(el("div", "fact-sub", sub));
   return box;
 }
 
-function tag(text, tone) { return el("span", "tag" + (tone ? " tag-" + tone : ""), text); }
+function tag(text, tone) { const tc = toneClass(tone); return el("span", "chip" + (tc ? " " + tc : ""), text); }
 
 /* ---------- formatting (never invents values) ---------- */
 function fmtNum(n) {
@@ -222,14 +234,15 @@ function qs(params) {
 
 function toast(message, tone) {
   const rack = $("#toast-rack");
-  const item = el("div", "toast" + (tone ? " " + tone : ""), message);
+  const tc = toneClass(tone);
+  const item = el("div", "notice-box" + (tc ? " " + tc : ""), message);
   rack.appendChild(item);
   setTimeout(() => item.remove(), 4200);
 }
 
 function setLink(state, label) {
   const pill = $("#link-pill");
-  pill.className = "link-pill" + (state ? " " + state : "");
+  pill.className = "conn-pill" + (state === "ok" ? " is-ok" : state === "err" ? " is-bad" : "");
   pill.textContent = label;
 }
 
@@ -314,7 +327,7 @@ function appendInline(parent, text, onVaultPath) {
     else if (tok.startsWith("**")) parent.appendChild(el("strong", null, tok.slice(2, -2)));
     else if (tok[0] === "*") parent.appendChild(el("em", null, tok.slice(1, -1)));
     else {
-      const b = button(tok, "vault-link", () => (onVaultPath || openNoteInMemory)(tok));
+      const b = button(tok, "note-link", () => (onVaultPath || openNoteInMemory)(tok));
       b.title = "Open " + tok;
       parent.appendChild(b);
     }
@@ -324,24 +337,24 @@ function appendInline(parent, text, onVaultPath) {
 }
 
 function renderMarkdown(rawText, onVaultPath) {
-  const root = el("div", "md-content");
+  const root = el("div", "rendered-text");
   let src = String(rawText || "").replace(/\r\n/g, "\n");
 
   if (src.startsWith(">>> REFERENCE ONLY")) {
     const nl = src.indexOf("\n");
-    root.appendChild(el("div", "trust-pill", (nl >= 0 ? src.slice(0, nl) : src).replace(/^>>>\s*/, "")));
+    root.appendChild(el("div", "source-tag", (nl >= 0 ? src.slice(0, nl) : src).replace(/^>>>\s*/, "")));
     src = nl >= 0 ? src.slice(nl + 1).replace(/^\n+/, "") : "";
   }
   if (src.startsWith("---\n")) {
     const end = src.indexOf("\n---\n", 4);
     if (end > 0) {
-      const grid = el("div", "fm-grid");
+      const grid = el("div", "meta-chip-row");
       for (const line of src.slice(4, end).split("\n")) {
         const sep = line.indexOf(":");
         if (sep <= 0) continue;
         const v = line.slice(sep + 1).trim().replace(/^["']|["']$/g, "");
         if (!v) continue;
-        const chip = el("span", "fm-chip");
+        const chip = el("span", "meta-chip");
         chip.appendChild(el("strong", null, line.slice(0, sep).trim() + ": "));
         chip.appendChild(document.createTextNode(v));
         grid.appendChild(chip);
@@ -351,41 +364,58 @@ function renderMarkdown(rawText, onVaultPath) {
     }
   }
 
+  // First pass: classify lines into blocks. Second pass: build DOM for each block.
   const lines = src.split("\n");
+  const isFence = (l) => l.trimStart().startsWith("```");
+  const headingAt = (l) => l.match(/^(#{1,3})\s+(.*)$/);
+  const isRule = (l) => /^\s*([-*_])\1{2,}\s*$/.test(l);
+  const ulAt = (l) => /^\s*[-*]\s+/.test(l);
+  const olAt = (l) => /^\s*\d+\.\s+/.test(l);
+  const blocks = [];
   let i = 0;
-  let para = [];
-  const flush = () => {
-    if (!para.length) return;
-    const p = el("p");
-    appendInline(p, para.join("\n"), onVaultPath);
-    root.appendChild(p);
-    para = [];
+  const takeWhile = (pred) => {
+    const out = [];
+    while (i < lines.length && pred(lines[i])) out.push(lines[i++]);
+    return out;
   };
-  const listBlock = (re, tagName) => {
-    const list = el(tagName);
-    while (i < lines.length && re.test(lines[i])) {
-      const li = el("li");
-      appendInline(li, lines[i].replace(re, ""), onVaultPath);
-      list.appendChild(li);
-      i++;
-    }
-    root.appendChild(list);
-  };
-
   while (i < lines.length) {
     const line = lines[i];
-    if (line.trimStart().startsWith("```")) {
-      flush();
+    if (isFence(line)) {
       const lang = line.trim().slice(3).trim() || "code";
-      const code = [];
       i++;
-      while (i < lines.length && !lines[i].trimStart().startsWith("```")) code.push(lines[i++]);
+      const codeLines = takeWhile((l) => !isFence(l));
       if (i < lines.length) i++;
-      const codeText = code.join("\n");
-      const wrap = el("div", "md-code");
-      const head = el("div", "md-code-head");
-      head.appendChild(el("span", null, lang));
-      const copy = button("Copy", "btn btn-ghost btn-tiny", async () => {
+      blocks.push({ kind: "code", lang, text: codeLines.join("\n") });
+    } else if (!line.trim()) {
+      i++;
+    } else if (isRule(line)) {
+      blocks.push({ kind: "rule" });
+      i++;
+    } else if (headingAt(line)) {
+      const hm = headingAt(line);
+      blocks.push({ kind: "heading", level: hm[1].length, text: hm[2] });
+      i++;
+    } else if (line.startsWith("> ")) {
+      blocks.push({ kind: "quote", lines: takeWhile((l) => l.startsWith("> ")).map((l) => l.slice(2)) });
+    } else if (ulAt(line)) {
+      blocks.push({ kind: "list", tag: "ul", strip: /^\s*[-*]\s+/, lines: takeWhile(ulAt) });
+    } else if (olAt(line)) {
+      blocks.push({ kind: "list", tag: "ol", strip: /^\s*\d+\.\s+/, lines: takeWhile(olAt) });
+    } else {
+      blocks.push({
+        kind: "para",
+        lines: takeWhile((l) => l.trim() !== "" && !isFence(l) && !isRule(l) && !headingAt(l) && !l.startsWith("> ") && !ulAt(l) && !olAt(l)),
+      });
+    }
+  }
+
+  for (const b of blocks) {
+    if (b.kind === "code") {
+      const codeText = b.text;
+      const wrap = el("div", "code-frame");
+      const head = el("div", "code-frame-head");
+      head.appendChild(el("span", null, b.lang));
+      const copy = button("Copy", "action-btn action-quiet action-mini", async () => {
         try {
           await navigator.clipboard.writeText(codeText);
           copy.textContent = "Copied";
@@ -396,42 +426,38 @@ function renderMarkdown(rawText, onVaultPath) {
       wrap.appendChild(head);
       wrap.appendChild(el("pre", null, codeText));
       root.appendChild(wrap);
-      continue;
-    }
-    if (!line.trim()) { flush(); i++; continue; }
-    if (/^\s*([-*_])\1{2,}\s*$/.test(line)) { flush(); root.appendChild(el("hr")); i++; continue; }
-    const hm = line.match(/^(#{1,3})\s+(.*)$/);
-    if (hm) {
-      flush();
-      const h = el("h" + hm[1].length);
-      appendInline(h, hm[2], onVaultPath);
+    } else if (b.kind === "rule") {
+      root.appendChild(el("hr"));
+    } else if (b.kind === "heading") {
+      const h = el("h" + b.level);
+      appendInline(h, b.text, onVaultPath);
       root.appendChild(h);
-      i++;
-      continue;
-    }
-    if (line.startsWith("> ")) {
-      flush();
-      const bq = [];
-      while (i < lines.length && lines[i].startsWith("> ")) bq.push(lines[i++].slice(2));
+    } else if (b.kind === "quote") {
       const q = el("blockquote");
-      appendInline(q, bq.join("\n"), onVaultPath);
+      appendInline(q, b.lines.join("\n"), onVaultPath);
       root.appendChild(q);
-      continue;
+    } else if (b.kind === "list") {
+      const list = el(b.tag);
+      for (const item of b.lines) {
+        const li = el("li");
+        appendInline(li, item.replace(b.strip, ""), onVaultPath);
+        list.appendChild(li);
+      }
+      root.appendChild(list);
+    } else {
+      const p = el("p");
+      appendInline(p, b.lines.join("\n"), onVaultPath);
+      root.appendChild(p);
     }
-    if (/^\s*[-*]\s+/.test(line)) { flush(); listBlock(/^\s*[-*]\s+/, "ul"); continue; }
-    if (/^\s*\d+\.\s+/.test(line)) { flush(); listBlock(/^\s*\d+\.\s+/, "ol"); continue; }
-    para.push(line);
-    i++;
   }
-  flush();
   return root;
 }
 
 /** Untrusted drone/tool output: always plain text in a marked box. */
 function untrustedBlock(text, label) {
   const wrap = el("div");
-  wrap.appendChild(el("div", "untrusted-label", label || "UNTRUSTED DRONE OUTPUT · reference only"));
-  wrap.appendChild(el("pre", "untrusted", text));
+  wrap.appendChild(el("div", "raw-output-label", label || "UNTRUSTED DRONE OUTPUT · reference only"));
+  wrap.appendChild(el("pre", "raw-output", text));
   return wrap;
 }
 
@@ -449,13 +475,13 @@ const VIEW_LOADERS = {
 function showView(name) {
   if (!$("#view-" + name)) return;
   STATE.view = name;
-  $$(".view-section").forEach((v) => v.classList.toggle("active", v.id === "view-" + name));
-  $$(".nav-item[data-view]").forEach((b) => {
+  $$(".stage-view").forEach((v) => v.classList.toggle("active", v.id === "view-" + name));
+  $$(".rail-link[data-view]").forEach((b) => {
     const on = b.dataset.view === name;
     b.classList.toggle("active", on);
     if (on) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current");
   });
-  $$(".mode-btn[data-view]").forEach((b) => {
+  $$(".view-toggle-btn[data-view]").forEach((b) => {
     const on = b.dataset.view === name;
     b.classList.toggle("active", on);
     b.setAttribute("aria-pressed", String(on));
@@ -488,7 +514,7 @@ function setDrawer(open) {
 $("#nav-toggle").addEventListener("click", () => {
   const open = !$("#sidebar").classList.contains("open");
   setSidebar(open);
-  if (open) $(".nav-item.active", $("#sidebar")).focus();
+  if (open) $(".rail-link.active", $("#sidebar")).focus();
 });
 $("#drawer-toggle").addEventListener("click", () => setDrawer($("#drone-drawer").classList.contains("collapsed")));
 $("#drawer-close").addEventListener("click", () => { setDrawer(false); $("#drawer-toggle").focus(); });
@@ -535,10 +561,11 @@ async function refreshStatus() {
     const vp = $("#vault-pill");
     vp.hidden = false;
     vp.textContent = (s.is_production_vault ? "PROD VAULT · " : "VAULT · ") + (s.vault_name || s.root_name || "?");
-    vp.classList.toggle("prod", !!s.is_production_vault);
+    vp.classList.toggle("is-prod", !!s.is_production_vault);
     $("#sf-vault").textContent = s.vault_name || s.root_name || "—";
     const v = s.version || {};
     $("#sf-protocol").textContent = v.protocol_version ? ("v" + v.protocol_version + (v.schema_version ? " · s" + v.schema_version : "")) : "unknown";
+    $("#sf-version").textContent = v.version ? v.version : "—";
     const notes = s.doctor && typeof s.doctor.notes === "number" ? s.doctor.notes : null;
     setBadge("#badge-notes", notes !== null ? fmtNum(notes) : "");
     setBadge("#badge-projects", STATE.projects.length ? String(STATE.projects.length) : "");
@@ -553,7 +580,7 @@ function setBadge(sel, text, extraCls) {
   const b = $(sel);
   b.hidden = !text;
   b.textContent = text || "";
-  if (extraCls !== undefined) b.className = "nav-badge" + (extraCls ? " " + extraCls : "");
+  if (extraCls !== undefined) b.className = "rail-count" + (extraCls ? " " + extraCls : "");
 }
 
 function populateProjects() {
@@ -611,14 +638,14 @@ function renderTopbar() {
   const active = missions ? missions.filter((m) => m.state === "ACTIVE").length : null;
 
   $("#tm-drones").textContent = live === null ? "—" : live + " live";
-  $("#tm-dot").className = "pulse-dot" + (live ? "" : " idle");
+  $("#tm-dot").className = "heartbeat-dot" + (live ? "" : " idle");
   $("#tm-missions").textContent = missions === null ? (t ? t.missions + " total" : "—") : active + " active / " + missions.length;
   const u = fleetUsage();
   $("#tm-tokens").textContent = u ? tokenText(u) : "—";
   const c = costText(u);
   const costEl = $("#tm-cost");
   costEl.textContent = c.text;
-  costEl.className = "telem-val " + (c.tone === "dim" ? "muted-val" : "amber");
+  costEl.className = "live-stat-val " + toneClass(c.tone === "dim" ? "dim" : "amber");
   costEl.title = "Provider-reported mission spend; tokens without a reported price are not converted to cost.";
   const gu = t && t.global_usage;
   if (gu && ("reservedTokens" in gu || "queenPromptTokens" in gu || "queenCompletionTokens" in gu)) {
@@ -638,7 +665,7 @@ function renderTopbar() {
       t.process.cpu_sys_s + "s sys · up " + fmtDuration(t.process.uptime_s);
   }
   $("#drawer-count").textContent = live === null ? "0" : String(live);
-  setBadge("#badge-missions", active ? active + " live" : (missions && missions.length ? String(missions.length) : ""), active ? "live" : "");
+  setBadge("#badge-missions", active ? active + " live" : (missions && missions.length ? String(missions.length) : ""), active ? "is-live" : "");
 
   const st = f && f.settings;
   $("#sf-autonomy").textContent = st ? (st.autonomy ? "AUTONOMOUS" : "MANUAL") : "—";
@@ -646,8 +673,8 @@ function renderTopbar() {
   const pending = STATE.approvals.length;
   const sf = $("#sf-sentinel");
   sf.textContent = pending ? pending + " PENDING" : "CLEAR";
-  sf.className = pending ? "sv-amber" : "sv-emerald";
-  setBadge("#badge-sentinel", pending ? String(pending) : "", "alert");
+  sf.className = pending ? "val-warm" : "val-fresh";
+  setBadge("#badge-sentinel", pending ? String(pending) : "", "is-warn");
   if (!STATE.chatBusy) $("#queen-orb").dataset.state = pending ? "gated" : "idle";
 }
 
@@ -684,7 +711,7 @@ async function refreshFleet() {
       if (STATE.view === "sentinel") renderSentinel();
     } while (fleetAgain);
   } catch (e) {
-    setFeedState("ERROR", "sv-crimson");
+    setFeedState("ERROR", "val-alarm");
     toast("Mission store unavailable: " + e.message, "crimson");
   } finally {
     fleetBusy = false;
@@ -714,14 +741,14 @@ async function watchLoop() {
     try {
       const r = await api("/api/missions/watch" + qs({ seq: STATE.feedSeq, stamp: STATE.feedStamp }));
       backoff = 1000;
-      setFeedState("LIVE", "sv-emerald");
+      setFeedState("LIVE", "val-fresh");
       const changed = (r.events && r.events.length) || r.stamp !== STATE.feedStamp;
       STATE.feedSeq = r.seq || 0;
       STATE.feedStamp = r.stamp || 0;
       ingestEvents(r.events || []);
       if (changed) await refreshFleet();
     } catch (e) {
-      setFeedState("RETRY " + Math.round(backoff / 1000) + "s", "sv-amber");
+      setFeedState("RETRY " + Math.round(backoff / 1000) + "s", "val-warm");
       await sleep(backoff);
       backoff = Math.min(backoff * 2, 30000);
     }
@@ -752,15 +779,15 @@ function eventText(ev) {
  * ===================================================================== */
 /** Two judgments per quotation: is it in its source, and does it prove the claim. */
 function evidenceList(receipts) {
-  const det = el("details", "task-result");
+  const det = el("details", "task-entry-result");
   const absent = receipts.filter((r) => r.authentic === false).length;
-  det.appendChild(el("summary", absent ? "sv-amber" : null,
+  det.appendChild(el("summary", absent ? "val-warm" : null,
     "Evidence (" + receipts.length + " quoted" + (absent ? ", " + absent + " not in its source" : "") + ")"));
   for (const r of receipts) {
     const where = r.kind === "command" ? "$ " + (r.command || "") : (r.path || r.file || "") + (r.line ? ":" + r.line : "");
     const found = r.authentic === true ? "in its source" : r.authentic === false ? "NOT in its source" : "not checked";
     const support = r.support ? "claim " + r.support.verdict + " (" + r.support.by + ")" : "claim not judged";
-    det.appendChild(el("div", "task-note" + (r.authentic === false ? " sv-amber" : ""),
+    det.appendChild(el("div", "task-entry-note" + (r.authentic === false ? " val-warm" : ""),
       "#" + r.n + " " + where + " · " + found + (r.why ? ": " + r.why : "") + " · " + support));
     if (r.quote) det.appendChild(untrustedBlock(r.quote));
   }
@@ -772,14 +799,14 @@ function renderDrawer() {
   const live = (STATE.fleet && STATE.fleet.live_drones) || [];
   if (!live.length) liveBox.appendChild(empty("No drones running."));
   for (const d of live) {
-    const card = el("button", "drone-card live");
+    const card = el("button", "worker-card live");
     card.type = "button";
-    const head = el("div", "drone-head");
-    head.appendChild(el("span", "sv-cyan", (ROLE_GLYPH[d.role] || "•") + " " + String(d.role || "drone").toUpperCase()));
+    const head = el("div", "worker-card-head");
+    head.appendChild(el("span", "val-sky", (ROLE_GLYPH[d.role] || "•") + " " + String(d.role || "drone").toUpperCase()));
     head.appendChild(tag("running", "cyan"));
     card.appendChild(head);
-    card.appendChild(el("div", "drone-title", d.title || d.taskId));
-    card.appendChild(el("div", "drone-sub", d.mission + " · " + d.taskId + (d.startedAt ? " · up " + fmtAgo(d.startedAt) : "")));
+    card.appendChild(el("div", "worker-card-title", d.title || d.taskId));
+    card.appendChild(el("div", "worker-card-sub", d.mission + " · " + d.taskId + (d.startedAt ? " · up " + fmtAgo(d.startedAt) : "")));
     card.addEventListener("click", () => openMission(d.mission, d.taskId));
     liveBox.appendChild(card);
   }
@@ -796,15 +823,15 @@ function renderDrawer() {
   results.sort((a, b) => String(b.t.finishedAt || "").localeCompare(String(a.t.finishedAt || "")));
   if (!results.length) resBox.appendChild(empty("No finished drone tasks in loaded missions."));
   for (const { mid, t } of results.slice(0, 8)) {
-    const card = el("button", "drone-card");
+    const card = el("button", "worker-card");
     card.type = "button";
-    const head = el("div", "drone-head");
+    const head = el("div", "worker-card-head");
     head.appendChild(el("span", null, (ROLE_GLYPH[t.role] || "•") + " " + String(t.role || "").toUpperCase()));
     head.appendChild(statusTag(t));
     card.appendChild(head);
-    card.appendChild(el("div", "drone-title", t.title || t.id));
-    card.appendChild(el("div", "drone-sub", mid + " · " + (t.finishedAt ? fmtTime(t.finishedAt) : "unfinished") + " · " + taskUsageText(t.usage)));
-    if (t.result) card.appendChild(el("div", "drone-excerpt", truncate(t.result, 280)));
+    card.appendChild(el("div", "worker-card-title", t.title || t.id));
+    card.appendChild(el("div", "worker-card-sub", mid + " · " + (t.finishedAt ? fmtTime(t.finishedAt) : "unfinished") + " · " + taskUsageText(t.usage)));
+    if (t.result) card.appendChild(el("div", "worker-card-excerpt", truncate(t.result, 280)));
     card.addEventListener("click", () => openMission(mid, t.id));
     resBox.appendChild(card);
   }
@@ -818,8 +845,8 @@ function renderFeed() {
   }
   for (const ev of STATE.feedEvents.slice(0, 30)) {
     const bad = ev.type === "settled" && ev.outcome && ev.outcome !== "done";
-    const li = el("li", bad ? "ev-bad" : (ev.type === "stopped" || ev.type === "rejected" ? "ev-warn" : ""));
-    li.appendChild(el("span", "event-time", fmtTime(ev.at)));
+    const li = el("li", bad ? "is-bad" : (ev.type === "stopped" || ev.type === "rejected" ? "is-warn" : ""));
+    li.appendChild(el("span", "event-when", fmtTime(ev.at)));
     li.appendChild(document.createTextNode((ev.mission ? ev.mission + " · " : "") + eventText(ev)));
     list.appendChild(li);
   }
@@ -869,6 +896,35 @@ function flashTask(taskId) {
   if (focusable) focusable.focus({ preventScroll: true });
 }
 
+function missionEntryCard(m) {
+  const card = el("button", "mission-entry" + (m.id === STATE.selectedMission ? " selected" : ""));
+  card.type = "button";
+  card.setAttribute("aria-pressed", String(m.id === STATE.selectedMission));
+  const top = el("div", "mission-entry-top");
+  top.appendChild(el("span", "mission-code", m.id));
+  const tags = el("span", "action-row");
+  if (m.approvals && m.approvals.length) tags.appendChild(tag(m.approvals.length + " gate" + (m.approvals.length > 1 ? "s" : ""), "amber"));
+  if (m.running_here) tags.appendChild(tag("runner here", "cyan"));
+  tags.appendChild(stateTag(m.state, m));
+  top.appendChild(tags);
+  card.appendChild(top);
+  card.appendChild(el("div", "mission-entry-goal", truncate(m.goal || "(no goal)", 140)));
+  const sub = el("div", "mission-entry-sub");
+  sub.appendChild(el("span", null, "wave " + m.wave));
+  sub.appendChild(el("span", null, "disp " + m.dispatches));
+  sub.appendChild(el("span", null, "fail " + m.failures));
+  sub.appendChild(el("span", null, costText(m.usage).text));
+  card.appendChild(sub);
+  const [used, max] = ratio(m.dispatches);
+  if (max) card.appendChild(meter((used / max) * 100, used / max >= 0.85 ? "amber" : ""));
+  card.addEventListener("click", () => {
+    STATE.selectedMission = m.id;
+    renderCommand();
+    refreshSelectedDetail();
+  });
+  return card;
+}
+
 function renderCommand() {
   const f = STATE.fleet;
   const list = clear($("#mission-list"));
@@ -881,34 +937,7 @@ function renderCommand() {
     STATE.selectedMission = (missions.find((m) => m.state === "ACTIVE") || missions[0]).id;
     refreshSelectedDetail();
   }
-  for (const m of missions) {
-    const card = el("button", "mission-card" + (m.id === STATE.selectedMission ? " selected" : ""));
-    card.type = "button";
-    card.setAttribute("aria-pressed", String(m.id === STATE.selectedMission));
-    const top = el("div", "mission-top");
-    top.appendChild(el("span", "mission-id", m.id));
-    const tags = el("span", "btn-row");
-    if (m.approvals && m.approvals.length) tags.appendChild(tag(m.approvals.length + " gate" + (m.approvals.length > 1 ? "s" : ""), "amber"));
-    if (m.running_here) tags.appendChild(tag("runner here", "cyan"));
-    tags.appendChild(stateTag(m.state, m));
-    top.appendChild(tags);
-    card.appendChild(top);
-    card.appendChild(el("div", "mission-goal", truncate(m.goal || "(no goal)", 140)));
-    const sub = el("div", "mission-sub");
-    sub.appendChild(el("span", null, "wave " + m.wave));
-    sub.appendChild(el("span", null, "disp " + m.dispatches));
-    sub.appendChild(el("span", null, "fail " + m.failures));
-    sub.appendChild(el("span", null, costText(m.usage).text));
-    card.appendChild(sub);
-    const [used, max] = ratio(m.dispatches);
-    if (max) card.appendChild(meter((used / max) * 100, used / max >= 0.85 ? "amber" : ""));
-    card.addEventListener("click", () => {
-      STATE.selectedMission = m.id;
-      renderCommand();
-      refreshSelectedDetail();
-    });
-    list.appendChild(card);
-  }
+  for (const m of missions) list.appendChild(missionEntryCard(m));
   renderMissionDetail();
   renderLimits();
 }
@@ -986,35 +1015,36 @@ function renderMissionDetail() {
   if (!m) { box.appendChild(empty("Loading mission " + id + "…")); return; }
 
   // ---- header + controls
-  const head = el("div", "detail-head");
+  const head = el("div", "inspector-head");
   const left = el("div");
-  const idRow = el("div", "btn-row");
-  idRow.appendChild(el("span", "mission-id", m.id));
+  const idRow = el("div", "action-row");
+  idRow.appendChild(el("span", "mission-code", m.id));
   idRow.appendChild(stateTag(m.state, m));
   if (m.running_here) idRow.appendChild(tag("runner in this UI", "cyan"));
   if (m.origin) idRow.appendChild(tag("origin " + m.origin));
   left.appendChild(idRow);
-  left.appendChild(el("p", "detail-goal", m.goal_full || m.goal || "(no goal)"));
+  left.appendChild(el("p", "inspector-goal", m.goal_full || m.goal || "(no goal)"));
   head.appendChild(left);
   head.appendChild(missionControls(m));
   box.appendChild(head);
   if (m.haltReason || m.haltKind) {
-    box.appendChild(el("p", "detail-note halt",
+    box.appendChild(el("p", "inspector-note halt",
       "Halted" + (m.haltKind ? " (" + m.haltKind + ")" : "") + ": " + (m.haltReason || "")));
   }
   if (m.verification && typeof m.verification === "object" && m.verification.status) {
-    box.appendChild(el("p", "detail-note",
+    box.appendChild(el("p", "inspector-note",
       "Verification: " + m.verification.status + (m.verification.reason ? " - " + m.verification.reason : "")));
   }
-  if (m.lastCheckpoint) box.appendChild(el("p", "detail-note", "Checkpoint: " + m.lastCheckpoint));
+  if (m.lastCheckpoint) box.appendChild(el("p", "inspector-note", "Checkpoint: " + m.lastCheckpoint));
 
   // ---- stats
-  const stats = el("div", "stat-row");
+  const stats = el("div", "figure-row");
   const stat = (k, v, cls, sub, pct, tone) => {
-    const s = el("div", "stat");
-    s.appendChild(el("div", "stat-k", k));
-    s.appendChild(el("div", "stat-v" + (cls ? " " + cls : ""), v));
-    if (sub) s.appendChild(el("div", "stat-s", sub));
+    const tc = toneClass(cls);
+    const s = el("div", "figure-box");
+    s.appendChild(el("div", "figure-name", k));
+    s.appendChild(el("div", "figure-value" + (tc ? " " + tc : ""), v));
+    if (sub) s.appendChild(el("div", "figure-sub", sub));
     if (pct !== undefined) s.appendChild(meter(pct, tone));
     stats.appendChild(s);
   };
@@ -1042,8 +1072,8 @@ function renderMissionDetail() {
   if (!waves.length) box.appendChild(empty("No waves staged yet — the Queen plans them when the mission starts."));
   const [curWave] = ratio(m.wave);
   for (const w of waves) {
-    const block = el("section", "wave-block");
-    const wh = el("div", "wave-head" + (w.index === curWave ? " current" : ""));
+    const block = el("section", "wave-group");
+    const wh = el("div", "wave-group-head" + (w.index === curWave ? " current" : ""));
     wh.appendChild(el("span", null, "WAVE " + w.index + " // " + String(w.name || "unnamed").toUpperCase()));
     const counts = {};
     for (const t of w.tasks || []) counts[taskTone(t)] = (counts[taskTone(t)] || 0) + 1;
@@ -1055,10 +1085,10 @@ function renderMissionDetail() {
 }
 
 function missionControls(m) {
-  const row = el("div", "btn-row");
+  const row = el("div", "action-row");
   if ((m.state === "STAGED" || m.state === "ACTIVE") && !m.running_here) {
     const label = m.state === "STAGED" ? "▸ START" : m.interrupted ? "▸ RESTART" : "▸ START RUNNER";
-    const b = button(label, "btn", async () => {
+    const b = button(label, "action-btn", async () => {
       b.disabled = true;
       await guarded(null, async () => { await post("/api/missions/" + encodeURIComponent(m.id) + "/start"); toast("Mission " + m.id + " started"); });
       b.disabled = false;
@@ -1074,7 +1104,7 @@ function missionControls(m) {
     reason.placeholder = "stop reason (optional)";
     reason.setAttribute("aria-label", "Stop reason");
     row.appendChild(reason);
-    row.appendChild(armed(button("■ STOP", "btn btn-crimson"), "CONFIRM STOP", async () => {
+    row.appendChild(armed(button("■ STOP", "action-btn action-alarm"), "CONFIRM STOP", async () => {
       await guarded(null, async () => {
         await post("/api/missions/" + encodeURIComponent(m.id) + "/stop", { reason: reason.value.trim() || undefined });
         toast("Mission " + m.id + " stopped", "amber");
@@ -1083,13 +1113,13 @@ function missionControls(m) {
     }));
   }
   if (m.state === "HALTED") {
-    const lbl = el("label", "check-label");
+    const lbl = el("label", "check-row");
     const cb = el("input");
     cb.type = "checkbox";
     lbl.appendChild(cb);
     lbl.appendChild(document.createTextNode("reset failure count"));
     row.appendChild(lbl);
-    row.appendChild(button("↻ RESUME", "btn btn-cyan", async () => {
+    row.appendChild(button("↻ RESUME", "action-btn action-lagoon", async () => {
       await guarded(null, async () => {
         await post("/api/missions/" + encodeURIComponent(m.id) + "/resume", { reset_failures: cb.checked });
         toast("Mission " + m.id + " resumed");
@@ -1101,12 +1131,12 @@ function missionControls(m) {
 }
 
 function taskRow(m, t) {
-  const row = el("div", "task-row");
+  const row = el("div", "task-entry");
   row.id = "task-" + t.id;
-  row.appendChild(el("div", "role-glyph", ROLE_GLYPH[t.role] || "•")).title = t.role || "";
+  row.appendChild(el("div", "role-mark", ROLE_GLYPH[t.role] || "•")).title = t.role || "";
   const mid = el("div");
-  mid.appendChild(el("div", "task-title", t.title || t.id));
-  const meta = el("div", "task-meta");
+  mid.appendChild(el("div", "task-entry-title", t.title || t.id));
+  const meta = el("div", "task-entry-meta");
   meta.appendChild(el("span", null, t.id));
   meta.appendChild(el("span", null, t.role || "role?"));
   meta.appendChild(el("span", null, "attempts " + (t.attempts || 0)));
@@ -1116,12 +1146,12 @@ function taskRow(m, t) {
   if (t.startedAt && t.status === "running") meta.appendChild(el("span", null, "up " + fmtAgo(t.startedAt)));
   if (t.approvedBy) meta.appendChild(el("span", null, "approved by " + t.approvedBy));
   mid.appendChild(meta);
-  if (t.note) mid.appendChild(el("div", "task-note", t.note));
+  if (t.note) mid.appendChild(el("div", "task-entry-note", t.note));
   if (t.approvalReasons && t.approvalReasons.length && !t.approved) {
-    mid.appendChild(el("div", "task-note sv-amber", "Gated: " + t.approvalReasons.join("; ")));
+    mid.appendChild(el("div", "task-entry-note val-warm", "Gated: " + t.approvalReasons.join("; ")));
   }
   if (t.result) {
-    const det = el("details", "task-result");
+    const det = el("details", "task-entry-result");
     det.appendChild(el("summary", null, "Drone result (" + String(t.result).length + " chars)"));
     det.appendChild(untrustedBlock(t.result));
     mid.appendChild(det);
@@ -1129,11 +1159,11 @@ function taskRow(m, t) {
   if (t.receipts && t.receipts.length) mid.appendChild(evidenceList(t.receipts));
   row.appendChild(mid);
 
-  const side = el("div", "task-side");
+  const side = el("div", "task-entry-side");
   side.appendChild(statusTag(t));
-  if (taskTone(t) === "blocked") side.appendChild(button("⛨ SENTINEL", "btn btn-amber btn-tiny", () => showView("sentinel")));
+  if (taskTone(t) === "blocked") side.appendChild(button("⛨ SENTINEL", "action-btn action-ember action-mini", () => showView("sentinel")));
   if ((t.status === "running" || t.status === "pending") && !t.held) {
-    side.appendChild(armed(button("CANCEL", "btn btn-ghost btn-tiny", null, "Cancel task " + t.id), "CONFIRM", async () => {
+    side.appendChild(armed(button("CANCEL", "action-btn action-quiet action-mini", null, "Cancel task " + t.id), "CONFIRM", async () => {
       await guarded(null, async () => {
         await post("/api/missions/" + encodeURIComponent(m.id) + "/tasks/" + encodeURIComponent(t.id) + "/cancel");
         toast("Cancelled " + t.id + " (held until resume)", "amber");
@@ -1145,13 +1175,13 @@ function taskRow(m, t) {
   return row;
 }
 
-/* ---------- topology visual: the cube (mission) with wave rings of drone nodes ---------- */
+/* ---------- orbit visual: a hexagonal mission seal with wave rings of drone nodes ---------- */
 function renderTopology(m) {
   const waves = m.waves || [];
   const tasks = [];
   waves.forEach((w, wi) => (w.tasks || []).forEach((t, ti) => tasks.push({ w, wi, t, ti, n: (w.tasks || []).length })));
-  const wrap = el("div", "topology-wrap");
-  const stage = el("div", "topology " + String(m.state || "").toLowerCase());
+  const wrap = el("div", "orbit-wrap");
+  const stage = el("div", "orbit-stage " + String(m.state || "").toLowerCase());
   const W = 640;
   const H = 340;
   const cx = W / 2;
@@ -1167,7 +1197,7 @@ function renderTopology(m) {
   const rMin = 78;
   const rMax = 150;
   const radius = (wi) => (rings === 1 ? (rMin + rMax) / 2 : rMin + (wi * (rMax - rMin)) / (rings - 1));
-  for (let i = 0; i < waves.length; i++) svg.appendChild(svgEl("circle", { cx, cy, r: radius(i), class: "topo-ring" }));
+  for (let i = 0; i < waves.length; i++) svg.appendChild(svgEl("circle", { cx, cy, r: radius(i), class: "orbit-ring" }));
 
   const pos = (x) => {
     const a = -Math.PI / 2 + (2 * Math.PI * x.ti) / Math.max(1, x.n) + x.wi * 0.35;
@@ -1179,8 +1209,8 @@ function renderTopology(m) {
   for (const x of tasks) {
     const [x1, y1] = pos(x);
     const tone = taskTone(x.t);
-    tetherLayer.appendChild(svgEl("line", { x1: cx, y1: cy, x2: x1, y2: y1, class: "topo-tether " + tone }));
-    const g = svgEl("g", { class: "topo-node st-" + tone, tabindex: 0, role: "button", transform: "translate(" + x1.toFixed(1) + " " + y1.toFixed(1) + ")",
+    tetherLayer.appendChild(svgEl("line", { x1: cx, y1: cy, x2: x1, y2: y1, class: "orbit-tether " + tone }));
+    const g = svgEl("g", { class: "orbit-node node-" + tone, tabindex: 0, role: "button", transform: "translate(" + x1.toFixed(1) + " " + y1.toFixed(1) + ")",
       "aria-label": x.t.id + " · " + (x.t.role || "") + " · " + (tone === "blocked" ? "awaiting approval" : x.t.status) + " · " + (x.t.title || "") });
     g.appendChild(svgEl("title", null, x.t.id + " · " + (x.t.title || "")));
     g.appendChild(svgEl("circle", { r: 10 }));
@@ -1193,25 +1223,26 @@ function renderTopology(m) {
   }
   svg.appendChild(tetherLayer);
 
-  // isometric cube = the mission core
-  const s = 30;
-  const top = [[0, -s], [s * 0.87, -s / 2], [0, 0], [-s * 0.87, -s / 2]];
-  const leftF = [[-s * 0.87, -s / 2], [0, 0], [0, s], [-s * 0.87, s / 2]];
-  const rightF = [[s * 0.87, -s / 2], [0, 0], [0, s], [s * 0.87, s / 2]];
-  const pts = (arr) => arr.map(([a, b]) => (cx + a).toFixed(1) + "," + (cy + b).toFixed(1)).join(" ");
-  svg.appendChild(svgEl("polygon", { points: pts(top), class: "topo-cube-face f1" }));
-  svg.appendChild(svgEl("polygon", { points: pts(leftF), class: "topo-cube-face f2" }));
-  svg.appendChild(svgEl("polygon", { points: pts(rightF), class: "topo-cube-face f3" }));
-  svg.appendChild(svgEl("circle", { cx, cy, r: 3, class: "topo-core" }));
-  svg.appendChild(svgEl("text", { x: cx, y: cy + s + 18, "text-anchor": "middle", class: "topo-caption" }, String(m.state || "") + " · WAVE " + (m.wave || "?")));
+  // flat hexagonal seal = the mission core: six points joined in a loop, with an inner ring echo
+  const sealPts = [];
+  for (let k = 0; k < 6; k++) {
+    const a = (Math.PI / 3) * k - Math.PI / 2;
+    sealPts.push([cx + 34 * Math.cos(a), cy + 34 * Math.sin(a)]);
+  }
+  const pts = (arr) => arr.map(([a, b]) => a.toFixed(1) + "," + b.toFixed(1)).join(" ");
+  svg.appendChild(svgEl("polygon", { points: pts(sealPts), class: "orbit-seal-face f1" }));
+  const innerPts = sealPts.map(([a, b]) => [cx + (a - cx) * 0.55, cy + (b - cy) * 0.55]);
+  svg.appendChild(svgEl("polygon", { points: pts(innerPts), class: "orbit-seal-face f2" }));
+  svg.appendChild(svgEl("circle", { cx, cy, r: 3, class: "orbit-core" }));
+  svg.appendChild(svgEl("text", { x: cx, y: cy + 52, "text-anchor": "middle", class: "orbit-caption" }, String(m.state || "") + " · WAVE " + (m.wave || "?")));
   svg.appendChild(nodeLayer);
   stage.appendChild(svg);
   wrap.appendChild(stage);
 
-  const legend = el("div", "topo-legend");
+  const legend = el("div", "orbit-legend");
   for (const [k, label] of [["pending", "pending"], ["running", "running"], ["done", "done"], ["failed", "failed"], ["blocked", "awaiting approval"]]) {
     const item = el("span");
-    item.appendChild(el("i", "dot st-" + k));
+    item.appendChild(el("i", "legend-dot node-" + k));
     item.appendChild(document.createTextNode(label + " " + counts[k]));
     legend.appendChild(item);
   }
@@ -1230,40 +1261,40 @@ $("#deploy-cancel").addEventListener("click", () => { setDeployOpen(false); $("#
 $("#command-refresh").addEventListener("click", () => { refreshFleet(); refreshTelemetry(); });
 
 function addTaskEditor(list) {
-  const row = el("div", "task-edit");
+  const row = el("div", "task-editor");
   const roleL = el("label", null, "Role");
   const role = el("select");
-  role.className = "te-role";
+  role.className = "task-editor-role";
   for (const r of ROLES) { const o = el("option", null, r); o.value = r; role.appendChild(o); }
   role.value = "builder";
   roleL.appendChild(role);
   const titleL = el("label", null, "Task title");
-  const title = el("input", "te-title");
+  const title = el("input", "task-editor-title");
   title.type = "text";
   title.required = true;
   titleL.appendChild(title);
   const promptL = el("label", null, "Drone brief (optional)");
-  const prompt = el("input", "te-prompt");
+  const prompt = el("input", "task-editor-brief");
   prompt.type = "text";
   promptL.appendChild(prompt);
-  row.append(roleL, titleL, promptL, button("✕", "btn btn-ghost btn-tiny", () => row.remove(), "Remove task"));
+  row.append(roleL, titleL, promptL, button("✕", "action-btn action-quiet action-mini", () => row.remove(), "Remove task"));
   list.appendChild(row);
   title.focus();
 }
 
 function addWaveEditor() {
   const box = $("#waves-editor");
-  const wave = el("div", "wave-edit");
-  const head = el("div", "wave-edit-head");
+  const wave = el("div", "wave-editor");
+  const head = el("div", "wave-editor-head");
   const nameL = el("label", null, "Wave " + (box.children.length + 1) + " name");
-  const name = el("input", "we-name");
+  const name = el("input", "wave-editor-name");
   name.type = "text";
   name.placeholder = "e.g. gather";
   nameL.appendChild(name);
   head.appendChild(nameL);
   const tasks = el("div", "stack");
-  head.appendChild(button("+ TASK", "btn btn-ghost btn-tiny", () => addTaskEditor(tasks)));
-  head.appendChild(button("✕ WAVE", "btn btn-ghost btn-tiny", () => wave.remove(), "Remove wave"));
+  head.appendChild(button("+ TASK", "action-btn action-quiet action-mini", () => addTaskEditor(tasks)));
+  head.appendChild(button("✕ WAVE", "action-btn action-quiet action-mini", () => wave.remove(), "Remove wave"));
   wave.append(head, tasks);
   box.appendChild(wave);
   addTaskEditor(tasks);
@@ -1274,11 +1305,11 @@ $("#deploy-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const f = e.target;
   const num = (n) => (f.elements[n].value.trim() === "" ? undefined : Number(f.elements[n].value));
-  const waves = $$(".wave-edit", f).map((w, i) => ({
-    name: $(".we-name", w).value.trim() || "wave-" + (i + 1),
-    tasks: $$(".task-edit", w).map((t) => {
-      const task = { role: $(".te-role", t).value, title: $(".te-title", t).value.trim() };
-      const p = $(".te-prompt", t).value.trim();
+  const waves = $$(".wave-editor", f).map((w, i) => ({
+    name: $(".wave-editor-name", w).value.trim() || "wave-" + (i + 1),
+    tasks: $$(".task-editor", w).map((t) => {
+      const task = { role: $(".task-editor-role", t).value, title: $(".task-editor-title", t).value.trim() };
+      const p = $(".task-editor-brief", t).value.trim();
       if (p) task.prompt = p;
       return task;
     }).filter((t) => t.title),
@@ -1312,42 +1343,42 @@ function renderSentinel() {
   $("#sentinel-meta").textContent = items.length + " pending";
   if (!items.length) { box.appendChild(empty("No tasks are waiting for approval.")); return; }
   for (const a of items) {
-    const card = el("article", "approval-card");
-    const head = el("div", "approval-head");
+    const card = el("article", "approval-entry");
+    const head = el("div", "approval-entry-head");
     const repository = a.taskId.startsWith("repo:");  // a read-only grant for the whole mission
     head.appendChild(el("span", null, "MISSION " + a.mission + (repository ? " · READ " : " · TASK ") + a.taskId));
     head.appendChild(el("span", null, (ROLE_GLYPH[a.role] || "•") + " " + String(a.role || "").toUpperCase()));
     card.appendChild(head);
-    card.appendChild(el("div", "approval-title", a.title || a.taskId));
-    if (a.goal) card.appendChild(el("div", "approval-goal", "Mission goal: " + a.goal));
-    const reasons = el("ul", "reason-list");
+    card.appendChild(el("div", "approval-entry-title", a.title || a.taskId));
+    if (a.goal) card.appendChild(el("div", "approval-entry-goal", "Mission goal: " + a.goal));
+    const reasons = el("ul", "reason-roster");
     for (const r of a.reasons || []) reasons.appendChild(el("li", null, r));
     if (!(a.reasons || []).length) reasons.appendChild(el("li", null, "(the engine recorded no reason text)"));
-    card.appendChild(el("div", "untrusted-label", "GATED BECAUSE (engine's words)"));
+    card.appendChild(el("div", "raw-output-label", "GATED BECAUSE (engine's words)"));
     card.appendChild(reasons);
     if (a.blockedCommand) {
-      card.appendChild(el("div", "untrusted-label", "COMMAND THE DRONE TRIED (drone output, untrusted)"));
-      const pre = el("pre", "approval-command");
+      card.appendChild(el("div", "raw-output-label", "COMMAND THE DRONE TRIED (drone output, untrusted)"));
+      const pre = el("pre", "approval-command-text");
       pre.textContent = a.blockedCommand;
       card.appendChild(pre);
     }
-    const actions = el("div", "approval-actions");
+    const actions = el("div", "approval-entry-actions");
     const reason = el("input");
     reason.type = "text";
     reason.placeholder = "rejection reason";
     reason.setAttribute("aria-label", "Rejection reason for " + a.taskId);
     const base = "/api/missions/" + encodeURIComponent(a.mission) + "/tasks/" + encodeURIComponent(a.taskId);
     const scope = repository ? "this mission, read-only" : "single use";
-    actions.appendChild(armed(button("✓ APPROVE", "btn"), "CONFIRM · " + scope.toUpperCase(), async () => {
+    actions.appendChild(armed(button("✓ APPROVE", "action-btn"), "CONFIRM · " + scope.toUpperCase(), async () => {
       await guarded(null, async () => { await post(base + "/approve"); toast("Approved " + a.taskId + " (" + scope + ")"); });
       refreshFleet();
     }));
     actions.appendChild(reason);
-    actions.appendChild(armed(button("✕ REJECT", "btn btn-crimson"), "CONFIRM REJECT", async () => {
+    actions.appendChild(armed(button("✕ REJECT", "action-btn action-alarm"), "CONFIRM REJECT", async () => {
       await guarded(null, async () => { await post(base + "/reject", { reason: reason.value.trim() }); toast("Rejected " + a.taskId, "amber"); });
       refreshFleet();
     }));
-    actions.appendChild(button("VIEW MISSION", "btn btn-ghost", () => openMission(a.mission, a.taskId)));
+    actions.appendChild(button("VIEW MISSION", "action-btn action-quiet", () => openMission(a.mission, a.taskId)));
     card.appendChild(actions);
     box.appendChild(card);
   }
@@ -1359,15 +1390,15 @@ $("#sentinel-refresh").addEventListener("click", refreshFleet);
  * ===================================================================== */
 function addMessage(kind, label, text, opts) {
   const o = opts || {};
-  const emptyCard = $(".chat-empty", $("#messages"));
+  const emptyCard = $(".conversation-empty", $("#messages"));
   if (emptyCard) emptyCard.remove();
   const box = $("#messages");
-  const row = el("div", "msg-row " + kind);
-  const meta = el("div", "msg-meta");
+  const row = el("div", "turn-row " + kind);
+  const meta = el("div", "turn-meta");
   meta.appendChild(el("span", null, label));
   if (o.meta) meta.appendChild(el("span", null, o.meta));
   row.appendChild(meta);
-  const bubble = el("div", "msg-bubble");
+  const bubble = el("div", "turn-body");
   if (kind === "queen") bubble.appendChild(renderMarkdown(text || ""));
   else if (kind === "tool") {
     const det = el("details");
@@ -1383,7 +1414,7 @@ function addMessage(kind, label, text, opts) {
 
 function renderChatEmpty() {
   const box = clear($("#messages"));
-  const card = el("div", "chat-empty");
+  const card = el("div", "conversation-empty");
   card.appendChild(el("h2", null, "QUEEN CHANNEL READY"));
   card.appendChild(el("p", null, "Talk to the Queen directly. She can search Collective memory, explore the Unimatrix and deploy or inspect missions with the same tools as the terminal harness. Type /help for UI commands."));
   box.appendChild(card);
@@ -1542,9 +1573,9 @@ async function runChatTurn(sessionId, text, opts) {
 
 /** Retry, Resume and Restart of a turn that has no final answer yet. */
 const TURN_ACTIONS = {
-  retry: ["↻ RETRY", "btn btn-amber btn-tiny", "Retry goes on with the steps left; completed tool calls are not repeated."],
-  resume: ["CONTINUE ▸", "btn btn-cyan btn-tiny", "Continue grants new steps; completed tool calls are not repeated."],
-  restart: ["RESTART", "btn btn-tiny", "Restart sends the request again as a new turn: everything may run again."],
+  retry: ["↻ RETRY", "action-btn action-ember action-mini", "Retry goes on with the steps left; completed tool calls are not repeated."],
+  resume: ["CONTINUE ▸", "action-btn action-lagoon action-mini", "Continue grants new steps; completed tool calls are not repeated."],
+  restart: ["RESTART", "action-btn action-mini", "Restart sends the request again as a new turn: everything may run again."],
 };
 function offerTurn(msg, sessionId, turn) {
   if (!turn || !(turn.actions || []).length) return;
@@ -1555,7 +1586,7 @@ function offerTurn(msg, sessionId, turn) {
   if ((turn.unknown || []).length) facts.push("outcome unknown: " + turn.unknown.join(", "));
   if (turn.reason === "timeout") facts.push("the provider may have processed and billed the unanswered request");
   msg.row.appendChild(el("div", "muted tiny", facts.join(" · ") + ". " + turn.actions.map((a) => TURN_ACTIONS[a][2]).join(" ")));
-  const actions = el("div", "msg-actions");
+  const actions = el("div", "turn-actions");
   for (const a of turn.actions) {
     actions.appendChild(button(TURN_ACTIONS[a][0], TURN_ACTIONS[a][1], () => takeUpTurn(sessionId, a, actions)));
   }
@@ -1628,7 +1659,7 @@ const PROMPT_CHIPS = [
 function renderChips() {
   const box = clear($("#prompt-chips"));
   for (const c of PROMPT_CHIPS) {
-    box.appendChild(button("+ " + c.label, "prompt-chip", () => {
+    box.appendChild(button("+ " + c.label, "shortcut-chip", () => {
       const input = $("#composer-text");
       input.value = c.text;
       input.focus();
@@ -1812,14 +1843,14 @@ function renderGraphResult(data, action) {
     if (!data.hubs.length) stage.appendChild(empty("No indexed hubs in this project yet."));
     else stage.appendChild(el("p", "muted tiny pre-wrap", "Most connected notes. Choose one to centre its circuit."));
     for (const h of data.hubs) {
-      const card = el("button", "result-card");
+      const card = el("button", "result-entry");
       card.type = "button";
-      card.appendChild(el("div", "result-title", h.title || h.path));
-      const meta = el("div", "result-meta");
+      card.appendChild(el("div", "result-entry-title", h.title || h.path));
+      const meta = el("div", "result-entry-meta");
       meta.appendChild(tag(h.status || "note", statusToneNote(h.status)));
       meta.appendChild(tag("degree " + h.degree + " · in " + h.in_degree + " · out " + h.out_degree, "cyan"));
       card.appendChild(meta);
-      card.appendChild(el("div", "result-path", h.path));
+      card.appendChild(el("div", "result-entry-path", h.path));
       card.addEventListener("click", () => centreOn(h.path));
       list.appendChild(card);
     }
@@ -1828,11 +1859,11 @@ function renderGraphResult(data, action) {
   if (Array.isArray(data.isolated) || Array.isArray(data.unresolved_links)) {
     stage.appendChild(el("p", "muted tiny pre-wrap", "Gaps are maintenance leads, not facts. Choose a note to inspect it."));
     const group = (title, items) => {
-      list.appendChild(el("h3", "sub-title", title + " (" + items.length + ")"));
+      list.appendChild(el("h3", "panel-subtitle", title + " (" + items.length + ")"));
       if (!items.length) list.appendChild(el("p", "muted tiny", "None detected."));
       for (const it of items) {
         const p = typeof it === "string" ? it : (it.path || "");
-        const b = button(p + (it && it.unresolved_count ? " · " + it.unresolved_count + " unresolved" : ""), "vault-link", () => inspectNode(p));
+        const b = button(p + (it && it.unresolved_count ? " · " + it.unresolved_count + " unresolved" : ""), "note-link", () => inspectNode(p));
         list.appendChild(b);
       }
     };
@@ -1843,7 +1874,7 @@ function renderGraphResult(data, action) {
     return;
   }
   if (data.project && data.enrolled) {
-    const grid = el("div", "kv-grid");
+    const grid = el("div", "fact-grid");
     grid.appendChild(kv("Project", data.project));
     grid.appendChild(kv("Enrollment", String(data.enrolled.state || "unknown"), data.enrolled.state === "enrolled" ? "" : "amber"));
     grid.appendChild(kv("Indexed notes", data.indexed_nodes + " / " + data.eligible_notes, "cyan"));
@@ -1852,7 +1883,7 @@ function renderGraphResult(data, action) {
     stage.appendChild(grid);
     return;
   }
-  stage.appendChild(el("pre", "untrusted", typeof data.text === "string" ? data.text : JSON.stringify(data, null, 2)));
+  stage.appendChild(el("pre", "raw-output", typeof data.text === "string" ? data.text : JSON.stringify(data, null, 2)));
 }
 
 function statusToneNote(s) {
@@ -1900,18 +1931,30 @@ function graphSvg(nodes, links, seedId) {
   }
   const svg = svgEl("svg", { viewBox: "0 0 " + W + " " + H, role: "group",
     "aria-label": "Unimatrix circuit: " + nodes.length + " notes, " + links.length + " links. A text view follows." });
-  for (const h of rings.keys()) if (h > 0) svg.appendChild(svgEl("ellipse", { cx, cy, rx: R[h] * 1.45, ry: R[h] * 0.92, class: "g-ring" }));
+  for (const h of rings.keys()) if (h > 0) svg.appendChild(svgEl("ellipse", { cx, cy, rx: R[h] * 1.45, ry: R[h] * 0.92, class: "graph-ring" }));
   const showLabels = links.length <= 30;
+  const bend = (a, b) => {
+    const mx = (a[0] + b[0]) / 2;
+    const my = (a[1] + b[1]) / 2;
+    const dx = b[0] - a[0];
+    const dy = b[1] - a[1];
+    const len = Math.hypot(dx, dy) || 1;
+    const lift = Math.min(42, len * 0.18);
+    return [mx - (dy / len) * lift, my + (dx / len) * lift];
+  };
   for (const l of links) {
     const a = pos.get(l.source);
     const b = pos.get(l.target);
     if (!a || !b) continue;
     const inferred = String(l.confidence || "").toUpperCase() === "INFERRED";
-    const line = svgEl("line", { x1: a[0], y1: a[1], x2: b[0], y2: b[1], class: "g-edge" + (inferred ? " inferred" : "") });
-    line.appendChild(svgEl("title", null, (inferred ? "INFERRED hypothesis · " : "") + l.relation + " · " + l.source + " → " + l.target));
-    svg.appendChild(line);
+    const [qx, qy] = bend(a, b);
+    const path = svgEl("path", { d: "M" + a[0].toFixed(1) + " " + a[1].toFixed(1) + " Q" + qx.toFixed(1) + " " + qy.toFixed(1) + " " + b[0].toFixed(1) + " " + b[1].toFixed(1), class: "graph-edge" + (inferred ? " inferred" : "") });
+    path.appendChild(svgEl("title", null, (inferred ? "INFERRED hypothesis · " : "") + l.relation + " · " + l.source + " → " + l.target));
+    svg.appendChild(path);
     if (showLabels || inferred) {
-      svg.appendChild(svgEl("text", { x: (a[0] + b[0]) / 2, y: (a[1] + b[1]) / 2 - 3, "text-anchor": "middle", class: "g-edge-label" + (inferred ? " inferred" : "") },
+      const lx = 0.25 * a[0] + 0.5 * qx + 0.25 * b[0];
+      const ly = 0.25 * a[1] + 0.5 * qy + 0.25 * b[1];
+      svg.appendChild(svgEl("text", { x: lx, y: ly - 3, "text-anchor": "middle", class: "graph-edge-label" + (inferred ? " inferred" : "") },
         truncate((inferred ? "inferred: " : "") + (l.relation || ""), 24)));
     }
   }
@@ -1920,7 +1963,7 @@ function graphSvg(nodes, links, seedId) {
     const p = pos.get(id);
     if (!p) continue;
     const status = String(n.status || "").toLowerCase();
-    const g = svgEl("g", { class: "g-node s-" + status + (id === seed ? " seed" : ""), tabindex: 0, role: "button",
+    const g = svgEl("g", { class: "graph-node node-" + status + (id === seed ? " seed" : ""), tabindex: 0, role: "button",
       transform: "translate(" + p[0].toFixed(1) + " " + p[1].toFixed(1) + ")", "aria-label": (n.label || id) + " · " + (n.status || "note") });
     g.appendChild(svgEl("title", null, id + " · " + (n.status || "")));
     g.appendChild(svgEl("circle", { r: id === seed ? 13 : 9 }));
@@ -1934,22 +1977,22 @@ function graphSvg(nodes, links, seedId) {
 }
 
 function graphTextList(box, nodes, links, truncated) {
-  box.appendChild(el("div", "untrusted-label", "REFERENCE ONLY — untrusted links, not facts. Inferred links are hypotheses."));
+  box.appendChild(el("div", "raw-output-label", "REFERENCE ONLY — untrusted links, not facts. Inferred links are hypotheses."));
   const nl = el("ul");
   for (const n of nodes) {
     const li = el("li");
-    li.appendChild(button(n.label || n.id, "vault-link", () => inspectNode(n.id, n.label)));
+    li.appendChild(button(n.label || n.id, "note-link", () => inspectNode(n.id, n.label)));
     li.appendChild(document.createTextNode(" · " + (n.status || "note") + (typeof n.hop === "number" ? " · hop " + n.hop : "") + " · " + n.id));
     nl.appendChild(li);
   }
-  box.appendChild(el("h3", "sub-title", "Notes (" + nodes.length + ")"));
+  box.appendChild(el("h3", "panel-subtitle", "Notes (" + nodes.length + ")"));
   box.appendChild(nl);
-  box.appendChild(el("h3", "sub-title", "Links (" + links.length + ")" + (truncated ? " · truncated by engine" : "")));
+  box.appendChild(el("h3", "panel-subtitle", "Links (" + links.length + ")" + (truncated ? " · truncated by engine" : "")));
   const ll = el("ul");
   if (!links.length) ll.appendChild(el("li", null, "No links."));
   for (const l of links) {
     const inferred = String(l.confidence || "").toUpperCase() === "INFERRED";
-    ll.appendChild(el("li", inferred ? "sv-amber" : null,
+    ll.appendChild(el("li", inferred ? "val-warm" : null,
       l.source + " —" + l.relation + "→ " + l.target + " · " + (inferred ? "INFERRED (hypothesis)" : (l.confidence || "EXTRACTED")) + (l.status ? " · " + l.status : "")));
   }
   box.appendChild(ll);
@@ -1967,7 +2010,7 @@ async function inspectNode(path, label) {
   if (!path) return;
   $("#graph-inspector-title").textContent = label || path.split("/").pop();
   const actions = clear($("#graph-inspector-actions"));
-  const act = (name, action) => button(name, "btn btn-ghost btn-tiny", () => {
+  const act = (name, action) => button(name, "action-btn action-quiet action-mini", () => {
     $("#graph-path").value = path;
     $("#graph-action").value = action;
     syncGraphControls();
@@ -1976,7 +2019,7 @@ async function inspectNode(path, label) {
   actions.append(act("CENTRE", "neighbors"), act("DEPS", "deps"), act("IMPACT", "impact"));
   if (STATE.graphSeed && STATE.graphSeed !== path) {
     const from = STATE.graphSeed;
-    actions.appendChild(button("PATH FROM SEED", "btn btn-ghost btn-tiny", () => {
+    actions.appendChild(button("PATH FROM SEED", "action-btn action-quiet action-mini", () => {
       $("#graph-path").value = from;
       $("#graph-target").value = path;
       $("#graph-action").value = "path";
@@ -1984,14 +2027,14 @@ async function inspectNode(path, label) {
       runGraph();
     }));
   }
-  actions.appendChild(button("OPEN IN MEMORY", "btn btn-ghost btn-tiny", () => openNoteInMemory(path)));
+  actions.appendChild(button("OPEN IN MEMORY", "action-btn action-quiet action-mini", () => openNoteInMemory(path)));
   const body = clear($("#graph-inspector-body"));
   body.appendChild(el("p", "muted tiny", "Loading " + path + "…"));
   try {
     const note = await api("/api/memory/note" + qs({ path }));
     clear(body).appendChild(renderMarkdown(note.text || "", (p) => inspectNode(p)));
   } catch (e) {
-    clear(body).appendChild(el("p", "form-error", "Note unavailable: " + e.message));
+    clear(body).appendChild(el("p", "form-alert", "Note unavailable: " + e.message));
   }
 }
 
@@ -2015,7 +2058,7 @@ async function runMemoryBrowse() {
     renderResults(notes, false);
   } catch (e) {
     $("#memory-meta").textContent = "Browse failed";
-    clear($("#memory-results")).appendChild(el("p", "form-error", e.message));
+    clear($("#memory-results")).appendChild(el("p", "form-alert", e.message));
   }
 }
 
@@ -2038,7 +2081,7 @@ async function runMemorySearch() {
     renderResults(passages, true);
   } catch (e) {
     $("#memory-meta").textContent = "Search failed";
-    clear($("#memory-results")).appendChild(el("p", "form-error", e.message));
+    clear($("#memory-results")).appendChild(el("p", "form-alert", e.message));
   }
 }
 
@@ -2052,19 +2095,21 @@ function renderResults(items, passages) {
 
 function noteCard(item, withExcerpt, onOpen) {
   const path = item.path || "";
-  const card = el("button", "result-card" + (STATE.selectedNote === path ? " selected" : ""));
+  const card = el("button", "result-entry" + (STATE.selectedNote === path ? " selected" : ""));
   card.type = "button";
   card.dataset.path = path;
-  card.appendChild(el("div", "result-title", item.title || path || "(untitled)"));
-  const meta = el("div", "result-meta");
+  const title = el("div", "result-entry-title", item.title || path || "(untitled)");
+  const meta = el("div", "result-entry-meta");
   const status = item.effective || item.status;
   if (status) meta.appendChild(tag(status, statusToneNote(status)));
   if (item.type) meta.appendChild(tag(item.type, "cyan"));
   if (item.project) meta.appendChild(tag(item.project));
-  if (item.updated) meta.appendChild(el("span", "result-path", item.updated));
-  card.appendChild(meta);
-  if (withExcerpt && item.text) card.appendChild(el("div", "result-excerpt", item.text));
-  card.appendChild(el("div", "result-path", (item.heading ? item.heading + " · " : "") + path));
+  if (item.updated) meta.appendChild(el("span", "result-entry-path", item.updated));
+  const excerpt = withExcerpt && item.text ? el("div", "result-entry-excerpt", item.text) : null;
+  const pathLine = el("div", "result-entry-path", (item.heading ? item.heading + " · " : "") + path);
+  card.append(title, meta);
+  if (excerpt) card.appendChild(excerpt);
+  card.appendChild(pathLine);
   card.addEventListener("click", () => onOpen(path, item.title));
   return card;
 }
@@ -2072,11 +2117,11 @@ function noteCard(item, withExcerpt, onOpen) {
 async function loadNote(path, title) {
   if (!path) return;
   STATE.selectedNote = path;
-  $$(".result-card", $("#memory-results")).forEach((c) => c.classList.toggle("selected", c.dataset.path === path));
+  $$(".result-entry", $("#memory-results")).forEach((c) => c.classList.toggle("selected", c.dataset.path === path));
   $("#memory-note-title").textContent = title || path.split("/").pop();
   const actions = clear($("#memory-note-actions"));
-  actions.appendChild(button("UNIMATRIX", "btn btn-ghost btn-tiny", () => jumpToGraph(path), "Explore this note in the Unimatrix"));
-  actions.appendChild(button("CHECKPOINT", "btn btn-ghost btn-tiny", () => {
+  actions.appendChild(button("UNIMATRIX", "action-btn action-quiet action-mini", () => jumpToGraph(path), "Explore this note in the Unimatrix"));
+  actions.appendChild(button("CHECKPOINT", "action-btn action-quiet action-mini", () => {
     $("#checkpoint-objective").value = path;
     $("textarea[name=summary]", $("#checkpoint-form")).focus();
   }, "Use this note as the checkpoint objective"));
@@ -2086,7 +2131,7 @@ async function loadNote(path, title) {
     const data = await api("/api/memory/note" + qs({ path }));
     clear(pane).appendChild(renderMarkdown(data.text || "", (p) => loadNote(p)));
   } catch (e) {
-    clear(pane).appendChild(el("p", "form-error", "Note unavailable: " + e.message));
+    clear(pane).appendChild(el("p", "form-alert", "Note unavailable: " + e.message));
   }
 }
 
@@ -2105,7 +2150,7 @@ async function loadResume() {
     const data = await api("/api/memory/resume" + qs({ project, budget: 1200 }));
     clear(pane).appendChild(data.text ? renderMarkdown(data.text, (p) => loadNote(p)) : empty("No resume context recorded yet."));
   } catch (e) {
-    clear(pane).appendChild(el("p", "form-error", e.message));
+    clear(pane).appendChild(el("p", "form-alert", e.message));
   }
 }
 
@@ -2129,7 +2174,7 @@ async function refreshObjectives() {
       }));
     }
   } catch (e) {
-    clear(box).appendChild(el("p", "form-error", e.message));
+    clear(box).appendChild(el("p", "form-alert", e.message));
   }
 }
 $("#objectives-refresh").addEventListener("click", refreshObjectives);
@@ -2170,7 +2215,7 @@ assimForm.addEventListener("input", () => {
     STATE.triagedKey = null;
     $("#assim-capture").disabled = true;
     const v = $("#assim-verdict");
-    if (!$(".stale-note", v)) v.prepend(el("p", "form-error stale-note", "Edited since the preview — run triage again before capturing."));
+    if (!$(".stale-note", v)) v.prepend(el("p", "form-alert stale-note", "Edited since the preview — run triage again before capturing."));
   }
 });
 
@@ -2182,39 +2227,39 @@ assimForm.addEventListener("submit", async (e) => {
     title: f.title.value.trim(), body: f.body.value, project: f.project.value.trim() || null,
   }));
   const box = clear($("#assim-verdict"));
-  if (!out) { box.appendChild(el("p", "form-error", "Triage refused by the engine — nothing was written.")); return; }
+  if (!out) { box.appendChild(el("p", "form-alert", "Triage refused by the engine — nothing was written.")); return; }
   STATE.triagedKey = key;
   const v = out.verdict;
   const cap = $("#assim-capture");
   cap.disabled = false;
   if (!v) {
-    box.appendChild(el("pre", "untrusted", out.output || "(engine returned no verdict)"));
+    box.appendChild(el("pre", "raw-output", out.output || "(engine returned no verdict)"));
     cap.textContent = "2 · CAPTURE";
     return;
   }
   const text = String(v.verdict || "");
   const kind = text.split(":")[0].split(" (")[0].trim();
   const tone = v.conflict ? "crimson" : (kind === "save-new" ? "" : "amber");
-  box.appendChild(el("div", "verdict-banner" + (tone ? " " + tone : ""), text || "(empty verdict)"));
-  const grid = el("div", "kv-grid");
+  box.appendChild(el("div", "verdict-box" + (toneClass(tone) ? " " + toneClass(tone) : ""), text || "(empty verdict)"));
+  const grid = el("div", "fact-grid");
   grid.appendChild(kv("Verdict", kind || "?", tone));
   if (typeof v.best_jaccard === "number") grid.appendChild(kv("Best overlap (Jaccard)", v.best_jaccard.toFixed(3), "cyan"));
   if (typeof v.candidate_words === "number") grid.appendChild(kv("Candidate words", String(v.candidate_words), "dim"));
   box.appendChild(grid);
   if (v.closest && v.closest.path) {
-    box.appendChild(el("h3", "sub-title", "Closest existing note"));
-    box.appendChild(button((v.closest.title || v.closest.path) + " · " + v.closest.path, "vault-link", () => openNoteInMemory(v.closest.path)));
+    box.appendChild(el("h3", "panel-subtitle", "Closest existing note"));
+    box.appendChild(button((v.closest.title || v.closest.path) + " · " + v.closest.path, "note-link", () => openNoteInMemory(v.closest.path)));
   }
   if (v.conflict) {
-    box.appendChild(el("h3", "sub-title", "Possible conflict" + (v.conflict.differs ? " · differs on " + v.conflict.differs : "")));
-    const cmp = el("div", "compare");
+    box.appendChild(el("h3", "panel-subtitle", "Possible conflict" + (v.conflict.differs ? " · differs on " + v.conflict.differs : "")));
+    const cmp = el("div", "side-by-side");
     cmp.appendChild(untrustedBlock(v.conflict.candidate || "", "CANDIDATE"));
     cmp.appendChild(untrustedBlock(v.conflict.existing || "", "EXISTING · " + (v.conflict.path || "")));
     box.appendChild(cmp);
   }
   const risky = kind !== "save-new";
   cap.textContent = risky ? "2 · CAPTURE ANYWAY" : "2 · CAPTURE";
-  cap.className = "btn" + (risky ? " btn-amber" : "");
+  cap.className = "action-btn" + (risky ? " action-ember" : "");
 });
 
 $("#assim-capture").addEventListener("click", async () => {
@@ -2229,14 +2274,14 @@ $("#assim-capture").addEventListener("click", async () => {
   const box = $("#assim-verdict");
   if (!out) { cap.disabled = false; return; }
   if (out.rc === 0) {
-    box.appendChild(el("p", "ok-note", "Assimilated.\n" + (out.output || "")));
+    box.appendChild(el("p", "form-ok", "Assimilated.\n" + (out.output || "")));
     toast("Note captured into the shared vault");
     assimForm.reset();
     STATE.triagedKey = null;
     STATE.memoryLoaded = false;
     refreshStatus();
   } else {
-    box.appendChild(el("p", "form-error", "Engine refused the capture:\n" + (out.output || "no detail")));
+    box.appendChild(el("p", "form-alert", "Engine refused the capture:\n" + (out.output || "no detail")));
     cap.disabled = false;
   }
 });
@@ -2273,20 +2318,20 @@ async function refreshSettings() {
     STATE.settings = s;
     STATE.limits = limits;
   } catch (e) {
-    body.appendChild(el("p", "form-error", e.message));
+    body.appendChild(el("p", "form-alert", e.message));
     return;
   }
-  if (s.error) body.appendChild(el("p", "form-error", "Saved preferences unreadable: " + s.error));
+  if (s.error) body.appendChild(el("p", "form-alert", "Saved preferences unreadable: " + s.error));
 
-  const g1 = el("div", "settings-group");
-  g1.appendChild(el("h3", "sub-title", "Provider"));
-  const info = el("div", "kv-grid");
+  const g1 = el("div", "settings-section");
+  g1.appendChild(el("h3", "panel-subtitle", "Provider"));
+  const info = el("div", "fact-grid");
   info.appendChild(kv("Environment provider", s.env_configured ? "configured" : "not configured", s.env_configured ? "" : "dim", s.env_model ? "model " + s.env_model : "UNIMATRIX_* / OPENCODE_* unset"));
   info.appendChild(kv("Provider timeout", s.provider_timeout_seconds ? s.provider_timeout_seconds + " s" : "unresolved", "cyan",
     s.timeouts_env ? "from UNIMATRIX_PROVIDER_TIMEOUT, which wins over the setting below" : "longest silence"));
   g1.appendChild(info);
   if (s.timeouts) {
-    const tGrid = el("div", "role-grid");
+    const tGrid = el("div", "role-picker-grid");
     const known = new Set(Object.keys(s.timeouts.models));
     for (const [name, p] of Object.entries(s.profiles || {})) for (const m of p.models || []) known.add(name + "/" + m);
     for (const [key, label, low, high] of [...TIMEOUT_FIELDS, ...Array.from(known, (m) => [m, m + ": silence", 5, 600])]) {
@@ -2318,14 +2363,14 @@ async function refreshSettings() {
   g1.appendChild(activeL);
   body.appendChild(g1);
 
-  const g2 = el("div", "settings-group");
-  g2.appendChild(el("h3", "sub-title", "Saved profiles"));
+  const g2 = el("div", "settings-section");
+  g2.appendChild(el("h3", "panel-subtitle", "Saved profiles"));
   const names = Object.keys(s.profiles || {});
   if (!names.length) g2.appendChild(empty("No saved profiles. Add one with `unimatrix providers` in a terminal."));
   for (const [name, p] of Object.entries(s.profiles || {})) {
-    const card = el("div", "profile-card");
-    const head = el("div", "profile-head");
-    head.appendChild(el("strong", "sv-emerald", name));
+    const card = el("div", "profile-entry");
+    const head = el("div", "profile-entry-head");
+    head.appendChild(el("strong", "val-fresh", name));
     head.appendChild(el("span", "muted", p.url || "(no url)"));
     const auth = p.auth || {};
     head.appendChild(auth.kind === "keyring" ? tag("key: keyring", "cyan") : auth.set ? tag("key: set", "emerald") : tag("key: not set", "amber"));
@@ -2344,10 +2389,10 @@ async function refreshSettings() {
   }
   body.appendChild(g2);
 
-  const g3 = el("div", "settings-group");
-  g3.appendChild(el("h3", "sub-title", "Role → model"));
+  const g3 = el("div", "settings-section");
+  g3.appendChild(el("h3", "panel-subtitle", "Role → model"));
   g3.appendChild(el("p", "muted tiny", "Optional per-role bindings as profile/model; empty means the active default."));
-  const grid = el("div", "role-grid");
+  const grid = el("div", "role-picker-grid");
   for (const r of Array.from(new Set([...SETTINGS_ROLES, ...Object.keys(s.roles || {})]))) {
     const l = el("label", null, (ROLE_GLYPH[r] || "•") + " " + r);
     const inp = el("input");
@@ -2367,8 +2412,8 @@ async function refreshSettings() {
   g3.append(grid, dl);
   body.appendChild(g3);
 
-  const g4 = el("div", "settings-group");
-  g4.appendChild(el("h3", "sub-title", "Queen turn step budget"));
+  const g4 = el("div", "settings-section");
+  g4.appendChild(el("h3", "panel-subtitle", "Queen turn step budget"));
   const sL = el("label", null, "Max steps per turn (8–200)");
   const steps = el("input");
   steps.type = "number";
@@ -2381,8 +2426,8 @@ async function refreshSettings() {
   g4.appendChild(el("p", "muted tiny", "Provider calls per Queen turn. The last two are kept for the final report; an exhausted turn checkpoints and can be continued."));
   body.appendChild(g4);
 
-  const g6 = el("div", "settings-group");
-  g6.appendChild(el("h3", "sub-title", "Internet access (read-only)"));
+  const g6 = el("div", "settings-section");
+  g6.appendChild(el("h3", "panel-subtitle", "Internet access (read-only)"));
   const nL = el("label", null, "Queen and read-only drones");
   const net = el("select");
   net.name = "internet-access";
@@ -2402,8 +2447,8 @@ async function refreshSettings() {
     "treated as untrusted; no credential is ever sent."));
   body.appendChild(g6);
 
-  const g7 = el("div", "settings-group");
-  g7.appendChild(el("h3", "sub-title", "Claude mode"));
+  const g7 = el("div", "settings-section");
+  g7.appendChild(el("h3", "panel-subtitle", "Claude mode"));
   const cL = el("label", null, "Claude plans, writes hard changes and reviews");
   const claude = el("select");
   claude.name = "claude-mode";
@@ -2415,12 +2460,12 @@ async function refreshSettings() {
     "used; when the plan's limit is reached the drones do the work and the report says so. `unimatrix claude status` checks the sign-in."));
   body.appendChild(g7);
 
-  const g5 = el("div", "settings-group");
-  g5.appendChild(el("h3", "sub-title", "Limits"));
+  const g5 = el("div", "settings-section");
+  g5.appendChild(el("h3", "panel-subtitle", "Limits"));
   g5.appendChild(el("p", "muted tiny", "Spending: empty means off. A notice only informs; a hard limit refuses calls. " +
     "Days are UTC days. Work: empty means the default. Use is counted either way. Shared with OMP and the terminal; " +
     "spending per day is in force from the next call, the limits of a mission from the next mission."));
-  const bGrid = el("div", "role-grid");
+  const bGrid = el("div", "role-picker-grid");
   for (const [key, label, min] of [...BUDGET_FIELDS, ...RUN_FIELDS]) {
     const l = el("label", null, label);
     const inp = el("input");
@@ -2523,7 +2568,7 @@ async function refreshAliases() {
     const data = await api("/api/aliases");
     for (const [k, v] of Object.entries(data.aliases || {})) box.appendChild(kv(k, v, "dim"));
   } catch (e) {
-    box.appendChild(el("p", "form-error", e.message));
+    box.appendChild(el("p", "form-alert", e.message));
   }
 }
 
