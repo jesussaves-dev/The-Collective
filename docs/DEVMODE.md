@@ -119,6 +119,13 @@ partial record. Pricing still charges cached input at the cached price.
 - `effectiveness(run_summaries, baseline=None) -> dict`: premium share of committed tokens, accepted at first review,
   corrections, committed tokens per accepted task, and `cachedTokens` reported separately. Savings are only given
   against a supplied baseline of the same work.
+- `timing(created_at, attempts) -> {"wallSeconds": W, "workerSeconds": {ROLE: S}}`: how long one run took. `W` is the
+  seconds from the run's creation (`createdAt`) to the latest finish (`finishedAt`) of any attempt, or null when no
+  attempt has finished. `S` is, per role, the sum over that role's finished attempts of finish minus start
+  (`startedAt`); a role without a finished attempt is absent. Finished means settled with any outcome (submitted,
+  failed, refused, or a recorded review); an open attempt adds nothing. When a clock went backwards a duration counts
+  as 0, never negative: each attempt's duration is floored at 0 before it is added to the sum, and `W` is floored at 0.
+  JSON values stay unrounded numbers; only the text line rounds (whole seconds to the nearest).
 
 ## Workspace (`workspace.py`)
 
@@ -268,7 +275,7 @@ digest) -> identity` (the human gate: a terminal, plus the approval broker where
 | `integrate RUN` | All approved patches together, all checks |
 | `patch RUN [--task T] [--out FILE]` | The integrated (or one task's) patch |
 | `decide RUN accept\|reject\|resume\|premium [--families A,B --max-tokens N --max-usd N]` | Human gate |
-| `status [RUN]`, `usage [RUN]`, `models`, `workflows` | Read only |
+| `status [RUN]`, `usage [RUN]`, `models`, `workflows` | Read only; `usage RUN` also carries the run timing: JSON key `timing` (`wallSeconds`, `workerSeconds`) and a `time:` text line right after `attempts:` (`time: wall=<W>s <role>=<S>s ...` in alphabetical role order, whole seconds rounded to nearest, or exactly `time: unknown` when no attempt has finished; an open attempt adds nothing and a backwards clock is floored at 0) |
 
 `--model` narrows the selection to one registered model; it never bypasses the policy. The role follows from the task's
 state. A start after a `transport` or `quota` failure takes another model of the same tier; from the second correction

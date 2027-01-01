@@ -1001,11 +1001,19 @@ def _cmd_usage(host, args):
                           coordination=state.get("coordination") or ())
         role_steps = [s["role"] for s in run_next_steps(state) if s.get("role")]
         forecast = U.forecast(state["attempts"], role_steps) if role_steps else None
+        timing = U.timing(state.get("createdAt"), state["attempts"])
+        if timing["wallSeconds"] is None:
+            time_line = "time: unknown"
+        else:
+            time_line = f"time: wall={round(timing['wallSeconds'])}s" + "".join(
+                f" {_clean(role)}={round(seconds)}s"
+                for role, seconds in sorted(timing["workerSeconds"].items()))
         lines = [f"run: {state['id']}",
                  f"tokens: {totals['tokens']} (unknown {totals['unknownTokens']})",
                  f"cached tokens: {totals['cachedTokens']}",
                  f"usd: {_fmt_usd(totals['usd'])} (unknown {totals['unknownUsd']})",
                  f"attempts: {len(state['attempts'])}",
+                 time_line,
                  f"remaining tokens: {rem['tokens'] if rem['tokens'] is not None else 'unknown'}",
                  f"remaining usd: {_fmt_usd(rem['usd'])}",
                  f"remaining attempts: {rem['attempts'] if rem['attempts'] is not None else 'unknown'}"]
@@ -1021,7 +1029,7 @@ def _cmd_usage(host, args):
             lines.append(f"forecast: tokens={forecast['tokens']} usd={_fmt_usd(forecast['usd'])} "
                          f"basis={forecast['basis']} samples={forecast['samples']}")
         return ({"run": state["id"], "totals": totals, "remaining": rem,
-                 "forecast": forecast}, lines, True)
+                 "forecast": forecast, "timing": timing}, lines, True)
     summaries = _run_summaries(store)
     effectiveness = U.effectiveness(summaries)
     all_attempts = [a for s in summaries for a in s["attempts"]]

@@ -235,6 +235,31 @@ def totals(attempts, coordination=()):
             "byTier": {k: _bucket_out(v) for k, v in by_tier.items()}}
 
 
+def timing(created_at, attempts):
+    """Seconds a run took: wall clock to the latest finish, and sums per role.
+
+    A finished attempt is settled (``finishedAt`` set) with any outcome; an open
+    attempt adds nothing. A clock that went backwards never yields a negative
+    duration: each attempt's duration and the wall time are floored at 0. Values
+    are unrounded; callers round only for display.
+    """
+    worker = {}
+    latest = None
+    for attempt in attempts or ():
+        finished = attempt.get("finishedAt")
+        if finished is None or attempt.get("status") == "open":
+            continue
+        if latest is None or finished > latest:
+            latest = finished
+        started = attempt.get("startedAt")
+        duration = 0 if started is None else max(finished - started, 0)
+        role = _group_key(attempt.get("role"))
+        worker[role] = worker.get(role, 0) + duration
+    wall = None if latest is None else max(latest - created_at, 0)
+    return {"wallSeconds": wall,
+            "workerSeconds": {role: worker[role] for role in sorted(worker)}}
+
+
 def _budget(budget):
     if budget is None:
         budget = {}
