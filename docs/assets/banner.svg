@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="380" viewBox="0 0 1200 380" role="img" aria-labelledby="title desc">
+  <title id="title">The Collective // Unimatrix</title>
+  <desc id="desc">Shared local memory for coding agents. Markdown vault, brain CLI, terminal and web harness.</desc>
+  <defs>
+    <pattern id="hexgrid" width="52" height="46" patternUnits="userSpaceOnUse">
+      <path d="M26 2 L48 14 V34 L26 46 L4 34 V14 Z" fill="none" stroke="#00e68c" stroke-opacity="0.09" stroke-width="1"/>
+      <path d="M52 26 L52 46 M0 26 L0 46" fill="none" stroke="#00e68c" stroke-opacity="0.09" stroke-width="1"/>
+    </pattern>
+    <linearGradient id="fade" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#050807"/>
+      <stop offset="0.72" stop-color="#050807"/>
+      <stop offset="1" stop-color="#071410"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="2" y="2" width="1196" height="376" rx="22" fill="url(#fade)" stroke="#00e68c" stroke-opacity="0.55" stroke-width="2"/>
+  <rect x="2" y="2" width="1196" height="376" rx="22" fill="url(#hexgrid)"/>
+
+  <!-- circuit traces -->
+  <g fill="none" stroke="#00e68c" stroke-width="2" stroke-opacity="0.8">
+    <path d="M960 262 H1040 L1080 222 H1140"/>
+    <path d="M120 62 H360 L400 102 H620"/>
+    <path d="M900 102 H1080"/>
+    <path d="M160 336 V300 H290" stroke-opacity="0.45"/>
+  </g>
+  <g fill="#050807" stroke="#00e68c" stroke-width="2">
+    <circle cx="960" cy="262" r="5"/>
+    <circle cx="1140" cy="222" r="5"/>
+    <circle cx="360" cy="62" r="5"/>
+    <circle cx="620" cy="102" r="5"/>
+    <circle cx="900" cy="102" r="5"/>
+    <circle cx="1080" cy="102" r="5"/>
+  </g>
+  <circle cx="960" cy="262" r="3" fill="#00e68c"/>
+
+  <!-- cube mark -->
+  <g transform="translate(118 92)" fill="none" stroke="#00e68c" stroke-width="3">
+    <path d="M90 6 L166 50 V138 L90 182 L14 138 V50 Z"/>
+    <path d="M90 182 V94 M90 94 L166 50 M90 94 L14 50" stroke-opacity="0.9"/>
+    <path d="M90 6 L90 94" stroke-opacity="0.35"/>
+  </g>
+  <circle cx="208" cy="186" r="7" fill="#00e68c"/>
+
+  <!-- text -->
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
+    <text x="340" y="128" font-size="21" letter-spacing="6" fill="#7dffc4">LOCAL-FIRST &#183; NO DAEMON &#183; BETA</text>
+    <text x="338" y="192" font-size="58" font-weight="700" letter-spacing="2" fill="#eafff3">THE COLLECTIVE</text>
+    <text x="340" y="242" font-size="30" letter-spacing="8" fill="#00e68c">// UNIMATRIX</text>
+    <text x="342" y="288" font-size="21" fill="#c8e6d5">Shared local memory for coding agents</text>
+    <text x="342" y="316" font-size="19" fill="#8fb8a2">Markdown vault &#183; <tspan fill="#eafff3">brain</tspan> CLI &#183; terminal and web harness</text>
+    <text x="118" y="358" font-size="12" fill="#6f9a84">Independent project, not affiliated with or endorsed by the owners of Star Trek.</text>
+    <text x="1062" y="358" font-size="12" text-anchor="end" fill="#6f9a84">LINUX FIRST</text>
+  </g>
+</svg>
