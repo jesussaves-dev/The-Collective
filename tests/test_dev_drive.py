@@ -606,6 +606,20 @@ def test_coordination_without_usage_keeps_the_budget_bounded():
     assert rest["tokens"] == 40_000
 
 
+def test_a_premium_worker_gets_no_more_than_the_grant(tmp_path, drive_host):
+    from tests.test_devmode_cli import model
+    drive_host.write_registry([model("fake/prem-a", "fam-p", tier="premium"),
+                               model("fake/prem-b", "fam-q", tier="premium")], disabled=())
+    repo, base = make_repo(tmp_path)
+    run_id, _payload = create_run(tmp_path, drive_host, make_contract(
+        repo, base, [task("t1", "a"), task("t2", "b")], [check_for("a"), check_for("b")]))
+    cli_call(drive_host, ["decide", run_id, "premium", "--families", "fam-p,fam-q", "--max-tokens", "150000"])
+    run_drive(drive_host, run_id)
+    # The run itself has 1,000,000. Each finished attempt is charged its 60,000 reservation,
+    # so nothing may run beside the first worker and the grant ends after two.
+    assert [c["max_tokens"] for c in drive_host.calls] == [150_000, 90_000]
+
+
 def test_an_investigation_is_refused(tmp_path, drive_host):
     repo, base = make_repo(tmp_path)
     look = {**task("t1", "a"), "kind": "investigate", "owns": [], "checks": []}

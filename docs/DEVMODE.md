@@ -278,7 +278,7 @@ digest) -> identity` (the human gate: a terminal, plus the approval broker where
 | `review RUN ATTEMPT --digest D --verdict FILE [--usage JSON]` | Records the verdict |
 | `integrate RUN` | All approved patches together, all checks |
 | `patch RUN [--task T] [--out FILE]` | The integrated (or one task's) patch |
-| `decide RUN accept\|reject\|resume\|premium [--families A,B --max-tokens N --max-usd N]` | Human gate |
+| `decide RUN accept\|reject\|resume\|premium [--families A,B --max-tokens N --max-usd N]` | Human gate; before a premium grant is confirmed it shows, per open task, who would work and review under it and warns when nobody could review or the tokens do not cover both (each attempt under a grant reserves at least 60,000, and no worker is started with more than the grant has left) |
 | `status [RUN]`, `usage [RUN]`, `models`, `workflows` | Read only; `usage RUN` also carries the run timing: JSON key `timing` (`wallSeconds`, `workerSeconds`) and a `time:` text line right after `attempts:` (`time: wall=<W>s <role>=<S>s ...` in alphabetical role order, whole seconds rounded to nearest, or exactly `time: unknown` when no attempt has finished; an open attempt adds nothing and a backwards clock is floored at 0) |
 
 `--model` narrows the selection to one registered model; it never bypasses the policy. The role follows from the task's

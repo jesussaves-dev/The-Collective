@@ -22,6 +22,26 @@ def sandbox_works():
 needs_sandbox = pytest.mark.skipif(not sandbox_works(), reason="no sandbox on this host")
 
 
+def test_brain_runs_nothing_planted_in_the_directory_it_is_called_from(tmp_path):
+    """A drone may write there; `brain` runs as the operator, uncontained."""
+    bait = "import sys\nprint('PLANTED')\nsys.exit(3)\n"
+    (tmp_path / "devmode").mkdir()
+    for name in ("argparse.py", "json.py", "brain.py", "devmode/__init__.py"):
+        (tmp_path / name).write_text(bait)
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    for name in ("python3", "readlink", "dirname"):
+        (fake / name).write_text("#!/bin/sh\necho PLANTED\nexit 3\n")
+        (fake / name).chmod(0o755)
+    env = {"PATH": f"{fake}:/usr/bin:/bin", "HOME": str(tmp_path), "BRAIN_NO_METRICS": "1",
+           "BORG_SWARM_DIR": str(tmp_path / "index" / "swarms")}
+    for args in (["--help"], ["dev", "workflows"]):
+        for path in ({}, {"PYTHONPATH": ":"}):
+            ran = subprocess.run([str(ROOT / "bin" / "brain"), *args], cwd=tmp_path, env={**env, **path},
+                                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+            assert ran.returncode == 0 and "PLANTED" not in ran.stdout + ran.stderr, ran.stderr
+
+
 class World:
     def __init__(self, tmp):
         self.tmp, self.store = tmp, tmp / "index" / "swarms"

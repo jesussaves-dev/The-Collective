@@ -11,7 +11,7 @@ from . import DevError
 from . import usage as _usage
 from . import workspace as _ws
 from .cli import DEFAULT_RESERVE_TOKENS, call as _call
-from .run import next_steps
+from .run import grant_tokens_left, next_steps
 
 __all__ = ["drive"]
 
@@ -320,6 +320,10 @@ class _Driver:
             if self.running and free < DEFAULT_RESERVE_TOKENS:
                 return None
             reserve, cap = min(DEFAULT_RESERVE_TOKENS, free), min(4 * DEFAULT_RESERVE_TOKENS, free)
+        premium = [j for j in self.running.values() if j["needs_grant"]]
+        grant_excess = sum(j["max_tokens"] - j["reserved"] for j in premium)
+        if premium and grant_tokens_left(state) - grant_excess < DEFAULT_RESERVE_TOKENS:
+            return None  # a running worker may still use what this one would need
         try:
             payload = _call(self.host, ["start", self.run_id, task, "--reserve", str(reserve)])
         except DevError as exc:
@@ -332,13 +336,15 @@ class _Driver:
             self._stop(task, needs, command, f"start refused ({exc.code}: {_clip(exc)})")
             return False
         attempt = payload["attempt"]
+        if attempt["needsGrant"]:  # the person allowed the grant's tokens, not the run's
+            cap = min(cap, attempt["reservedTokens"] + grant_tokens_left(self._state()) - grant_excess)
         root = Path(tempfile.mkdtemp(prefix="devmode-drive-"))
         prompt_dir = Path(tempfile.mkdtemp(prefix="devmode-prompt-"))
         workspace = root / "ws"
         job = {"task": task, "role": role, "attempt": attempt["id"], "model": attempt["model"],
                "reserved": attempt["reservedTokens"], "workspace": workspace, "root": root,
                "prompt_dir": prompt_dir, "prompt_path": prompt_dir / "prompt.txt",
-               "max_tokens": cap, "digest": None, "cleaned": False,
+               "max_tokens": cap, "needs_grant": attempt["needsGrant"], "digest": None, "cleaned": False,
                "mark": f"{self.run_id}/{attempt['id']}/{secrets.token_hex(8)}"}
         try:
             _call(self.host, ["checkout", self.run_id, task, str(workspace)])

@@ -268,23 +268,28 @@ def _check_run_budget(state, reserved, estimate):
         _check_usd_cap(budget["maxUsd"], committed, estimate, "run")
 
 
+def _premium_attempts(state):
+    return [a for a in state["attempts"] if a.get("tier") == "premium" or a.get("needsGrant")]
+
+
+def grant_tokens_left(state):
+    """What the grant still covers once every premium attempt is charged."""
+    return state["grant"]["maxTokens"] - sum(map(_grant_effective_tokens, _premium_attempts(state)))
+
+
 def _check_grant(state, family, reserved, estimate):
     grant = state.get("grant")
     if grant is None:
         _fail("premium", "premium model requires a stored grant")
     if family is None or family not in grant["families"]:
         _fail("premium", f"family {family!r} is listed in no grant")
-    spent_tokens = 0
-    committed = []
-    for attempt in state["attempts"]:
-        if attempt.get("tier") == "premium" or attempt.get("needsGrant"):
-            spent_tokens += _grant_effective_tokens(attempt)
-            committed.append(_grant_committed_usd(attempt))
-    if spent_tokens >= grant["maxTokens"]:
+    left = grant_tokens_left(state)
+    if left <= 0:
         _fail("budget", "grant token budget spent")
-    if spent_tokens + reserved > grant["maxTokens"]:
+    if reserved > left:
         _fail("budget", "reserved tokens exceed grant token budget")
     if grant.get("maxUsd") is not None:
+        committed = [_grant_committed_usd(a) for a in _premium_attempts(state)]
         _check_usd_cap(grant["maxUsd"], committed, estimate, "grant")
 
 

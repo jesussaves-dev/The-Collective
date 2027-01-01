@@ -411,6 +411,48 @@ def _plan_reviewer(registry, contract, task_class, implementer, grant=None):
                     exclude_families=(implementer["family"],) if independence == "family" else ())
 
 
+def _gated_models(registry):
+    disabled = registry["policy"]["disabledFamilies"]
+    return {m["id"] for m in registry["models"] if m["tier"] == "premium" or m["family"] in disabled}
+
+
+def _grant_outlook(registry, contract, task_class, grant, *, implementer=None):
+    """(who would work and review under the grant, warning or None); picks, not promises."""
+    gated = _gated_models(registry)
+    done = implementer is not None
+    if not done:
+        implementer = M.select(registry, "implementer", task_class, grant=grant,
+                               needed_tokens=DEFAULT_RESERVE_TOKENS, max_usd=contract["budget"].get("maxUsd"),
+                               exclude_models=[m["id"] for m in registry["models"] if m["id"] not in gated])["model"]
+    if implementer is None:
+        return "no model could do the work", "this grant pays for no configured model that fits"
+    reviewer = _plan_reviewer(registry, contract, task_class, implementer, grant)["model"]
+    picks = f"work={implementer['id']} review={reviewer['id'] if reviewer else 'none'}"
+    if reviewer is None:
+        return picks, "a premium grant would pay for work that no configured model could review independently"
+    paid = (not done) + (reviewer["id"] in gated)
+    if paid * DEFAULT_RESERVE_TOKENS > grant["maxTokens"]:
+        return picks, (f"work and review under the grant reserve {paid * DEFAULT_RESERVE_TOKENS} tokens, "
+                       f"more than the {grant['maxTokens']} available")
+    return picks, None
+
+
+def _grant_lines(host, state, grant):
+    """What the typed grant would buy each open task, shown before the person confirms it."""
+    registry, lines = _load_registry(host), []
+    for task in state["contract"]["tasks"]:
+        status = _task_state(state, task["id"])["status"]
+        if status == "approved":
+            continue
+        work = [a for a in _task_attempts(state, task["id"]) if a["role"] in ("implementer", "corrector")]
+        submitted = bool(work) and status in ("submitted", "verified")
+        picks, warning = _grant_outlook(
+            registry, state["contract"], C.classify(task)["class"], grant,
+            implementer={"id": work[-1]["model"], "family": work[-1]["family"]} if submitted else None)
+        lines.append(f"{task['id']}: {picks}" + (f"\n{task['id']}: WARNING: {warning}" if warning else ""))
+    return lines
+
+
 def _plan_lines(host, contract):
     path = _registry_path(host)
     registry_missing = path is None or not path.exists()
@@ -436,14 +478,11 @@ def _plan_lines(host, contract):
             row["estimateUsd"] = decision["estimateUsd"]
             row["considered"] = decision["considered"]
             if decision["refusal"] == "needs-premium-approval":
-                # What a grant for every premium family would buy; the grant itself stays the human's.
-                grant = {"families": sorted({m["family"] for m in registry["models"] if m["tier"] == "premium"}),
-                         "maxTokens": contract["budget"]["maxTokens"], "maxUsd": None}
-                implementer = M.select(registry, "implementer", info["class"], grant=grant,
-                                       needed_tokens=DEFAULT_RESERVE_TOKENS,
-                                       max_usd=contract["budget"].get("maxUsd"))["model"]
-                if implementer and not _plan_reviewer(registry, contract, info["class"], implementer, grant)["model"]:
-                    row["note"] = "a premium grant would pay for work that no configured model could review independently"
+                # What a grant for every family that needs one would buy; the grant itself stays the human's.
+                gated = _gated_models(registry)
+                row["note"] = _grant_outlook(registry, contract, info["class"], {
+                    "families": sorted({m["family"] for m in registry["models"] if m["id"] in gated}),
+                    "maxTokens": contract["budget"]["maxTokens"] or sys.maxsize, "maxUsd": None})[1]
             if decision["model"] is not None:
                 reviewer_decision = _plan_reviewer(registry, contract, info["class"], decision["model"])
                 row["reviewer"] = (reviewer_decision["model"]["id"]
@@ -595,6 +634,9 @@ def _cmd_start(host, args):
         _fail(decision.get("refusal") or "no-model",
               f"no model selected for {role} on task {args.task}",
               considered=decision.get("considered") or [], refusal=decision.get("refusal"))
+    if decision["needsGrant"] and needed < DEFAULT_RESERVE_TOKENS:
+        # The reservation is the least an attempt is charged; a grant must not be stretched by naming less.
+        _fail("budget", f"an attempt under a grant reserves at least {DEFAULT_RESERVE_TOKENS} tokens")
     attempt = store.start_attempt(args.run, args.task, role, decision, needed)
     payload = {"attempt": attempt, "decision": decision, "role": role,
                "task": args.task, "taskClass": task_class, "neededTokens": needed}
@@ -874,7 +916,7 @@ def _cmd_decide(host, args):
         digest = decision_digest(state, "premium", grant)
         print(f"decide premium: run={args.run} families={','.join(families)} "
               f"maxTokens={grant['maxTokens']} maxUsd={grant['maxUsd']} digest={digest}",
-              file=sys.stderr)
+              *_grant_lines(host, state, grant), sep="\n", file=sys.stderr)
     elif decision == "accept":
         digest = decision_digest(state, "accept")
         integration = state.get("integration") or {}

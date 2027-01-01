@@ -405,6 +405,39 @@ def test_disabled_family_refused_then_premium_grant_allows(capsys, tmp_path):
     assert data["attempt"]["model"] == "fake/eco-x"
 
 
+def test_a_grant_cannot_be_stretched_by_reserving_less(capsys, tmp_path):
+    repo, base = make_repo(tmp_path)
+    gated = FakeHost(tmp_path, [model("fake/prem", "fam-c", tier="premium")])
+    run_id = create_run(capsys, tmp_path, gated, single_contract(repo, base))
+    rc, _out, err = run_json(capsys, gated, "decide", run_id, "premium", "--families", "fam-c",
+                             "--max-tokens", "100000")
+    assert rc == 0, err
+    rc, denied, _err = run_json(capsys, gated, "start", run_id, "t1", "--reserve", "1")
+    assert rc == 1 and denied["code"] == "budget" and "at least 60000" in denied["reason"]
+    assert start(capsys, gated, run_id, "t1")["attempt"]["reservedTokens"] == 60_000
+
+
+def test_the_person_sees_what_a_grant_buys_before_confirming(capsys, tmp_path):
+    repo, base = make_repo(tmp_path)
+    gated = FakeHost(tmp_path, [model("fake/eco", "fam-e"), model("fake/prem-a", "fam-c", tier="premium"),
+                                model("fake/prem-b", "fam-d", tier="premium")])
+    run_id = create_run(capsys, tmp_path, gated, single_contract(repo, base))
+
+    def shown(families, tokens):
+        rc, _out, err = run_json(capsys, gated, "decide", run_id, "premium", "--families", families,
+                                 "--max-tokens", tokens)
+        assert rc == 0, err
+        return err
+    assert "t1: work=fake/prem-a review=fake/eco" in shown("fam-c", "60000")
+    assert "WARNING" not in shown("fam-c", "60000")
+    assert "pays for no configured model" in shown("fam-e", "60000")
+    gated.write_registry([model("fake/prem-a", "fam-c", tier="premium"),
+                          model("fake/prem-b", "fam-d", tier="premium")])
+    assert "could review independently" in shown("fam-c", "200000")
+    assert "reserve 120000 tokens, more than the 100000" in shown("fam-c,fam-d", "100000")
+    assert "WARNING" not in shown("fam-c,fam-d", "120000")
+
+
 def test_drone_refuses_writing_commands(capsys, tmp_path, host):
     repo, base = make_repo(tmp_path)
     contract = single_contract(repo, base)
@@ -1124,6 +1157,16 @@ def test_plan_reviewer_no_implementer_needs_premium_approval(capsys, tmp_path):
     assert rc == 0, err
     assert "reviewer=" not in out
     assert "t1: class=routine no model (needs-premium-approval)" in out.splitlines()
+
+
+def test_plan_counts_disabled_families_and_no_token_limit(capsys, tmp_path):
+    repo, base = make_repo(tmp_path)
+    host = FakeHost(tmp_path, [model("fake/eco-x", "fam-x")], disabled=("fam-x",))
+    contract = single_contract(repo, base)
+    contract["budget"] = {"maxTokens": None, "maxUsd": 5.0, "maxAttempts": 5}
+    rc, out, err = run_cli(capsys, host, "plan", str(write_contract(tmp_path, contract)))
+    assert rc == 0, err
+    assert "could review independently" in out
 
 
 def test_plan_reviewer_docs_row():

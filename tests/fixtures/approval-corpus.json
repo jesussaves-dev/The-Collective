@@ -1685,6 +1685,13 @@
    "kind": "command"
   },
   {
+   "text": "omp -p '/drones recover m1 --take-over'",
+   "expect": [
+    "approval self-grant (human only)"
+   ],
+   "kind": "command"
+  },
+  {
    "text": "brain swarm recover --run",
    "expect": [
     "approval self-grant (human only)"

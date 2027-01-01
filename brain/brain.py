@@ -4730,7 +4730,7 @@ _S_SAFE_GIT_READ_SUBCMDS = frozenset({
 })
 _S_SG_HEAD_FORMS = (r"|(?:^|[|;&\n])[ \t]*(?:python[0-9.]*[ \t]+)?(?:[\w./-]*/)?(?:brain(?:\.py)?|unimatrix)(?:[ \t]+--(?:root|vault|db)(?:=[^ \t\n\r\f\v|;&]*|[ \t]+[^ \t\n\r\f\v|;&]+))*[ \t]+(?!-)[^ \t\n\r\f\v|;&]*[`$]|(?:^|[|;&\n])[ \t]*xargs(?:[ \t]+-[^ \t\n\r\f\v|;&]*)*[ \t]+(?:python[0-9.]*[ \t]+)?(?:[\w./-]*/)?(?:brain(?:\.py)?|unimatrix)[ \t]*(?:<[^|;&\n]*)?(?=$|[|;&\n])")
 _S_SELF_GRANT_RE = _lazy_re(r"\bswarm\s+(?:approve|reject|resume|recover|deploy|run|dispatch|stop|cancel|extend|set-limits)\b|\bdev\s+decide\b|\bbudget-grants\b|\bborg-settings\b|\bunimatrix\b[^|;&\n]*\b(?:internet|claude)\b[^|;&\n]*(?:\bon\b|--s)|\bdrones?\s+approve\b"
-                              r"|/drones\s+(?:approve|reject|resume|stop|cancel|retry)\b|\bswarm\s+\$"
+                              r"|/drones\s+(?:approve|reject|resume|recover|stop|cancel|retry)\b|\bswarm\s+\$"
                               # a mission verb the shell builds at run time: substitution, glob, brace, xargs
                               r"|\bbrain\b[^|;&\n]*\bswarm\s+[^\s|;&]*[`$*?\[{]|\bxargs\b[^|;&\n]*\bswarm\b"
                               # brain/unimatrix whose subcommand is built at run time or comes from xargs
@@ -4740,7 +4740,7 @@ _S_QUOTES_RE = _lazy_re(r"[\"'\\]")
 
 _S_SELF_GRANT_SIMPLE = _lazy_re(r"\bswarm\s+(?:approve|reject|resume|recover|deploy|run|dispatch|stop|cancel|extend"
                                 r"|set-limits)\b|\bdev\s+decide\b|\bbudget-grants\b|\bborg-settings\b|\bdrones?\s+approve\b"
-                                r"|/drones\s+(?:approve|reject|resume|stop|cancel|retry)\b|\bswarm\s+\$" + _S_SG_HEAD_FORMS,
+                                r"|/drones\s+(?:approve|reject|resume|recover|stop|cancel|retry)\b|\bswarm\s+\$" + _S_SG_HEAD_FORMS,
                                 re.I | re.A)
 _S_SG_UNIMATRIX = _lazy_re(r"\bunimatrix\b", re.I | re.A)
 _S_SG_NET = _lazy_re(r"\b(?:internet|claude)\b", re.I | re.A)
