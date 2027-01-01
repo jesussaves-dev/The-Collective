@@ -819,3 +819,28 @@ def test_patch_out_refused_in_drone(capsys, tmp_path, host):
     rc, denied, _err = run_json(capsys, drone, "patch", run_id, "--out", str(out))
     assert rc == 1 and denied["code"] == "drone"
     assert not out.exists()
+
+
+def test_every_subcommand_is_described(capsys, host):
+    import argparse
+
+    from devmode.cli import _HANDLERS, _parser
+
+    parser = _parser()
+    subparsers = next(action for action in parser._actions
+                      if isinstance(action, argparse._SubParsersAction))
+    registered = {choice.dest: choice.help for choice in subparsers._choices_actions}
+    assert set(registered) == set(_HANDLERS)
+
+    def squashed(text):
+        return " ".join(text.split())
+
+    _rc, top_help, _err = run_cli(capsys, host, "--help")
+    top_help = squashed(top_help)
+    for name, help_text in registered.items():
+        assert help_text and help_text.strip(), f"{name} has no help"
+        assert subparsers.choices[name].description == help_text, name
+        assert squashed(help_text) in top_help, name
+        _rc, own_help, _err = run_cli(capsys, host, name, "--help")
+        assert squashed(help_text) in squashed(own_help), name
+    assert "only a person at a terminal can run it" in squashed(registered["decide"])

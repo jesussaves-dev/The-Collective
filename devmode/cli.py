@@ -1029,6 +1029,29 @@ def _nonnegative_float(text):
     return value
 
 
+# One short line per subcommand (meaning: the command table in docs/DEVMODE.md),
+# used as both the listing help in `brain dev --help` and the subcommand's own
+# description in `brain dev <command> --help`.
+_SUBCOMMAND_HELP = {
+    "plan": "Validate contract and show tasks; writes nothing",
+    "create": "Create a run from a contract or workflow",
+    "next": "Show steps that can go ahead now",
+    "start": "Record an attempt and its model",
+    "brief": "Show the prompt for an open attempt",
+    "checkout": "Create workspace for the open attempt",
+    "submit": "Collect the change; settle the attempt",
+    "check": "Run the task's checks in fresh checkouts",
+    "review": "Record the verdict for an attempt",
+    "integrate": "Check all approved patches together",
+    "patch": "Show the integrated or task patch",
+    "decide": "Human gate; only a person at a terminal can run it",
+    "status": "Show run status (read-only)",
+    "usage": "Show token and cost usage (read-only)",
+    "models": "List registered models (read-only)",
+    "workflows": "List builtin workflows (read-only)",
+}
+
+
 def _parser():
     parser = argparse.ArgumentParser(prog="brain dev", description="Development mode runs")
     parser.add_argument("--json", action="store_true", default=False,
@@ -1039,7 +1062,8 @@ def _parser():
     subs = parser.add_subparsers(dest="command", required=True)
 
     def sub(name):
-        return subs.add_parser(name, parents=[parent])
+        text = _SUBCOMMAND_HELP[name]
+        return subs.add_parser(name, parents=[parent], help=text, description=text)
 
     for name in ("plan", "create"):
         p = sub(name)
