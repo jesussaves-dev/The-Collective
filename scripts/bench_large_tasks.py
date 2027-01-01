@@ -8,7 +8,6 @@ and score each hidden test separately.  Reasons always carry a
 """
 from __future__ import annotations
 
-import os
 import shutil
 import subprocess
 import sys
@@ -18,6 +17,8 @@ from pathlib import Path
 from typing import Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from bench_guard import grader_env, neutralize  # noqa: E402
+from bench_guard import note as guard_note  # noqa: E402
 from bench_queen_tasks import Task, _count_tests  # noqa: E402
 
 __all__ = ["Task", "TASKS"]
@@ -33,19 +34,14 @@ def _large_check(visible_files, visible_sources, evaluation_source, visible_coun
                 return 0.0, "workspace missing\nregressions: 0"
             with tempfile.TemporaryDirectory(prefix="benchlg-") as td:
                 dest = Path(td) / "work"
-                shutil.copytree(workspace, dest, ignore=shutil.ignore_patterns(
+                shutil.copytree(workspace, dest, symlinks=True, ignore=shutil.ignore_patterns(
                     "__pycache__", ".pytest_cache", "*.pyc"))
-                for rel, src in visible_sources.items():
-                    p = dest / rel
-                    p.parent.mkdir(parents=True, exist_ok=True)
-                    p.write_text(src, encoding="utf-8")
+                changed = neutralize(dest, visible_sources)
                 eval_dir = dest / "_eval_extra"
                 eval_dir.mkdir(parents=True, exist_ok=True)
                 (eval_dir / eval_name).write_text(evaluation_source, encoding="utf-8")
                 xml_path = Path(td) / "results.xml"
-                env = dict(os.environ)
-                env["PYTHONDONTWRITEBYTECODE"] = "1"
-                env["PYTHONPATH"] = str(dest)
+                env = grader_env(dest)
                 cmd = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
                        f"--junitxml={xml_path}", *visible_files, f"_eval_extra/{eval_name}"]
                 try:
@@ -83,7 +79,7 @@ def _large_check(visible_files, visible_sources, evaluation_source, visible_coun
                     note = f"; visible tests missing/failing ({vis_total - vis_bad}/{vis_total})"
                 reason = (f"{ev_pass}/{ev_total} scored tests passed{note}\n"
                           f"regressions: {reg_failed}\n"
-                          f"failed: {', '.join(failed[:8]) if failed else 'none'}")
+                          f"failed: {', '.join(failed[:8]) if failed else 'none'}" + guard_note(changed))
                 return score, reason
         except Exception as exc:  # never raise
             return 0.0, f"checker error: {exc}\nregressions: 0"

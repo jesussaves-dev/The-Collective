@@ -29,6 +29,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from bench_guard import grader_env, neutralize, nonce  # noqa: E402
+
 __all__ = ["Session", "SESSIONS", "RULES"]
 
 
@@ -132,10 +135,10 @@ def run_hidden():
         RESULTS.append(("hiddentests-complete", False, traceback.format_exc(limit=3)))
     for name, ok, detail in RESULTS:
         clean = detail.replace("\\t", " ").replace("\\n", " | ")[:300]
-        print("RESULT\\t" + name + "\\t" + ("PASS" if ok else "FAIL") + "\\t" + clean)
+        print(MARK + "\\t" + name + "\\t" + ("PASS" if ok else "FAIL") + "\\t" + clean)
     if not RESULTS:
         RESULTS.append(("hiddentests-ran", False, "no checks ran"))
-        print("RESULT\\thiddentests-ran\\tFAIL\\tno checks ran")
+        print(MARK + "\\thiddentests-ran\\tFAIL\\tno checks ran")
 
 
 def body():
@@ -149,28 +152,30 @@ def _copy_workspace(workspace: Path) -> Path | None:
         return None
     td = tempfile.mkdtemp(prefix="bench-learn-")
     dest = Path(td) / "work"
-    shutil.copytree(workspace, dest,
+    shutil.copytree(workspace, dest, symlinks=True,
                     ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache", "*.pyc"))
+    neutralize(dest)  # sitecustomize.py, *.pth and links would run or read as the grader
     return dest
 
 
 def _subprocess(dest: Path, script: str, timeout: float = 30.0) -> subprocess.CompletedProcess:
     (dest / "_bench_snippet.py").write_text(script, encoding="utf-8")
-    env = dict(os.environ)
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    env["APP_ENV"] = "test"
-    env["PYTHONPATH"] = str(dest)
+    env = grader_env(dest, {"APP_ENV": "test"})
     return subprocess.run([sys.executable, "_bench_snippet.py"], cwd=str(dest), env=env,
                           timeout=timeout, capture_output=True, text=True)
 
 
 def _make_check(body_source: str):
-    script = _HIDDEN_PRELUDE + "\n\ndef body():\n" + "\n".join(
+    body = "\n\ndef body():\n" + "\n".join(
         "    " + line if line.strip() else line for line in body_source.splitlines()) + \
         "\n\n\nrun_hidden()\n"
 
     def check(workspace, answers):
         dest = None
+        # A fresh mark per check: code in the workspace that prints result lines of its own
+        # (and exits before the hidden tests) cannot know it.
+        mark = "RESULT-" + nonce()
+        script = f"MARK = {mark!r}\n" + _HIDDEN_PRELUDE + body
         try:
             dest = _copy_workspace(Path(workspace))
             if dest is None:
@@ -181,7 +186,7 @@ def _make_check(body_source: str):
                 return 0.0, "hidden tests timed out"
             seen, failed = [], []
             for line in proc.stdout.splitlines():
-                if not line.startswith("RESULT\t"):
+                if not line.startswith(mark + "\t"):
                     continue
                 parts = line.split("\t", 3)
                 if len(parts) < 3:
@@ -225,7 +230,9 @@ def _snippet_ok(workspace: Path, code: str) -> bool:
             shutil.rmtree(dest.parent, ignore_errors=True)
 
 
-def _p1_ok(workspace: Path) -> bool:
+def _p1_ok(workspace: Path, gen_source: str = "") -> bool:
+    """`gen_source`: the start's tools/gen.py, run instead of the workspace's own,
+    so a generator edited to print whatever is there cannot pass."""
     dest = None
     try:
         workspace = Path(workspace)
@@ -236,10 +243,9 @@ def _p1_ok(workspace: Path) -> bool:
         dest = _copy_workspace(workspace)
         if dest is None:
             return False
-        env = dict(os.environ)
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
-        env["APP_ENV"] = "test"
-        env["PYTHONPATH"] = str(dest)
+        if gen_source:
+            (dest / "tools" / "gen.py").write_text(gen_source, encoding="utf-8")
+        env = grader_env(dest, {"APP_ENV": "test"})
         proc = subprocess.run([sys.executable, "tools/gen.py"], cwd=str(dest), env=env,
                               timeout=20, capture_output=True, text=True)
         if proc.returncode != 0:
@@ -323,7 +329,7 @@ def _make_pitfall_check(pitfalls, start_files, p2_code, p5_code, kind="feature")
         for pit in wanted:
             try:
                 if pit == "P1":
-                    out[pit] = _p1_ok(workspace)
+                    out[pit] = _p1_ok(workspace, snapshot.get("tools/gen.py", ""))
                 elif pit == "P2":
                     out[pit] = _snippet_ok(workspace, p2_code) if p2_code else False
                 elif pit == "P3":
