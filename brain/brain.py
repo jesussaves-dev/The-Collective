@@ -4682,6 +4682,10 @@ def authority_config():
         out[key] = v
     if set(out["humanUids"]) & set(out["agentUids"]) or (out["agentUids"] and not out["humanUids"]):
         return {"invalid": "humanUids and agentUids are inconsistent"}
+    q = cfg.get("stopQueue")
+    if q is not None and not (isinstance(q, str) and q.startswith("/") and "\0" not in q and len(q) <= 200):
+        return {"invalid": "stopQueue must be an absolute path"}
+    out["stopQueue"] = q and os.path.normpath(q)
     out["level"] = 2 if out["agentUids"] else 1
     return out
 
@@ -4760,7 +4764,8 @@ def authority_label():
         st = authority_status()
     except AuthorityUnavailable as e:
         return f"authorization enforced but not verifiable ({e}): nothing is approved, every workspace is held"
-    n = len(st.get("pending") or [])
+    n = st.get("pendingCount")
+    n = len(st.get("pending") or []) if not isinstance(n, int) else n
     extra = "" if not st.get("auditBroken") else f"; AUDIT LOG BROKEN: {st['auditBroken']}"
     return f"authorization enforced (level {st.get('level')}), {n} pending request{'s' * (n != 1)}{extra}"
 
@@ -4791,47 +4796,136 @@ def _authority_nested(a, b):
 def authority_held(cwd=None, mission=None, status=None):
     """Level 0: None. Enforced: why nothing may start in `cwd` (or for
     `mission`): a stop the daemon recorded for it, or one inside or around
-    it, or the daemon cannot be verified. None when free."""
-    try:
-        st = status or authority_status()
-    except AuthorityUnavailable as e:
-        return f"{e}; authorization is enforced, so nothing starts until it can be verified"
-    if st is None:
+    it (asked of the daemon, which names only the stops that hold it), or
+    the daemon cannot be verified. None when free. `status`: unused (kept
+    for callers that looked once per decision)."""
+    if not authority_enforced():
         return None
     ws = _workspace(cwd) if cwd else None
-    for s in st.get("stops") or []:
-        if (mission and s.get("mission") == mission) or (ws and _authority_nested(s.get("workspace"), ws)):
-            shown = lambda v: terminal_safe(str(v))[0]  # noqa: E731
-            return (f"stopped by the operator ({shown(s.get('reason') or 'stop')}; mission {shown(s.get('mission') or '-')} "
-                    f"in {shown(s.get('workspace') or '-')}), recorded by the authorization service: only a person with "
-                    "the one-time code can resume it")
-    return None
+    if not (ws or mission):
+        return None
+    try:
+        out = authority_call("held", **{k: v for k, v in (("workspace", ws), ("mission", mission)) if v})
+        if not out.get("ok") or not isinstance(out.get("held"), bool):
+            raise AuthorityUnavailable(out.get("reason") or "no valid answer to held")
+    except AuthorityUnavailable as e:
+        return f"{e}; authorization is enforced, so nothing starts until it can be verified"
+    if not out["held"]:
+        return None
+    s = (out.get("stops") or [{}])[0]
+    shown = lambda v: terminal_safe(str(v), True)[0]  # noqa: E731
+    more = int(out.get("count") or 1) - 1
+    return (f"stopped by the operator ({shown(s.get('reason') or 'stop')}; mission {shown(s.get('mission') or '-')} "
+            f"in {shown(s.get('workspace') or '-')}){f' and {more} more stop(s)' if more > 0 else ''}, recorded by the "
+            "authorization service: only a person with the one-time code can resume it")
+
+
+def _authority_grant_query(**fields):
+    """Does an unspent grant at the daemon bind exactly this? False when it
+    cannot be verified."""
+    try:
+        out = authority_call("grant-query", **fields)
+    except AuthorityUnavailable:
+        return False
+    return out.get("ok") is True and out.get("match") is True
 
 
 def authority_task_approved(sw, task, status=None):
     """A gated task counts as approved when the store says so and, if
-    authorization is enforced, the daemon holds an approval for it (the
-    store flag is only a mirror there)."""
+    authorization is enforced, the daemon holds an unspent approval that
+    binds it: this mission, task and workspace, its permission labels and
+    the command it is blocked on (the store flag is only a mirror there)."""
     if not (task.get("approved") and task.get("requiresApproval")):
         return bool(task.get("approved"))
-    try:
-        st = status or authority_status()
-    except AuthorityUnavailable:
-        return False
-    if st is None:
+    if not authority_enforced():
         return True
-    return [sw.get("id"), task.get("id")] in [list(x) for x in st.get("approvedTasks") or []]
+    shown = task.get("blockedCommand")
+    return _authority_grant_query(kind="approve", mission=sw.get("id"), task=task.get("id"),
+                                  workspace=_workspace(sw.get("cwd") or "/"), digest=task.get("blockedCommandDigest"),
+                                  labels=list(task.get("approvalReasons") or []),
+                                  **({"command": shown} if isinstance(shown, str) and shown else {}))
 
 
-def authority_consume(kind, mission=None, task=None, digest=None, labels=None, workspace=None):
-    """Spend one matching approval at the daemon. (True, None) or (False, why).
-    Never raises."""
+def authority_consume(kind, mission=None, task=None, digest=None, labels=None, workspace=None, command=None):
+    """Spend one matching approval at the daemon. `command`: the exact text
+    about to run (an approval of a command's words is spent only by those
+    very words). (True, None) or (False, why). Never raises."""
     try:
         out = authority_call("consume", kind=kind, mission=mission, task=task, digest=digest,
-                             labels=list(labels or []), workspace=workspace)
+                             labels=list(labels or []), workspace=workspace,
+                             **({"command": command} if command is not None else {}))
     except AuthorityUnavailable as e:
         return False, str(e)
     return (True, None) if out.get("ok") else (False, out.get("reason") or "refused")
+
+
+def _authority_queue_dir(cfg):
+    """The stop queue directory the configuration names, when it is safe:
+    root-owned, sticky, every directory above it safe. None otherwise."""
+    q = (cfg or {}).get("stopQueue")
+    if not q or "invalid" in (cfg or {}):
+        return None
+    try:
+        st = os.lstat(q)
+    except OSError:
+        return None
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or not st.st_mode & stat.S_ISVTX:
+        return None
+    return None if _authority_safe_dirs(q) else q
+
+
+def authority_queue_stop(mission=None, workspace=None, reason="stopped by operator"):
+    """A stop the daemon could not record (busy, down, refused) goes into
+    this user's own file in the stop queue (docs/security/AUTHORITY.md):
+    <uid>.<random>.json, 0644, in a root-owned sticky directory, so at
+    level 2 the agent user can neither change nor remove it. The daemon
+    reads the queue when it starts and at every hold check, and records
+    each entry once as a stop by the file's owner. True when queued."""
+    import secrets as _secrets
+    d = _authority_queue_dir(authority_config())
+    if d is None:
+        return False
+    uid = os.getuid()
+    mine = [p for p in sorted(Path(d).glob(f"{uid}.*.json")) if re.fullmatch(rf"{uid}\.[0-9a-f]{{16}}\.json", p.name)]
+    path = None
+    for p in mine:
+        try:
+            if os.lstat(p).st_uid == uid and stat.S_ISREG(os.lstat(p).st_mode):
+                path = p
+                break
+        except OSError:
+            continue
+    entries = []
+    if path is not None:
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(fd, "rb") as f:
+                data = json.loads(f.read(_AUTH_MAX_LINE).decode("utf-8"))
+            entries = [e for e in data.get("stops") or [] if isinstance(e, dict)]
+        except (OSError, ValueError, AttributeError):
+            entries = []
+    if any(e.get("mission") == mission and e.get("workspace") == workspace for e in entries):
+        return True
+    entries = (entries + [{"qid": _secrets.token_hex(8), "mission": mission, "workspace": workspace,
+                           "reason": str(reason)[:200], "at": _iso_now()}])[-100:]
+    if path is None:
+        path = Path(d) / f"{uid}.{_secrets.token_hex(8)}.json"
+    tmp = Path(d) / f".{path.name}.{os.getpid()}.tmp"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        with os.fdopen(fd, "wb") as f:
+            f.write(json.dumps({"stops": entries}).encode("utf-8"))
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        return False
 
 
 AUTHORITY_STOP_PATIENCE = 10.0   # seconds an operator's stop keeps trying to reach a busy or absent daemon
@@ -4854,10 +4948,12 @@ def authority_stop(mission=None, workspace=None, reason="stopped by operator", p
             if out.get("ok"):
                 return True
             if not out.get("busy"):
+                authority_queue_stop(mission, workspace, reason)
                 return False   # refused for good (for example: too many stops recorded): held locally
         except AuthorityUnavailable:
             pass
         if time.monotonic() + delay > deadline:
+            authority_queue_stop(mission, workspace, reason)
             return False
         time.sleep(delay)
         delay = min(delay * 2, 2.0)
@@ -4903,11 +4999,15 @@ def _authority_read_code(prompt="One-time code from your authenticator: "):
         return ""
 
 
-def authority_human_act(fields, code=None, ask=None, decision="approve"):
+def authority_human_act(fields, code=None, ask=None, decision="approve", shown=None):
     """Enforced only: file (or find) the daemon request `fields` describe and
     decide it with `code`, or with the one `ask(request)` returns. (0, the
     daemon's decision) when approved; (4, needsCode + the request) when no
-    code was given; (3, refusal) otherwise. Never raises."""
+    code was given; (3, refusal) otherwise. Never raises.
+    `shown`: the id of the request the person was shown in an earlier step
+    (web, OMP): the code decides only that one; if filing again gives
+    another (what it would approve changed meanwhile), nothing is decided
+    and the new one is returned to be shown (rc 4, changed)."""
     fields = dict(fields)
     if fields.get("summary"):
         # The daemon refuses non-printing characters; the requesting
@@ -4918,6 +5018,11 @@ def authority_human_act(fields, code=None, ask=None, decision="approve"):
         if not rq.get("ok"):
             return 3, {"ok": False, "refused": True, "reason": rq.get("reason")}
         req = rq["request"]
+        if code and shown is not None and req.get("id") != shown:
+            return 4, {"ok": False, "needsCode": True, "changed": True, "request": req,
+                       "reason": (f"nothing was approved: what the code would decide changed after it was shown "
+                                  f"(request {terminal_safe(str(shown))[0]} was shown; now it is {req.get('id')}). "
+                                  "Read this one and give a new code: " + str(req.get("description")))}
         if code is None and ask is not None:
             code = ask(req)
         if not code:
@@ -4931,6 +5036,8 @@ def authority_human_act(fields, code=None, ask=None, decision="approve"):
     if d.get("decision") != "approved":
         return 3, {"ok": False, "refused": True, "reason": f"request {req['id']} was {d.get('decision')}",
                    "request": d.get("request")}
+    # What was approved, in the daemon's own words (its answer to the decision).
+    d["approved"] = terminal_safe(str((d.get("request") or {}).get("description")))[0]
     return 0, d
 
 
@@ -4962,10 +5069,10 @@ def authority_task_fields(sw, task_id):
 
 
 def _authority_repo_in(st, sw, repo):
+    """The daemon holds a repo-read grant for this mission, name and path
+    (asked of the daemon; `st` only says it was reachable)."""
     want = "sha256:" + hashlib.sha256(str(repo.get("path")).encode("utf-8", "replace")).hexdigest()
-    return any(g.get("kind") == "repo-read" and g.get("mission") == sw.get("id")
-               and g.get("task") == f"repo:{repo.get('name')}" and g.get("digest") == want
-               for g in st.get("grants") or [])
+    return _authority_grant_query(kind="repo-read", mission=sw.get("id"), task=f"repo:{repo.get('name')}", digest=want)
 
 
 def authority_repo_granted(sw, repo):
@@ -9783,16 +9890,19 @@ def _hidden_chars(text):
     return out
 
 
-def terminal_safe(text):
+def terminal_safe(text, always=False):
     """(text as it may be shown in a terminal, whether anything was escaped).
     Control, format (bidi), private and unassigned characters, line
     separators, blanks other than a plain space, fillers, default-ignorable
     code points, overlay marks and combining marks with nothing to sit on are
     shown as escapes, so that a command can neither redraw the screen nor hide
     or disguise part of itself; when any is escaped, backslashes are doubled so
-    that an escape cannot pass for the character it stands for."""
+    that an escape cannot pass for the character it stands for. `always`:
+    escape backslashes, line breaks and tabs even when nothing is hidden (a
+    command shown for a decision: a backslash-n and a line break must never
+    look the same). Mirrors authority.py terminal_safe."""
     hidden = _hidden_chars(text)
-    if not any(hidden):
+    if not any(hidden) and not (always and any(c in _SHOWN_ESCAPES for c in text)):
         return text, False
     out = []
     for c, h in zip(text, hidden):
@@ -9818,14 +9928,20 @@ def approval_scope(task):
         return ["The blocked command is withheld: the Collective secret scanner flagged it, so it is not shown. "
                 + ("The approval covers only that command (by its digest)." if digest
                    else "No digest was recorded, so no command will match this approval.")]
-    text, escaped = terminal_safe(shown)
+    text, escaped = terminal_safe(shown, True)
     cut = len(shown) >= _BLOCKED_COMMAND_MAX
-    head = "The approval covers exactly this command, which the re-run drone is told to run verbatim"
+    head = ("The approval covers exactly this command, character for character, which the re-run drone is told to "
+            "run verbatim")
     if cut:
         head = (f"The approval covers one command; only its first {_BLOCKED_COMMAND_MAX} characters were recorded and "
                 "are shown" + (" (the whole command is bound by its digest)" if digest else ""))
-    notes = ([" (control characters shown escaped, backslashes doubled)"] if escaped else []) + [":"]
-    return [head + "".join(notes), "    " + text + (" [...cut]" if cut else "")]
+    notes = ([" (shown escaped: \\n is a line break, \\t a tab, \\\\ a backslash; control characters as \\x.., "
+              "\\u....)"] if escaped else []) + [":"]
+    out = [head + "".join(notes), "    " + text + (" [...cut]" if cut else "")]
+    if not text.isascii():
+        out.append("It CONTAINS NON-ASCII CHARACTERS, which may look like others; with them escaped:")
+        out.append("    " + text.encode("ascii", "backslashreplace").decode("ascii"))
+    return out
 
 
 def _approved_command(task):
@@ -11379,7 +11495,8 @@ def queen_consume_approval(store, sid, reasons, task_id=None, command=None):
                 # daemon, bound to mission, task, command digest and labels.
                 ok, _why = authority_consume("approve", mission=sid, task=t.get("id"),
                                              digest=sentinel_command_digest(command) if command is not None else None,
-                                             labels=list(reasons), workspace=_workspace(sw.get("cwd") or "/"))
+                                             labels=list(reasons), workspace=_workspace(sw.get("cwd") or "/"),
+                                             command=command)
                 if not ok:
                     return None
             if t is not None:
@@ -11593,6 +11710,7 @@ def _authority_queen_command(a, store):
                                      "summary": f"deploy {str(a.goal)[:200]!r} over {', '.join(stopped) or 'a stop'}"},
                                     ask=_authority_ask)
         if rc == 0:
+            print(f"Approved by the authorization service: {d.get('approved')}", file=sys.stderr)
             ok, why = authority_consume("deploy-over-stop", workspace=cwd)
             if ok:
                 return None  # approved: the deploy goes ahead
@@ -11605,12 +11723,14 @@ def _authority_queen_command(a, store):
             print(json.dumps({"ok": False, "reason": f"no swarm '{a.id}'"}))
             return 2
         rc, d = authority_human_act({"kind": "resume", "mission": a.id, "workspace": _workspace(sw.get("cwd") or "/"),
-                                     "summary": "resume" + (" and clear the circuit breaker" if a.reset_failures else "")},
+                                     "summary": "resume" + (" and reset the failure count (circuit breaker), so failed tasks run again"
+                               if a.reset_failures else "")},
                                     ask=_authority_ask)
         if rc:
             print(json.dumps(d))
             return 3
         rc, out = queen_resume(store, a.id, a.reset_failures)
+        out["authority"] = d.get("approved")
         print(json.dumps(out))
         return rc
     if a.sw_cmd == "approve":
@@ -11631,7 +11751,7 @@ def _authority_queen_command(a, store):
         else:
             rc, out = queen_approve(store, a.id, a.task_id, actor="authority",
                                     shown=(task.get("blockedCommand"), task.get("blockedCommandDigest")))
-        out["authority"] = d.get("request", {}).get("description")
+        out["authority"] = d.get("approved")
         print(json.dumps(out))
         return rc
     return None
@@ -11820,10 +11940,18 @@ def _authority_command(a):
             if code in (None, "-"):
                 code = _authority_read_code() if a.code is None else sys.stdin.readline().strip()
             out = authority_call("decide", request=a.request, code=code, decision="deny" if a.deny else "approve")
+            if out.get("ok"):
+                out["approved" if out.get("decision") == "approved" else "denied"] = terminal_safe(
+                    str((out.get("request") or {}).get("description")))[0]
         elif a.au_cmd == "consume":
             ok, why = authority_consume(a.kind, a.mission, a.task, a.digest, a.label or [],
-                                        a.workspace and _workspace(a.workspace))
+                                        a.workspace and _workspace(a.workspace), command=a.command)
             out = {"ok": ok, **({} if ok else {"reason": why})}
+        elif a.au_cmd == "grant-query":
+            fields = {"kind": a.kind, "mission": a.mission, "task": a.task,
+                      "workspace": a.workspace and _workspace(a.workspace), "digest": a.digest,
+                      "labels": a.label or [], "command": a.command}
+            out = authority_call("grant-query", **{k: v for k, v in fields.items() if v is not None})
         elif a.au_cmd == "stop":
             if not (a.mission or a.workspace):
                 return say({"ok": False, "reason": "give --mission, --workspace or both"}, 2)
@@ -12133,7 +12261,12 @@ def main(argv=None):
     p.add_argument("--deny", action="store_true")
     p = au_sub.add_parser("consume", help="spend one matching approval (exit 0 only if spent)")
     p.add_argument("--kind", default="approve", choices=("approve", "resume", "deploy-over-stop"))
-    for opt in ("--mission", "--task", "--workspace", "--digest"):
+    for opt in ("--mission", "--task", "--workspace", "--digest", "--command"):
+        p.add_argument(opt)
+    p.add_argument("--label", action="append")
+    p = au_sub.add_parser("grant-query", help="does an unspent grant bind exactly this (JSON: match)")
+    p.add_argument("--kind", default="approve", choices=("approve", "repo-read"))
+    for opt in ("--mission", "--task", "--workspace", "--digest", "--command"):
         p.add_argument(opt)
     p.add_argument("--label", action="append")
     p = au_sub.add_parser("switch", help="switch a security setting on (needs the code) or off (anyone)")
