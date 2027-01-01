@@ -460,6 +460,65 @@ def test_the_grant_preview_names_no_reviewer_who_already_worked_on_the_task(caps
     assert "work=fake/prem review=none" in err and "could review independently" in err
 
 
+def test_the_grant_preview_of_a_blocked_task_shows_who_starts_after_resume(capsys, tmp_path):
+    repo, base = make_repo(tmp_path)
+    gated = FakeHost(tmp_path, [model("fake/eco", "fam-e"), model("fake/prem", "fam-c", tier="premium")])
+    run_id = create_run(capsys, tmp_path, gated, single_contract(repo, base, max_corrections=1))
+    for n in range(2):
+        attempt = start(capsys, gated, run_id, "t1")["attempt"]
+        ws = tmp_path / f"ws{n}"
+        checkout(capsys, gated, run_id, "t1", ws)
+        (ws / "src" / "a.py").write_text(f"bad{n}\n")
+        submit(capsys, gated, run_id, attempt["id"], ws)
+        check(capsys, gated, run_id, "t1", expect=1)
+    assert status(capsys, gated, run_id)["state"]["tasks"]["t1"]["status"] == "blocked"
+    rc, _out, err = run_json(capsys, gated, "decide", run_id, "premium", "--families", "fam-c",
+                             "--max-tokens", "200000")
+    assert rc == 0, err
+    rc, _out, resumed = run_json(capsys, gated, "decide", run_id, "resume")
+    assert rc == 0, resumed
+    assert start(capsys, gated, run_id, "t1")["attempt"]["model"] == "fake/prem"
+    assert "work=fake/prem" in err
+
+
+def test_the_grant_preview_counts_the_cost_of_the_work_before_the_review(capsys, tmp_path):
+    repo, base = make_repo(tmp_path)
+    gated = FakeHost(tmp_path, [model("fake/prem-a", "fam-c", tier="premium"),
+                                model("fake/prem-b", "fam-d", tier="premium")])
+    contract = single_contract(repo, base)
+    contract["budget"]["maxUsd"] = 0.12  # pays for one attempt of 60,000 tokens, not for two
+    run_id = create_run(capsys, tmp_path, gated, contract)
+    rc, _out, err = run_json(capsys, gated, "decide", run_id, "premium", "--families", "fam-c,fam-d",
+                             "--max-tokens", "200000")
+    assert rc == 0, err
+    assert "work=fake/prem-a review=none" in err and "WARNING" in err
+
+
+def test_open_tasks_share_one_grant_in_the_preview(capsys, tmp_path):
+    repo, base = make_repo(tmp_path)
+    gated = FakeHost(tmp_path, [model("fake/prem-a", "fam-c", tier="premium"),
+                                model("fake/prem-b", "fam-d", tier="premium")])
+    run_id = create_run(capsys, tmp_path, gated, three_contract(repo, base))
+    rc, _out, err = run_json(capsys, gated, "decide", run_id, "premium", "--families", "fam-c,fam-d",
+                             "--max-tokens", "120000")
+    assert rc == 0, err
+    assert "t1: WARNING" not in err
+    assert "t2: WARNING" in err and "t3: WARNING" in err
+
+
+def test_a_grant_is_still_possible_after_the_last_model_left_the_registry(capsys, tmp_path):
+    repo, base = make_repo(tmp_path)
+    gated = FakeHost(tmp_path, [model("fake/eco", "fam-e"), model("fake/prem", "fam-c", tier="premium")])
+    run_id = create_run(capsys, tmp_path, gated, single_contract(repo, base))
+    attempt = start(capsys, gated, run_id, "t1")["attempt"]
+    rc, _out, err = run_json(capsys, gated, "submit", run_id, attempt["id"], "--failed", "transport")
+    assert rc == 0, err
+    gated.write_registry([model("fake/prem", "fam-c", tier="premium"), model("fake/std", "fam-f", tier="standard")])
+    rc, _out, err = run_json(capsys, gated, "decide", run_id, "premium", "--families", "fam-c",
+                             "--max-tokens", "200000")
+    assert rc == 0, err
+
+
 def test_a_low_forecast_does_not_refuse_a_start_under_a_grant(capsys, tmp_path, monkeypatch):
     repo, base = make_repo(tmp_path)
     gated = FakeHost(tmp_path, [model("fake/prem", "fam-c", tier="premium")])

@@ -423,17 +423,19 @@ def _gated_models(registry):
 
 
 def _grant_outlook(registry, worker, reviewer, left, *, done=False):
-    """(who works and who reviews, warning or None)."""
+    """(who works and who reviews, warning or None, tokens reserved under the grant)."""
     if worker is None:
-        return "no model could do the work", "this grant pays for no configured model that fits"
+        return "no model could do the work", "this grant pays for no configured model that fits", 0
     picks = f"work={worker['id']} review={reviewer['id'] if reviewer else 'none'}"
-    if reviewer is None:
-        return picks, "a premium grant would pay for work that no configured model could review independently"
     gated = _gated_models(registry)
-    need = DEFAULT_RESERVE_TOKENS * ((not done and worker["id"] in gated) + (reviewer["id"] in gated))
-    if need and need > left:
-        return picks, f"work and review under the grant reserve {need} tokens, more than the {max(0, left)} available"
-    return picks, None
+    need = DEFAULT_RESERVE_TOKENS * ((not done and worker["id"] in gated)
+                                     + (reviewer is not None and reviewer["id"] in gated))
+    warning = None
+    if reviewer is None:
+        warning = "a premium grant would pay for work that no configured model could review independently"
+    elif need and need > left:
+        warning = f"work and review under the grant reserve {need} tokens, more than the {max(0, left)} available"
+    return picks, warning, need
 
 
 def _grant_lines(store, registry, state, grant):
@@ -447,16 +449,23 @@ def _grant_lines(store, registry, state, grant):
         done = bool(work) and (status in ("submitted", "verified") or work[-1]["status"] == "open")
 
         def pick(role, at):
-            return _choose(store, registry, at, task, role, DEFAULT_RESERVE_TOKENS, grant)["model"]
+            return _choose(store, registry, at, task, role, DEFAULT_RESERVE_TOKENS, grant)
         if done:
-            worker, reviewer = {"id": work[-1]["model"]}, pick("reviewer", state)
+            worker, reviewer = {"id": work[-1]["model"]}, pick("reviewer", state)["model"]
         else:
             role = "corrector" if status in ("correcting", "blocked") else "implementer"
-            worker = pick(role, state)
-            reviewer = worker and pick("reviewer", {**state, "attempts": state["attempts"] + [
+            at = state
+            if status == "blocked":  # only `resume` lets it go on, and that counts as another correction
+                blocked = state["tasks"][task["id"]]
+                at = {**state, "tasks": {**state["tasks"],
+                                         task["id"]: {**blocked, "corrections": blocked["corrections"] + 1}}}
+            choice = pick(role, at)
+            worker = choice["model"]
+            reviewer = worker and pick("reviewer", {**at, "attempts": state["attempts"] + [
                 {"task": task["id"], "role": role, "model": worker["id"], "family": worker["family"],
-                 "estimateUsd": 0}]})  # as if the work were handed in
-        picks, warning = _grant_outlook(registry, worker, reviewer, left, done=done)
+                 "estimateUsd": choice["estimateUsd"]}]})["model"]  # as if the work were handed in
+        picks, warning, need = _grant_outlook(registry, worker, reviewer, left, done=done)
+        left -= need
         lines.append(f"{task['id']}: {picks}" + (f"\n{task['id']}: WARNING: {warning}" if warning else ""))
     return lines
 
@@ -586,6 +595,11 @@ def _cmd_next(host, args):
     return ({"run": state["id"], "steps": steps}, lines, True)
 
 
+def _used_model(attempt):
+    # With its tier, so that a model since removed from the registry can still be escalated from.
+    return {"id": attempt["model"], "tier": attempt.get("tier")}
+
+
 def _choose(store, registry, state, task, role, needed, grant, model=None):
     """The model ``role`` would get now under ``grant``; ``start`` and the grant preview share it."""
     task_id, task_class = task["id"], C.classify(task)["class"]
@@ -622,11 +636,11 @@ def _choose(store, registry, state, task, role, needed, grant, model=None):
     if interrupted:
         return M.select(registry, role, task_class, min_tier=reached, **kwargs)
     elif transport:
-        return M.escalate(registry, role, task_class, transport, last_same["model"], **kwargs)
+        return M.escalate(registry, role, task_class, transport, _used_model(last_same), **kwargs)
     elif role == "corrector" and (task_state.get("corrections") or 0) >= 2:
         impl = [a for a in task_attempts if a["role"] in ("implementer", "corrector")]
         if impl:
-            return M.escalate(registry, role, task_class, "quality", impl[-1]["model"],
+            return M.escalate(registry, role, task_class, "quality", _used_model(impl[-1]),
                               min_tier=reached, **kwargs)
         else:
             return M.select(registry, role, task_class, min_tier=reached, **kwargs)

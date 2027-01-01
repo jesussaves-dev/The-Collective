@@ -4,7 +4,7 @@ import math
 import pytest
 
 from devmode import DevError
-from devmode.contract import brief, classify, digest, owns, validate
+from devmode.contract import brief, check_briefs, classify, digest, owns, validate
 from devmode.workflow import builtin_names, compile_workflow, load_builtin
 
 BASE = "a" * 40
@@ -365,6 +365,31 @@ def test_brief_refusals():
     with pytest.raises(DevError) as err:
         brief(big, "impl", "implementer")
     assert "brief" in str(err.value)
+
+
+def test_long_findings_are_cut_to_the_room_left_most_severe_first():
+    def found(severity, mark, size=1900):
+        return {"severity": severity, "file": "src/a.py", "line": 1, "problem": mark + "z" * size}
+    few = [found("low", "LOW", 20), found("high", "HIGH", 20)]
+    text = brief(contract(), "impl", "corrector", findings=few)
+    assert text.index("LOW") < text.index("HIGH") and "left out" not in text
+    text = brief(contract(), "impl", "corrector", findings=[found("low", f"LOW{i}") for i in range(49)]
+                 + [found("high", "HIGH")])
+    assert len(text) <= 8000 and "HIGH" in text and "LOW48" not in text
+    kept = text.count("zzz\"")  # whole findings keep their closing quote
+    assert f"({50 - kept} of 50 findings left out" in text
+    assert "END FINDINGS" in text and "do not run git commit" in text
+    one = brief(contract(), "impl", "corrector", findings=["START" + "q" * 20_000])
+    assert len(one) <= 8000 and "START" in one and "(1 of 1 findings left out" in one
+
+
+def test_a_contract_must_leave_room_for_findings():
+    def sized(extra):
+        return validate(contract(tasks=[task(acceptance=[c * 1000 for c in "abcd"] + ["y" * extra])]))
+    used = len(brief(sized(1), "impl", "corrector")) - 1
+    check_briefs(sized(7000 - used))
+    with pytest.raises(DevError, match="brief"):
+        check_briefs(sized(7000 - used + 1))
 
 
 def mini_template(params, contract_body):
