@@ -20,9 +20,15 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "authority"))
 import authority as A  # noqa: E402
 
-DAEMON_USER = "cauth-test"
-AGENT_USER = "cagent-test"
-HUMAN_USER = "chuman-test"
+# Unique per run (parallel runs on one host must not share or remove each
+# other's users): AUTHORITY_TEST_SUFFIX names the run (the Node tests set it
+# once for all their helper calls), else this process picks one.
+SUFFIX = os.environ.get("AUTHORITY_TEST_SUFFIX") or f"{os.getpid() % 100000:05d}"
+if not SUFFIX.isalnum() or len(SUFFIX) > 12:
+    raise SystemExit("AUTHORITY_TEST_SUFFIX must be at most 12 letters or digits")
+DAEMON_USER = f"cauth-t{SUFFIX}"
+AGENT_USER = f"cagent-t{SUFFIX}"
+HUMAN_USER = f"chuman-t{SUFFIX}"
 
 
 def can_run():
@@ -54,10 +60,10 @@ def as_user(name):
 class Env:
     """One daemon with its configuration under a fresh root-owned directory."""
 
-    def __init__(self, level=1, agent=AGENT_USER, human=HUMAN_USER):
+    def __init__(self, level=1, agent=None, human=None):
         self.daemon = ensure_user(DAEMON_USER)
-        self.agent = ensure_user(agent)
-        self.human = ensure_user(human)
+        self.agent = ensure_user(agent or AGENT_USER)
+        self.human = ensure_user(human or HUMAN_USER)
         self.root = Path(tempfile.mkdtemp(prefix="authority-"))
         os.chmod(self.root, 0o755)
         self.run_dir = self.root / "run"

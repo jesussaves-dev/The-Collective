@@ -18,6 +18,8 @@ const BRAIN_PY = join(REPO, 'brain', 'brain.py');
 const ENV_PY = join(REPO, 'tests', 'authority_env.py');
 const ROOT = process.getuid?.() === 0 && spawnSync('which', ['setpriv', 'useradd']).status === 0;
 const SHOWN = 'git push origin feature';
+// Test users are unique per run (tests/authority_env.py); every helper call of this run shares them.
+process.env.AUTHORITY_TEST_SUFFIX ??= `n${process.pid % 100000}`;
 
 function base32(s) {
   const abc = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
