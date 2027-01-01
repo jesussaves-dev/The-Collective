@@ -828,6 +828,8 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
   const inFlightBySession = new Map<string, Map<string, InFlightDrone>>();
   /** Stopped with drones still at work: released when the last one has reported, so that it stays contained until then. */
   const releasing = new Set<string>();
+  /** Shut down while drones of it drained: dropped when the last one has gone. */
+  const closedSessions = new Set<string>();
   const branchCursorBySession = new Map<string, number>();
   const failedAt = new Map<string, number>();
   const wrote = new Set<string>();
@@ -1566,6 +1568,13 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     }
     });
     releaseIfLeft(key);
+    if (closedSessions.has(key) && inFlightFor(key).size === 0) {
+      // A shut-down session's last drone is gone: so is its state.
+      closedSessions.delete(key);
+      inFlightBySession.delete(key);
+      swarms.delete(key);
+      enforcedSessions.delete(key);
+    }
     return true;
   }
 
@@ -1933,7 +1942,10 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
    */
   function loadSwarmFromBranch(ctx: unknown, resetInFlight: boolean, fromEvent = true): SwarmState | null {
     const key = sessionKey(ctx);
-    if (isMain(ctx)) currentKey = key;
+    if (isMain(ctx)) {
+      currentKey = key;
+      closedSessions.delete(key); // the session is back
+    }
     const cwd = workspaceOf(cwdOf(ctx));
     const branch = branchOf(ctx);
     const prev = swarms.get(key) ?? null;
@@ -3297,7 +3309,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     },
   });
 
-  return {
+  const controller: DronesController = {
     restoreSwarm,
     rebindSwarm,
     reconcile: reconcileInFlight,
@@ -3352,11 +3364,23 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
         syncEnforced(key, sw);
       });
     },
+    /**
+     * The session shut down. Should drones of it still be at work here, they
+     * drain as after /new (their session keeps its guard until they report or
+     * time out, then lets go); otherwise its state goes at once.
+     */
     clearSession(key: string): void {
+      controller.jobsCancelled(key);
+      diskFallbackAttempted.delete(key);
+      clearInFlight(key, 0); // keeps draining slots
+      if (inFlightFor(key).size > 0) {
+        closedSessions.add(key);
+        return;
+      }
+      inFlightBySession.delete(key);
       swarms.delete(key);
       enforcedSessions.delete(key);
-      diskFallbackAttempted.delete(key);
-      clearInFlight(key, 0);
     },
   };
+  return controller;
 }

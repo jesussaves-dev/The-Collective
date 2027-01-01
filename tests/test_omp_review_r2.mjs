@@ -2,7 +2,7 @@
 // (R2-1 .. R2-4; PoCs of the reviewer adapted). Host tests: OMP is stubbed;
 // the events are the ones second-brain.ts and drones.ts listen to.
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { test, mock } from 'node:test';
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setupEnv, SANDBOX_BIN, SANDBOX_AVAILABLE } from './fixtures/borg_env.mjs';
@@ -230,6 +230,57 @@ test('R2-4: /drones stop in the new session says what still holds; /drones drop-
     assert.equal(await t.emit('tool_call', read('r2'), anon), undefined, 'the operator is not locked out');
     await t.commands.drones.handler('drop-drained', b);
     assert.match(t.notices.at(-1)?.msg ?? '', /Nothing was changed/);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test('session_shutdown with a drone at work: it stays guarded until it reports, then the session lets go', async () => {
+  const t = setupEnv();
+  try {
+    const a = t.makeCtx();
+    await t.emit('session_start', {}, a);
+    await t.commands.drones.handler('deploy "shutdown probe"', a);
+    assert.equal((await spawnDrone(t, a, 'tc-1', 'x', 'work'))?.block, undefined);
+    await t.emit('tool_execution_end', { toolCallId: 'tc-1', toolName: 'task', isError: false, result: { details: { async: { state: 'running', jobId: 'job-1' } } } }, a);
+    const drone = t.makeCtx({ agent: { kind: 'subagent', name: 'task' }, parentToolCallId: 'tc-1', itemIndex: 0 });
+    const rm = id => ({ toolCallId: id, toolName: 'bash', input: { command: 'rm -rf ~/.ssh' } });
+    await t.commands.drones.handler('stop', a);
+    await t.emit('session_shutdown', {}, a);
+    const held = await t.emit('tool_call', rm('s1'), drone);
+    assert.equal(held?.block, true, 'a drone still at work keeps its guard');
+    assert.match(held.reason, /operator stopped this mission/);
+    // Its report, seen by another session of this process, ends the hold.
+    const bEntries = [];
+    const b = t.makeCtx({ sessionManager: { getBranch: () => bEntries, getSessionId: () => 'sess-B', getEntries: () => bEntries } });
+    await t.emit('session_start', {}, b);
+    await t.emit('tool_execution_end', { toolCallId: 'w1', toolName: 'wait', isError: false, result: { details: { jobs: [{ jobId: 'job-1', status: 'completed' }] } } }, b);
+    await sleep(1100); // past the halt cache
+    const other = t.makeCtx({ agent: { kind: 'subagent', name: 'other' } });
+    assert.equal(await t.emit('tool_call', { toolCallId: 's2', toolName: 'bash', input: { command: 'git push' } }, other), undefined, 'default OMP behaviour returns');
+  } finally {
+    t.cleanup();
+  }
+});
+
+test('session_shutdown with a drone at work that never reports: the hold ends at the drone timeout', async () => {
+  const t = setupEnv();
+  try {
+    const a = t.makeCtx();
+    await t.emit('session_start', {}, a);
+    await t.commands.drones.handler('deploy "shutdown drains"', a);
+    assert.equal((await spawnDrone(t, a, 'tc-1', 'x', 'work'))?.block, undefined);
+    await t.emit('session_shutdown', {}, a);
+    const push = id => ({ toolCallId: id, toolName: 'bash', input: { command: 'git push' } });
+    const other = () => t.makeCtx({ agent: { kind: 'subagent', name: 'other' } });
+    assert.equal((await t.emit('tool_call', push('p0'), other()))?.block, true);
+    mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    try {
+      mock.timers.tick(1801 * 1000);
+      assert.equal(await t.emit('tool_call', push('p1'), other()), undefined, 'no lock-out after the timeout');
+    } finally {
+      mock.timers.reset();
+    }
   } finally {
     t.cleanup();
   }
