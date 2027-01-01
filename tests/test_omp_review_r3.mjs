@@ -121,3 +121,37 @@ test('R3-3b: the main agent cannot write or edit the mission store, however the 
     t.cleanup();
   }
 });
+
+test('R3-6: a drone whose slot a session holds stays held by that session\'s stop, though another session now owns its call id', async () => {
+  // Every spawn notes its task call under the spawning session, so the
+  // owner check can only name another session for a drone's call id once
+  // that note was evicted (the map keeps the last 1000 calls) and a call of
+  // the same id came from another session (hosts that number calls per
+  // session). The session holding the drone's slot must still hold it.
+  const t = setupEnv();
+  try {
+    const bEntries = [];
+    const b = t.makeCtx({ sessionManager: { getBranch: () => bEntries, getSessionId: () => 'sess-B', getEntries: () => bEntries } });
+    await t.emit('session_start', {}, b);
+    await t.commands.drones.handler('deploy "call id probe"', b);
+    assert.equal((await t.emit('tool_call', { toolCallId: 'call-1', toolName: 'task', input: { tasks: [{ agent: 'task', name: 'x', task: 'work' }] } }, b))?.block, undefined);
+    assert.equal((await t.emit('before_subagent_spawn', { agent: 'task', patterns: ['antigravity-cli/gemini-4-hydrogen:medium'], parentToolCallId: 'call-1', itemIndex: 0 }, b))?.block, undefined);
+    const drone = t.makeCtx({ agent: { kind: 'subagent', name: 'task' }, parentToolCallId: 'call-1', itemIndex: 0 });
+    const read = id => ({ toolCallId: id, toolName: 'read', input: { path: 'README.md' } });
+    assert.equal(await t.emit('tool_call', read('d0'), drone), undefined, 'at work before the stop');
+    // Another session, in another workspace with no mission, numbers its calls from 1 too.
+    const aEntries = [];
+    const other = join(t.root, 'elsewhere');
+    mkdirSync(other);
+    const a = t.makeCtx({ cwd: other, sessionManager: { getBranch: () => aEntries, getSessionId: () => 'sess-A', getEntries: () => aEntries } });
+    for (let i = 2; i <= 1002; i++) await t.emit('tool_call', { toolCallId: `call-${i}`, toolName: 'task', input: { tasks: [] } }, a);
+    await t.emit('tool_call', { toolCallId: 'call-1', toolName: 'task', input: { tasks: [] } }, a);
+    await t.commands.drones.handler('stop', b);
+    await new Promise(r => setTimeout(r, 1100)); // past the one-second halt cache
+    const held = await t.emit('tool_call', read('d1'), drone);
+    assert.equal(held?.block, true, 'the stopped mission\'s drone is held');
+    assert.match(held.reason, /operator stopped this mission/);
+  } finally {
+    t.cleanup();
+  }
+});
