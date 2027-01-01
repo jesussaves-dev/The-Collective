@@ -138,3 +138,30 @@ test('B-3: a drone model fallback keeps a halt and the counts another process re
     t.cleanup();
   }
 });
+
+test('B-6: /tree to a point before the deploy keeps an engaged mission and its guard', async () => {
+  const t = setupEnv();
+  try {
+    const ctx = t.ctxFor();
+    await t.emit('session_start', {}, ctx);
+    const before = t.entries.length;
+    await t.commands.drones.handler('deploy "tree detach"', ctx);
+    const early = t.ctxFor('sess-A', t.entries.slice(0, before));
+    await t.emit('session_before_tree', {}, ctx);
+    await t.emit('session_tree', {}, early);
+    const main = await t.emit('tool_call', { toolCallId: 'm1', toolName: 'bash', input: { command: 'git push --force origin main' } }, early);
+    assert.equal(main?.block, true, 'the main session is still under the approval gate');
+    const spawn = await t.emit('before_subagent_spawn', { agent: 'task', patterns: ['x/y'] }, early);
+    assert.equal(spawn?.block, true, 'an unrecorded spawn is still refused');
+    const raw = await t.emit('tool_call', rmSsh('s1'), t.sub());
+    assert.equal(raw?.block, true, 'a subagent stays guarded');
+    // A halted (not stopped) mission stays, too: only the operator ends it.
+    const sw = t.disk();
+    Object.assign(sw, { active: false, halted: true, haltKind: 'breaker', haltReason: 'breaker' });
+    t.writeDisk(sw);
+    await t.emit('session_tree', {}, early);
+    assert.equal((await t.emit('before_subagent_spawn', { agent: 'task', patterns: ['x/y'] }, early))?.block, true);
+  } finally {
+    t.cleanup();
+  }
+});

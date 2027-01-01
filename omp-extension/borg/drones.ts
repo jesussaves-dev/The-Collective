@@ -1692,7 +1692,13 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     syncEnforced(key, swarm); // after the merge: another session may have ended it
   }
 
-  function loadSwarmFromBranch(ctx: unknown, resetInFlight: boolean): SwarmState | null {
+  /**
+   * `fromEvent`: a session event (start, switch, branch, tree, a mode or
+   * model change) asks, not the per-tool-call hot path. A branch that names
+   * no mission then always consults the store: moving to a point before the
+   * deploy does not end a mission that is still engaged in this workspace.
+   */
+  function loadSwarmFromBranch(ctx: unknown, resetInFlight: boolean, fromEvent = true): SwarmState | null {
     const key = sessionKey(ctx);
     const cwd = cwdOf(ctx);
     const branch = branchOf(ctx);
@@ -1722,13 +1728,16 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
       found = hydrateSwarm(data, cwd);
       break;
     }
-    // Fresh session/branch with no branch evidence: recover the shared on-disk
-    // ACTIVE swarm for this cwd instead of silently starting over (once per
-    // session, so non-swarm sessions never re-scan the store on the hot path).
-    // Explicit clears/reset boundaries win; halted swarms need `/drones recover`.
-    if (!found && !sawReset && !sawCleared && !diskFallbackAttempted.has(key)) {
+    // No branch evidence: recover the shared on-disk swarm instead of
+    // silently starting over. The mission this session had stays bound while
+    // it is engaged (halted ones too: only the operator ends them); otherwise
+    // the ACTIVE swarm for this cwd. On every session event, and once per
+    // session on the hot path, so non-swarm sessions do not re-scan the store
+    // on each tool call. Explicit clears/reset boundaries win.
+    if (!found && !sawReset && !sawCleared && (fromEvent || !diskFallbackAttempted.has(key))) {
       diskFallbackAttempted.add(key);
-      found = loadDiskSwarmForCwd(cwd);
+      const kept = prev && prev.cwd === cwd ? loadDiskSwarmById(prev.id) : null;
+      found = (kept && engaged(kept) ? kept : null) ?? loadDiskSwarmForCwd(cwd);
     }
     swarms.set(key, found);
     syncEnforced(key, found);
@@ -1751,7 +1760,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     const key = sessionKey(ctx);
     const cached = swarms.get(key);
     if (cached && cached.cwd === cwdOf(ctx)) return cached;
-    return restoreSwarm(ctx);
+    return loadSwarmFromBranch(ctx, true, false);
   }
 
   async function checkpointSwarm(ctx: unknown, swarm: SwarmState, note: string): Promise<string> {
