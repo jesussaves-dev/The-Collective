@@ -13,6 +13,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import register from '../omp-extension/second-brain.ts';
 
+// Mission ids are minted per millisecond: two deploys in one would share one.
+const tick = () => new Promise(r => setTimeout(r, 3));
+
 function setupHarness() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'collective-wsparity-')));
   const ws = join(root, 'ws');
@@ -108,6 +111,8 @@ test('an older record under another spelling is still found: stop, resume and su
       await t.commands.drones.handler('stop', t.makeCtx(`${t.link}/`));
       assert.deepEqual([t.record(mine.id).halted, t.record(mine.id).stopRequested], [true, true], stored);
       // a replacement tombstones it: the store never holds two engaged records for one workspace
+      await tick();
+
       await t.commands.drones.handler('deploy --new replacement', t.makeCtx(t.ws));
       const engagedHere = t.records().filter(s => s.active || s.halted);
       assert.deepEqual(engagedHere.map(s => s.goal), ['replacement'], stored);
@@ -127,6 +132,8 @@ test('/drones deploy --new does not silently displace a mission whose drones are
     const gather = old.waves[0].tasks.find(x => x.id === 'w1-gather');
     Object.assign(gather, { status: 'running', ownerPid: process.pid, ownerSession: 'foreign', heartbeatAt: new Date().toISOString() });
     t.writeRecord(old);
+    await tick();
+
     await t.commands.drones.handler('deploy --new replacement', t.makeCtx(t.link));
     assert.equal(t.notices.at(-1).level, 'warning');
     assert.match(t.notices.at(-1).msg, /w1-gather/);
@@ -134,6 +141,8 @@ test('/drones deploy --new does not silently displace a mission whose drones are
     assert.deepEqual(t.files(), [`${old.id}.json`]);
     assert.deepEqual([t.record(old.id).active, t.record(old.id).stopRequested], [true, undefined]);
     // the operator insists: the old mission ends and its drones in flight are stopped
+    await tick();
+
     await t.commands.drones.handler('deploy --new --supersede replacement', t.makeCtx(t.link));
     assert.match(t.notices.at(-1).msg, /DEPLOYED/);
     const after = t.record(old.id);
@@ -152,6 +161,8 @@ test('/drones deploy --new does not silently leave finished work unaudited; --su
     const [old] = t.records();
     for (const w of old.waves) for (const task of w.tasks) if (task.role === 'builder') task.status = 'done';
     t.writeRecord(old);
+    await tick();
+
     await t.commands.drones.handler('deploy --new replacement', ctx);
     assert.equal(t.notices.at(-1).level, 'warning');
     assert.match(t.notices.at(-1).msg, /w2-build/);
@@ -161,6 +172,8 @@ test('/drones deploy --new does not silently leave finished work unaudited; --su
     // once an auditor reviewed it, --new replaces it as before
     for (const w of old.waves) for (const task of w.tasks) if (task.role === 'auditor') task.status = 'done';
     t.writeRecord(old);
+    await tick();
+
     await t.commands.drones.handler('deploy --new second replacement', ctx);
     assert.match(t.notices.at(-1).msg, /DEPLOYED/);
     assert.equal(t.record(old.id).active, false);
@@ -169,6 +182,8 @@ test('/drones deploy --new does not silently leave finished work unaudited; --su
     const third = t.records().find(s => s.active);
     for (const w of third.waves) for (const task of w.tasks) if (task.role === 'builder') task.status = 'done';
     t.writeRecord(third);
+    await tick();
+
     await t.commands.drones.handler('deploy --supersede third replacement', ctx);
     assert.match(t.notices.at(-1).msg, /DEPLOYED/);
     assert.equal(t.record(third.id).active, false);
