@@ -997,9 +997,10 @@ function exeBase(tok: string): string {
 /** Split a command line into simple-command segments at unquoted control
  * operators (; & && || | newline). Quoted text stays in its segment, so
  * `python -c "a; b"` keeps its code and `echo "x; git push"` is one echo. */
-export function splitSegments(raw: string): string[] {
+export function splitSegments(raw: string, ops?: string[]): string[] {
   const out: string[] = [];
   let cur = "";
+  ops?.push("");
   let quote: "'" | '"' | null = null;
   const src = String(raw ?? "");
   for (let i = 0; i < src.length; i++) {
@@ -1018,7 +1019,9 @@ export function splitSegments(raw: string): string[] {
         (ch === "&" && prev !== ">" && prev !== "<" && next !== ">")) {
       out.push(cur);
       cur = "";
-      if ((ch === "|" && next === "|") || (ch === "&" && next === "&")) i++;
+      const two = (ch === "|" && next === "|") || (ch === "&" && next === "&");
+      ops?.push(two ? ch + next : ch);
+      if (two) i++;
       continue;
     }
     cur += ch;
@@ -1093,17 +1096,26 @@ type Wrapper = {
   needsInner?: boolean;      // without -c it reads commands from stdin (script)
   split?: boolean;           // env -S STRING ARGS...: the string and the rest
   rest?: boolean;            // watch: the rest of the words is a command line
+  shell?: string;            // short options that open a root shell (sudo -s / -i)
+  shellLong?: readonly string[];
+  bare?: boolean;            // no command at all: a root shell (pkexec, run0)
 };
 const WRAPPERS: Record<string, Wrapper> = {
   run: { value: "", noOpts: true },
   execute: { value: "", noOpts: true },
   please: { value: "", noOpts: true },
   sudo: { value: "ughpCrtTUD", long: ["--user", "--group", "--host", "--prompt", "--close-from", "--role", "--type",
-    "--other-user", "--chdir", "--command-timeout"], privileged: true, assignments: true },
-  doas: { value: "uC", privileged: true, assignments: true },
-  pkexec: { value: "", long: ["--user"], privileged: true },
+    "--other-user", "--chdir", "--command-timeout"], privileged: true, assignments: true, shell: "si",
+    shellLong: ["--shell", "--login"] },
+  doas: { value: "uC", privileged: true, assignments: true, shell: "s" },
+  pkexec: { value: "", long: ["--user"], privileged: true, bare: true },
   run0: { value: "ugD", long: ["--user", "--group", "--chdir", "--nice", "--setenv", "--property", "--machine", "--unit",
-    "--description", "--slice", "--background"], privileged: true },
+    "--description", "--slice", "--background"], privileged: true, bare: true },
+  // runuser -u USER [--] CMD runs CMD; without -u it is su (runuserWrapper).
+  runuser: { value: "ugGsw", long: ["--user", "--group", "--supp-group", "--shell", "--whitelist-environment"],
+    inner: "c", innerLong: ["--command", "--session-command"], privileged: true },
+  // sg GROUP [-c] CMD: the rest is a command line for /bin/sh -c.
+  sg: { value: "", inner: "c", positional: "one", optsAfter: true, rest: true },
   su: { value: "sgGw", long: ["--shell", "--group", "--supp-group", "--whitelist-environment"], inner: "c",
     innerLong: ["--command", "--session-command"], privileged: true, innerOnly: true },
   env: { value: "uCP", long: ["--unset", "--chdir"], inner: "S", innerLong: ["--split-string"], assignments: true, split: true },
@@ -1134,7 +1146,32 @@ const WRAPPERS: Record<string, Wrapper> = {
   npx: { value: "pw", long: ["--package", "--cache", "--userconfig", "--registry", "--workspace"], inner: "c", innerLong: ["--call"] },
   pnpx: { value: "pw", long: ["--package", "--cache", "--userconfig", "--registry", "--workspace"], inner: "c", innerLong: ["--call"] },
   bunx: { value: "p", long: ["--package"] },
+  // Shell reserved words that start a command: `for f in *; do $f; done`.
+  if: { value: "", noOpts: true },
+  then: { value: "", noOpts: true },
+  else: { value: "", noOpts: true },
+  elif: { value: "", noOpts: true },
+  do: { value: "", noOpts: true },
+  while: { value: "", noOpts: true },
+  until: { value: "", noOpts: true },
 };
+
+/** runuser without -u/--user is su: `runuser -l me -c CMD`, `runuser me`. */
+function runuserWrapper(tokens: readonly string[], i: number): Wrapper {
+  for (let j = i + 1; j < tokens.length; j++) {
+    const t = tokens[j];
+    if (t === "--" || !t.startsWith("-") || t === "-") break;
+    if (t === "--user" || t.startsWith("--user=")) return WRAPPERS.runuser;
+    if (!t.startsWith("--")) {
+      for (let k = 1; k < t.length; k++) {
+        if (t[k] === "u") return WRAPPERS.runuser;
+        if ("gGswc".includes(t[k])) { if (k + 1 >= t.length) j++; break; }
+      }
+    } else if (!t.includes("=") && ["--group", "--supp-group", "--shell", "--whitelist-environment", "--command",
+      "--session-command"].includes(t)) j++;
+  }
+  return WRAPPERS.su;
+}
 type Peeled = { next: number; privileged: boolean; inner: string | null; unclassifiable: boolean; escalates: boolean };
 
 /** Peel the wrapper at tokens[i]: where its command starts, or the command
@@ -1142,9 +1179,10 @@ type Peeled = { next: number; privileged: boolean; inner: string | null; unclass
 function peelWrapper(tokens: readonly string[], i: number): Peeled | null {
   const name = exeBase(tokens[i] ?? "").toLowerCase();
   if (!Object.hasOwn(WRAPPERS, name)) return null;
-  const w = WRAPPERS[name];
+  const w = name === "runuser" ? runuserWrapper(tokens, i) : WRAPPERS[name];
   let j = i + 1;
   let inner: string | null = null;
+  let shell = false;
   const readOpts = (permute: boolean): void => {
     while (j < tokens.length) {
       const t = tokens[j];
@@ -1161,6 +1199,7 @@ function peelWrapper(tokens: readonly string[], i: number): Peeled | null {
         const eq = t.indexOf("=");
         const opt = eq >= 0 ? t.slice(0, eq) : t;
         const isInner = (w.innerLong ?? []).includes(opt);
+        if ((w.shellLong ?? []).includes(opt)) shell = true;
         let val: string | null = eq >= 0 ? t.slice(eq + 1) : null;
         if (val === null && (isInner || (w.long ?? []).includes(opt))) val = tokens[j++] ?? "";
         if (isInner) inner = val ?? "";
@@ -1168,6 +1207,7 @@ function peelWrapper(tokens: readonly string[], i: number): Peeled | null {
       }
       for (let k = 1; k < t.length; k++) {
         const isInner = !!w.inner && w.inner.includes(t[k]);
+        if (w.shell && w.shell.includes(t[k])) shell = true;
         if (isInner || w.value.includes(t[k])) {
           const val = k + 1 < t.length ? t.slice(k + 1) : (tokens[j++] ?? "");
           if (isInner) inner = val;
@@ -1189,9 +1229,10 @@ function peelWrapper(tokens: readonly string[], i: number): Peeled | null {
     inner = tokens.slice(j).join(" ");
     j = tokens.length;
   }
+  // A root shell: su without -c, sudo -s/-i, doas -s, bare pkexec/run0.
+  const escalates = !!w.privileged && (!!w.innerOnly || shell || (!!w.bare && inner === null && j >= tokens.length));
   if (w.innerOnly || inner !== null) j = tokens.length;
-  return { next: j, privileged: !!w.privileged, inner, unclassifiable: !!w.needsInner && inner === null,
-    escalates: !!w.innerOnly && !!w.privileged };
+  return { next: j, privileged: !!w.privileged, inner, unclassifiable: !!w.needsInner && inner === null, escalates };
 }
 
 /** Index of the command operand after a shell's -c flag at `ci` (options
@@ -1226,13 +1267,178 @@ const KUBE_VALUE_OPTS = new Set(["--context", "--namespace", "-n", "--kubeconfig
   "--kube-apiserver", "--kube-token", "--kube-as-user", "--kube-as-group", "--burst-limit"]);
 const SSH_VALUE_FLAGS = "bceilmopBDEFIJLOQRSwW";
 const SSH_LOCAL_COMMAND = /^\s*(?:proxycommand|localcommand|knownhostscommand|remotecommand|permitlocalcommand)/i;
-const TAR_EXEC_OPT = /^--(?:to-command|use-compress-program|checkpoint-action|info-script|new-volume-script|rsh-command|rmt-command)(?:=|$)/;
 const RM_LONG_DANGEROUS = /^--(?:r|re|rec|recu|recur|recurs|recursi|recursiv|recursive|no-preserve-root)$/;
 const GIT_EXEC_CONFIG = /^(?:alias\.|core\.(?:hookspath|fsmonitor|sshcommand|pager|editor|askpass|gitproxy|worktree)|include\.|includeif\.|url\.|uploadpack\.|receivepack\.|protocol\.|credential\.|sequence\.editor|gpg\.program|filter\.|diff\.[^.=]+\.(?:textconv|command)|merge\.[^.=]+\.driver|[^=]*\.(?:helper|command|cmd)(?:=|$))/i;
 const GH_MUTATING_HOSTS = new Set(["pr", "issue", "release", "repo", "label", "secret", "variable", "workflow", "run", "gist", "cache", "ruleset", "project", "codespace", "ssh-key", "gpg-key", "extension"]);
 const GH_MUTATING_VERB = /^(?:create|merge|close|comment|edit|upload|review|ready|reopen|delete|lock|unlock|transfer|pin|unpin|develop|archive|unarchive|rename|fork|sync|set|remove|run|enable|disable|rerun|cancel|add|install|upgrade|clone-template|deploy-key)/;
 
-function classifyTokens(tokens: string[], depth: number): string[] {
+/** Environment that makes git run a program (ssh, pager, editor, helpers,
+ * config injected through GIT_CONFIG_COUNT/KEY_n/VALUE_n or another file). */
+const GIT_EXEC_ENV = /^(?:GIT_(?:SSH|SSH_COMMAND|EXEC_PATH|EDITOR|SEQUENCE_EDITOR|PAGER|ASKPASS|EXTERNAL_DIFF|PROXY_COMMAND|TEMPLATE_DIR|CONFIG_PARAMETERS|CONFIG_COUNT|CONFIG_KEY_[A-Za-z0-9_]*|CONFIG_VALUE_[A-Za-z0-9_]*|CONFIG|CONFIG_GLOBAL|CONFIG_SYSTEM)|EDITOR|VISUAL|PAGER|SSH_ASKPASS)=(?!\/dev\/null$)/;
+/** A word the shell rewrites at run time: an expansion, a substitution or a
+ * brace expansion. As the verb of a command whose verdict rests on its verb
+ * (`npm $X`, `git {push,-f}`, `docker $CMD img`) it is unclassifiable. */
+const DYNAMIC_WORD = /[$`]|\{[^{}]*(?:,|\.\.)[^{}]*\}/;
+/** A command word the shell builds: DYNAMIC_WORD, or a brace expansion whose
+ * `{` normalizeSegment dropped (`{git,push}`). */
+const DYNAMIC_HEAD = /[$`]|\{[^{}]*(?:,|\.\.)|(?:,|\.\.)[^{}]*\}/;
+/** A glob: as a command word with arguments (`/usr/bin/gi? push`) or a git
+ * subcommand it names the program at run time. */
+const GLOB_WORD = /[*?]|\[[^\]]*\]/;
+const MAKE_VALUE_OPTS = new Set(["-C", "-f", "-I", "-j", "-l", "-o", "-W", "--directory", "--file", "--makefile",
+  "--include-dir", "--jobs", "--load-average", "--old-file", "--assume-old", "--what-if", "--new-file", "--assume-new"]);
+/** Tails of an unknown executable classified before failing closed (linear bound). */
+const MAX_TAILS = 16;
+/** Programs that run a command line given as one argument. */
+const CMD_STRING_RUNNERS = new Set(["parallel", "tmux", "byobu", "screen"]);
+/** tmux/screen commands that type keystrokes into a shell: opaque code. */
+const KEYSTROKE_CMDS = new Set(["send-keys", "send", "send-prefix", "paste-buffer", "pasteb", "stuff"]);
+const DOCKER_GROUPS = new Set(["image", "container", "buildx", "manifest", "volume", "system", "network", "plugin",
+  "trust", "compose", "builder", "context", "machine", "swarm", "service", "stack", "secret", "config", "node",
+  "checkpoint", "artifact", "pod", "generate", "kube", "farm", "quadlet"]);
+const TAR_VALUE_SHORT = "bCfFgHIKLNTVX";
+const TAR_EXEC_LONG = ["to-command", "use-compress-program", "checkpoint-action", "info-script", "new-volume-script",
+  "rsh-command", "rmt-command"];
+const COMPRESSORS = new Set(["gzip", "gunzip", "pigz", "unpigz", "bzip2", "bunzip2", "pbzip2", "lbzip2", "xz", "unxz",
+  "pixz", "lzma", "unlzma", "lzip", "plzip", "lzop", "lz4", "unlz4", "zstd", "unzstd", "zstdmt", "pzstd", "brotli", "compress",
+  "uncompress"]);
+
+/** A tar -I/--use-compress-program value naming a plain compressor with plain options. */
+function plainCompressor(val: string): boolean {
+  if (/[^\w .=+,:\/-]/.test(val)) return false;
+  const words = val.trim().split(/\s+/);
+  return COMPRESSORS.has(exeBase(words[0] ?? "")) && words.slice(1).every(w => w.startsWith("-"));
+}
+
+/** tar's option words (dashed, bundled and traditional `tar xIf PROG F`):
+ * [option name (long, or the short letter), value or null]. */
+function tarOptions(args: readonly string[]): [string, string | null][] {
+  const out: [string, string | null][] = [];
+  let j = 0;
+  const take = () => (j < args.length ? args[j++] : "");
+  if (args.length && !args[0].startsWith("-")) {
+    const first = take();
+    for (const ch of first) out.push([ch, TAR_VALUE_SHORT.includes(ch) ? take() : null]);
+  }
+  while (j < args.length) {
+    const a = take();
+    if (a === "--") break;
+    if (a.startsWith("--")) {
+      const eq = a.indexOf("=");
+      const name = a.slice(2, eq >= 0 ? eq : undefined);
+      const full = TAR_EXEC_LONG.find(o => name.length >= 2 && o.startsWith(name)) ?? name;
+      if (eq >= 0) out.push([full, a.slice(eq + 1)]);
+      else if (TAR_EXEC_LONG.includes(full)) out.push([full, take()]);
+      else out.push([full, null]);
+    } else if (a.startsWith("-") && a.length > 1) {
+      for (let k = 1; k < a.length; k++) {
+        if (TAR_VALUE_SHORT.includes(a[k])) {
+          out.push([a[k], k + 1 < a.length ? a.slice(k + 1) : take()]);
+          break;
+        }
+        out.push([a[k], null]);
+      }
+    }
+  }
+  return out;
+}
+
+/** GNU sed scripts that execute: the `e` command or the `s///e` flag. An
+ * unparseable script counts as executing (fail closed). */
+export function sedScriptExecutes(src: string): boolean {
+  const n = src.length;
+  let i = 0;
+  const skipRe = (d: string): boolean => {
+    for (; i < n; i++) {
+      if (src[i] === "\\") i++;
+      else if (src[i] === d) { i++; return true; }
+      else if (src[i] === "\n") return false;
+    }
+    return false;
+  };
+  const toEol = () => { while (i < n && src[i] !== "\n") i++; };
+  const addr = (): boolean => {
+    if (/[0-9]/.test(src[i] ?? "")) { while (/[0-9~]/.test(src[i] ?? "")) i++; return true; }
+    if (src[i] === "$") { i++; return true; }
+    if (src[i] === "/" || src[i] === "\\") {
+      if (src[i] === "\\") i++;
+      const d = src[i++];
+      if (d === undefined || !skipRe(d)) return false;
+      while (src[i] === "I" || src[i] === "M") i++;
+      return true;
+    }
+    return true;
+  };
+  while (i < n) {
+    while (i < n && " \t\n\r\f\v;".includes(src[i])) i++;
+    if (i >= n) break;
+    if (!addr()) return true;
+    if (src[i] === ",") {
+      i++;
+      if (src[i] === "+" || src[i] === "~") i++;
+      if (!addr()) return true;
+    }
+    while (i < n && " \t\r\f\v!".includes(src[i])) i++;
+    const c = src[i++];
+    if (c === undefined) break;
+    if ("{}=dDgGhHnNpPxzF".includes(c)) continue;
+    if (c === "#" || "aicrRwW".includes(c)) { toEol(); continue; }
+    if (":btTv".includes(c)) { while (i < n && !/[;\n}]/.test(src[i])) i++; continue; }
+    if ("lLqQ".includes(c)) { while (i < n && " \t\r\f\v0123456789".includes(src[i])) i++; continue; }
+    if (c === "e") return true;
+    if (c === "s" || c === "y") {
+      const d = src[i++];
+      if (d === undefined || d === "\n" || d === "\\" || !skipRe(d) || !skipRe(d)) return true;
+      if (c === "y") continue;
+      while (i < n && !";}\n \t\r\f\v".includes(src[i])) {
+        const f = src[i++];
+        if (f === "e") return true;
+        if (f === "w") { toEol(); break; }
+        if (!/[gpiImM0-9]/.test(f)) return true;
+      }
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+/** sed's script arguments (-e/--expression, else the first operand). */
+function sedScripts(args: readonly string[]): string[] {
+  const out: string[] = [];
+  let explicit = false;
+  let first: string | null = null;
+  for (let j = 0; j < args.length; j++) {
+    const a = args[j];
+    if (a === "--") { if (first === null && j + 1 < args.length) first = args[j + 1]; break; }
+    if (a.startsWith("--")) {
+      const m = /^--(expression|file|line-length)(?:=([\s\S]*))?$/.exec(a) ??
+        /^--(e|ex|exp|expr|expre|expres|express|expressi|expressio)(?:=([\s\S]*))?$/.exec(a);
+      if (!m) continue;
+      const val = m[2] ?? args[++j] ?? "";
+      if (m[1] !== "file" && m[1] !== "line-length") { out.push(val); explicit = true; }
+      else if (m[1] === "file") explicit = true;
+      continue;
+    }
+    if (a.startsWith("-") && a.length > 1) {
+      for (let k = 1; k < a.length; k++) {
+        if (a[k] === "i") break; // -i[SUFFIX]
+        if (a[k] === "e" || a[k] === "f" || a[k] === "l") {
+          const val = k + 1 < a.length ? a.slice(k + 1) : (args[++j] ?? "");
+          if (a[k] === "e") out.push(val);
+          if (a[k] !== "l") explicit = true;
+          break;
+        }
+      }
+      continue;
+    }
+    if (first === null) first = a;
+  }
+  if (!explicit && first !== null) out.push(first);
+  return out;
+}
+
+function classifyTokens(tokens: string[], depth: number, tail = false): string[] {
   const reasons: string[] = [];
   const push = (r: string) => {
     if (!reasons.includes(r)) reasons.push(r);
@@ -1241,6 +1447,7 @@ function classifyTokens(tokens: string[], depth: number): string[] {
   let i = 0;
   // Leading env assignments and $ prompt marker are not the executable.
   while (i < tokens.length && (tokens[i] === "$" || ENV_ASSIGN.test(tokens[i]))) i++;
+  const assigns = tokens.slice(0, i).filter(t => ENV_ASSIGN.test(t));
   let privileged = false;
   let escalates = false;
   let appended = false;
@@ -1261,7 +1468,7 @@ function classifyTokens(tokens: string[], depth: number): string[] {
         if (["-n", "-I", "-L", "-P", "-s", "-a", "-d", "-E",
              "--max-args", "--replace", "--max-procs", "--max-chars", "--arg-file", "--delimiter"].includes(f)) i++;
       }
-      if (tokens[i] && SENSITIVE_EXES.has(exeBase(tokens[i]).toLowerCase())) push(LABEL_UNCLASSIFIABLE);
+      if (tokens[i] && (SENSITIVE_EXES.has(exeBase(tokens[i]).toLowerCase()) || DYNAMIC_HEAD.test(tokens[i]) || GLOB_WORD.test(tokens[i]))) push(LABEL_UNCLASSIFIABLE);
       appended = true;
       continue;
     }
@@ -1269,9 +1476,10 @@ function classifyTokens(tokens: string[], depth: number): string[] {
       const ci = tokens.findIndex((t, k) => k > i && SHELL_C_FLAG.test(t));
       const inner = ci >= 0 ? shellCommandOperand(tokens, ci) : undefined;
       if (inner) {
+        // The code is classified as a command line of its own; what it builds
+        // at run time (a variable or substitution as a command word, eval of
+        // a non-literal) is judged there (authorizeCommand / segmentOpacity).
         for (const r of classifySegments(inner, depth + 1)) push(r);
-        // Code the shell builds at run time is never seen here.
-        if (/[$`]/.test(inner)) push(LABEL_UNCLASSIFIABLE);
         if (privileged) push(LABEL_PRIVILEGED);
         return reasons;
       }
@@ -1289,9 +1497,9 @@ function classifyTokens(tokens: string[], depth: number): string[] {
     if (p.privileged) privileged = true;
     if (p.escalates) escalates = true;
     if (p.unclassifiable) push(LABEL_UNCLASSIFIABLE);
+    for (let k = i + 1; k < Math.min(p.next, tokens.length); k++) if (ENV_ASSIGN.test(tokens[k])) assigns.push(tokens[k]);
     if (p.inner !== null) {
       for (const r of classifySegments(p.inner, depth + 1)) push(r);
-      if (/[$`]/.test(p.inner)) push(LABEL_UNCLASSIFIABLE);
       if (privileged) push(LABEL_PRIVILEGED);
       return reasons;
     }
@@ -1302,24 +1510,40 @@ function classifyTokens(tokens: string[], depth: number): string[] {
   const args = tokens.slice(i + 1);
   if (!exe) return reasons;
   if (appended && SENSITIVE_EXES.has(exe)) push(LABEL_UNCLASSIFIABLE);
+  // The command word is built at run time (`$X args`, "$CMD", `{git,push}`,
+  // `/usr/bin/gi? push`), here and in every shell's -c code nested below.
+  const head = tokens[i];
+  if (DYNAMIC_HEAD.test(head) || (GLOB_WORD.test(head) && args.length > 0)) push(LABEL_UNCLASSIFIABLE);
 
   // An executable without rules of its own may still run a sensitive one
   // from its arguments (setsid, strace, parallel, an unknown wrapper):
   // classify every such tail and apply the conservative keyword rules.
-  if (!UNDERSTOOD_EXES.has(exe) && !exe.startsWith("mkfs.") && !exe.endsWith("deploy.sh") &&
+  // A tail is classified without scanning its own tails again: the scan at
+  // this level already visits every sensitive word, so the work stays linear.
+  if (!tail && !UNDERSTOOD_EXES.has(exe) && !exe.startsWith("mkfs.") && !exe.endsWith("deploy.sh") &&
       !NON_EXEC_EXES.has(exe) && !Object.hasOwn(SAFE_READ_ONLY_CMDS, exe)) {
-    let hit = false;
+    let hits = 0;
     for (let j = i + 1; j < tokens.length; j++) {
       if (!SENSITIVE_EXES.has(exeBase(tokens[j]).toLowerCase())) continue;
-      hit = true;
-      for (const r of classifyTokens(tokens.slice(j), depth + 1)) push(r);
+      if (++hits > MAX_TAILS) { push(LABEL_UNCLASSIFIABLE); break; }
+      for (const r of classifyTokens(tokens.slice(j), depth + 1, true)) push(r);
     }
-    if (hit) {
+    if (hits) {
       const text = tokens.join(" ");
       for (const [re, label] of OPAQUE_FALLBACK_RULES) if (re.test(text)) push(label);
       if (exe === "parallel") push(LABEL_UNCLASSIFIABLE); // its ::: arguments complete the command
     }
-    if (exe === "parallel") for (const a of args) if (/[ \t\n\r\f\v]/.test(a)) for (const r of classifySegments(a, depth + 1)) push(r);
+    if (CMD_STRING_RUNNERS.has(exe)) {
+      let n = 0;
+      for (const a of args) {
+        if (exe !== "parallel" && KEYSTROKE_CMDS.has(a)) push(LABEL_UNCLASSIFIABLE);
+        if (!/[ \t\n\r\f\v]/.test(a)) continue;
+        if (++n > MAX_TAILS) { push(LABEL_UNCLASSIFIABLE); break; }
+        for (const r of classifySegments(a, depth + 1)) push(r);
+      }
+      const word = args.find(a => !a.startsWith("-"));
+      if (exe === "parallel" && word !== undefined && (DYNAMIC_HEAD.test(word) || GLOB_WORD.test(word))) push(LABEL_UNCLASSIFIABLE);
+    }
   }
 
   // Redirects / tee / cp / mv onto a block device, anywhere in argv.
@@ -1345,12 +1569,17 @@ function classifyTokens(tokens: string[], depth: number): string[] {
     // Global options that take a separate value (`git --git-dir .git push`).
     const subIdx = operandIndices(args, GIT_VALUE_OPTS)[0] ?? -1;
     const sub = subIdx >= 0 ? args[subIdx] : "";
-    if (sub.includes("$") || sub.includes("`")) push(LABEL_UNCLASSIFIABLE);
+    if (DYNAMIC_HEAD.test(sub) || GLOB_WORD.test(sub)) push(LABEL_UNCLASSIFIABLE);
     const subArgs = args.slice(subIdx + 1);
-    // Config that makes git run programs (aliases, hooks, ssh, pagers, helpers).
-    for (let j = 0; j < args.length && args[j] !== sub; j++) {
-      if (args[j] === "-c" && args[j + 1] && GIT_EXEC_CONFIG.test(args[j + 1])) push(LABEL_UNCLASSIFIABLE);
+    // Config that makes git run programs (aliases, hooks, ssh, pagers,
+    // helpers), given as -c, --config-env, the environment or --exec-path.
+    for (let j = 0; j < args.length && j !== subIdx; j++) {
+      const a = args[j];
+      if ((a === "-c" || a === "--config-env") && args[j + 1] && GIT_EXEC_CONFIG.test(args[j + 1])) push(LABEL_UNCLASSIFIABLE);
+      if (a.startsWith("--config-env=") && GIT_EXEC_CONFIG.test(a.slice(13))) push(LABEL_UNCLASSIFIABLE);
+      if (a.startsWith("--exec-path=")) push(LABEL_UNCLASSIFIABLE);
     }
+    if (assigns.some(a => GIT_EXEC_ENV.test(a))) push(LABEL_UNCLASSIFIABLE);
     if (sub === "config" && !subArgs.some(a => /^(?:--get|--get-all|--get-regexp|--list|-l|--show-origin)$/.test(a)) &&
         subArgs.some(a => GIT_EXEC_CONFIG.test(a))) push(LABEL_UNCLASSIFIABLE);
     if (sub === "push") {
@@ -1385,6 +1614,7 @@ function classifyTokens(tokens: string[], depth: number): string[] {
   if (exe === "gh") {
     const host = firstNonFlag;
     const verb = args.filter(a => !a.startsWith("-")).slice(1).join(" ");
+    if (DYNAMIC_WORD.test(host) || (host !== "api" && DYNAMIC_WORD.test(verb.split(" ")[0]))) push(LABEL_UNCLASSIFIABLE);
     if (GH_MUTATING_HOSTS.has(host) && GH_MUTATING_VERB.test(verb)) push(LABEL_PUBLICATION);
     if (host === "api") {
       const mi = args.findIndex(a => a === "-X" || a === "--method");
@@ -1394,23 +1624,74 @@ function classifyTokens(tokens: string[], depth: number): string[] {
     }
     return reasons;
   }
-  if (["npm", "pnpm", "yarn", "cargo", "poetry", "gem", "twine", "uv", "mvn", "gradle", "docker", "podman"].includes(exe)) {
+  if ((exe === "bun" || exe === "deno") && args.find(a => !a.startsWith("-")) === "publish") push(LABEL_PUBLICATION);
+  if (exe === "alias") {
+    // alias NAME=VALUE: VALUE runs wherever NAME is used (sh expands aliases).
+    for (const a of args) if (/^[^=\s-][^=\s]*=[\s\S]/.test(a)) for (const r of classifySegments(a.slice(a.indexOf("=") + 1), depth + 1)) push(r);
+    return reasons;
+  }
+  if (exe === "at" || exe === "batch") {
+    // Reads a command line from stdin or -f FILE and runs it later.
+    if (!args.some(a => /^-[lcdrV]+$/.test(a))) push(LABEL_UNCLASSIFIABLE);
+    return reasons;
+  }
+  if (exe === "crontab") {
+    if (args.some(a => /^-[a-zA-Z]*r/.test(a))) push(LABEL_DELETE);
+    else if (!args.some(a => /^-[a-zA-Z]*l/.test(a))) push(LABEL_UNCLASSIFIABLE); // installs jobs
+    return reasons;
+  }
+  if (exe === "sed" || exe === "gsed") {
+    if (sedScripts(args).some(sedScriptExecutes)) push(LABEL_UNCLASSIFIABLE);
+    return reasons;
+  }
+  const compose = exe === "docker-compose" || exe === "podman-compose";
+  if (compose || ["npm", "pnpm", "yarn", "cargo", "poetry", "gem", "twine", "uv", "mvn", "gradle", "docker", "podman"].includes(exe)) {
+    const pkgArgs = compose ? ["compose", ...args] : args;
+    const docker = compose || exe === "docker" || exe === "podman";
     // The verb read both ways: every non-flag word, and with the values of
     // global options skipped (`npm --prefix . publish`); either one gates.
-    for (const idx of [operandIndices(args, new Set()), operandIndices(args, PKG_VALUE_OPTS)]) {
-      const words = idx.map(k => args[k]);
-      let verb = words[0] ?? "";
-      if ((verb === "run" || verb === "run-script" || verb === "npm" || verb === "exec") && words[1]) verb = words[1];
-      if (/^(?:publish|push|deploy|upload|release)(?:$|[:-])/.test(verb)) push(LABEL_PUBLICATION);
+    for (const [reading, idx] of [operandIndices(pkgArgs, new Set()), operandIndices(pkgArgs, PKG_VALUE_OPTS)].entries()) {
+      const words = idx.map(k => pkgArgs[k]);
+      let v = 0;
+      if ((words[0] ?? "").startsWith("+")) v++; // cargo +nightly publish
+      if (exe === "yarn" && words[v] === "workspace") v += 2; // yarn workspace NAME CMD
+      // The verb, or an npm-style script name, named at run time.
+      if (reading === 1 && (DYNAMIC_WORD.test(words[v] ?? "") || (!docker && ["run", "run-script", "npm", "exec"].includes(words[v] ?? "") &&
+          DYNAMIC_WORD.test(words[v + 1] ?? "")))) push(LABEL_UNCLASSIFIABLE);
+      if (["run", "run-script", "npm", "exec"].includes(words[v] ?? "") && words[v + 1]) v++;
+      if (docker && DOCKER_GROUPS.has(words[v] ?? "") && words[v + 1]) v++;
+      const verb = words[v] ?? "";
+      if (reading === 1 && docker && DYNAMIC_WORD.test(verb) && words[v - 1] !== "run" && words[v - 1] !== "exec") push(LABEL_UNCLASSIFIABLE);
+      const group = v > 0 ? words[v - 1] : "";
+      const obj = words[v + 1] ?? "";
+      if (/^(?:publish|push|deploy|upload|release|unpublish|deprecate)(?:$|[:-])/.test(verb)) push(LABEL_PUBLICATION);
+      if (exe === "yarn" && words[0] === "workspaces" && words.slice(1).some(w => /^(?:publish|push|deploy|upload|release|unpublish)(?:$|[:-])/.test(w))) push(LABEL_PUBLICATION);
+      if (["npm", "pnpm", "yarn"].includes(exe)) {
+        if (["dist-tag", "dist-tags", "tag", "owner", "author"].includes(verb) && /^(?:add|rm|remove)$/.test(obj)) push(LABEL_PUBLICATION);
+        if (verb === "access" && !/^(?:ls|list|get|ls-packages|ls-collaborators)?$/.test(obj)) push(LABEL_PUBLICATION);
+      }
+      if (docker) {
+        if ((group === "volume" && /^(?:rm|remove|prune)$/.test(verb)) || (group === "system" && verb === "reset") ||
+            (group === "system" && verb === "prune" && pkgArgs.some(a => a === "--volumes" || a.startsWith("--volumes=true"))) ||
+            (group === "compose" && (verb === "down" || verb === "rm") && pkgArgs.some(a => a === "--volumes" || /^-[a-zA-Z]*v/.test(a)))) push(LABEL_DELETE);
+      }
       if (["npm", "pnpm", "yarn"].includes(exe) && ["exec", "x", "dlx"].includes(words[0] ?? "")) {
-        for (const r of classifyTokens(["npx", ...args.slice(idx[0] + 1)], depth + 1)) push(r);
+        for (const r of classifyTokens(["npx", ...pkgArgs.slice(idx[0] + 1)], depth + 1)) push(r);
+      }
+      if (exe === "yarn" && words[0] === "workspace" && idx.length > 2) {
+        for (const r of classifyTokens(["yarn", ...pkgArgs.slice(idx[2])], depth + 1)) push(r);
       }
     }
+    // buildx/build --push, --output type=registry: the image goes to a registry.
+    if (docker && pkgArgs.some((a, k) => /^--push(?:=true)?$/.test(a) ||
+        ((a === "--output" || a === "-o") && /type=registry|push=true/.test(pkgArgs[k + 1] ?? "")) ||
+        /^(?:--output=|-o)[\s\S]*(?:type=registry|push=true)/.test(a))) push(LABEL_PUBLICATION);
     return reasons;
   }
   if (exe === "kubectl" || exe === "terraform" || exe === "tofu" || exe === "helm") {
-    for (const idx of [operandIndices(args, new Set()), operandIndices(args, KUBE_VALUE_OPTS)]) {
+    for (const [reading, idx] of [operandIndices(args, new Set()), operandIndices(args, KUBE_VALUE_OPTS)].entries()) {
       const verb = idx.length ? args[idx[0]] : "";
+      if (reading === 1 && DYNAMIC_WORD.test(verb)) push(LABEL_UNCLASSIFIABLE);
       if (/^(?:apply|create|delete|replace|patch|rollout|scale|edit|annotate|label|drain|cordon|destroy|import|taint|install|upgrade|uninstall|rollback)$/.test(verb)) push(LABEL_PUBLICATION);
     }
     return reasons;
@@ -1435,6 +1716,20 @@ function classifyTokens(tokens: string[], depth: number): string[] {
     if (host >= 0 && host + 1 < args.length) {
       push(LABEL_UNCLASSIFIABLE);
       for (const r of classifySegments(args.slice(host + 1).join(" "), depth + 1)) push(r);
+    } else if (host >= 0 && host < args.length) {
+      // No command: a remote login shell, fed whatever stdin carries. Only
+      // -N/-V/-G/-Q/-O run nothing remotely; a git@ account is git-shell
+      // (ssh -T git@github.com) unless stdin is redirected into it.
+      let noSession = false;
+      for (const a of args.slice(0, host)) {
+        if (!/^-[^-]/.test(a)) continue;
+        for (let k = 1; k < a.length; k++) {
+          if ("NVGQO".includes(a[k])) noSession = true;
+          if (SSH_VALUE_FLAGS.includes(a[k])) break;
+        }
+      }
+      const gitShell = /^git@/.test(args[host]) && !tokens.some(t => t.startsWith("<"));
+      if (!noSession && !gitShell) push(LABEL_UNCLASSIFIABLE);
     }
     return reasons;
   }
@@ -1444,11 +1739,19 @@ function classifyTokens(tokens: string[], depth: number): string[] {
   }
   if (exe === "tar") {
     if (args.some(a => (a.length >= 5 && "--remove-files".startsWith(a)) || (a.length >= 10 && "--recursive-unlink".startsWith(a)))) push(LABEL_REMOVAL);
-    if (args.some(a => TAR_EXEC_OPT.test(a) || a === "-I" || a === "-F")) push(LABEL_UNCLASSIFIABLE);
+    const opts = tarOptions(args);
+    if (args.length && DYNAMIC_WORD.test(args[0])) push(LABEL_UNCLASSIFIABLE); // options named at run time
+    // Options whose value tar runs: a compressor named outright is fine.
+    for (const [o, val] of opts) {
+      if (o === "I" || o === "use-compress-program") { if (!plainCompressor(val ?? "")) push(LABEL_UNCLASSIFIABLE); }
+      else if (o === "F" || TAR_EXEC_LONG.includes(o)) push(LABEL_UNCLASSIFIABLE);
+    }
     return reasons;
   }
   if (exe === "make") {
     if (args.some(a => /^(release|deploy|publish|upload)(-|\b|$)/.test(a))) push(LABEL_PUBLICATION);
+    // A target named at run time may be any of those.
+    if (operandIndices(args, MAKE_VALUE_OPTS).some(k => !ENV_ASSIGN.test(args[k]) && DYNAMIC_WORD.test(args[k]))) push(LABEL_UNCLASSIFIABLE);
     return reasons;
   }
   if (exe === "rm") {
@@ -1459,6 +1762,8 @@ function classifyTokens(tokens: string[], depth: number): string[] {
   }
   if (exe === "rsync" || exe === "scp" || exe === "sftp") {
     if (args.some(a => !a.startsWith("-") && (/^[\w.-]+(?:@[\w.-]+)?:/.test(a) || /^rsync:\/\//.test(a)))) push(LABEL_PUBLICATION);
+    // sftp HOST: an interactive session whose commands (put, rm…) come from stdin or -b.
+    if (exe === "sftp" && operandIndices(args, new Set(["-b", "-B", "-c", "-D", "-F", "-i", "-J", "-l", "-o", "-P", "-R", "-S", "-s", "-X"])).length) push(LABEL_PUBLICATION);
     if (exe === "rsync" && hasFlag(/^--(?:delete|remove-source-files)/)) push(LABEL_REMOVAL);
     return reasons;
   }
@@ -1466,9 +1771,10 @@ function classifyTokens(tokens: string[], depth: number): string[] {
   if (exe === "dd") {
     const of = args.find(a => a.startsWith("of="));
     if (of && BLOCK_DEV_RE.test(of.slice(3))) push(LABEL_PRIVILEGED);
+    if (of && DYNAMIC_WORD.test(of)) push(LABEL_UNCLASSIFIABLE); // a device named at run time
     return reasons;
   }
-  if (exe === "flash") push(LABEL_PRIVILEGED);
+  if (exe === "flash" || exe === "sudoedit") push(LABEL_PRIVILEGED); // sudoedit: a file edited as root
   if (exe === "delete" && args[0] && ["branch", "vault", "backup", "repo"].includes(args[0])) push(LABEL_DELETE);
   if (exe.endsWith("deploy.sh") || exe === "deploy") push(LABEL_PUBLICATION);
   if (exe === "deploy" && args[0]) push(LABEL_PUBLICATION);
@@ -1574,10 +1880,42 @@ export const SELF_GRANT_LABEL = "approval self-grant (human only)";
 // Approving is a human act; mission control (deploy/run/dispatch/stop/
 // resume/reject/cancel) from inside a session shell would let a drone steer
 // its own mission or start a competing Queen, so it is human-only too.
-const SELF_GRANT_RE = /\bswarm\s+(?:approve|reject|resume|recover|deploy|run|dispatch|stop|cancel|extend|set-limits)\b|\bbudget-grants\b|\bborg-settings\b|\bunimatrix\b[^|;&\n]*\b(?:internet|claude)\b[^|;&\n]*(?:\bon\b|--s)|\bdrones?\s+approve\b|\/drones\s+(?:approve|reject|resume|stop|cancel|retry)\b|\bswarm\s+\$|\bbrain\b[^|;&\n]*\bswarm\s+[^\s|;&]*[`$*?[{]|\bxargs\b[^|;&\n]*\bswarm\b/i;
+/** Reference form of the self-grant rule; selfGrantOnce matches it in linear time. */
+export const SELF_GRANT_RE = /\bswarm\s+(?:approve|reject|resume|recover|deploy|run|dispatch|stop|cancel|extend|set-limits)\b|\bbudget-grants\b|\bborg-settings\b|\bunimatrix\b[^|;&\n]*\b(?:internet|claude)\b[^|;&\n]*(?:\bon\b|--s)|\bdrones?\s+approve\b|\/drones\s+(?:approve|reject|resume|stop|cancel|retry)\b|\bswarm\s+\$|\bbrain\b[^|;&\n]*\bswarm\s+[^\s|;&]*[`$*?[{]|\bxargs\b[^|;&\n]*\bswarm\b/i;
+const SELF_GRANT_SIMPLE = /\bswarm\s+(?:approve|reject|resume|recover|deploy|run|dispatch|stop|cancel|extend|set-limits)\b|\bbudget-grants\b|\bborg-settings\b|\bdrones?\s+approve\b|\/drones\s+(?:approve|reject|resume|stop|cancel|retry)\b|\bswarm\s+\$/i;
+/** The rest of `text` after the first match of `re`, or null. */
+function restAfter(text: string, re: RegExp): string | null {
+  const m = re.exec(text);
+  return m ? text.slice(m.index + m[0].length) : null;
+}
+/** SELF_GRANT_RE in linear time: its segment-scoped forms (a word, then
+ * later in the same | ; & newline segment another) are matched from the
+ * first occurrence of each word, which leaves the longest rest. */
+function selfGrantOnce(text: string): boolean {
+  if (SELF_GRANT_SIMPLE.test(text)) return true;
+  let start = 0;
+  for (const seg of text.split(/[|;&\n]/)) {
+    const end = start + seg.length;
+    const u = restAfter(seg, /\bunimatrix\b/i);
+    const v = u === null ? null : restAfter(u, /\b(?:internet|claude)\b/i);
+    if (v !== null && /\bon\b|--s/i.test(v)) return true;
+    const x = restAfter(seg, /\bxargs\b/i);
+    if (x !== null && /\bswarm\b/i.test(x)) return true;
+    // brain … swarm VERB: the verb after swarm may follow a newline.
+    const b = /\bbrain\b/i.exec(seg);
+    if (b) {
+      const re = /\bswarm\s+[^\s|;&]*[`$*?[{]/gi;
+      re.lastIndex = start + b.index + b[0].length;
+      const m = re.exec(text);
+      if (m && m.index < end) return true;
+    }
+    start = end + 1;
+  }
+  return false;
+}
 /** Mission control in a command, also when quoting hides the verb. Mirrors brain.py _s_self_grant. */
 function selfGrant(text: string): boolean {
-  return SELF_GRANT_RE.test(text) || SELF_GRANT_RE.test(text.replace(/["'\\]/g, ""));
+  return selfGrantOnce(text) || selfGrantOnce(text.replace(/["'\\]/g, ""));
 }
 
 const LOADER_ENV = /^(?:LD_[A-Z_]+|DYLD_[A-Z_]+|PYTHONPATH|PYTHONSTARTUP|PYTHONHOME|NODE_OPTIONS|NODE_PATH|PERL5LIB|PERL5OPT|RUBYOPT|RUBYLIB|PATH|BASH_ENV|ENV|GIT_SSH|GIT_SSH_COMMAND|GIT_EXEC_PATH|GIT_EDITOR|GIT_PAGER|EDITOR|VISUAL|PAGER)=/;
@@ -1609,7 +1947,7 @@ function commandSubstitutions(raw: string): string[] {
   return out.filter(x => x.trim());
 }
 
-function segmentOpacity(tokens: string[], push: (r: string) => void, depth: number): boolean {
+function segmentOpacity(tokens: string[], push: (r: string) => void, depth: number, piped = false): boolean {
   let opaque = false;
   let i = 0;
   while (i < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i])) {
@@ -1631,12 +1969,19 @@ function segmentOpacity(tokens: string[], push: (r: string) => void, depth: numb
   if (!exe) return opaque;
   if (tokens.some(t => t.includes("$"))) opaque = true; // variable / parameter expansion
   // The executable itself is a variable or substitution: nothing to classify.
-  if (/[$`]/.test(tokens[i] ?? "")) push(LABEL_UNCLASSIFIABLE);
+  const head = tokens[i] ?? "";
+  if (DYNAMIC_HEAD.test(head) || (GLOB_WORD.test(head) && i + 1 < tokens.length)) push(LABEL_UNCLASSIFIABLE);
   if (/^(?:awk|gawk|mawk|nawk)$/.test(exe) && args.some(a => /\bsystem\s*\(|\|\s*getline|\|\s*"|print[^;]*\|/.test(a))) {
     push(LABEL_UNCLASSIFIABLE);
     for (const a of args) for (const m of a.matchAll(/(["'])((?:(?!\1)[^\\]|\\.)*)\1/g)) for (const r of authorizeCommand(m[2], depth + 1).reasons) push(r);
   }
   if (exe === "source" || exe === ".") opaque = true; // runs a script file in this shell
+  // stdin piped into ssh reaches the remote shell or command.
+  if (exe === "ssh" && piped) push(LABEL_UNCLASSIFIABLE);
+  // Tcl read from stdin (echo 'spawn …' | expect).
+  if ((exe === "expect" || exe === "tclsh") && piped) push(LABEL_UNCLASSIFIABLE);
+  // expect -c runs Tcl (spawn/exec/system) that is not read here.
+  if (exe === "expect" && args.some(a => /^-[A-Za-z]*c/.test(a))) push(LABEL_UNCLASSIFIABLE);
   // Code read from a process substitution is built at run time.
   if ((exe === "source" || exe === "." || SHELLS.has(exe)) && args.some(a => a.startsWith("<("))) push(LABEL_UNCLASSIFIABLE);
   if (SHELLS.has(exe)) {
@@ -1705,6 +2050,9 @@ export function authorizeCommand(raw: string, depth = 0): CommandVerdict {
   if (joined !== null) for (const r of authorizeCommand(joined, depth).reasons) push(r);
   if (depth > 3) {
     for (const [re, label] of OPAQUE_FALLBACK_RULES) if (re.test(s)) push(label);
+    // Code nested deeper than is read here (shells in shells in
+    // substitutions…): what it builds at run time is not seen (fail closed).
+    if (s.trim()) push(LABEL_UNCLASSIFIABLE);
     return { reasons };
   }
   if (BLOCK_DEV_ARG.test(s)) push(LABEL_PRIVILEGED); // reads of raw disks are privileged too
@@ -1715,9 +2063,17 @@ export function authorizeCommand(raw: string, depth = 0): CommandVerdict {
   const subs = commandSubstitutions(s);
   if (subs.length > 0) opaque = true;
   for (const inner of subs) for (const r of authorizeCommand(inner, depth + 1).reasons) push(r);
-  for (const segment of splitSegments(s)) {
-    if (segmentOpacity(normalizeSegment(tokenizeCommand(segment.trim())), push, depth)) opaque = true;
-  }
+  const ops: string[] = [];
+  const segments = splitSegments(s, ops);
+  let gitEnv = false;
+  segments.forEach((segment, k) => {
+    const tokens = normalizeSegment(tokenizeCommand(segment.trim()));
+    if (segmentOpacity(tokens, push, depth, ops[k] === "|")) opaque = true;
+    // export GIT_SSH_COMMAND=… / GIT_CONFIG_COUNT=1; git fetch: config set
+    // in one command for the git of another.
+    if (tokens.some(t => GIT_EXEC_ENV.test(t))) gitEnv = true;
+  });
+  if (gitEnv && segments.length > 1 && /(?:^|[^\w.-])git(?![\w.-])/.test(s)) push(LABEL_UNCLASSIFIABLE);
   if (opaque) for (const [re, label] of OPAQUE_FALLBACK_RULES) if (re.test(s)) push(label);
   return { reasons };
 }
