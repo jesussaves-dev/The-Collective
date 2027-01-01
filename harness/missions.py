@@ -46,7 +46,8 @@ not find out yourself, and ALWAYS a final wave with an independent auditor \
 time; do not save tokens at the cost of either.
 
 Missions:
-- Call mission_limits before planning. Every drone gets one share of the tokens \
+- A plan of up to three tasks fits the usual limits: deploy it directly. Call \
+mission_limits before a larger one. Every drone gets one share of the tokens \
 left and one time limit; both are enforced while it runs. If the shares are too \
 small for the plan, plan fewer tasks or a narrower goal instead of hoping.
 - One recon task answers one question about a few named files. "Review the whole \
@@ -67,6 +68,11 @@ what it needed. "answered" is the drone's word until a reviewer has checked it.
 absolute path in "repositories"; the mission then waits for the human to grant it.
 - "evidence" counts the quotations of a report: `checked` were found word for word in \
 their source, `false` were not. That says the quotation is real, not that the conclusion holds.
+- For a small change you already understand, one builder and one auditor are enough: \
+state the change, the files and the test command, not the code.
+- If a mission is unverified only because a quotation did not match, open those lines \
+yourself, compare, and say what you found; do not deploy another mission for it. \
+The word for the result stays "unverified".
 - A mission with a review ends verified, rejected or unverified. Report that word. \
 A halted mission waits for the human; you cannot resume it.
 - After deploying with start=true, use mission_wait / mission_status, then synthesise \

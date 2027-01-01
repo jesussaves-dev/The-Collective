@@ -109,6 +109,27 @@ def test_what_cannot_be_checked_is_not_called_false(brain, work, line):
     assert r["authentic"] is None and r["why"]
 
 
+def test_the_forms_models_really_used_in_the_comparison(brain, tmp_path):
+    (tmp_path / "report.py").write_text('w = csv.writer(out, lineterminator="\\n", quoting=MIN)\nif text is None:\n    raise TypeError("text must be a string")\n')
+    said = lambda quote: one(brain, f'EVIDENCE: report.py:1 "{quote}"', tmp_path)["authentic"]
+    assert said(r'w = csv.writer(out, lineterminator=\"\n\", quoting=MIN)') is True
+    assert said(r'w = csv.writer(out, lineterminator=\"\\n\", quoting=MIN)') is True
+    assert said(r'w = csv.writer(out, lineterminator=\"\t\", quoting=MIN)') is False
+    assert said('if text is None:" / "raise TypeError') is None
+    assert said('if text is None: / return ""') is False
+
+
+def test_commands_that_print_nothing_or_are_shortened(brain, tmp_path):
+    ran = [("git diff -- a.py", 0, "\n"), ("make test", 0, "3 passed\n"), ("python3 - <<'E'\nprint(1)\nE", 0, "1\n")]
+    def said(line):
+        return brain.check_evidence(line, tmp_path, commands=ran)[0]["authentic"]
+    assert said('EVIDENCE: $ git diff -- a.py => "(no output, exit 0)"') is True
+    assert said('EVIDENCE: $ make test => "(no output)"') is False
+    assert said('EVIDENCE: $ git status => "(no output)"') is False
+    assert said('EVIDENCE: $ python3 - <<E ... E => "everything is fine here"') is None
+    assert said('EVIDENCE: $ make lint => "everything is fine here"') is False
+
+
 @pytest.mark.parametrize("line", [
     "EVIDENCE: https://example.invalid/a.html:3 \"words\"", 'EVIDENCE: path:line "exact words of that line"',
     '> EVIDENCE: src/limits.py:1 "MAX_RETRIES = 5"', "The evidence is thin.", "EVIDENCE: " + "a/" * 5000,

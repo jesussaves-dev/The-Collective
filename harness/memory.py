@@ -716,7 +716,7 @@ def register_collective_tools(registry: Any, client: SharedMemoryClient, bound_o
                 "type": {"type": "string", "description": "handoff|decision|failure|experiment|lesson|task|discovery"},
                 "objective": {"type": "string", "description": "Optional vault-relative objective path"},
                 "outcome": {"type": "string", "description": "Only for type experiment: supported|refuted|inconclusive"},
-                "claim": {"type": "string", "description": "Optional dotted/structured claim key"},
+                "claim": {"type": "string", "description": "Rarely needed: lowercase key of one measured value. Needs value, basis, revision and source with it; otherwise leave all four out"},
                 "value": {"type": "string", "description": "Optional literal claim value"},
                 "basis": {"type": "string", "description": "Optional provenance basis (historical|current|checkout|remote-release)"},
                 "revision": {"type": "string", "description": "Optional commit or release revision"},

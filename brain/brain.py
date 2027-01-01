@@ -1991,6 +1991,8 @@ _CITED = _lazy_re(r"[`*_\"'(\[]{0,4}([\w.@+~/\[\]-]{1,300})"
                   r"(?:(?::|#L|,? \(?lines? )(\d{1,7})(?:\s?[-\u2013]\s?L?\d{1,7})?(?:, ?\d{1,7}(?:-\d{1,7})?){0,20}"
                   r"(?::\d{1,5})?)?(?![\w/])[`*_)\]]{0,4}")
 _ELLIPSIS = _lazy_re(r"\s*(?:\[(?:\.{3}|\u2026)\]|\((?:\.{3}|\u2026)\)|\.{3,}|\u2026)\s*")
+# Between two quotations of one line: `"a" / "b"`, `"a" and "b"`, `a / b`.
+_SEVERAL = _lazy_re(r"[\"`]\s*(?:[/,;|]|\b(?:and|or|then|with|plus)\b)\s*[\"`]|\s/\s")
 _COMMENT_MARK = _lazy_re(r"^(?:#+|//+|/\*+|\*+/?|>+|--|;+)\s*")
 _STRAIGHT = str.maketrans("\u201c\u201d\u201e\u201f\u00ab\u00bb\u2018\u2019", "\"\"\"\"\"\"''")
 _CREDENTIAL_NAME = _lazy_re(
@@ -2129,7 +2131,8 @@ def _quote_forms(quote):
     emphasis, a line number from the file viewer, escapes."""
     out = [quote]
     for change in (lambda q: q.strip("`").strip("*"), lambda q: re.sub(r"^\d{1,7}\s?[:|]\s?", "", q),
-                   lambda q: re.sub(r"\\[nrt]", " ", q.replace('\\"', '"').replace("\\'", "'")),
+                   lambda q: q.replace('\\"', '"').replace("\\'", "'"), lambda q: q.replace("\\\\", "\\"),
+                   lambda q: re.sub(r"\\[nrt]", " ", q),
                    lambda q: q.strip("\"'")):
         for q in list(out):
             q = " ".join(change(q).split())
@@ -2179,6 +2182,9 @@ def _find_quote(source, quote, hint=None):
     spans = [s.strip() for s in parts[0::2] if any(c.isalnum() for c in s)]
     if len(spans) > 1 and all(re.fullmatch(r"\W*(and|or|then|with|plus)?\W*", s) for s in parts[1::2]) \
             and all(s in flat for s in spans):
+        return None, None, "several quotations in one line"
+    several = [s for s in _SEVERAL.split(quote) if s.strip()]
+    if 1 < len(several) <= 12 and all(_find_quote(source, s)[0] for s in several):
         return None, None, "several quotations in one line"
     m = re.match(r"([^\"`]{6,})[\"`]\s+(?:\(|(?:and|in|but|not|from|which|is|at)\s)", quote)
     if m and m[1].strip() in flat:
@@ -2387,6 +2393,9 @@ _DRONE_TOOL = _lazy_re(r"(?:list_dir|read_file|search_text|run_command|write_fil
                        r"|(?:web|memory|collective|unimatrix)_\w+)(?![\w./-])")
 
 
+_NOTHING_PRINTED = _lazy_re(r"\W{0,2}(?:no|empty) output(?:, exit(?: code)? \d+)?\W{0,2}", re.I)
+
+
 def _check_command(r, commands):
     if commands is None or r["command"] == "command":  # the instruction repeated
         raise _NotRead(None, "the commands of this drone are not on record")
@@ -2406,6 +2415,14 @@ def _check_command(r, commands):
         alone = "\n" not in command.strip() and part.fullmatch(flat)
         (ran if flat == r["command"] else longer if alone else others).append((flat, code, output))
     unsure = None
+    if _NOTHING_PRINTED.fullmatch(r["quote"]) and (ran or longer):
+        flat, code, output = (ran or longer)[0]
+        if output.strip():
+            raise _NotRead(False, "it did print something")
+        r.update(authentic=True, output=sha(output))
+        if isinstance(code, int):
+            r["exit"] = code
+        return
     for flat, code, output in [*ran, *longer, *others]:
         ok, _line, why = _find_quote(_Quotable(output.encode("utf-8", "replace")), r["quote"])
         shown = "" if find_secrets(flat) else f": {flat[:120]}"
@@ -2422,6 +2439,8 @@ def _check_command(r, commands):
             unsure = unsure or why
     if unsure:
         raise _NotRead(None, unsure)
+    if not ran and _ELLIPSIS.search(r["command"]):
+        raise _NotRead(None, "the command is shortened, so it cannot be found on record")
     raise _NotRead(False, "its output does not have these words" if ran else "no command of this drone printed these words")
 
 
@@ -2786,7 +2805,7 @@ def remember(title, body, project=None, typ="fact", status="hypothesis", tags=No
         if links:
             rel_meta[k] = links if len(links) > 1 else links[0]
     if outcome and typ != "experiment":
-        print("--outcome applies only to --type experiment", file=sys.stderr); return 2
+        print("--outcome applies only to --type experiment; leave it out for other types", file=sys.stderr); return 2
     if typ == "objective":
         if not (done_when and next_step) or status != "unresolved":
             print("An objective starts unresolved and needs --done-when (how you will know it is finished) "
@@ -2796,7 +2815,9 @@ def remember(title, body, project=None, typ="fact", status="hypothesis", tags=No
     source = " ".join(source.split()) if evidence else source
     fact = fact_fields({**evidence, "source": source})
     if fact[0] == "incomplete":
-        print("Expected basis, revision, observation date (YYYY-MM-DD, not future), lowercase claim key, value and source.", file=sys.stderr)
+        print("Expected basis, revision, observation date (YYYY-MM-DD, not future), lowercase claim key, value and source. "
+              f"The basis is one of {', '.join(sorted(BASES))}. Without a single value to record, leave all of them "
+              "out; the note needs only its title, text and source.", file=sys.stderr)
         return 2
     rel_secret_vals = [str(x) for x in (artifacts or []) if x]
     for raw in (fixes, resolves, causes, relates):

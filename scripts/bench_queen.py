@@ -41,6 +41,7 @@ from bench_queen_tasks import TASKS  # noqa: E402
 
 ROLES = ("queen", "gatherer", "mechanic", "analyst", "builder", "auditor", "sentinel")
 STEPS = 24
+PRICES = {"opencode-go/deepseek-v4.1-flash": (.15, .003, .6)}  # dollars per million fresh, cached, output tokens
 TURN_SECONDS = 900
 ALONE = """You are a capable, careful agent working alone on the user's request. The workspace is your current \
 directory; you have file tools, a contained shell and a memory of notes. Work it out yourself, check your result \
@@ -171,7 +172,7 @@ def one(out: Path, name: str, repo: Path, alone: bool, task, run: int, warm: boo
            "why": why, "seconds": round(seconds, 1), "trouble": trouble, "answers": answers, "calls": len(calls),
            "drones": len({c["session"] for c in calls if c["who"] == "drone"}), "delegated": delegated,
            "prompt": sum(c["prompt"] for c in calls), "cached": sum(c["cached"] for c in calls),
-           "output": sum(c["output"] for c in calls), "cost": round(sum(c["cost"] for c in calls), 6),
+           "output": sum(c["output"] for c in calls), "model": model,
            "lost": sum(c["lost"] for c in calls), "losses": sum(c["lost"] > 0 for c in calls),
            "ttfb_ms": [c["ttfb_ms"] for c in calls if c["ttfb_ms"] is not None]}
     row["fresh"] = row["prompt"] - row["cached"]
@@ -280,6 +281,8 @@ def judge(args) -> int:
 
 def report(args) -> int:
     rows, judged = _rows(args.out), _rows(args.out, "judged.jsonl")
+    for r in rows:  # by list price, the same way for every system
+        r["cost"] = sum(a * b for a, b in zip(PRICES[r["model"]], (r["fresh"], r["cached"], r["output"]))) / 1e6
     marks = {(j["task"], j["run"], j["warm"], s): m["reasoning"] for j in judged for s, m in j["marks"].items()}
     for warm in (False, True):
         for kind in ("all", "lookup", "sequential", "parallel", "memory", "software"):

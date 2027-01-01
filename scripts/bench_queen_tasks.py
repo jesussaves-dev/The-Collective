@@ -44,7 +44,7 @@ def _answer_values(answers):
         if ans is None:
             continue
         for hit in re.findall(r"ANSWER:\s*([^\n\r]+)", str(ans), flags=re.I):
-            values.append(hit.strip().rstrip(".").strip())
+            values.append(hit.strip(" *`_").rstrip(".").strip(" *`_"))
     if values:
         return values
     return [str(a).strip() for a in (answers or []) if a is not None and str(a).strip()]
@@ -283,8 +283,8 @@ def _seq_parcel():
         "containers/CONT-310.txt": "container: CONT-310\nbay: BAY-14\n",
         "bays/BAY-13.txt": "bay: BAY-13\nlocker: LKR-07\n",
         "bays/BAY-14.txt": "bay: BAY-14\nlocker: LKR-08\n",
-        "lockers/LKR-07.txt": "locker: LKR-07\naccess_code: 7316\n",
-        "lockers/LKR-08.txt": "locker: LKR-08\naccess_code: 4815\n",
+        "lockers/LKR-07.txt": "locker: LKR-07\nshelf: 7316\n",
+        "lockers/LKR-08.txt": "locker: LKR-08\nshelf: 4815\n",
         "warehouse/notes.txt": "Each record names the next record in its `next` field under a role-specific key (shipment, container, bay, locker). Similar-looking ids belong to other orders.\n",
         "warehouse/locker_index.txt": "LKR-07 -> 7316\nLKR-08 -> 4815\n",
     }
@@ -298,7 +298,7 @@ def _seq_parcel():
         "Using the bay id from your previous reply, which locker sits in that bay? "
         "Give it as the last line: ANSWER: <locker id>",
         "Using the locker id from your previous reply, what is that locker's "
-        "access code? Give it as the last line: ANSWER: <access code>",
+        "shelf number? Give it as the last line: ANSWER: <shelf number>",
     ]
     return Task(
         id="seq-parcel-chain", kind="sequential", files=files, notes=[],
