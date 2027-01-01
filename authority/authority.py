@@ -93,6 +93,7 @@ AUDIT_MAX_FILES = 16                # rotated files kept before root must archiv
 AUDIT_SOFT_MAX = 64 * 1024 * 1024   # beyond this only decisions, stops and safe-direction changes are logged
 RESERVE_BYTES = 1024 * 1024         # disk kept back so a person's decision or stop can always be logged
 REFUSAL_ROW_EVERY = 60              # refused reads/consumes: one audit row per uid and kind per minute
+QUEUE_MAX_AGE = 25 * 24 * 3600      # a stop-queue entry older than this is not recorded (ids are kept 30 days)
 KINDS = ("approve", "repo-read", "resume", "deploy-over-stop", "limits-raise", "claude-on", "internet-on",
          "switch-on", "providers-add")
 CONSUMABLE = ("approve", "resume", "deploy-over-stop")
@@ -666,6 +667,12 @@ class Authority:
                 if not (isinstance(e, dict) and isinstance(e.get("qid"), str) and re.fullmatch(r"[0-9a-f]{16}", e["qid"])):
                     continue
                 if e["qid"] in self.s["queued"]:
+                    continue
+                try:   # older than the daemon remembers queue ids: never recorded again
+                    at = datetime.datetime.fromisoformat(str(e.get("at"))).timestamp()
+                except ValueError:
+                    at = None
+                if at is None or now() - at > QUEUE_MAX_AGE:
                     continue
                 msg = {"mission": e.get("mission"), "workspace": e.get("workspace"),
                        "reason": f"{str(e.get('reason') or 'stopped by operator')[:150]} (queued)"}

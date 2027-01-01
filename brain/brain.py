@@ -4904,6 +4904,12 @@ def authority_queue_stop(mission=None, workspace=None, reason="stopped by operat
             entries = [e for e in data.get("stops") or [] if isinstance(e, dict)]
         except (OSError, ValueError, AttributeError):
             entries = []
+    def _recent(e):   # the daemon records an entry only while it is under 25 days old
+        try:
+            return time.time() - datetime.fromisoformat(str(e.get("at"))).timestamp() < 25 * 24 * 3600
+        except ValueError:
+            return False
+    entries = [e for e in entries if _recent(e)]
     if any(e.get("mission") == mission and e.get("workspace") == workspace for e in entries):
         return True
     entries = (entries + [{"qid": _secrets.token_hex(8), "mission": mission, "workspace": workspace,
