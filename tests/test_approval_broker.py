@@ -18,6 +18,8 @@ import sys
 import time
 from pathlib import Path
 
+from types import SimpleNamespace
+
 import pytest
 
 REPO = Path(__file__).resolve().parents[1]
@@ -422,6 +424,36 @@ def test_fake_env_broker_cmd_cannot_attest_consumption_when_root_config_present(
     ticket = _approved_task(broker_env, nonce="c0ffee00c0ffee00c0ffee09")
     assert B.queen_consume_approval(store, "m1", [LABEL_REASON], "t1") is None
     assert not (broker_env["tmp"] / "consumed" / ticket["nonce"]).exists()
+
+
+VECTORS = json.loads((Path(__file__).parent / "fixtures" / "broker-policy.json").read_text())
+
+
+@pytest.mark.parametrize("vector", VECTORS, ids=lambda v: json.dumps(v["policy"]))
+def test_broker_policy_vectors_match_the_omp_reader(vector, monkeypatch, tmp_path):
+    monkeypatch.delenv("BORG_REQUIRE_APPROVAL_BROKER", raising=False)
+    store = tmp_path / "swarms"
+    store.mkdir()
+    if isinstance(vector["policy"], dict):  # any other root policy never gets past _root_broker_config
+        monkeypatch.setattr(B, "_root_broker_config", lambda: (True, vector["policy"]))
+        assert B._approval_broker_required(store) is vector["root"]
+    monkeypatch.setattr(B, "_root_broker_config", lambda: (False, {}))
+    (tmp_path / "borg-settings.json").write_text(json.dumps(vector["policy"]))
+    assert B._approval_broker_required(store) is vector["settings"]
+
+
+def test_recover_run_reports_a_refused_mission_as_refused(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(B, "queen_recover", lambda _store: ["m1", "m2"])
+    monkeypatch.setattr(B, "_cli_approval_ticket",
+                        lambda _a, sid, *_: (None, "no ticket" if sid == "m2" else ""))
+    monkeypatch.setattr(B, "queen_run", lambda _s, sid, **_k: (0, {"ok": True, "id": sid}))
+    monkeypatch.setattr(B, "_cli_layout", lambda: None)
+    for stream in (sys.stdin, sys.stdout):
+        monkeypatch.setattr(stream, "isatty", lambda: True, raising=False)
+    rc = B._queen_command(SimpleNamespace(sw_cmd="recover", run=True), tmp_path)
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 3 and out["ok"] is False and "m2" in out["reason"]
+    assert out["runs"]["m1"]["ok"] is True and out["runs"]["m2"]["refused"] is True
 
 
 def test_precreated_marker_from_interruption_counts_as_consumed(broker_env):

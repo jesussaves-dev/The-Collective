@@ -1,0 +1,12 @@
+[
+  {"policy": {"requireApprovalBroker": true}, "root": true, "settings": true},
+  {"policy": {"requireApprovalBroker": false}, "root": false, "settings": false},
+  {"policy": {}, "root": true, "settings": false},
+  {"policy": {"requireApprovalBroke": true}, "root": true, "settings": false},
+  {"policy": {"requireApprovalBroker": "true"}, "root": true, "settings": true},
+  {"policy": {"requireApprovalBroker": "false"}, "root": true, "settings": true},
+  {"policy": {"requireApprovalBroker": 0}, "root": true, "settings": true},
+  {"policy": {"requireApprovalBroker": null}, "root": true, "settings": true},
+  {"policy": [], "root": true, "settings": true},
+  {"policy": null, "root": true, "settings": true}
+]

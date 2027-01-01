@@ -16,6 +16,7 @@ import {
   DEFAULT_MAX_WAVES,
   bare,
   reportOutcome,
+  brokerPolicyRequires,
   checkApprovalGate,
   clampConcurrency,
   SELF_GRANT_LABEL,
@@ -61,7 +62,7 @@ import {
 import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve as resolvePath } from "node:path";
 import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -1312,10 +1313,11 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
       return { present: true, require: true };
     }
     try {
-      const raw = rec(JSON.parse(readFileSync(p, "utf8")));
+      const parsed: unknown = JSON.parse(readFileSync(p, "utf8"));
+      const raw = rec(parsed);
       return {
         present: true,
-        require: raw.requireApprovalBroker === true,
+        require: brokerPolicyRequires(parsed, "root"),
         ledger: typeof raw.ledger === "string" && raw.ledger ? raw.ledger : undefined,
         brokerCmd: typeof raw.brokerCmd === "string" && raw.brokerCmd.trim() ? raw.brokerCmd : undefined,
       };
@@ -1343,8 +1345,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     try {
       const p = join(dirname(swarmDirOf()), "borg-settings.json");
       if (!existsSync(p)) return false;
-      const raw = rec(JSON.parse(readFileSync(p, "utf8")));
-      return raw.requireApprovalBroker === true;
+      return brokerPolicyRequires(JSON.parse(readFileSync(p, "utf8")), "settings");
     } catch {
       return true;
     }
@@ -1390,7 +1391,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
         maxFailures: num("maxFailures"),
         maxWaves: num("maxWaves"),
         reserveReview: num("reserveReview"),
-        requireApprovalBroker: raw.requireApprovalBroker === true,
+        requireApprovalBroker: brokerPolicyRequires(raw, "settings"),
       };
     } catch {
       return { ...DEFAULT_BORG_SETTINGS };
@@ -2523,7 +2524,7 @@ export function registerDrones(pi: ExtensionAPI, deps: DronesDeps): DronesContro
     const index = dirname(swarmDirOf());
     const own = ["vault", ".unimatrix"].map(d => join(dirname(index), d));
     const vaults = [process.env.UNIMATRIX_VAULT, process.env.COLLECTIVE_VAULT].filter((v): v is string => !!v);
-    return [index, ...own, ...vaults, homedir()].map(realOrSelf);
+    return [index, ...own, ...vaults, homedir(), tmpdir()].map(realOrSelf);
   }
 
   /** Does a path a main-session tool writes lead into the mission store (index/swarms) or onto its budget or settings file, however it is spelled (relative, ~, `..`, through a link)? Lexical only for a shell: `sed -i` on the store from bash is not seen here. */

@@ -168,7 +168,14 @@ Enforcement precedence is env pin > trusted root-owned config
 parent are root-owned and not group/world-writable; an untrusted or
 corrupt existing root config fails closed) > operator settings
 (enable-only: `borg-settings.json` can turn the broker on, never off
-against a root/env requirement). The broker executable itself
+against a root/env requirement).
+Only a literal `false` turns the requirement off: a trusted root config
+that omits or misspells `requireApprovalBroker`, or gives it any other
+value, requires the broker; in operator settings a missing key leaves it
+off and any value other than `false` turns it on. `brain.py` and the OMP
+extension read both files by this rule (shared vectors:
+`tests/fixtures/broker-policy.json`). `recover --run` exits 3 with
+`refused: true` when any recovered mission was refused its ticket. The broker executable itself
 (`brokerCmd` in the root config) is pinned the same way: when a root
 config is present, `BORG_APPROVAL_BROKER_CMD` from the process
 environment is ignored for both issue and consume, so a fake consume

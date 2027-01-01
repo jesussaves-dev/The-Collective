@@ -7,6 +7,25 @@ import { test } from 'node:test';
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setupEnv, SANDBOX_BIN, SANDBOX_AVAILABLE } from './fixtures/borg_env.mjs';
+import { brokerPolicyRequires, droneReadRefusal } from '../omp-extension/borg/router.ts';
+
+test('broker policy: the shared vectors give the same answer as brain.py', () => {
+  const vectors = JSON.parse(readFileSync(new URL('./fixtures/broker-policy.json', import.meta.url), 'utf8'));
+  for (const v of vectors) {
+    assert.equal(brokerPolicyRequires(v.policy, 'root'), v.root, `root ${JSON.stringify(v.policy)}`);
+    assert.equal(brokerPolicyRequires(v.policy, 'settings'), v.settings, `settings ${JSON.stringify(v.policy)}`);
+  }
+});
+
+test('a drone reads nothing in a temp root outside its workspace, at any depth', () => {
+  const ws = '/tmp/a/b/collective-borg-1/workspace/demo';
+  assert.equal(droneReadRefusal(`${ws}/src/ok.txt`, ws, []), null);
+  for (const p of ['/tmp', '/tmp/a', '/tmp/a/b/other/prompt.txt', '/tmp/x', 'src/../../y']) {
+    assert.ok(droneReadRefusal(p, ws, []), p);
+  }
+  assert.ok(droneReadRefusal('/scratch/t/other/prompt.txt', '/scratch/t/ws', ['/scratch/t']));
+  assert.equal(droneReadRefusal('/scratch/t/ws/a', '/scratch/t/ws', ['/scratch/t']), null);
+});
 
 const disk = t => JSON.parse(readFileSync(join(t.swarmDir, readdirSync(t.swarmDir).find(n => n.endsWith('.json'))), 'utf8'));
 const writeDisk = (t, sw) => writeFileSync(join(t.swarmDir, `${sw.id}.json`), JSON.stringify(sw));

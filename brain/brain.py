@@ -7220,7 +7220,9 @@ def _approval_broker_required(store=None):
     try:
         present, cfg = _root_broker_config()
         if present:
-            return cfg.get("requireApprovalBroker") is True
+            # Only a literal false switches it off: a missing or misspelt
+            # value in the root policy must not disable it silently.
+            return cfg.get("requireApprovalBroker") is not False
         store_dir = Path(store) if store is not None else swarm_store_dir()
         settings_file = store_dir.parent / "borg-settings.json"
         if settings_file.exists():
@@ -7945,7 +7947,7 @@ def borg_settings(store=None):
     out["claudeSession"] = v if out["claudeMode"] else None
     # A-3: human approvals at privileged gates need a broker-issued ticket
     # (harness/approval_broker.py) instead of a same-user TTY check alone.
-    out["requireApprovalBroker"] = raw.get("requireApprovalBroker") is True
+    out["requireApprovalBroker"] = raw.get("requireApprovalBroker", False) is not False  # a corrupt value requires it
     # Operator opt-in: self-assessment missions may read (never write) the
     # harness source through the drones' file tools (harness/source_access.py).
     out["allowHarnessSource"] = raw.get("allowHarnessSource") is True
@@ -11370,7 +11372,10 @@ def _queen_command(a, store):
                         out["runs"][sid] = {"ok": False, "refused": True, "reason": why}
                         continue
                 out["runs"][sid] = queen_run(store, sid, layout=_cli_layout())[1]
-        rc = 0
+            refused = [sid for sid, r in out["runs"].items() if r.get("refused")]
+            if refused:
+                out.update(ok=False, refused=True, reason=f"not run, no valid approval: {', '.join(refused)}")
+        rc = 3 if out.get("refused") else 0
     elif a.sw_cmd == "extend":
         return _extend_command(a, store)
     elif a.sw_cmd in ("limits", "set-limits"):

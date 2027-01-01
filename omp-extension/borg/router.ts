@@ -2933,6 +2933,16 @@ export function droneOpaquePath(p: string): string | null {
   return null;
 }
 
+/** Does this parsed policy require the approval broker? Only a literal false
+ * (or, in the operator's settings, leaving it out) switches it off: a
+ * misspelt value must not disable it silently. Mirrors brain.py
+ * _approval_broker_required. */
+export function brokerPolicyRequires(raw: unknown, source: "root" | "settings"): boolean {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return true;
+  const v = (raw as Record<string, unknown>).requireApprovalBroker;
+  return v === undefined ? source === "root" : v !== false;
+}
+
 /** Why a drone may not read `path` (null when it may): the operator's home
  * outside the workspace, process environments, and the Collective's own
  * store, index and vault are as invisible to the file tools as they are to
@@ -2963,14 +2973,13 @@ export function droneReadRefusal(path: string, cwd: string, hiddenRoots: readonl
   // What the sandboxed shell cannot see either: shared temp and runtime
   // directories (other missions' prompt files, agent sockets) and every
   // user's home directory.
-  for (const p of ["/var/tmp", "/dev/shm", "/run/user", "/home", "/root", "/Users"]) {
+  for (const p of ["/tmp", "/var/tmp", "/dev/shm", "/run/user", "/home", "/root", "/Users"]) {
     if (under(p)) return `drones cannot read ${p} outside the workspace`;
   }
   // A search from a directory above those would walk into them.
-  if (["/", "/var", "/run", "/tmp"].includes(abs) || hiddenRoots.some(h => norm(h).startsWith(`${abs}/`))) {
+  if (["/", "/var", "/run"].includes(abs) || hiddenRoots.some(h => norm(h).startsWith(`${abs}/`))) {
     return `drones cannot search all of ${abs}`;
   }
-  if (under("/tmp") && /^\/tmp\/(borg|collective|unimatrix)/i.test(abs)) return "other drones' files in /tmp are not readable";
   for (const h of hiddenRoots) {
     const p = norm(h);
     if (abs === p || abs.startsWith(`${p}/`)) return `drones cannot read ${p} outside the workspace`;
