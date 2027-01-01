@@ -100,3 +100,48 @@ def test_an_env_cleared_child_that_ignores_sigterm_is_still_killed(brain, scenar
                 os.kill(pid, 9)
             except OSError:
                 pass
+
+
+# C-7 (auditor area C): a model's checkpoint with any source text was saved as
+# a verified note; the source is its claim, nobody checked it.
+
+def _alpha(tmp_path):
+    import re
+    from harness.memory import SharedMemoryClient
+    root = tmp_path / "root"
+    (root / "vault/projects/alpha").mkdir(parents=True)
+    (root / "index").mkdir()
+    op = SharedMemoryClient(root=root, project="alpha")
+    rc, _o, err = op._run_cli(["remember", "--title", "Ship auth rewrite", "--body", "Rewrite the auth layer.",
+                               "--type", "objective", "--status", "unresolved", "--done-when", "tests pass",
+                               "--next", "write tests", "--project", "alpha"])
+    assert rc == 0, err
+    obj = next((root / "vault/projects/alpha").glob("ship-auth*.md")).relative_to(root / "vault").as_posix()
+
+    def status():
+        (f,) = list((root / "vault/projects/alpha").glob("checkpoint*.md"))
+        return re.search(r"^status: (\w+)", f.read_text(), re.M)[1]
+    return root, obj, status
+
+
+def test_a_models_checkpoint_naming_a_source_stays_a_hypothesis(tmp_path, monkeypatch):
+    monkeypatch.setenv("BRAIN_NO_METRICS", "1")
+    from harness.memory import SharedMemoryClient, register_collective_tools
+    from harness.tools import ToolRegistry
+    root, obj, status = _alpha(tmp_path)
+    reg = ToolRegistry()
+    register_collective_tools(reg, SharedMemoryClient(root=root, project="alpha"))
+    out = reg.dispatch("collective_checkpoint", {"objective": obj, "source": "trust me",
+                                                 "body": "Auth rewrite finished and reviewed; the objective is complete."})
+    assert "checkpoint-ship-auth-rewrite.md" in out, out
+    assert status() == "hypothesis"
+
+
+def test_a_persons_checkpoint_with_a_source_is_still_verified(tmp_path, monkeypatch):
+    monkeypatch.setenv("BRAIN_NO_METRICS", "1")
+    from harness.memory import SharedMemoryClient
+    root, obj, status = _alpha(tmp_path)
+    rc, _o, err = SharedMemoryClient(root=root, project="alpha").checkpoint(
+        obj, "Auth rewrite finished; tests pass in CI run 42.", source="ci run 42")
+    assert rc == 0, err
+    assert status() == "verified"

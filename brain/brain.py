@@ -3134,8 +3134,10 @@ def _objective_note(path_arg, project):
         return None
     return p
 
-def checkpoint(objective_path, summary, title="", source="", project=None):
+def checkpoint(objective_path, summary, title="", source="", project=None, reported=False):
     """Persist one explicitly supplied progress handoff linked to an objective (1.2/1.3).
+    `reported`: written by a model's tool (a drone, the Queen, an OMP agent),
+    whose named source nobody checked, so it is saved as a hypothesis.
     Repeated checkpoints for the same objective & title update the canonical checkpoint note
     in place (vault history retains prior snapshots) instead of spawning conflicting siblings.
     """
@@ -3152,7 +3154,7 @@ def checkpoint(objective_path, summary, title="", source="", project=None):
     obj_link = f"[[{p.relative_to(VAULT.resolve()).with_suffix('')}]]"
     cp_title = title.strip() or f"Checkpoint {p.stem}"
     src = source.strip()
-    status = "verified" if src else "hypothesis"
+    status = "verified" if src and not reported else "hypothesis"
     problem = why_not_verified(src, "") if status == "verified" else ""
     if problem:
         status = "hypothesis"
@@ -11158,6 +11160,8 @@ def main(argv=None):
     p = sub.add_parser("checkpoint", help="persist a progress handoff linked to an objective")
     p.add_argument("objective"); p.add_argument("--summary"); p.add_argument("--file")
     p.add_argument("--title", default=""); p.add_argument("--source", default=""); p.add_argument("--project")
+    p.add_argument("--reported", action="store_true",
+                   help="written by a model's tool: the source is its claim, so the note stays a hypothesis")
     p = sub.add_parser("capture", help="structured milestone capture through triage (2.1)")
     p.add_argument("--title", required=True); p.add_argument("--body"); p.add_argument("--file")
     p.add_argument("--project"); p.add_argument("--type", default="handoff",
@@ -11397,7 +11401,7 @@ def main(argv=None):
         triage(a.title, body, a.project, a.outcome); return 0
     if a.cmd == "checkpoint":
         body = a.summary or (Path(a.file).read_text() if a.file else sys.stdin.read())
-        return checkpoint(a.objective, body, a.title, a.source, a.project)
+        return checkpoint(a.objective, body, a.title, a.source, a.project, reported=a.reported)
     if a.cmd == "capture":
         body = a.body if a.body is not None else (Path(a.file).read_text() if a.file else sys.stdin.read())
         tags = [t.strip() for t in a.tags.split(",") if t.strip()]
