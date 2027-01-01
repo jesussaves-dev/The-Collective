@@ -392,8 +392,14 @@ def _summaries(run_summaries):
         tasks = run.get("tasks") or []
         if not isinstance(tasks, (list, tuple)):
             _refuse("tasks", "tasks must be a list")
+        coordination = run.get("coordination")
+        if coordination is None:
+            coordination = []
+        else:
+            _coordination_entries(coordination)  # validate now; totals re-checks on aggregation
         runs.append({"run": run.get("run"), "tasks": [_task(t) for t in tasks],
-                     "attempts": _attempts(run.get("attempts") or [])})
+                     "attempts": _attempts(run.get("attempts") or []),
+                     "coordination": coordination})
     return runs
 
 
@@ -402,7 +408,9 @@ def _metrics(runs):
     attempts = [attempt for run in runs for attempt in run["attempts"]]
     aggregate = totals([{"role": a["role"], "model": a["model"], "tier": a["tier"],
                          "status": a["status"], "reservedTokens": a["reservedTokens"],
-                         "usage": a["usage"]} for a in attempts])
+                         "usage": a["usage"]} for a in attempts],
+                       coordination=[entry for run in runs
+                                     for entry in run.get("coordination") or []])
     premium = sum(partial_tokens(a["usage"]) for a in attempts if a["tier"] == "premium")
     accepted = sum(1 for t in tasks if t["state"] in ("approved", "accepted"))
     reviewed = sum(1 for t in tasks if t["state"] in _REVIEWED_STATES or t["firstReviewPassed"])

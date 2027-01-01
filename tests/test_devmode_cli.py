@@ -634,6 +634,39 @@ def test_usage_and_models_outputs(capsys, tmp_path, host):
     assert workflows["workflows"] == ["bugfix", "docs", "feature"]
 
 
+def test_aggregate_usage_includes_coordination_spend(capsys, tmp_path, host):
+    repo, base = make_repo(tmp_path)
+    coord_path = tmp_path / "coordination.json"
+    coord_path.write_text(json.dumps({"version": 1, "rounds": [{
+        "model": "fake/coord-only",
+        "usage": {"input": 1000, "cachedInput": 200, "output": 500, "usd": 0.5}}]}),
+        encoding="utf-8")
+    contract_path = write_contract(tmp_path, single_contract(repo, base))
+    rc, data, err = run_json(capsys, host, "create", str(contract_path),
+                             "--coordination", str(coord_path))
+    assert rc == 0, err
+    run_id = data["id"]
+
+    rc, one, err = run_json(capsys, host, "usage", run_id)
+    assert rc == 0, err
+    assert one["totals"]["tokens"] == 1300
+    assert one["totals"]["cachedTokens"] == 200
+    assert one["totals"]["usd"] == 0.5
+
+    rc, usage, err = run_json(capsys, host, "usage")
+    assert rc == 0, err
+    assert usage["effectiveness"]["tokens"] == 1300
+    assert usage["effectiveness"]["cachedTokens"] == 200
+    assert usage["effectiveness"]["usd"] == 0.5
+    assert usage["totals"]["tokens"] == one["totals"]["tokens"] == 1300
+    assert usage["totals"]["cachedTokens"] == one["totals"]["cachedTokens"] == 200
+    assert usage["totals"]["usd"] == one["totals"]["usd"] == 0.5
+    assert usage["totals"]["byRole"]["coordinator"]["attempts"] == 0
+    assert usage["totals"]["byModel"]["fake/coord-only"]["attempts"] == 0
+    assert usage["effectiveness"]["tasks"] == 1
+    assert usage["effectiveness"]["corrections"] == 0
+
+
 def test_default_reserve_status_label_and_cached_usage(capsys, tmp_path, host):
     from devmode.cli import DEFAULT_RESERVE_TOKENS
     assert DEFAULT_RESERVE_TOKENS == 60_000

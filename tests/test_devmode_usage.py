@@ -207,17 +207,26 @@ def test_effectiveness_reports_cached_separately_over_fresh_tokens():
 _OMIT = object()
 
 
-def run_summary(run="r1", premium_tokens=1000, architect=_OMIT, usd=0.02, tasks=None):
+def run_summary(run="r1", premium_tokens=1000, architect=_OMIT, usd=0.02, tasks=None,
+                coordination=_OMIT):
     attempts = [
         attempt(tier="economy", model="cheap", usage=known(tokens_in=600, tokens_out=400, usd=0.0)),
         attempt(tier="premium", model="m1", usage=known(tokens_in=600, tokens_out=400, usd=usd)),
     ]
     if architect is not _OMIT:
         attempts.append(attempt(role="architect", tier="premium", model="m1", usage=architect))
-    return {"run": run, "attempts": attempts, "tasks": tasks or [
+    summary = {"run": run, "attempts": attempts, "tasks": tasks or [
         {"id": "t1", "state": "approved", "corrections": 1, "firstReviewPassed": True},
         {"id": "t2", "state": "approved", "corrections": 2, "firstReviewPassed": False},
     ]}
+    if coordination is not _OMIT:
+        summary["coordination"] = coordination
+    return summary
+
+
+def coordination_entry(tokens_in=1000, tokens_out=500, cached=200, usd=0.005, model="m1"):
+    return {"model": model,
+            "usage": known(tokens_in=tokens_in, tokens_out=tokens_out, cached=cached, usd=usd)}
 
 
 def test_effectiveness_counts_premium_architect_and_first_review():
@@ -269,3 +278,72 @@ def test_malformed_numbers_refused_in_budgets_and_attempts():
         totals([attempt(reserved=-1, usage=known())])
     with pytest.raises(DevError):
         totals([attempt(usage={"input": -1, "cachedInput": 0, "output": 0, "usd": None})])
+
+
+def test_effectiveness_counts_coordination_tokens_cached_and_usd():
+    without = effectiveness([run_summary()])
+    # 1000-200 fresh + 500 output = 1300 partial tokens, 200 cached, 0.005 usd.
+    with_coord = effectiveness([run_summary(coordination=[coordination_entry()])])
+    assert with_coord["tokens"] == without["tokens"] + 1300
+    assert with_coord["cachedTokens"] == without["cachedTokens"] + 200
+    assert with_coord["usd"] == pytest.approx(without["usd"] + 0.005)
+    assert with_coord["unknownTokens"] == without["unknownTokens"]
+    assert with_coord["unknownUsd"] == without["unknownUsd"]
+
+
+def test_effectiveness_coordination_unknowns_stay_unknown():
+    without = effectiveness([run_summary()])
+    missing_output = {"model": "m1", "usage": normalize(
+        {"input": 400, "cachedInput": 100, "output": None, "usd": 0.001})}
+    usd_unknown = {"model": "m1", "usage": normalize(
+        {"input": 100, "cachedInput": 0, "output": 100, "usd": None})}
+    result = effectiveness([run_summary(coordination=[missing_output, usd_unknown])])
+    # Reported partial parts still count: 300 + 200 tokens; 0.001 known usd only.
+    assert result["tokens"] == without["tokens"] + 500
+    assert result["cachedTokens"] == without["cachedTokens"] + 100
+    assert result["usd"] == pytest.approx(without["usd"] + 0.001)
+    assert result["unknownTokens"] == without["unknownTokens"] + 1
+    assert result["unknownUsd"] == without["unknownUsd"] + 1
+
+
+@pytest.mark.parametrize("coordination", ["absent", None, []])
+def test_effectiveness_coordination_absent_none_empty_unchanged(coordination):
+    run = run_summary() if coordination == "absent" else run_summary(coordination=coordination)
+    assert effectiveness([run]) == effectiveness([run_summary()])
+
+
+def test_effectiveness_coordination_changes_only_cost_aggregates():
+    without = effectiveness([run_summary()])
+    with_coord = effectiveness([run_summary(coordination=[coordination_entry()])])
+    for field in ("corrections", "acceptedTasks", "firstReviewPassed",
+                  "acceptedAtFirstReviewRate", "premiumTokens"):
+        assert with_coord[field] == without[field]
+    # Denominators now include the 1300 coordination tokens over 3300 total.
+    assert with_coord["premiumShare"] == pytest.approx(1000 / 3300)
+    assert with_coord["tokensPerAcceptedTask"] == pytest.approx(3300 / 2)
+
+
+def test_effectiveness_baseline_coordination_included_in_savings():
+    current = run_summary(usd=0.02)
+    baseline = run_summary(run="r0", usd=0.06, coordination=[coordination_entry()])
+    result = effectiveness([current], baseline=[baseline])
+    assert result["savings"] is not None
+    # Baseline: 2000 attempt + 1300 coordination tokens, 0.06 + 0.005 usd, 2 tasks.
+    assert result["savings"]["baselineUsd"] == pytest.approx(0.065)
+    assert result["savings"]["savedUsd"] == pytest.approx(0.045)
+    assert result["savings"]["baselineTokensPerAcceptedTask"] == pytest.approx(1650)
+    assert result["savings"]["savedTokensPerAcceptedTask"] == pytest.approx(650)
+
+
+@pytest.mark.parametrize("coordination", [
+    "not-a-list",
+    [{"usage": known()}],
+    [{"model": "", "usage": known()}],
+    [{"model": "m1", "usage": known(), "extra": 1}],
+    [{"model": "m1", "usage": {"input": -1, "cachedInput": 0, "output": 0, "usd": None}}],
+    [{"model": "m1", "usage": {"input": 100, "cachedInput": 0, "output": 0, "usd": "x"}}],
+])
+def test_effectiveness_malformed_coordination_refused(coordination):
+    with pytest.raises(DevError) as exc:
+        effectiveness([run_summary(coordination=coordination)])
+    assert exc.value.code == "usage"

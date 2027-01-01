@@ -983,7 +983,8 @@ def _run_summaries(store):
                 first_passed = True
             tasks.append({"id": task["id"], "state": task["status"],
                           "corrections": task["corrections"], "firstReviewPassed": first_passed})
-        summaries.append({"run": state["id"], "tasks": tasks, "attempts": state["attempts"]})
+        summaries.append({"run": state["id"], "tasks": tasks, "attempts": state["attempts"],
+                          "coordination": state.get("coordination") or []})
     return summaries
 
 
@@ -1024,7 +1025,8 @@ def _cmd_usage(host, args):
     summaries = _run_summaries(store)
     effectiveness = U.effectiveness(summaries)
     all_attempts = [a for s in summaries for a in s["attempts"]]
-    totals = U.totals(all_attempts)
+    all_coordination = [entry for s in summaries for entry in s.get("coordination") or []]
+    totals = U.totals(all_attempts, coordination=all_coordination)
     lines = [f"runs: {effectiveness['runs']} tasks: {effectiveness['tasks']} "
              f"accepted: {effectiveness['acceptedTasks']}",
              f"tokens: {effectiveness['tokens']} (unknown {effectiveness['unknownTokens']})",
