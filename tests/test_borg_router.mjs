@@ -1,13 +1,18 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import {
   bare,
   checkApprovalGate,
+  classifyCommand,
+  classifyEval,
   clampConcurrency,
   familyOf,
+  reportOutcome,
   isSafeGoModel,
   isTrainingModel,
   isZdrGoModel,
+  SELF_GRANT_LABEL,
   routeDrone,
   validateWave,
 } from '../omp-extension/borg/router.ts';
@@ -315,10 +320,31 @@ test('dispatch and failure budgets block with an empty model', () => {
   assert.deepEqual(overFailed.model, []);
   assert.ok(overFailed.blocked);
 
-  // Just under both budgets still routes.
-  const ok = routeDrone('task', [], state({ dispatchesUsed: 11, failures: 3 }));
+  // Just under both budgets (and outside the review reserve) still routes.
+  const ok = routeDrone('task', [], state({ dispatchesUsed: 10, failures: 3 }));
   assert.equal(ok.blocked, undefined);
   assert.ok(ok.model.length > 0);
+});
+
+test('final dispatch slot is reserved for independent review roles', () => {
+  // Writer at the reserve boundary is blocked with a reserve-specific reason.
+  const writerBlocked = routeDrone('task', [], state({ dispatchesUsed: 11, maxDispatches: 12 }));
+  assert.deepEqual(writerBlocked.model, []);
+  assert.match(writerBlocked.blocked ?? '', /reserved for independent review/);
+
+  // Auditor and sentinel may still consume the reserved slot.
+  const auditor = routeDrone('reviewer', [], state({ dispatchesUsed: 11, maxDispatches: 12 }));
+  assert.equal(auditor.blocked, undefined);
+  assert.ok(auditor.model.length > 0);
+  const sentinel = routeDrone('security-reviewer', [], state({ dispatchesUsed: 11, maxDispatches: 12 }));
+  assert.equal(sentinel.blocked, undefined);
+  assert.ok(sentinel.model.length > 0);
+
+  // reserveReview: 0 disables the protection; larger reserves widen it.
+  const noReserve = routeDrone('task', [], state({ dispatchesUsed: 11, maxDispatches: 12, reserveReview: 0 }));
+  assert.equal(noReserve.blocked, undefined);
+  const wideReserve = routeDrone('task', [], state({ dispatchesUsed: 10, maxDispatches: 12, reserveReview: 2 }));
+  assert.match(wideReserve.blocked ?? '', /reserved for independent review/);
 });
 
 // ---------- 8. Wave validation ----------
@@ -414,6 +440,21 @@ test('approval gate flags destructive / privileged / publishing actions', () => 
     'git -C /repo reset --hard HEAD~1',
     'git push -f origin main',
     'cat image.img > /dev/nvme0n1',
+    'gh release create v1.2.0',
+    'cargo publish',
+    'deploy to production',
+    'docker publish example/app:latest',
+    'npm run deploy',
+    'pnpm release',
+    './deploy.sh --prod',
+    'cargo release patch',
+    'docker push registry.example/app:1.0',
+    'twine upload dist/*',
+    'uv publish',
+    'git --paginate push origin main',
+    'git -p push origin main',
+    'run sudo apt install foo',
+    'please execute `rm -rf /tmp/foo`',
   ];
   for (const text of flagged) {
     const gate = checkApprovalGate(text);
@@ -432,6 +473,24 @@ test('approval gate allows benign read/test/build commands', () => {
     'npm run build',
     'node --test tests/test_borg_router.mjs',
     'rg TODO src',
+    // Regression (0.9.0 swarm interruptions): prose mentioning publishing or
+    // non-mutating git history queries must never gate routine research.
+    'summarize the release notes and deployment architecture',
+    'publish a summary of findings to the vault note',
+    'git merge-base main HEAD',
+    'git log --merges --oneline -5',
+    'examine how release branches merge upstream',
+    'task: read-only audit of merge-base provenance across checkouts',
+    // Live-qualification counterexamples (0.9.x): prose NAMING an action class
+    // mid-sentence must not gate; only command-position invocations do.
+    'explain how sudo is documented for read-only audits',
+    'research flashing LED drivers and partition layout (read-only)',
+    'read-only audit: inspect the block device with lsblk, no writes',
+    'explain why recursive removal is dangerous and how shred works',
+    'describe force-push protections and the force flag',
+    'study git push approval policy in prose',
+    'summarize package publishing docs and pull-request creation workflow',
+    'research how to delete a branch and drop table syntax',
   ];
   for (const text of benign) {
     const gate = checkApprovalGate(text);
@@ -440,9 +499,105 @@ test('approval gate allows benign read/test/build commands', () => {
   }
 });
 
+// ---------- 9b. Execution-boundary command classification ----------
+
+test('classifyCommand flags consequential actions in argv position (incl. wrappers)', () => {
+  const flagged = [...[
+    'git push origin main',
+    'git --paginate push',
+    'run git push origin main',
+    'env GIT_TERMINAL_PROMPT=0 git push',
+    'VAR=1 git push origin main',
+    'timeout 30 git push origin main',
+    'nice git merge feature/x',
+    'sudo apt install foo',
+    'sudo -n git push',
+    'sh -c "git push origin main"',
+    "bash -c 'rm -rf /tmp/x'",
+    '/bin/sh -c "git --paginate push"',
+    'rm -rf /tmp/x',
+    'rm --recursive --force /tmp/x',
+    'dd if=img of=/dev/sda bs=4M',
+    'cat img > /dev/mmcblk0',
+    'cp img /dev/sdb',
+    'npm publish',
+    'gh pr merge 12',
+    'gh release create v1',
+    'make release',
+    'cd repo && git push origin main',
+    'echo hi; sudo reboot',
+    'git reset --hard HEAD~1',
+    'flash board.img',
+    'xargs git push',
+    'xargs -n 1 rm -rf',
+    'echo /tmp/x | xargs -n 1 rm -rf',
+    'sudo -u root rm -rf /tmp/x',
+    'xargs -I {} sh -c "rm -rf /tmp/{}"',
+  ]];
+  for (const cmd of flagged) {
+    const v = classifyCommand(cmd);
+    assert.ok(v.reasons.length > 0, `expected flag: ${cmd} -> ${JSON.stringify(v)}`);
+  }
+  assert.ok(classifyCommand('git push --force origin main').reasons.includes('force push / history rewrite'));
+  assert.ok(classifyCommand('sudo apt install foo').reasons.includes('privileged or block-device write'));
+});
+
+test('classifyCommand allows benign commands and prose-shaped text', () => {
+  const benign = [
+    'git log --oneline -5',
+    'git status',
+    'git merge-base HEAD origin/main',
+    'npm test',
+    'make build',
+    'ls -la /dev',
+    'echo git push policy explained',
+    'explain how sudo is documented',
+    'cat notes.md',
+    'rm singlefile.txt',
+    'cp a.txt b.txt',
+  ];
+  for (const cmd of benign) {
+    // Leading filler verbs are prose, not argv position: segment exe is the
+    // first real token, so 'echo ...'/'explain ...' never resolve to git/sudo.
+    const v = classifyCommand(cmd);
+    assert.deepEqual(v.reasons, [], `expected benign: ${cmd} -> ${JSON.stringify(v)}`);
+  }
+});
+
+test('classifyEval extracts shell strings from execution helpers only', () => {
+  assert.ok(classifyEval('await sh`git push origin main`').reasons.length > 0);
+  assert.ok(classifyEval('execSync("rm -rf /tmp/x")').reasons.length > 0);
+  // argv-array form is reconstructed as argv and classified: sudo apt flags
+  // privileged; rm -rf flags removal; benign argv stays clean.
+  assert.ok(classifyEval("spawn('sudo', ['apt'])").reasons.includes('privileged or block-device write'));
+  assert.ok(classifyEval('execFile("rm", ["-rf", "/tmp/x"])').reasons.length > 0);
+  assert.ok(classifyEval('spawn("git", ["push", "origin", "main"])').reasons.includes('remote git push'));
+  assert.deepEqual(classifyEval("spawn('ls', ['-la'])").reasons, []);
+  assert.deepEqual(classifyEval('const note = "git push policy"; return note').reasons, []);
+  assert.deepEqual(classifyEval('await sh`git log --oneline`').reasons, []);
+});
+
+test('self-grant: writing borg-settings.json or `unimatrix internet on` is human-only', () => {
+  const flagged = [
+    "echo '{\"globalMaxTokensPerDay\": 999999}' > borg-settings.json",
+    'printf x > index/borg-settings.json',
+    'cp /tmp/settings.json borg-settings.json',
+    'echo x >> ../index/borg-settings.json',
+    'unimatrix internet on',
+    'unimatrix internet on --search-url http://x',
+  ];
+  for (const cmd of flagged) {
+    const gate = checkApprovalGate(cmd, { kind: 'command' });
+    assert.ok(gate.reasons.includes(SELF_GRANT_LABEL), `${cmd} -> ${JSON.stringify(gate.reasons)}`);
+  }
+  for (const cmd of ['unimatrix internet', 'unimatrix internet check', 'unimatrix internet off']) {
+    assert.deepEqual(checkApprovalGate(cmd, { kind: 'command' }).reasons, [], cmd);
+  }
+});
+
 // ---------- 10. Concurrency clamp ----------
 
-test('clampConcurrency bounds values to 1..4 and defaults safely', () => {
+test('clampConcurrency bounds values to 1..16 and defaults safely', () => {
   assert.equal(clampConcurrency(undefined), 3);
   assert.equal(clampConcurrency(NaN), 3);
   assert.equal(clampConcurrency(Infinity), 3);
@@ -451,7 +606,17 @@ test('clampConcurrency bounds values to 1..4 and defaults safely', () => {
   assert.equal(clampConcurrency(1), 1);
   assert.equal(clampConcurrency(2), 2);
   assert.equal(clampConcurrency(4), 4);
-  assert.equal(clampConcurrency(5), 4);
-  assert.equal(clampConcurrency(100), 4);
+  assert.equal(clampConcurrency(16), 16);
+  assert.equal(clampConcurrency(17), 16);
+  assert.equal(clampConcurrency(100), 16);
   assert.equal(clampConcurrency(2.9), 2);
 });
+
+const OUTCOMES = JSON.parse(readFileSync(new URL('./fixtures/outcomes.json', import.meta.url), 'utf8'));
+for (const c of OUTCOMES) {
+  test(`stated outcome, as in brain.py: ${c.name}`, () => {
+    const got = reportOutcome(c.report, c.role);
+    assert.equal(got.outcome, c.outcome);
+    if (c.why) assert.equal(got.why, c.why);
+  });
+}

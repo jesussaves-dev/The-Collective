@@ -1,0 +1,152 @@
+{
+  "from": "main",
+  "to": "HEAD",
+  "checks": [
+    {
+      "name": "representative install seeded (notes, index, history, legacy mission)",
+      "ok": true,
+      "detail": "['swarm-myaqnjw3.json']"
+    },
+    {
+      "name": "migration leaves every vault file byte-identical",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "vault history is untouched",
+      "ok": true,
+      "detail": "cece422cba834581df6e085852884ef37e55c2f9"
+    },
+    {
+      "name": "the same notes are listed",
+      "ok": true,
+      "detail": "(7, 7)"
+    },
+    {
+      "name": "the rehearsal searches are not vacuous",
+      "ok": true,
+      "detail": "{'unimatrix': ['projects/unimatrix/unimatrix-rollout-note.md', 'projects/unimatrix/synthetic-migration-marker.md', 'projects/unimatrix/drone-sandbox-decision.md', 'projects/unimatrix/operation-unimatrix-01.md'], 'drone sandbox': ['projects/unimatrix/drone-sandbox-decision.md'], 'synthetic migration marker': ['projects/unimatrix/synthetic-migration-marker.md', 'projects/unimatrix/drone-sandbox-deci"
+    },
+    {
+      "name": "search finds the same top notes without a rebuild",
+      "ok": true,
+      "detail": "{\"before\": {\"unimatrix\": [\"projects/unimatrix/unimatrix-rollout-note.md\", \"projects/unimatrix/synthetic-migration-marker.md\", \"projects/unimatrix/drone-sandbox-decision.md\", \"projects/unimatrix/operation-unimatrix-01.md\"], \"drone sandbox\": [\"projects/unimatrix/drone-sandbox-decision.md\"], \"synthetic migration marker\": [\"projects/unimatrix/synthetic-migration-marker.md\", \"projects/unimatrix/drone-s"
+    },
+    {
+      "name": "the legacy mission is visible to the new Queen",
+      "ok": true,
+      "detail": "['swarm-myaqnjw3']"
+    },
+    {
+      "name": "a new mission runs to completion after migration",
+      "ok": true,
+      "detail": "All waves complete"
+    },
+    {
+      "name": "the standalone harness starts from the migrated install",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "after rollback the old code sees byte-identical vault files",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "after rollback the same notes and search results",
+      "ok": true,
+      "detail": "{\"before\": {\"unimatrix\": [\"projects/unimatrix/unimatrix-rollout-note.md\", \"projects/unimatrix/synthetic-migration-marker.md\", \"projects/unimatrix/drone-sandbox-decision.md\", \"projects/unimatrix/operation-unimatrix-01.md\"], \"drone sandbox\": [\"projects/unimatrix/drone-sandbox-decision.md\"], \"synthetic migration marker\": [\"projects/unimatrix/synthetic-migration-marker.md\", \"projects/unimatrix/drone-s"
+    },
+    {
+      "name": "legacy mission file preserved byte-for-byte through migration and rollback",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "no new-code files left after rollback",
+      "ok": true,
+      "detail": "[]"
+    },
+    {
+      "name": "the old code runs after rollback",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "restoring index/ from the backup gives the pre-migration state, ranking included",
+      "ok": true,
+      "detail": ""
+    }
+  ],
+  "ok": true,
+  "searches": {
+    "f0": {
+      "unimatrix": [
+        "projects/unimatrix/unimatrix-rollout-note.md",
+        "projects/unimatrix/synthetic-migration-marker.md",
+        "projects/unimatrix/drone-sandbox-decision.md",
+        "projects/unimatrix/operation-unimatrix-01.md"
+      ],
+      "drone sandbox": [
+        "projects/unimatrix/drone-sandbox-decision.md"
+      ],
+      "synthetic migration marker": [
+        "projects/unimatrix/synthetic-migration-marker.md",
+        "projects/unimatrix/drone-sandbox-decision.md",
+        "projects/unimatrix/unimatrix-rollout-note.md",
+        "projects/unimatrix/operation-unimatrix-01.md"
+      ]
+    },
+    "f1": {
+      "unimatrix": [
+        "projects/unimatrix/unimatrix-rollout-note.md",
+        "projects/unimatrix/drone-sandbox-decision.md",
+        "projects/unimatrix/synthetic-migration-marker.md",
+        "projects/unimatrix/operation-unimatrix-01.md"
+      ],
+      "drone sandbox": [
+        "projects/unimatrix/drone-sandbox-decision.md"
+      ],
+      "synthetic migration marker": [
+        "projects/unimatrix/synthetic-migration-marker.md",
+        "projects/unimatrix/drone-sandbox-decision.md",
+        "projects/unimatrix/unimatrix-rollout-note.md",
+        "projects/unimatrix/operation-unimatrix-01.md"
+      ]
+    },
+    "f2": {
+      "unimatrix": [
+        "projects/unimatrix/unimatrix-rollout-note.md",
+        "projects/unimatrix/drone-sandbox-decision.md",
+        "projects/unimatrix/synthetic-migration-marker.md",
+        "projects/unimatrix/operation-unimatrix-01.md"
+      ],
+      "drone sandbox": [
+        "projects/unimatrix/drone-sandbox-decision.md"
+      ],
+      "synthetic migration marker": [
+        "projects/unimatrix/synthetic-migration-marker.md",
+        "projects/unimatrix/drone-sandbox-decision.md",
+        "projects/unimatrix/unimatrix-rollout-note.md",
+        "projects/unimatrix/operation-unimatrix-01.md"
+      ]
+    },
+    "f3": {
+      "unimatrix": [
+        "projects/unimatrix/unimatrix-rollout-note.md",
+        "projects/unimatrix/synthetic-migration-marker.md",
+        "projects/unimatrix/drone-sandbox-decision.md",
+        "projects/unimatrix/operation-unimatrix-01.md"
+      ],
+      "drone sandbox": [
+        "projects/unimatrix/drone-sandbox-decision.md"
+      ],
+      "synthetic migration marker": [
+        "projects/unimatrix/synthetic-migration-marker.md",
+        "projects/unimatrix/drone-sandbox-decision.md",
+        "projects/unimatrix/unimatrix-rollout-note.md",
+        "projects/unimatrix/operation-unimatrix-01.md"
+      ]
+    }
+  }
+}

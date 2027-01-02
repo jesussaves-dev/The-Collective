@@ -18,3 +18,10 @@ node_modules/
 .env
 *.pem
 *.key
+project-registry.local.json
+# standalone Unimatrix runtime state (sessions, local settings, dev vaults)
+.unimatrix/
+sessions/
+dev-vault/
+designations.local.json
+.pytest_cache/

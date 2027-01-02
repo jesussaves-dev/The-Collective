@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability privately
+    url: https://github.com/jesussaves-dev/The-Collective/security/advisories/new
+    about: Use private vulnerability reporting for security problems. Never open a public issue with an exploit, vault contents or keys.
+  - name: User guide
+    url: https://github.com/jesussaves-dev/The-Collective/blob/main/docs/USER-GUIDE.md
+    about: Install, first notes, projects, providers, missions, backup and privacy.
+  - name: Troubleshooting
+    url: https://github.com/jesussaves-dev/The-Collective/blob/main/docs/TROUBLESHOOTING.md
+    about: Symptom, cause and fix for common failures. Check here before filing a bug.

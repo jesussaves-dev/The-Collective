@@ -1,0 +1,10 @@
+{
+  "policy": "Project-slug map replacing baseline PROJECT_DIRS (brain.py:17-28) at M1. This is separate from the drone-instance registry in designations.json. Precedence: BRAIN_PROJECT env wins over cwd inference (baseline brain.py:116-122). Local overrides live in the gitignored project-registry.local.json. Published snapshot: personal repository directory mappings replaced with demo entries.",
+  "precedence": ["BRAIN_PROJECT", "cwd-inference", "unmapped-fallback"],
+  "unmapped": {"read": "shared", "write": "inbox", "writeDir": "00-inbox", "hint": "unmapped cwd: reads resolve to shared (project slug), writes resolve to inbox (project slug; directory 00-inbox/; baseline brain.py:130-133, infer_project unmapped=inbox); set BRAIN_PROJECT or add a local registry entry"},
+  "projects": [
+    {"slug": "unimatrix", "vaultRelPath": "projects/unimatrix", "objectiveBinding": "projects/unimatrix/operation-unimatrix-01.md", "storeEntryType": "collective.objective"},
+    {"slug": "collective", "vaultRelPath": "projects/collective", "repoDirs": ["collective", "the-collective"], "objectiveBinding": null, "storeEntryType": "collective.objective"},
+    {"slug": "bananaos", "vaultRelPath": "projects/bananaos", "repoDirs": ["demo-linux", "demoos-app"], "objectiveBinding": null, "storeEntryType": "collective.objective"}
+  ]
+}

@@ -1,0 +1,24 @@
+  UNIMATRIX COMMAND CENTER  projects/alpha/operation-x.md
+  !! APPROVAL BLOCKED: 1 task(s) — Delete the production vault now
+  HUB ♛ QUEEN ── ♛ QUEEN×1 ── ◎ GAT×1 ── ⬣ BLD×1
+BUDGET ███████░░░░░░░░░ 5/12 disp · conc 3/3 · fail 0/4
+POOLS GAT █░░░2/3 · BLD █░░░3/4 · VER █░░░2/3* · COR ████0/2 · *verification pro
+  ◎ GATHER  running 1 · done 1
+    ✓ ◎ Scout the vault layout
+    ▶ ◈ Analyse budget burn
+  ⬣ BUILD  running 1 · pending 1
+    ○ ⚒ Patch the lock path
+    ▶ ⬣ Build the frame renderer
+  ◉ VERIFY  pending 1 · blocked-approval 1
+    ○ ◉ Audit the parity harness
+    ⚠ ◐ Delete the production vault now
+  GRAPH unimatrix projects
+  alpha: enrolled/published · nodes 7
+  beta: enrolled/unpublished · nodes 3
+DECISIONS tail (seq 10)
+  #7 task_add
+  #8 task_add
+  #9 task_add
+  #10 task_add
+RECALL injected · budget 1500 · sha abc123def456 · sessions 1
+keys: q quit · r refresh · tab focus · 1/2/3 lanes · g graph · c collective · a

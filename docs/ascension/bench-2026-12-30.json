@@ -1,0 +1,68 @@
+[
+  {
+    "tree": "collective-main",
+    "commit": "a2a7e51",
+    "brain_help": {
+      "median_ms": 78.6,
+      "min_ms": 75.1,
+      "rc": 0
+    },
+    "bin_brain_help": {
+      "median_ms": 83.2,
+      "min_ms": 73.9,
+      "rc": 0
+    },
+    "web": null
+  },
+  {
+    "tree": "unimatrix-op03-web-ui",
+    "commit": "015da20",
+    "brain_help": {
+      "median_ms": 97.0,
+      "min_ms": 89.5,
+      "rc": 0
+    },
+    "unimatrix_help": {
+      "median_ms": 24.3,
+      "min_ms": 23.0,
+      "rc": 0
+    },
+    "web": {
+      "ready_ms": 122.1,
+      "rss_ready_mb": 28.4,
+      "idle_cpu_pct": 0.0,
+      "rss_after_requests_mb": 31.9,
+      "api_p50_ms": 7.0,
+      "api_p95_ms": 18.2,
+      "api_errors": 20
+    }
+  },
+  {
+    "tree": "the-collective",
+    "commit": "56399d2",
+    "brain_help": {
+      "median_ms": 152.4,
+      "min_ms": 121.7,
+      "rc": 0
+    },
+    "bin_brain_help": {
+      "median_ms": 69.8,
+      "min_ms": 62.1,
+      "rc": 0
+    },
+    "unimatrix_help": {
+      "median_ms": 30.1,
+      "min_ms": 23.8,
+      "rc": 0
+    },
+    "web": {
+      "ready_ms": 133.4,
+      "rss_ready_mb": 29.3,
+      "idle_cpu_pct": 0.0,
+      "rss_after_requests_mb": 32.1,
+      "api_p50_ms": 1.5,
+      "api_p95_ms": 18.2,
+      "api_errors": 0
+    }
+  }
+]

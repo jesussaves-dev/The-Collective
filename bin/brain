@@ -1,4 +1,26 @@
 #!/bin/sh
 # Resolve through the ~/.local/bin/brain symlink so $0-relative paths work anywhere.
+# brain.py is imported rather than run as a script so Python reuses its cached
+# bytecode (brain/__pycache__): compiling the 6k-line engine on every call cost
+# ~90 ms, and the OMP extension calls this on hot paths with 1.5-3 s timeouts.
+# If the cache directory is not writable Python simply compiles in memory.
+#
+# This runs uncontained in directories a drone can write, so the tools come from
+# the system directories (or BORG_PYTHON, as in bin/borg-sandbox), not from PATH,
+# and nothing is imported from the current directory, where a planted argparse.py
+# would run as the operator: the empty sys.path entry of `python3 -c` goes, and -E
+# ignores PYTHONPATH, in which an empty element means the same directory.
+caller_path=$PATH
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
 script=$(readlink -f "$0")
-exec python3 "$(dirname "$script")/../brain/brain.py" "$@"
+dir="$(dirname "$script")/../brain"
+py=${BORG_PYTHON:-}
+if [ -z "$py" ]; then
+  for c in /usr/bin/python3 /usr/local/bin/python3 /bin/python3 /opt/homebrew/bin/python3; do
+    if [ -x "$c" ]; then py=$c; break; fi
+  done
+fi
+case "$py" in /*) ;; *) echo "brain: no python3 in the system directories (set BORG_PYTHON to an absolute path)" >&2; exit 126;; esac
+PATH=$caller_path
+export PATH
+exec "$py" -E -c 'import sys; d = sys.argv.pop(1); sys.argv[0] = "brain"; sys.path[:] = [d, *filter(None, sys.path)]; import brain; sys.exit(brain.main())' "$dir" "$@"

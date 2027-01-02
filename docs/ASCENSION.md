@@ -25,7 +25,7 @@ recorded gates. Production was not modified to produce these snapshots
 | OP02 — shared consciousness | Shared Collective memory client, protocol 2.0 / schema v3, cache-preserving context deltas, approval-classifier parity (standalone `119a2fe`; Collective-side candidate `24fd27f`) | `candidate/unimatrix-op02`, `candidate/op02-unified-consciousness`; `tests/test_op02_shared_mind.py` |
 | OP03 — local web UI | Loopback-only web UI (`harness/web.py` + `harness/webui/`, strict CSP, 0 inline styles/`innerHTML`), security hardening H1/M1/L1–L3, provider timeout + bounded retry + session recovery (`4515a1e`), configurable step budgets with reserved final report (`0f9e696`) | `candidate/unimatrix-op03-web-ui` ← `0f9e696`; `checkpoints/OP03.md`, `docs/OP03.md` on that branch |
 | Borg autonomy repair | Shared atomic swarm store, global concurrency cap, execution-boundary approval classifier, standalone Queen in `brain swarm` | `candidate/borg-autonomy-repair` ← `e4b2067`; `docs/BORG-PRODUCTION-MIGRATION.md` on that branch |
-| Frontend prototype | AI Studio prototype console (`frontend/prototype/test.html`, provided as `~/test.html`; no generator marker in file) — mocked, standalone, no network refs | `frontend/README.md`, `CLAUDE.md` "Frontend integration requirements" |
+| Frontend prototype (removed) | AI Studio prototype console, provided as `~/test.html` (no generator marker in file); removed from 1.0.0-beta.1 because no author or licence could be established — see `docs/PROVENANCE.md` | Historical commits and older branches only |
 
 Qualification reports (`checkpoints/*.md`, `docs/OP03.md`, M6 dossier) ship
 with the snapshot branches above. Checkpoint PNG screenshots were excluded
@@ -66,8 +66,8 @@ as recorded in `docs/PROVENANCE.md`).
    `candidate/unimatrix-op03-web-ui`) against the reconciled Collective
    protocol: one memory protocol (2.0/schema v3 lineage), one swarm-store
    contract, no second memory/graph database (the OP03 invariant).
-4. Integrate `frontend/prototype/test.html` behind a real local backend
-   adapter per `CLAUDE.md`; the implemented OP03 web UI on
+4. The former AI Studio frontend prototype is removed from 1.0.0-beta.1
+   (see `docs/PROVENANCE.md`); the implemented OP03 web UI on
    `candidate/unimatrix-op03-web-ui` is the reference backend/frontend pair.
 5. Keep gates honest: synthetic fixtures only, secret/PII scans over every
    branch and history before publication, production untouched without

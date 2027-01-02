@@ -1,0 +1,452 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>The Collective — Unimatrix · Queen &amp; Command Center</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body data-motion="auto">
+<a class="jump-link" href="#main-stage">Skip to content</a>
+<div class="frame" id="app-shell">
+
+  <!-- ===================== TOP BAR ===================== -->
+  <header class="masthead">
+    <div class="mast-brand">
+      <button type="button" class="icon-button show-narrow" id="nav-toggle" aria-label="Open navigation" aria-expanded="false" aria-controls="sidebar">
+        <span aria-hidden="true">☰</span>
+      </button>
+      <div class="brand-sigil" aria-hidden="true">
+        <svg id="brand-mark" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#4ade80" stroke-width="1.7" stroke-linecap="round">
+          <circle cx="12" cy="5" r="2.6"/>
+          <circle cx="5" cy="18" r="2.6"/>
+          <circle cx="19" cy="18" r="2.6"/>
+          <path d="M10.4 7.1 7 15.4M13.6 7.1 17 15.4M7.6 18h8.8"/>
+          <circle cx="12" cy="13.4" r="1.4" fill="#5eead4" stroke="none"/>
+        </svg>
+      </div>
+      <span class="mast-name">THE COLLECTIVE <span class="mast-sep">//</span> UNIMATRIX</span>
+      <span class="conn-pill" id="link-pill" title="Backend link state">LINKING…</span>
+      <span class="vault-tag" id="vault-pill" hidden></span>
+    </div>
+
+    <div class="view-toggle" role="group" aria-label="Primary mode">
+      <button type="button" class="view-toggle-btn active" data-view="queen" aria-pressed="true"><span aria-hidden="true">◈</span>QUEEN</button>
+      <button type="button" class="view-toggle-btn" data-view="command" aria-pressed="false"><span aria-hidden="true">⬡</span> COMMAND CENTER</button>
+    </div>
+
+    <div class="live-stats" aria-label="Live telemetry">
+      <div class="live-stat"><span class="heartbeat-dot idle" id="tm-dot" aria-hidden="true"></span><span>DRONES</span><span class="live-stat-val" id="tm-drones">—</span></div>
+      <div class="live-stat"><span>MISSIONS</span><span class="live-stat-val tone-sky" id="tm-missions">—</span></div>
+      <div class="live-stat live-stat-wide"><span>TOKENS</span><span class="live-stat-val" id="tm-tokens">—</span></div>
+      <div class="live-stat"><span>COST</span><span class="live-stat-val tone-warm" id="tm-cost">—</span></div>
+      <div class="live-stat live-stat-wide"><span>HARNESS RSS</span><span class="live-stat-val tone-sky" id="tm-rss">—</span></div>
+    </div>
+
+    <div class="mast-actions">
+      <button type="button" class="icon-button" id="motion-toggle" aria-pressed="false" title="Toggle reduced motion">
+        <span aria-hidden="true">◎</span> <span id="motion-label">MOTION: ON</span>
+      </button>
+      <button type="button" class="icon-button active" id="drawer-toggle" aria-expanded="true" aria-controls="drone-drawer" title="Toggle drone telemetry drawer">
+        <span aria-hidden="true">◫</span> <span class="hide-on-narrow">DRONES</span> (<span id="drawer-count">0</span>)
+      </button>
+    </div>
+  </header>
+
+  <!-- ===================== SIDEBAR ===================== -->
+  <aside class="rail" id="sidebar" aria-label="Navigation">
+    <div>
+      <div class="rail-group-label" id="ng-core">Conversation</div>
+      <nav class="rail-list" aria-labelledby="ng-core">
+        <button type="button" class="rail-link active" data-view="queen" aria-current="page">
+          <span class="rail-link-text"><span aria-hidden="true">◈</span><span class="rail-link-label">Queen</span></span>
+          <span class="rail-count" id="badge-chat" hidden></span>
+        </button>
+        <button type="button" class="rail-link" data-view="command">
+          <span class="rail-link-text"><span aria-hidden="true">⬡</span><span class="rail-link-label">Command Center</span></span>
+          <span class="rail-count" id="badge-missions" hidden></span>
+        </button>
+      </nav>
+      <div class="rail-group-label" id="ng-knowledge">Knowledge base</div>
+      <nav class="rail-list" aria-labelledby="ng-knowledge">
+        <button type="button" class="rail-link" data-view="unimatrix">
+          <span class="rail-link-text"><span aria-hidden="true">❖</span><span class="rail-link-label">Unimatrix</span></span>
+          <span class="rail-count" id="badge-projects" hidden></span>
+        </button>
+        <button type="button" class="rail-link" data-view="memory">
+          <span class="rail-link-text"><span aria-hidden="true">▤</span><span class="rail-link-label">Collective Memory</span></span>
+          <span class="rail-count" id="badge-notes" hidden></span>
+        </button>
+        <button type="button" class="rail-link" data-view="assimilation">
+          <span class="rail-link-text"><span aria-hidden="true">⇣</span><span class="rail-link-label">Assimilation</span></span>
+        </button>
+      </nav>
+      <div class="rail-group-label" id="ng-gov">Oversight</div>
+      <nav class="rail-list" aria-labelledby="ng-gov">
+        <button type="button" class="rail-link" data-view="sentinel">
+          <span class="rail-link-text"><span aria-hidden="true">⛨</span><span class="rail-link-label">Sentinel</span></span>
+          <span class="rail-count is-warn" id="badge-sentinel" hidden></span>
+        </button>
+        <button type="button" class="rail-link" data-view="settings">
+          <span class="rail-link-text"><span aria-hidden="true">⚙</span><span class="rail-link-label">Settings</span></span>
+        </button>
+      </nav>
+    </div>
+    <div class="rail-foot">
+      <div class="vault-status-card" aria-label="Collective status">
+        <div class="vault-status-row"><span>VAULT</span><span class="val-fresh" id="sf-vault">—</span></div>
+        <div class="vault-status-row"><span>PROTOCOL</span><span class="val-sky" id="sf-protocol">—</span></div>
+        <div class="vault-status-row"><span>RELEASE</span><span id="sf-version">—</span></div>
+        <div class="vault-status-row"><span>AUTONOMY</span><span class="val-sky" id="sf-autonomy">—</span></div>
+        <div class="vault-status-row"><span>EXECUTOR</span><span id="sf-executor">—</span></div>
+        <div class="vault-status-row"><span>SENTINEL</span><span id="sf-sentinel">—</span></div>
+        <div class="vault-status-row"><span>FEED</span><span id="sf-feed">—</span></div>
+      </div>
+    </div>
+  </aside>
+  <div class="veil" id="scrim" hidden></div>
+
+  <!-- ===================== MAIN STAGE ===================== -->
+  <main class="stage-main" id="main-stage" tabindex="-1">
+
+    <!-- 1. QUEEN -->
+    <section class="stage-view active" id="view-queen" aria-labelledby="queen-title">
+      <div class="guide-layout">
+        <div class="guide-bar">
+          <div class="guide-intro">
+            <div class="guide-lantern" id="queen-orb" data-state="idle" aria-hidden="true"></div>
+            <div>
+              <h1 class="guide-title" id="queen-title">THE QUEEN</h1>
+              <div class="guide-sub" id="chat-telemetry" role="status">Idle · no turn in flight</div>
+            </div>
+          </div>
+          <div class="guide-controls">
+            <label class="inline-caption" for="session-select">SESSION</label>
+            <select id="session-select"></select>
+            <button type="button" class="action-btn action-quiet" id="session-new">+ NEW</button>
+            <label class="inline-caption" for="model-select">MODEL</label>
+            <select id="model-select"><option value="">Active default</option></select>
+          </div>
+        </div>
+
+        <div class="conversation-stream" id="messages" role="log" aria-live="polite" aria-label="Queen conversation"></div>
+
+        <div class="composer-block">
+          <div class="shortcut-row" id="prompt-chips" role="group" aria-label="Prompt shortcuts"></div>
+          <form class="composer-line" id="composer">
+            <label class="sr-only" for="composer-text">Message to the Queen</label>
+            <textarea id="composer-text" class="composer-field" rows="2" placeholder="Ask the Queen something… Enter sends · Shift+Enter for a new line · /help lists shortcuts"></textarea>
+            <div class="composer-buttons">
+              <button type="submit" class="action-btn" id="chat-send">SEND ▸</button>
+              <button type="button" class="action-btn action-alarm" id="chat-cancel" hidden>CANCEL TURN</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    </section>
+
+    <!-- view 2: command centre -->
+    <section class="stage-view" id="view-command" aria-labelledby="command-title">
+      <div class="view-head">
+        <div class="view-head-text">
+          <span class="view-kicker">Mission store · waves, drones and approvals</span>
+          <h1 class="view-heading" id="command-title">Command Center</h1>
+        </div>
+        <div class="view-head-actions">
+          <span class="muted type-mono tiny" id="store-meta"></span>
+          <button type="button" class="action-btn action-lagoon" id="deploy-toggle" aria-expanded="false" aria-controls="deploy-panel">+ DEPLOY MISSION</button>
+          <button type="button" class="action-btn action-quiet" id="command-refresh">↻ REFRESH</button>
+        </div>
+      </div>
+
+      <div class="surface-panel" id="deploy-panel" hidden>
+        <div class="panel-head"><h2 class="panel-title">⬡ Deploy mission</h2></div>
+        <form id="deploy-form" class="stack">
+          <label>Goal
+            <textarea name="goal" rows="3" required placeholder="What should the Collective accomplish?"></textarea>
+          </label>
+          <div class="field-grid-4">
+            <label>Dispatch budget<input name="budget" type="number" min="1" step="1" placeholder="default"></label>
+            <label>Concurrency<input name="concurrency" type="number" min="1" step="1" placeholder="default"></label>
+            <label>Max cost (USD)<input name="max_cost_usd" type="number" min="0" step="0.01" placeholder="default"></label>
+            <label class="check-row"><input name="start" type="checkbox" checked> Start immediately</label>
+          </div>
+          <p class="muted tiny" id="deploy-limits"></p>
+          <fieldset class="wave-editor-list">
+            <legend>Waves (optional — leave empty and the Queen plans them)</legend>
+            <div id="waves-editor"></div>
+            <button type="button" class="action-btn action-quiet" id="wave-add">+ ADD WAVE</button>
+          </fieldset>
+          <p class="form-alert" data-error role="alert"></p>
+          <div class="action-row">
+            <button type="submit" class="action-btn">DEPLOY ▸</button>
+            <button type="button" class="action-btn action-quiet" id="deploy-cancel">CLOSE</button>
+          </div>
+        </form>
+      </div>
+
+      <div class="command-layout">
+        <div class="surface-panel mission-roster-panel">
+          <div class="panel-head">
+            <h2 class="panel-title">◷ Missions</h2>
+            <span class="muted type-mono tiny" id="mission-count"></span>
+          </div>
+          <div class="mission-roster" id="mission-list"><p class="blank-note">Loading missions…</p></div>
+        </div>
+        <div class="surface-panel mission-inspector" id="mission-detail">
+          <p class="blank-note">Select a mission to inspect its waves and drones.</p>
+        </div>
+      </div>
+
+      <div class="surface-panel">
+        <div class="panel-head"><h2 class="panel-title">⛭ Mission limits</h2><span class="muted tiny">borg-settings · ceilings for every deploy</span></div>
+        <div class="fact-grid" id="limits"></div>
+      </div>
+    </section>
+
+    <!-- 3. UNIMATRIX -->
+    <section class="stage-view" id="view-unimatrix" aria-labelledby="unimatrix-title">
+      <div class="view-head">
+        <div class="view-head-text">
+          <span class="view-kicker">Relationship map · extracted and inferred links</span>
+          <h1 class="view-heading" id="unimatrix-title">Unimatrix</h1>
+        </div>
+        <span class="muted type-mono tiny" id="graph-status-text"></span>
+      </div>
+      <form class="surface-panel graph-query-bar" id="graph-form">
+        <label>Project<select name="project" id="graph-project" required></select></label>
+        <label>Action
+          <select name="action" id="graph-action">
+            <option value="status">status</option>
+            <option value="hubs">hubs</option>
+            <option value="gaps">gaps</option>
+            <option value="neighbors">neighbors</option>
+            <option value="deps">deps</option>
+            <option value="impact">impact</option>
+            <option value="path">path</option>
+          </select>
+        </label>
+        <label class="grow-item">Note path<input name="path" id="graph-path" type="text" placeholder="projects/…/note.md" autocomplete="off"></label>
+        <label class="grow-item" id="graph-target-wrap" hidden>Target path<input name="target" id="graph-target" type="text" autocomplete="off"></label>
+        <label>Depth<select name="depth" id="graph-depth"><option>1</option><option>2</option><option>3</option></select></label>
+        <label class="check-row"><input type="checkbox" id="graph-discover"> Discover (inferred)</label>
+        <button type="submit" class="action-btn">EXPLORE ▸</button>
+        <p class="form-alert" data-error role="alert"></p>
+      </form>
+      <div class="graph-layout">
+        <div class="surface-panel graph-board">
+          <div class="panel-head">
+            <h2 class="panel-title" id="graph-title">❖ Graph</h2>
+            <div class="graph-legend" aria-label="Edge legend">
+              <span class="graph-legend-item"><i class="graph-legend-line" aria-hidden="true"></i>extracted link</span>
+              <span class="graph-legend-item"><i class="graph-legend-line inferred" aria-hidden="true"></i>inferred · hypothesis</span>
+            </div>
+          </div>
+          <div class="graph-canvas-stage" id="graph-stage"><p class="blank-note">Choose a project and an action.</p></div>
+          <h3 class="panel-subtitle">Text view</h3>
+          <div class="graph-text-list" id="graph-list"></div>
+        </div>
+        <div class="surface-panel node-inspector">
+          <div class="panel-head">
+            <h2 class="panel-title" id="graph-inspector-title">Note reader</h2>
+          </div>
+          <div class="action-row" id="graph-inspector-actions"></div>
+          <div class="note-reader" id="graph-inspector-body"><p class="blank-note">Select a node to read its note.</p></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- view 4: memory -->
+    <section class="stage-view" id="view-memory" aria-labelledby="memory-title">
+      <div class="view-head">
+        <div class="view-head-text">
+          <span class="view-kicker">Shared vault · notes, objectives and checkpoints</span>
+          <h1 class="view-heading" id="memory-title">Collective Memory</h1>
+        </div>
+        <button type="button" class="action-btn action-quiet" id="resume-btn">RESUME BRIEF</button>
+      </div>
+      <form class="surface-panel memory-query-bar" id="memory-form">
+        <label class="grow-item">Search<input type="text" id="memory-q" name="q" placeholder="query the shared vault…" autocomplete="off"></label>
+        <label>Project<select id="memory-project"></select></label>
+        <label>Type
+          <select id="memory-type">
+            <option value="">any</option>
+            <option>discovery</option><option>decision</option><option>experiment</option>
+            <option>failure</option><option>lesson</option><option>task</option>
+            <option>handoff</option><option>fact</option><option>question</option><option>objective</option>
+          </select>
+        </label>
+        <label>Status
+          <select id="memory-status">
+            <option value="">any</option>
+            <option>verified</option><option>hypothesis</option><option>unresolved</option><option>stale</option>
+          </select>
+        </label>
+        <button type="submit" class="action-btn">SEARCH</button>
+        <button type="button" class="action-btn action-quiet" id="memory-browse">BROWSE</button>
+      </form>
+      <div class="library-layout">
+        <div class="surface-panel">
+          <div class="panel-head">
+            <h2 class="panel-title">▤ Results</h2>
+            <span class="muted type-mono tiny" id="memory-meta" role="status"></span>
+          </div>
+          <div class="result-roster" id="memory-results"></div>
+        </div>
+        <div class="surface-panel">
+          <div class="panel-head">
+            <h2 class="panel-title" id="memory-note-title">Note</h2>
+            <div class="action-row" id="memory-note-actions"></div>
+          </div>
+          <div class="note-reader" id="memory-note"><p class="blank-note">Select a note to read it.</p></div>
+        </div>
+      </div>
+      <div class="surface-panel">
+        <div class="panel-head">
+          <h2 class="panel-title">◎ Objectives</h2>
+          <button type="button" class="action-btn action-quiet" id="objectives-refresh" aria-label="Refresh objectives">↻</button>
+        </div>
+        <div class="goals-layout">
+          <div class="result-roster" id="objectives-list"></div>
+          <div class="stack">
+            <form id="objective-form" class="stack">
+              <h3 class="panel-subtitle">New objective</h3>
+              <label>Title<input name="title" type="text" required></label>
+              <label>Done when<input name="done_when" type="text"></label>
+              <label>Next step<input name="next" type="text"></label>
+              <label>Project<input name="project" type="text" list="projects-datalist"></label>
+              <label>Body<textarea name="body" rows="2"></textarea></label>
+              <p class="form-alert" data-error role="alert"></p>
+              <button type="submit" class="action-btn">RECORD OBJECTIVE</button>
+            </form>
+            <form id="checkpoint-form" class="stack">
+              <h3 class="panel-subtitle">Checkpoint</h3>
+              <label>Objective path<input name="objective" type="text" id="checkpoint-objective" required></label>
+              <label>Summary<textarea name="summary" rows="2" required></textarea></label>
+              <p class="form-alert" data-error role="alert"></p>
+              <button type="submit" class="action-btn action-lagoon">CHECKPOINT</button>
+            </form>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- view 5: capture -->
+    <section class="stage-view" id="view-assimilation" aria-labelledby="assim-title">
+      <div class="view-head">
+        <div class="view-head-text">
+          <span class="view-kicker">Capture · preview first, write second</span>
+          <h1 class="view-heading" id="assim-title">Assimilation</h1>
+        </div>
+      </div>
+      <div class="capture-layout">
+        <form class="surface-panel stack" id="assim-form">
+          <div class="panel-head"><h2 class="panel-title">⇣ Candidate note</h2></div>
+          <label>Title<input name="title" type="text" required></label>
+          <div class="field-grid-3">
+            <label>Type
+              <select name="type">
+                <option>discovery</option><option>decision</option><option>lesson</option>
+                <option>failure</option><option>experiment</option><option>task</option><option>handoff</option>
+              </select>
+            </label>
+            <label>Project<input name="project" type="text" list="projects-datalist" placeholder="engine infers if empty"></label>
+            <label>Source<input name="source" type="text" value="web-ui"></label>
+          </div>
+          <label>Body<textarea name="body" rows="9" required></textarea></label>
+          <p class="form-alert" data-error role="alert"></p>
+          <div class="action-row">
+            <button type="submit" class="action-btn action-lagoon">1 · TRIAGE PREVIEW</button>
+            <button type="button" class="action-btn" id="assim-capture" disabled>2 · CAPTURE</button>
+          </div>
+          <p class="muted tiny">Nothing is written until Capture, and Capture unlocks only for the exact text you previewed. The engine's triage and secret gates still run on capture and may refuse.</p>
+        </form>
+        <div class="surface-panel">
+          <div class="panel-head"><h2 class="panel-title">⌬ Triage verdict</h2></div>
+          <div id="assim-verdict" role="status"><p class="blank-note">Run a triage preview to see the engine's verdict.</p></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- view 6: approvals -->
+    <section class="stage-view" id="view-sentinel" aria-labelledby="sentinel-title">
+      <div class="view-head">
+        <div class="view-head-text">
+          <span class="view-kicker">Approvals · a person decides, one dispatch at a time</span>
+          <h1 class="view-heading" id="sentinel-title">Sentinel</h1>
+        </div>
+        <button type="button" class="action-btn action-quiet" id="sentinel-refresh">↻ REFRESH</button>
+      </div>
+      <div class="approval-layout">
+        <div class="surface-panel">
+          <div class="panel-head">
+            <h2 class="panel-title">⛨ Pending approvals</h2>
+            <span class="muted type-mono tiny" id="sentinel-meta"></span>
+          </div>
+          <div class="approval-roster" id="approval-list"></div>
+        </div>
+        <div class="surface-panel policy-panel">
+          <div class="panel-head"><h2 class="panel-title">Boundary policy</h2></div>
+          <ul class="policy-roster">
+            <li><strong>Gated at execution.</strong> Consequential commands (remote push, merges, destructive git, force pushes and similar) are authorised at the tool-execution boundary on the actual command, not on the plan text.</li>
+            <li><strong>Staging is advisory.</strong> Goals and drone briefs that look consequential mark their task as needing approval before dispatch; the reasons shown are the engine's own words.</li>
+            <li><strong>Human only.</strong> An approval comes only from a person — this token-protected loopback page, an interactive terminal or an OMP command. A drone can never approve itself.</li>
+            <li><strong>Single use.</strong> An approval covers one dispatch of one task and is consumed when used; a retry or a new task needs a new approval.</li>
+            <li><strong>Reject fails the task.</strong> A rejection records your reason and the task is not dispatched.</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- view 7: settings -->
+    <section class="stage-view" id="view-settings" aria-labelledby="settings-title">
+      <div class="view-head">
+        <div class="view-head-text">
+          <span class="view-kicker">Settings · providers, roles and spending ceilings</span>
+          <h1 class="view-heading" id="settings-title">Settings</h1>
+        </div>
+      </div>
+      <form class="surface-panel stack" id="settings-form">
+        <div id="settings-body"><p class="blank-note">Loading settings…</p></div>
+        <p class="form-alert" data-error role="alert"></p>
+        <div class="action-row"><button type="submit" class="action-btn">SAVE SETTINGS</button></div>
+        <p class="muted tiny">Credentials are never shown or changed here; add or rotate them with <code>unimatrix providers</code> in a terminal.</p>
+      </form>
+      <div class="settings-layout">
+        <div class="surface-panel">
+          <div class="panel-head"><h2 class="panel-title">Interface</h2></div>
+          <label class="check-row"><input type="checkbox" id="motion-check"> Reduce motion (this tab)</label>
+          <p class="muted tiny">Follows your system's reduced-motion setting until you choose here.</p>
+        </div>
+        <div class="surface-panel">
+          <div class="panel-head"><h2 class="panel-title">Command reference</h2></div>
+          <div class="fact-grid" id="aliases"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- ===================== DRONE DRAWER ===================== -->
+  <aside class="worker-tray" id="drone-drawer" aria-label="Drone telemetry">
+    <div class="tray-head">
+      <span>◫ WORKERS</span>
+      <button type="button" class="icon-button icon-button-only" id="drawer-close" aria-label="Close drone telemetry">✕</button>
+    </div>
+    <div class="tray-body">
+      <h2 class="tray-section">Live drones</h2>
+      <div id="drawer-live"></div>
+      <h2 class="tray-section">Recent results</h2>
+      <div id="drawer-results"></div>
+      <h2 class="tray-section">Feed <span class="muted">· since this page opened</span></h2>
+      <ol class="event-roster" id="drawer-events"></ol>
+    </div>
+  </aside>
+</div>
+
+<datalist id="projects-datalist"></datalist>
+<div class="notice-stack" id="toast-rack" role="status" aria-live="polite"></div>
+<script src="/app.js"></script>
+</body>
+</html>
