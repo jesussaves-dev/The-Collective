@@ -5,7 +5,7 @@ ticked only with evidence for the exact commit that will be released.
 
 ## On the final candidate
 
-Checked on `cb7bf3d`; only this file changed afterwards.
+Checked on `cb95ede`; only this file changed afterwards.
 
 - [x] Both full suites pass on a clean clone.
 - [x] Clean install, check, first note, search, web UI start and uninstall
