@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.0.0-beta.1 (unreleased)
+## 1.0.0-beta.1 (2027-01-01)
 
 Everything below is new compared with the earlier `main` snapshot.
 
@@ -43,6 +43,14 @@ Everything below is new compared with the earlier `main` snapshot.
   OMP extension to the same mission store as `brain` and `unimatrix`.
 
 ### Known limits
+
+- The privileged approval broker is experimental, off by default and not
+  installed by `install.sh`. Its live qualification (gates G2 to G5) is
+  deferred to a future milestone.
+- Qualified on Linux only.
+- The clean install with OMP was tested without a live model, so drones did
+  no real work in that test.
+- The OpenRC service file has not run under a real `openrc-run`.
 
 See "Security model and honest limits" in the [README](README.md) and
 [SECURITY.md](SECURITY.md).

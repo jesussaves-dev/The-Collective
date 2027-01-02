@@ -473,9 +473,9 @@ your own scripts, not a boundary against a same-user main agent with a
 shell. The optional approval broker is **EXPERIMENTAL**: it is off by
 default (`requireApprovalBroker`), `install.sh` never installs it, and it
 has passed simulations and a disposable-VM staging run only, never a live
-host — do not rely on it. The outstanding live qualification gates in
+host — do not rely on it. The live qualification gates in
 [ascension/LIVE-QUALIFICATION-PLAN.md](ascension/LIVE-QUALIFICATION-PLAN.md)
-are:
+are deferred to a future milestone:
 
 - G2 — live install naming the exact commit, paths and operator, after staging passes.
 - G3 — synthetic live matrix on the installed broker, after install verification.

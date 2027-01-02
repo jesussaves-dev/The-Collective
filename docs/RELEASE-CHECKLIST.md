@@ -5,7 +5,8 @@ ticked only with evidence for the exact commit that will be released.
 
 ## On the final candidate
 
-Checked on `cb95ede`; only this file changed afterwards.
+Checked on `cb95ede`. Afterwards only documentation and the changelog heading
+test changed; both suites were run again on the release tree before the tag.
 
 - [x] Both full suites pass on a clean clone.
 - [x] Clean install, check, first note, search, web UI start and uninstall
@@ -26,11 +27,14 @@ Checked on `cb95ede`; only this file changed afterwards.
 - [x] Old branches stay public; nothing is deleted or rewritten.
 - [x] "Private vulnerability reporting" is enabled; SECURITY.md links to it.
 - [ ] Set `docs/assets/social-preview.png` as the social preview image.
-- [ ] Approve merge, tag and release.
+- [x] Approve merge, tag and release (owner, 2027-01-01).
 
 ## Not a blocker, stated as a limit
 
 - The approval broker is optional and off by default. It passed a staging run
-  in a disposable virtual machine. Live qualification follows
+  in a disposable virtual machine. Live qualification
+  (gates G2 to G5) is deferred to a future milestone and follows
   [ascension/LIVE-QUALIFICATION-PLAN.md](ascension/LIVE-QUALIFICATION-PLAN.md).
+- Qualified on Linux only.
+- OMP was not tested with a live model in the clean install.
 - The OpenRC service file has not run under a real `openrc-run`.

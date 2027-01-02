@@ -222,7 +222,7 @@ anything sensitive:
   matrix), G4 (downgrade/rollback) and G5 (named provider, allowed model
   and enforceable limits) in
   [docs/ascension/LIVE-QUALIFICATION-PLAN.md](docs/ascension/LIVE-QUALIFICATION-PLAN.md)
-  are outstanding. See also
+  are deferred to a future milestone; the beta does not need them. See also
   [docs/ascension/A3-AUTHORIZATION.md](docs/ascension/A3-AUTHORIZATION.md).
 - **Linux first.** On systems without `bwrap`/`unshare`, drone shells are
   refused unless you set `droneSandbox: "off"`. Nothing here needs

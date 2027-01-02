@@ -88,7 +88,7 @@ def test_changelog_top_heading():
     text = (REPO / "CHANGELOG.md").read_text(encoding="utf-8")
     heading = re.search(r"^## .+$", text, flags=re.M)
     assert heading, "no release heading in CHANGELOG.md"
-    assert heading.group(0) == f"## {EXPECTED} (unreleased)"
+    assert re.fullmatch(rf"## {re.escape(EXPECTED)} \(\d{{4}}-\d\d-\d\d\)", heading.group(0))
 
 
 def test_readme_version_badge():

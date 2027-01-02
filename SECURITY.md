@@ -87,7 +87,8 @@ Read these before you rely on a boundary:
   passed simulations and a disposable-VM staging run only, never a live
   host; live qualification gates G2–G5 in
   [docs/ascension/LIVE-QUALIFICATION-PLAN.md](docs/ascension/LIVE-QUALIFICATION-PLAN.md)
-  are outstanding, so do not rely on it. See the full statement in
+  are deferred to a future milestone, so do not rely on it. See the full
+  statement in
   [README.md](README.md#security-model-and-honest-limits).
 - The sandbox opt-out `droneSandbox: "off"` removes containment. A drone
   then runs unconfined as the operator. Development mode refuses to run
